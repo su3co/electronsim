@@ -1,0 +1,27 @@
+{
+  "name": "electronsim",
+  "title": "electronsim · SPICE circuit simulator",
+  "source": "https://github.com/su3co/electronsim",
+  "lede": "SPICE circuit simulator: netlists, device models, DC, AC, transient and noise analyses and Monte Carlo batches, written in Rust with a Python API.",
+  "docs_lede": "How to run a circuit, the netlist language and the analyses, the device models, and how the results were checked against ngspice.",
+  "sections": [
+    {"id": "start", "title": "Start", "pages": [
+      {"file": "README.md", "title": "Overview", "root": true, "summary": "What electronsim does, its status and how to build it."},
+      {"file": "docs/guide/quickstart.md", "title": "Quick start", "summary": "A circuit from text, its analyses, parameters."}
+    ]},
+    {"id": "guide", "title": "Guide", "pages": [
+      {"file": "docs/guide/netlists.md", "title": "Netlists", "summary": "Elements, models, subcircuits, directives."},
+      {"file": "docs/guide/analyses.md", "title": "Analyses", "summary": "Operating point, DC, AC, transient, noise, transfer function."},
+      {"file": "docs/guide/monte-carlo.md", "title": "Monte Carlo", "summary": "Statistical parameters and batches."}
+    ]},
+    {"id": "evidence", "title": "Evidence", "pages": [
+      {"file": "docs/validation.md", "title": "Validation", "summary": "Ten circuits against ngspice, and the closed-form checks."},
+      {"file": "docs/features.md", "title": "Features and roadmap", "summary": "Coverage against the SPICE engines of integrated-circuit design."}
+    ]},
+    {"id": "reference", "title": "Reference", "pages": [
+      {"file": "docs/reference/models.md", "title": "Device models", "summary": "Parameters and equations of the diode, bipolar transistor, MOSFET and switch."},
+      {"file": "docs/reference/cli.md", "title": "Command line", "summary": "The electronsim command."},
+      {"file": "CONTRIBUTING.md", "title": "Contributing", "summary": "Layout of the repository and the checks before a change."}
+    ]}
+  ]
+}
