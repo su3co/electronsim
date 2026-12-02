@@ -1,3 +1,94 @@
 # electronsim
 
-A SPICE circuit simulator in Rust.
+**A SPICE circuit simulator in Rust, with a Python API.**
+
+electronsim reads SPICE netlists and runs the analyses analog and
+mixed-signal design relies on: operating point, DC sweeps, small-signal AC,
+transient, noise and transfer function, and Monte Carlo batches in parallel.
+It is one self-contained Rust library (netlist parser, device models, sparse
+solver, analyses), a command-line program and a Python package.
+
+![An inverter: transfer curve and switching](docs/img/inverter.svg)
+
+## Status
+
+Version 0.1.0 is a private preview. Its results agree with ngspice 45 to
+within 0.07 % of the signal range on ten circuits that cover every device
+model and analysis ([validation](docs/validation.md)). The MOSFET model is
+level 1; the models that foundry kits use (BSIM) are the first item of the
+[roadmap](docs/features.md), as is the GPU engine for Monte Carlo batches.
+
+## Features
+
+- **Netlists:** elements `R C L K V I E G F H D Q M S X`, `.model`,
+  nested `.subckt` with parameters, `.param` with expressions, `.include`,
+  `.lib`, `.ic`, `.nodeset`, `.options`, `.temp`.
+- **Devices:** junction diode (series resistance, breakdown, charge storage),
+  bipolar transistor (Gummel-Poon with Early effect, high-level injection,
+  leakage, transit times and junction capacitances), MOSFET level 1 (body
+  effect, channel-length modulation, Meyer gate capacitances, junction
+  capacitances), voltage-controlled switch, coupled inductors, the four
+  controlled sources.
+- **Analyses:** `.op` (with gmin and source stepping), `.dc` (one or two
+  sources), `.ac`, `.tran` (trapezoidal, adaptive step, breakpoints), `.noise`
+  (per-device contributions), `.tf`.
+- **Monte Carlo:** `gauss`, `agauss`, `unif`, `aunif` in parameters; batches
+  run in parallel and come back as arrays over runs.
+- **Solver:** sparse LU with Markowitz ordering that records its pivoting
+  once and replays it for every Newton iteration and time step.
+- **Operating-point report:** bias, transconductances and capacitances of
+  every transistor.
+
+## Install
+
+electronsim is not on PyPI yet. Build it from source (Rust 1.99.1):
+
+```bash
+pip install maturin
+maturin develop --release                   # the Python package
+cargo build --release -p electronsim-cli    # the `electronsim` command
+```
+
+## Example
+
+```python
+import electronsim as es
+
+amp = es.Circuit("""
+Vcc vcc 0 12
+Vin in 0 dc 0 ac 1
+Cin in b 10u
+R1 vcc b 100k
+R2 b 0 22k
+Rc vcc c 4.7k
+Re e 0 1k
+Ce e 0 100u
+Q1 c b e qn
+.model qn npn (is=1e-14 bf=200 vaf=100)
+""")
+
+op = amp.op()
+print({k: round(float(op[k]), 4) for k in ("v(b)", "v(c)", "v(e)")})
+print(round(float(abs(amp.ac("lin", 1, 10e3, 10e3)["v(c)"][0])), 1))   # gain at 10 kHz
+```
+
+```text
+{'v(b)': 2.0441, 'v(c)': 5.5374, 'v(e)': 1.3817}
+235.2
+```
+
+The same netlist as a file runs from the command line:
+`electronsim amplifier.cir --out results`.
+
+## Links
+
+- [Quick start](docs/guide/quickstart.md)
+- [Netlists](docs/guide/netlists.md), [analyses](docs/guide/analyses.md),
+  [Monte Carlo](docs/guide/monte-carlo.md)
+- [Device models](docs/reference/models.md)
+- [Validation against ngspice](docs/validation.md)
+- [Features and roadmap](docs/features.md)
+- [atomsim](https://developer.su3labs.com/atomsim/), the MEMS solver whose
+  equivalent circuits electronsim simulates
+
+MIT licence.
