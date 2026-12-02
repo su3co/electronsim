@@ -1,0 +1,561 @@
+//! The circuit: nodes, devices with their model parameters, sources and the
+//! requested analyses.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Index of a node; 0 is ground.
+pub type Node = usize;
+
+/// Boltzmann constant over the elementary charge (V/K).
+pub const K_OVER_Q: f64 = 1.380649e-23 / 1.602176634e-19;
+pub const CHARGE: f64 = 1.602176634e-19;
+pub const BOLTZMANN: f64 = 1.380649e-23;
+pub const EPS0: f64 = 8.8541878128e-12;
+pub const EPS_OX: f64 = 3.9 * EPS0;
+pub const EPS_SI: f64 = 11.7 * EPS0;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Waveform {
+    /// PULSE(v1 v2 td tr tf pw per)
+    Pulse { v1: f64, v2: f64, td: f64, tr: f64, tf: f64, pw: f64, per: f64 },
+    /// SIN(vo va freq td theta phase)
+    Sin { vo: f64, va: f64, freq: f64, td: f64, theta: f64, phase: f64 },
+    /// PWL(t1 v1 t2 v2 ...)
+    Pwl { points: Vec<(f64, f64)> },
+    /// EXP(v1 v2 td1 tau1 td2 tau2)
+    Exp { v1: f64, v2: f64, td1: f64, tau1: f64, td2: f64, tau2: f64 },
+}
+
+impl Waveform {
+    /// Value at time `t`.
+    pub fn at(&self, t: f64) -> f64 {
+        match self {
+            Waveform::Pulse { v1, v2, td, tr, tf, pw, per } => {
+                if t < *td {
+                    return *v1;
+                }
+                let mut tt = t - td;
+                if *per > 0.0 {
+                    tt %= per;
+                }
+                if tt < *tr {
+                    v1 + (v2 - v1) * tt / tr
+                } else if tt < tr + pw {
+                    *v2
+                } else if tt < tr + pw + tf {
+                    v2 + (v1 - v2) * (tt - tr - pw) / tf
+                } else {
+                    *v1
+                }
+            }
+            Waveform::Sin { vo, va, freq, td, theta, phase } => {
+                let ph = phase.to_radians();
+                if t < *td {
+                    vo + va * ph.sin()
+                } else {
+                    vo + va * (2.0 * std::f64::consts::PI * freq * (t - td) + ph).sin() * (-(t - td) * theta).exp()
+                }
+            }
+            Waveform::Pwl { points } => {
+                if points.is_empty() {
+                    return 0.0;
+                }
+                if t <= points[0].0 {
+                    return points[0].1;
+                }
+                for w in points.windows(2) {
+                    if t <= w[1].0 {
+                        let f = (t - w[0].0) / (w[1].0 - w[0].0);
+                        return w[0].1 + f * (w[1].1 - w[0].1);
+                    }
+                }
+                points[points.len() - 1].1
+            }
+            Waveform::Exp { v1, v2, td1, tau1, td2, tau2 } => {
+                let mut v = *v1;
+                if t > *td1 {
+                    v += (v2 - v1) * (1.0 - (-(t - td1) / tau1).exp());
+                }
+                if t > *td2 {
+                    v += (v1 - v2) * (1.0 - (-(t - td2) / tau2).exp());
+                }
+                v
+            }
+        }
+    }
+
+    /// Times at which the waveform has a corner, up to `tstop`: the
+    /// integrator steps onto them.
+    pub fn breakpoints(&self, tstop: f64) -> Vec<f64> {
+        let mut b = vec![];
+        match self {
+            Waveform::Pulse { td, tr, tf, pw, per, .. } => {
+                let mut t0 = *td;
+                loop {
+                    for c in [0.0, *tr, tr + pw, tr + pw + tf] {
+                        if t0 + c <= tstop {
+                            b.push(t0 + c);
+                        }
+                    }
+                    if !(*per > 0.0) || t0 + per > tstop || b.len() > 200_000 {
+                        break;
+                    }
+                    t0 += per;
+                }
+            }
+            Waveform::Sin { td, .. } => b.push(*td),
+            Waveform::Pwl { points } => b.extend(points.iter().map(|p| p.0).filter(|t| *t <= tstop)),
+            Waveform::Exp { td1, td2, .. } => b.extend([*td1, *td2]),
+        }
+        b
+    }
+}
+
+/// An independent source: its DC value, small-signal amplitude and waveform.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Source {
+    pub dc: f64,
+    pub ac_mag: f64,
+    /// Degrees.
+    pub ac_phase: f64,
+    pub wave: Option<Waveform>,
+}
+
+impl Source {
+    /// Value at time `t` of a transient analysis.
+    pub fn at(&self, t: f64) -> f64 {
+        match &self.wave {
+            Some(w) => w.at(t),
+            None => self.dc,
+        }
+    }
+    /// Value in DC analyses: the DC value, or the waveform at time zero.
+    pub fn dc_value(&self) -> f64 {
+        match &self.wave {
+            Some(w) if self.dc == 0.0 => w.at(0.0),
+            _ => self.dc,
+        }
+    }
+}
+
+fn get(p: &HashMap<String, f64>, k: &str, default: f64) -> f64 {
+    p.get(k).copied().unwrap_or(default)
+}
+
+/// Parameters of the junction diode (SPICE level 1).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiodeModel {
+    pub is: f64,
+    pub rs: f64,
+    pub n: f64,
+    pub tt: f64,
+    pub cjo: f64,
+    pub vj: f64,
+    pub m: f64,
+    pub eg: f64,
+    pub xti: f64,
+    pub kf: f64,
+    pub af: f64,
+    pub fc: f64,
+    /// Reverse breakdown voltage (0: none).
+    pub bv: f64,
+    pub ibv: f64,
+    /// Nominal temperature (Celsius); NaN: the circuit's.
+    pub tnom: f64,
+}
+
+pub const DIODE_KEYS: &[&str] = &["is", "js", "rs", "n", "tt", "cjo", "cj0", "cj", "vj", "pb", "m", "mj", "eg", "xti", "kf", "af", "fc", "bv", "ibv", "tnom", "level"];
+
+impl DiodeModel {
+    pub fn from_params(p: &HashMap<String, f64>) -> DiodeModel {
+        DiodeModel {
+            is: get(p, "is", get(p, "js", 1e-14)),
+            rs: get(p, "rs", 0.0),
+            n: get(p, "n", 1.0),
+            tt: get(p, "tt", 0.0),
+            cjo: get(p, "cjo", get(p, "cj0", get(p, "cj", 0.0))),
+            vj: get(p, "vj", get(p, "pb", 1.0)),
+            m: get(p, "m", get(p, "mj", 0.5)),
+            eg: get(p, "eg", 1.11),
+            xti: get(p, "xti", 3.0),
+            kf: get(p, "kf", 0.0),
+            af: get(p, "af", 1.0),
+            fc: get(p, "fc", 0.5),
+            bv: get(p, "bv", 0.0),
+            ibv: get(p, "ibv", 1e-3),
+            tnom: get(p, "tnom", f64::NAN),
+        }
+    }
+}
+
+/// Parameters of the bipolar transistor (Gummel-Poon).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BjtModel {
+    /// +1 for NPN, -1 for PNP.
+    pub polarity: f64,
+    pub is: f64,
+    pub bf: f64,
+    pub nf: f64,
+    pub vaf: f64,
+    pub ikf: f64,
+    pub ise: f64,
+    pub ne: f64,
+    pub br: f64,
+    pub nr: f64,
+    pub var: f64,
+    pub ikr: f64,
+    pub isc: f64,
+    pub nc: f64,
+    pub rb: f64,
+    pub re: f64,
+    pub rc: f64,
+    pub cje: f64,
+    pub vje: f64,
+    pub mje: f64,
+    pub tf: f64,
+    pub cjc: f64,
+    pub vjc: f64,
+    pub mjc: f64,
+    pub xcjc: f64,
+    pub tr: f64,
+    pub cjs: f64,
+    pub vjs: f64,
+    pub mjs: f64,
+    pub xtb: f64,
+    pub eg: f64,
+    pub xti: f64,
+    pub fc: f64,
+    pub kf: f64,
+    pub af: f64,
+    pub tnom: f64,
+}
+
+pub const BJT_KEYS: &[&str] = &[
+    "is", "bf", "nf", "vaf", "va", "ikf", "ik", "ise", "ne", "br", "nr", "var", "vb", "ikr", "isc", "nc", "rb", "re", "rc", "cje", "vje", "pe", "mje", "me", "tf", "cjc", "vjc", "pc", "mjc", "mc", "xcjc", "tr", "cjs", "ccs", "vjs", "ps", "mjs",
+    "ms", "xtb", "eg", "xti", "fc", "kf", "af", "tnom", "level",
+];
+/// Parameters that are read but not modelled (they change little in most
+/// circuits; a netlist that sets them is told so).
+pub const BJT_UNMODELLED: &[&str] = &["irb", "rbm", "xtf", "vtf", "itf", "ptf", "nk", "iss", "ns"];
+
+impl BjtModel {
+    pub fn from_params(p: &HashMap<String, f64>, npn: bool) -> BjtModel {
+        BjtModel {
+            polarity: if npn { 1.0 } else { -1.0 },
+            is: get(p, "is", 1e-16),
+            bf: get(p, "bf", 100.0),
+            nf: get(p, "nf", 1.0),
+            vaf: get(p, "vaf", get(p, "va", 0.0)),
+            ikf: get(p, "ikf", get(p, "ik", 0.0)),
+            ise: get(p, "ise", 0.0),
+            ne: get(p, "ne", 1.5),
+            br: get(p, "br", 1.0),
+            nr: get(p, "nr", 1.0),
+            var: get(p, "var", get(p, "vb", 0.0)),
+            ikr: get(p, "ikr", 0.0),
+            isc: get(p, "isc", 0.0),
+            nc: get(p, "nc", 2.0),
+            rb: get(p, "rb", 0.0),
+            re: get(p, "re", 0.0),
+            rc: get(p, "rc", 0.0),
+            cje: get(p, "cje", 0.0),
+            vje: get(p, "vje", get(p, "pe", 0.75)),
+            mje: get(p, "mje", get(p, "me", 0.33)),
+            tf: get(p, "tf", 0.0),
+            cjc: get(p, "cjc", 0.0),
+            vjc: get(p, "vjc", get(p, "pc", 0.75)),
+            mjc: get(p, "mjc", get(p, "mc", 0.33)),
+            xcjc: get(p, "xcjc", 1.0),
+            tr: get(p, "tr", 0.0),
+            cjs: get(p, "cjs", get(p, "ccs", 0.0)),
+            vjs: get(p, "vjs", get(p, "ps", 0.75)),
+            mjs: get(p, "mjs", get(p, "ms", 0.0)),
+            xtb: get(p, "xtb", 0.0),
+            eg: get(p, "eg", 1.11),
+            xti: get(p, "xti", 3.0),
+            fc: get(p, "fc", 0.5),
+            kf: get(p, "kf", 0.0),
+            af: get(p, "af", 1.0),
+            tnom: get(p, "tnom", f64::NAN),
+        }
+    }
+}
+
+/// Parameters of the MOSFET (level 1, Shichman-Hodges, with Meyer gate
+/// capacitances and junction capacitances).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MosModel {
+    /// +1 for NMOS, -1 for PMOS.
+    pub polarity: f64,
+    pub level: f64,
+    pub vto: f64,
+    pub kp: f64,
+    pub gamma: f64,
+    pub phi: f64,
+    pub lambda: f64,
+    pub rd: f64,
+    pub rs: f64,
+    pub cbd: f64,
+    pub cbs: f64,
+    pub is: f64,
+    pub pb: f64,
+    pub cgso: f64,
+    pub cgdo: f64,
+    pub cgbo: f64,
+    pub cj: f64,
+    pub mj: f64,
+    pub cjsw: f64,
+    pub mjsw: f64,
+    pub js: f64,
+    /// Oxide thickness (m); 0: no intrinsic gate capacitance.
+    pub tox: f64,
+    pub ld: f64,
+    pub fc: f64,
+    pub kf: f64,
+    pub af: f64,
+    pub tnom: f64,
+}
+
+pub const MOS_KEYS: &[&str] = &["level", "vto", "vt0", "kp", "gamma", "phi", "lambda", "rd", "rs", "cbd", "cbs", "is", "pb", "cgso", "cgdo", "cgbo", "cj", "mj", "cjsw", "mjsw", "js", "tox", "ld", "fc", "kf", "af", "tnom", "u0", "uo", "nsub", "tpg", "nss", "rsh", "xj", "delta", "nfs"];
+
+impl MosModel {
+    pub fn from_params(p: &HashMap<String, f64>, nmos: bool) -> MosModel {
+        let tox = get(p, "tox", 0.0);
+        let cox = if tox > 0.0 { EPS_OX / tox } else { 0.0 };
+        // process parameters stand in for the electrical ones when those are absent
+        let u0 = get(p, "u0", get(p, "uo", 600.0)) * 1e-4;
+        let kp = match p.get("kp") {
+            Some(v) => *v,
+            None if cox > 0.0 => u0 * cox,
+            None => 2e-5,
+        };
+        let nsub = p.get("nsub").map(|v| v * 1e6);
+        let vt = K_OVER_Q * 300.15;
+        let phi = match (p.get("phi"), nsub) {
+            (Some(v), _) => *v,
+            (None, Some(n)) => (2.0 * vt * (n / 1.45e16).ln()).max(0.1),
+            _ => 0.6,
+        };
+        let gamma = match (p.get("gamma"), nsub) {
+            (Some(v), _) => *v,
+            (None, Some(n)) if cox > 0.0 => (2.0 * EPS_SI * CHARGE * n).sqrt() / cox,
+            _ => 0.0,
+        };
+        MosModel {
+            polarity: if nmos { 1.0 } else { -1.0 },
+            level: get(p, "level", 1.0),
+            vto: get(p, "vto", get(p, "vt0", 0.0)),
+            kp,
+            gamma,
+            phi,
+            lambda: get(p, "lambda", 0.0),
+            rd: get(p, "rd", 0.0),
+            rs: get(p, "rs", 0.0),
+            cbd: get(p, "cbd", 0.0),
+            cbs: get(p, "cbs", 0.0),
+            is: get(p, "is", 1e-14),
+            pb: get(p, "pb", 0.8),
+            cgso: get(p, "cgso", 0.0),
+            cgdo: get(p, "cgdo", 0.0),
+            cgbo: get(p, "cgbo", 0.0),
+            cj: get(p, "cj", 0.0),
+            mj: get(p, "mj", 0.5),
+            cjsw: get(p, "cjsw", 0.0),
+            mjsw: get(p, "mjsw", 0.5),
+            js: get(p, "js", 0.0),
+            tox,
+            ld: get(p, "ld", 0.0),
+            fc: get(p, "fc", 0.5),
+            kf: get(p, "kf", 0.0),
+            af: get(p, "af", 1.0),
+            tnom: get(p, "tnom", f64::NAN),
+        }
+    }
+}
+
+/// Voltage-controlled switch with hysteresis-free smooth transition.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SwitchModel {
+    pub ron: f64,
+    pub roff: f64,
+    pub vt: f64,
+    pub vh: f64,
+}
+
+pub const SWITCH_KEYS: &[&str] = &["ron", "roff", "vt", "vh"];
+
+impl SwitchModel {
+    pub fn from_params(p: &HashMap<String, f64>) -> SwitchModel {
+        SwitchModel { ron: get(p, "ron", 1.0), roff: get(p, "roff", 1e12), vt: get(p, "vt", 0.0), vh: get(p, "vh", 0.0) }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Kind {
+    Resistor { a: Node, b: Node, r: f64, tc1: f64, tc2: f64 },
+    Capacitor { a: Node, b: Node, c: f64, ic: Option<f64> },
+    Inductor { a: Node, b: Node, l: f64, ic: Option<f64> },
+    /// Coupling of two inductors (device indices) with coefficient `k`.
+    Mutual { l1: usize, l2: usize, k: f64 },
+    Vsource { p: Node, n: Node, src: Source },
+    Isource { p: Node, n: Node, src: Source },
+    Vcvs { p: Node, n: Node, cp: Node, cn: Node, gain: f64 },
+    Vccs { p: Node, n: Node, cp: Node, cn: Node, gm: f64 },
+    /// Controlled by the current through a voltage source (device index).
+    Cccs { p: Node, n: Node, ctrl: usize, gain: f64 },
+    Ccvs { p: Node, n: Node, ctrl: usize, r: f64 },
+    Diode { a: Node, k: Node, model: DiodeModel, area: f64 },
+    Bjt { c: Node, b: Node, e: Node, s: Node, model: BjtModel, area: f64 },
+    Mosfet { d: Node, g: Node, s: Node, b: Node, model: MosModel, w: f64, l: f64, ad: f64, as_: f64, pd: f64, ps: f64, m: f64 },
+    Switch { p: Node, n: Node, cp: Node, cn: Node, model: SwitchModel },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Device {
+    pub name: String,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub enum SweepKind {
+    Lin,
+    Dec,
+    Oct,
+}
+
+/// A sweep of a source value, a parameter-free device value (`r1`), or
+/// the temperature (`temp`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DcSweep {
+    pub source: String,
+    pub start: f64,
+    pub stop: f64,
+    pub step: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Analysis {
+    Op,
+    Dc { sweeps: Vec<DcSweep> },
+    Ac { kind: SweepKind, points: usize, fstart: f64, fstop: f64 },
+    Tran { tstep: f64, tstop: f64, tstart: f64, tmax: Option<f64>, uic: bool },
+    Noise { out: Node, reference: Node, input: String, kind: SweepKind, points: usize, fstart: f64, fstop: f64 },
+    Tf { out: Node, reference: Node, input: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Options {
+    /// Circuit temperature (Celsius).
+    pub temp: f64,
+    /// Temperature at which model parameters were measured (Celsius).
+    pub tnom: f64,
+    pub gmin: f64,
+    pub reltol: f64,
+    pub abstol: f64,
+    pub vntol: f64,
+    pub chgtol: f64,
+    pub trtol: f64,
+    /// Newton iterations of a DC solution.
+    pub itl1: usize,
+    /// Newton iterations of a transient step.
+    pub itl4: usize,
+    /// `trap` (default) or `gear` (second order backward differences).
+    pub method: String,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { temp: 27.0, tnom: 27.0, gmin: 1e-12, reltol: 1e-3, abstol: 1e-12, vntol: 1e-6, chgtol: 1e-14, trtol: 7.0, itl1: 100, itl4: 10, method: "trap".into() }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Circuit {
+    pub title: String,
+    /// Node names; index 0 is ground.
+    pub nodes: Vec<String>,
+    pub devices: Vec<Device>,
+    pub analyses: Vec<Analysis>,
+    pub options: Options,
+    /// Initial node voltages (`.ic`).
+    pub ics: Vec<(Node, f64)>,
+    /// Starting guesses of the operating point (`.nodeset`).
+    pub nodesets: Vec<(Node, f64)>,
+    /// Outputs asked for by `.print`, `.plot`, `.save`, `.probe`.
+    pub outputs: Vec<String>,
+    /// What the parser could not honour.
+    pub warnings: Vec<String>,
+}
+
+impl Circuit {
+    pub fn new(title: &str) -> Circuit {
+        Circuit { title: title.into(), nodes: vec!["0".into()], ..Default::default() }
+    }
+    /// The index of a node, created on first use. `0` and `gnd` are ground.
+    pub fn node(&mut self, name: &str) -> Node {
+        let n = name.to_ascii_lowercase();
+        if n == "0" || n == "gnd" || n == "gnd!" {
+            return 0;
+        }
+        if let Some(i) = self.nodes.iter().position(|x| *x == n) {
+            return i;
+        }
+        self.nodes.push(n);
+        self.nodes.len() - 1
+    }
+    pub fn find_node(&self, name: &str) -> Option<Node> {
+        let n = name.to_ascii_lowercase();
+        if n == "0" || n == "gnd" || n == "gnd!" {
+            return Some(0);
+        }
+        self.nodes.iter().position(|x| *x == n)
+    }
+    pub fn find_device(&self, name: &str) -> Option<usize> {
+        let n = name.to_ascii_lowercase();
+        self.devices.iter().position(|d| d.name == n)
+    }
+    pub fn add(&mut self, name: &str, kind: Kind) -> usize {
+        self.devices.push(Device { name: name.to_ascii_lowercase(), kind });
+        self.devices.len() - 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waveforms() {
+        let p = Waveform::Pulse { v1: 0.0, v2: 5.0, td: 1e-9, tr: 1e-9, tf: 2e-9, pw: 3e-9, per: 10e-9 };
+        assert_eq!(p.at(0.0), 0.0);
+        assert!((p.at(1.5e-9) - 2.5).abs() < 1e-9);
+        assert_eq!(p.at(3e-9), 5.0);
+        assert!((p.at(6e-9) - 2.5).abs() < 1e-9);
+        assert_eq!(p.at(9e-9), 0.0);
+        assert!((p.at(11.5e-9) - 2.5).abs() < 1e-9);
+        let b = p.breakpoints(12e-9);
+        assert!(b.contains(&1e-9) && b.iter().any(|t| (t - 11e-9).abs() < 1e-18));
+        let s = Waveform::Sin { vo: 1.0, va: 2.0, freq: 1e3, td: 0.0, theta: 0.0, phase: 0.0 };
+        assert!((s.at(0.25e-3) - 3.0).abs() < 1e-12);
+        let w = Waveform::Pwl { points: vec![(0.0, 0.0), (1.0, 2.0), (3.0, 2.0), (4.0, 0.0)] };
+        assert_eq!(w.at(0.5), 1.0);
+        assert_eq!(w.at(2.0), 2.0);
+        assert_eq!(w.at(5.0), 0.0);
+        let e = Waveform::Exp { v1: 0.0, v2: 1.0, td1: 0.0, tau1: 1.0, td2: 100.0, tau2: 1.0 };
+        assert!((e.at(1.0) - (1.0 - (-1.0f64).exp())).abs() < 1e-12);
+    }
+
+    #[test]
+    fn mos_parameters_from_the_process() {
+        let mut p = HashMap::new();
+        p.insert("tox".to_string(), 10e-9);
+        p.insert("u0".to_string(), 400.0);
+        p.insert("nsub".to_string(), 1e17);
+        let m = MosModel::from_params(&p, true);
+        let cox = EPS_OX / 10e-9;
+        assert!((m.kp - 0.04 * cox).abs() < 1e-12);
+        assert!(m.phi > 0.7 && m.phi < 0.9, "{}", m.phi);
+        assert!(m.gamma > 0.4 && m.gamma < 0.7, "{}", m.gamma);
+    }
+}

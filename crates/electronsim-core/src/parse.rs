@@ -1,0 +1,915 @@
+//! The netlist reader: SPICE syntax to a [`Circuit`].
+//!
+//! Elements `R C L K V I E G F H D Q M S X`, `.model`, `.subckt` (nested,
+//! with parameters), `.param`, `.include`, `.lib`, `.global`, `.temp`,
+//! `.options`, `.ic`, `.nodeset`, the analyses `.op .dc .ac .tran .noise
+//! .tf`, and `.print/.plot/.save/.probe`. The first line is the title, as in
+//! every SPICE. Expressions go in braces or quotes.
+
+use crate::circuit::*;
+use crate::expr::{Rng, Scope, value};
+use anyhow::{Context, Result, anyhow, bail};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// How a netlist is read.
+#[derive(Clone, Debug, Default)]
+pub struct ParseOptions {
+    /// Folder that `.include` and `.lib` paths are relative to.
+    pub base_dir: Option<PathBuf>,
+    /// Parameter values that replace those of `.param` lines.
+    pub overrides: HashMap<String, f64>,
+    /// Seed of the statistical functions (`gauss`, `agauss`, `unif`,
+    /// `aunif`); without it they return their nominal values.
+    pub seed: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct Subckt {
+    ports: Vec<String>,
+    /// default parameters, in order (name, raw value)
+    params: Vec<(String, String)>,
+    lines: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct RawModel {
+    kind: String,
+    params: Vec<(String, String)>,
+}
+
+struct Ctx {
+    circuit: Circuit,
+    subckts: HashMap<String, Subckt>,
+    models: HashMap<String, RawModel>,
+    globals: HashSet<String>,
+    /// controlled sources and couplings to resolve by name at the end:
+    /// (device index, referenced name, prefix it was used under)
+    pending: Vec<(usize, String, String)>,
+    rng: Option<Rng>,
+}
+
+/// Split a line into tokens: whitespace, commas and parentheses separate,
+/// `=` is its own token, and `{...}` / `'...'` groups stay whole.
+fn tokens(line: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        if !cur.is_empty() {
+            out.push(std::mem::take(cur));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => {
+                flush(&mut cur, &mut out);
+                let mut depth = 1;
+                let mut g = String::from("{");
+                for d in chars.by_ref() {
+                    g.push(d);
+                    if d == '{' {
+                        depth += 1;
+                    } else if d == '}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                out.push(g);
+            }
+            '\'' => {
+                flush(&mut cur, &mut out);
+                let mut g = String::from("'");
+                for d in chars.by_ref() {
+                    g.push(d);
+                    if d == '\'' {
+                        break;
+                    }
+                }
+                out.push(g);
+            }
+            '=' => {
+                flush(&mut cur, &mut out);
+                out.push("=".into());
+            }
+            c if c.is_whitespace() || c == ',' || c == '(' || c == ')' => flush(&mut cur, &mut out),
+            c => cur.push(c),
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+/// Positional tokens and `key = value` pairs of a token list.
+fn split_pairs(toks: &[String]) -> (Vec<String>, Vec<(String, String)>) {
+    let mut pos = vec![];
+    let mut pairs = vec![];
+    let mut i = 0;
+    while i < toks.len() {
+        if i + 2 < toks.len() && toks[i + 1] == "=" {
+            pairs.push((toks[i].clone(), toks[i + 2].clone()));
+            i += 3;
+        } else {
+            if toks[i] != "=" {
+                pos.push(toks[i].clone());
+            }
+            i += 1;
+        }
+    }
+    (pos, pairs)
+}
+
+/// Logical lines of a netlist text: comments removed, continuations joined,
+/// lower case. The first line (the title) is returned apart.
+fn logical_lines(text: &str, with_title: bool) -> (String, Vec<String>) {
+    let mut title = String::new();
+    let mut out: Vec<String> = vec![];
+    for (i, raw) in text.lines().enumerate() {
+        if i == 0 && with_title {
+            title = raw.trim().to_string();
+            continue;
+        }
+        let mut line = raw.trim().to_string();
+        if line.is_empty() || line.starts_with('*') {
+            continue;
+        }
+        if let Some(p) = line.find(';') {
+            line.truncate(p);
+        }
+        if let Some(p) = line.find(" $ ") {
+            line.truncate(p);
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('+') {
+            if let Some(last) = out.last_mut() {
+                last.push(' ');
+                last.push_str(rest.trim());
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    (title, out)
+}
+
+/// Expand `.include` and `.lib` into the lines they stand for.
+fn expand_includes(lines: Vec<String>, base: &Path, depth: usize) -> Result<Vec<String>> {
+    if depth > 20 {
+        bail!(".include nesting is deeper than 20 files: a file includes itself");
+    }
+    let mut out = vec![];
+    for line in lines {
+        let low = line.to_ascii_lowercase();
+        if low.starts_with(".include") || low.starts_with(".inc ") || (low.starts_with(".lib") && line.split_whitespace().count() >= 3) {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let file = parts.get(1).ok_or_else(|| anyhow!("{line}: a file name is missing"))?.trim_matches(|c| c == '"' || c == '\'');
+            let path = if Path::new(file).is_absolute() { PathBuf::from(file) } else { base.join(file) };
+            let text = std::fs::read_to_string(&path).with_context(|| format!("reading {} (from {line:?})", path.display()))?;
+            let (_, mut inner) = logical_lines(&text, false);
+            if low.starts_with(".lib") {
+                // the section between `.lib name` and `.endl`
+                let section = parts[2].to_ascii_lowercase();
+                let mut keep = vec![];
+                let mut inside = false;
+                for l in inner {
+                    let ll = l.to_ascii_lowercase();
+                    let w: Vec<&str> = ll.split_whitespace().collect();
+                    if w.first() == Some(&".lib") && w.len() == 2 {
+                        inside = w[1] == section;
+                    } else if w.first() == Some(&".endl") {
+                        inside = false;
+                    } else if inside {
+                        keep.push(l);
+                    }
+                }
+                inner = keep;
+            }
+            out.extend(expand_includes(inner, path.parent().unwrap_or(base), depth + 1)?);
+        } else {
+            out.push(line);
+        }
+    }
+    Ok(out)
+}
+
+/// Read a netlist from a file.
+pub fn parse_file(path: &Path, opts: &ParseOptions) -> Result<Circuit> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut o = opts.clone();
+    if o.base_dir.is_none() {
+        o.base_dir = path.parent().map(|p| p.to_path_buf());
+    }
+    parse_with(&text, &o)
+}
+
+/// Read a netlist from text.
+pub fn parse(text: &str) -> Result<Circuit> {
+    parse_with(text, &ParseOptions::default())
+}
+
+pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
+    let (title, lines) = logical_lines(text, true);
+    let base = opts.base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    let lines: Vec<String> = expand_includes(lines, &base, 0)?.into_iter().map(|l| l.to_ascii_lowercase()).collect();
+    let mut ctx = Ctx { circuit: Circuit::new(&title), subckts: HashMap::new(), models: HashMap::new(), globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new) };
+    // subcircuit definitions (nested ones are kept inside their parent's lines)
+    let mut top = vec![];
+    let mut i = 0;
+    while i < lines.len() {
+        let l = &lines[i];
+        if l.starts_with(".subckt") {
+            let (name, sub, next) = read_subckt(&lines, i)?;
+            ctx.subckts.insert(name, sub);
+            i = next;
+        } else if l.starts_with(".control") {
+            ctx.circuit.warnings.push(".control blocks are not executed: use the command line or the Python API".into());
+            while i < lines.len() && !lines[i].starts_with(".endc") {
+                i += 1;
+            }
+            i += 1;
+        } else if l == ".end" {
+            break;
+        } else {
+            top.push(l.clone());
+            i += 1;
+        }
+    }
+    // global parameters, models and globals first: they may be used above their definition
+    let mut scope = Scope { params: HashMap::new(), rng: ctx.rng.take() };
+    resolve_params(&top, &mut scope, &opts.overrides)?;
+    for l in &top {
+        if l.starts_with(".model") {
+            read_model(l, &mut ctx)?;
+        } else if l.starts_with(".global") {
+            for n in tokens(l).into_iter().skip(1) {
+                ctx.globals.insert(n);
+            }
+        }
+    }
+    instantiate(&top, &mut scope, "", &HashMap::new(), &mut ctx, 0)?;
+    // references by name
+    for (dev, name, prefix) in std::mem::take(&mut ctx.pending) {
+        let target = ctx.circuit.find_device(&format!("{prefix}{name}")).or_else(|| ctx.circuit.find_device(&name)).ok_or_else(|| anyhow!("{} refers to {name:?}, which does not exist", ctx.circuit.devices[dev].name))?;
+        let is_v = matches!(ctx.circuit.devices[target].kind, Kind::Vsource { .. });
+        let is_l = matches!(ctx.circuit.devices[target].kind, Kind::Inductor { .. });
+        let dname = ctx.circuit.devices[dev].name.clone();
+        match &mut ctx.circuit.devices[dev].kind {
+            Kind::Cccs { ctrl, .. } | Kind::Ccvs { ctrl, .. } => {
+                if !is_v {
+                    bail!("{dname}: the controlling element {name:?} must be a voltage source");
+                }
+                *ctrl = target;
+            }
+            Kind::Mutual { l1, l2, .. } => {
+                if !is_l {
+                    bail!("{dname}: {name:?} is not an inductor");
+                }
+                if *l1 == usize::MAX {
+                    *l1 = target;
+                } else {
+                    *l2 = target;
+                }
+            }
+            _ => {}
+        }
+    }
+    if ctx.circuit.devices.is_empty() {
+        bail!("the netlist has no element (the first line of a netlist is its title)");
+    }
+    Ok(ctx.circuit)
+}
+
+fn read_subckt(lines: &[String], start: usize) -> Result<(String, Subckt, usize)> {
+    let toks = tokens(&lines[start]);
+    let (pos, pairs) = split_pairs(&toks);
+    if pos.len() < 2 {
+        bail!("{}: a subcircuit needs a name", lines[start]);
+    }
+    let name = pos[1].clone();
+    let ports: Vec<String> = pos[2..].iter().filter(|p| *p != "params:").cloned().collect();
+    let mut body = vec![];
+    let mut depth = 1;
+    let mut i = start + 1;
+    while i < lines.len() {
+        if lines[i].starts_with(".subckt") {
+            depth += 1;
+        } else if lines[i].starts_with(".ends") {
+            depth -= 1;
+            if depth == 0 {
+                return Ok((name, Subckt { ports, params: pairs, lines: body }, i + 1));
+            }
+        }
+        body.push(lines[i].clone());
+        i += 1;
+    }
+    bail!("subcircuit {name} has no .ends")
+}
+
+/// Evaluate the `.param` lines of a block into the scope. Parameters may
+/// refer to each other in any order.
+fn resolve_params(lines: &[String], scope: &mut Scope, overrides: &HashMap<String, f64>) -> Result<()> {
+    let mut todo: Vec<(String, String)> = vec![];
+    for l in lines {
+        if l.starts_with(".param") {
+            let (_, pairs) = split_pairs(&tokens(l));
+            todo.extend(pairs);
+        }
+    }
+    for (k, v) in overrides {
+        scope.params.insert(k.to_ascii_lowercase(), *v);
+    }
+    todo.retain(|(k, _)| !overrides.contains_key(k));
+    while !todo.is_empty() {
+        let before = todo.len();
+        let mut rest = vec![];
+        let mut last_err = None;
+        for (k, v) in todo {
+            match value(&v, scope) {
+                Ok(x) => {
+                    scope.params.insert(k, x);
+                }
+                Err(e) => {
+                    last_err = Some(format!("{e}"));
+                    rest.push((k, v));
+                }
+            }
+        }
+        if rest.len() == before {
+            bail!(".param {}: {}", rest[0].0, last_err.unwrap_or_default());
+        }
+        todo = rest;
+    }
+    Ok(())
+}
+
+fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
+    let toks = tokens(line);
+    let (pos, pairs) = split_pairs(&toks);
+    if pos.len() < 3 {
+        bail!("{line}: .model needs a name and a type");
+    }
+    ctx.models.insert(pos[1].clone(), RawModel { kind: pos[2].clone(), params: pairs });
+    Ok(())
+}
+
+fn model_params(m: &RawModel, scope: &mut Scope, known: &[&str], ignored: &[&str], name: &str, warnings: &mut Vec<String>) -> Result<HashMap<String, f64>> {
+    let mut p = HashMap::new();
+    for (k, v) in &m.params {
+        let x = value(v, scope).with_context(|| format!(".model {name}, parameter {k}"))?;
+        if known.contains(&k.as_str()) {
+            p.insert(k.clone(), x);
+        } else if ignored.contains(&k.as_str()) {
+            warnings.push(format!(".model {name}: parameter {k} is read but not modelled"));
+        } else {
+            warnings.push(format!(".model {name}: unknown parameter {k} ignored"));
+        }
+    }
+    Ok(p)
+}
+
+fn node(ctx: &mut Ctx, name: &str, prefix: &str, map: &HashMap<String, String>) -> Node {
+    if let Some(actual) = map.get(name) {
+        return ctx.circuit.node(actual);
+    }
+    if name == "0" || name == "gnd" || name == "gnd!" || ctx.globals.contains(name) {
+        return ctx.circuit.node(name);
+    }
+    ctx.circuit.node(&format!("{prefix}{name}"))
+}
+
+/// The actual (top-level) name of a node used inside a subcircuit.
+fn node_name(ctx: &Ctx, name: &str, prefix: &str, map: &HashMap<String, String>) -> String {
+    if let Some(actual) = map.get(name) {
+        return actual.clone();
+    }
+    if name == "0" || name == "gnd" || name == "gnd!" || ctx.globals.contains(name) {
+        return name.to_string();
+    }
+    format!("{prefix}{name}")
+}
+
+const WAVES: [&str; 4] = ["pulse", "sin", "pwl", "exp"];
+
+fn read_source(toks: &[String], scope: &mut Scope, line: &str) -> Result<Source> {
+    let mut s = Source::default();
+    let mut i = 0;
+    let is_key = |t: &str| t == "dc" || t == "ac" || WAVES.contains(&t);
+    while i < toks.len() {
+        let t = toks[i].as_str();
+        if t == "dc" {
+            s.dc = value(toks.get(i + 1).ok_or_else(|| anyhow!("{line}: DC value missing"))?, scope)?;
+            i += 2;
+        } else if t == "ac" {
+            i += 1;
+            s.ac_mag = 1.0;
+            if i < toks.len() && !is_key(&toks[i]) {
+                s.ac_mag = value(&toks[i], scope)?;
+                i += 1;
+                if i < toks.len() && !is_key(&toks[i]) {
+                    s.ac_phase = value(&toks[i], scope)?;
+                    i += 1;
+                }
+            }
+        } else if WAVES.contains(&t) {
+            let mut a = vec![];
+            i += 1;
+            while i < toks.len() && !is_key(&toks[i]) {
+                a.push(value(&toks[i], scope).with_context(|| line.to_string())?);
+                i += 1;
+            }
+            let g = |k: usize, d: f64| a.get(k).copied().unwrap_or(d);
+            s.wave = Some(match t {
+                "pulse" => Waveform::Pulse { v1: g(0, 0.0), v2: g(1, 0.0), td: g(2, 0.0), tr: g(3, 0.0).max(1e-15), tf: g(4, 0.0).max(1e-15), pw: g(5, f64::INFINITY), per: g(6, 0.0) },
+                "sin" => Waveform::Sin { vo: g(0, 0.0), va: g(1, 0.0), freq: g(2, 0.0), td: g(3, 0.0), theta: g(4, 0.0), phase: g(5, 0.0) },
+                "pwl" => {
+                    if a.len() % 2 != 0 {
+                        bail!("{line}: PWL needs pairs of time and value");
+                    }
+                    Waveform::Pwl { points: a.chunks(2).map(|c| (c[0], c[1])).collect() }
+                }
+                _ => Waveform::Exp { v1: g(0, 0.0), v2: g(1, 0.0), td1: g(2, 0.0), tau1: g(3, 1e-9).max(1e-18), td2: g(4, f64::INFINITY), tau2: g(5, 1e-9).max(1e-18) },
+            });
+        } else {
+            s.dc = value(t, scope).with_context(|| line.to_string())?;
+            i += 1;
+        }
+    }
+    Ok(s)
+}
+
+/// `v(a)` and `v(a,b)` references in a raw line: (node, reference node or "0").
+fn voltage_refs(line: &str) -> Vec<(String, String)> {
+    let mut out = vec![];
+    let mut rest = line;
+    while let Some(p) = rest.find("v(") {
+        let after = &rest[p + 2..];
+        let Some(q) = after.find(')') else { break };
+        let inner: Vec<&str> = after[..q].split(',').map(|s| s.trim()).collect();
+        out.push((inner[0].to_string(), inner.get(1).unwrap_or(&"0").to_string()));
+        rest = &after[q + 1..];
+    }
+    out
+}
+
+fn sweep_kind(s: &str) -> Result<SweepKind> {
+    Ok(match s {
+        "dec" => SweepKind::Dec,
+        "oct" => SweepKind::Oct,
+        "lin" => SweepKind::Lin,
+        _ => bail!("sweep type {s:?}: use dec, oct or lin"),
+    })
+}
+
+fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<String, String>, ctx: &mut Ctx, depth: usize) -> Result<()> {
+    if depth > 30 {
+        bail!("subcircuits are nested deeper than 30 levels: one contains itself");
+    }
+    for line in lines {
+        let toks = tokens(line);
+        if toks.is_empty() {
+            continue;
+        }
+        let head = toks[0].as_str();
+        if head.starts_with('.') {
+            if depth == 0 {
+                directive(line, &toks, scope, ctx)?;
+            } else if head == ".model" {
+                read_model(line, ctx)?;
+            }
+            continue;
+        }
+        let (pos, pairs) = split_pairs(&toks);
+        let name = format!("{prefix}{head}");
+        let pair = |k: &str| pairs.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+        let need = |n: usize| -> Result<()> {
+            if pos.len() < n { bail!("{line}: too few fields") } else { Ok(()) }
+        };
+        let kind = head.chars().next().unwrap();
+        match kind {
+            'r' | 'c' | 'l' => {
+                need(3)?;
+                let (a, b) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
+                let key = kind.to_string();
+                let raw = pos.get(3).cloned().or_else(|| pair(&key)).or_else(|| pair("value")).ok_or_else(|| anyhow!("{line}: value missing"))?;
+                let v = value(&raw, scope).with_context(|| line.to_string())?;
+                let opt = |k: &str, scope: &mut Scope| -> Result<Option<f64>> {
+                    match pair(k) {
+                        Some(x) => Ok(Some(value(&x, scope)?)),
+                        None => Ok(None),
+                    }
+                };
+                let m = opt("m", scope)?.unwrap_or(1.0);
+                match kind {
+                    'r' => {
+                        if v == 0.0 {
+                            bail!("{line}: a resistor of 0 ohm (use a 0 V source to measure a current)");
+                        }
+                        ctx.circuit.add(&name, Kind::Resistor { a, b, r: v / m, tc1: opt("tc1", scope)?.unwrap_or(0.0), tc2: opt("tc2", scope)?.unwrap_or(0.0) });
+                    }
+                    'c' => {
+                        ctx.circuit.add(&name, Kind::Capacitor { a, b, c: v * m, ic: opt("ic", scope)? });
+                    }
+                    _ => {
+                        ctx.circuit.add(&name, Kind::Inductor { a, b, l: v / m, ic: opt("ic", scope)? });
+                    }
+                }
+            }
+            'k' => {
+                need(4)?;
+                let k = value(&pos[3], scope)?;
+                if !(k.abs() <= 1.0) {
+                    bail!("{line}: the coupling coefficient must lie between -1 and 1");
+                }
+                let d = ctx.circuit.add(&name, Kind::Mutual { l1: usize::MAX, l2: usize::MAX, k });
+                ctx.pending.push((d, pos[1].clone(), prefix.to_string()));
+                ctx.pending.push((d, pos[2].clone(), prefix.to_string()));
+            }
+            'v' | 'i' => {
+                need(3)?;
+                let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
+                // sources keep their token order: re-tokenise without pairing
+                let src = read_source(&toks[3..].iter().filter(|t| *t != "=").cloned().collect::<Vec<_>>(), scope, line)?;
+                ctx.circuit.add(&name, if kind == 'v' { Kind::Vsource { p, n, src } } else { Kind::Isource { p, n, src } });
+            }
+            'e' | 'g' => {
+                need(6)?;
+                let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
+                let v = value(&pos[5], scope)?;
+                ctx.circuit.add(&name, if kind == 'e' { Kind::Vcvs { p: n[0], n: n[1], cp: n[2], cn: n[3], gain: v } } else { Kind::Vccs { p: n[0], n: n[1], cp: n[2], cn: n[3], gm: v } });
+            }
+            'f' | 'h' => {
+                need(5)?;
+                let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
+                let v = value(&pos[4], scope)?;
+                let d = ctx.circuit.add(&name, if kind == 'f' { Kind::Cccs { p, n, ctrl: usize::MAX, gain: v } } else { Kind::Ccvs { p, n, ctrl: usize::MAX, r: v } });
+                ctx.pending.push((d, pos[3].clone(), prefix.to_string()));
+            }
+            'd' => {
+                need(4)?;
+                let (a, k) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
+                let m = ctx.models.get(&pos[3]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[3]))?;
+                if m.kind != "d" {
+                    bail!("{line}: model {:?} is not a diode model", pos[3]);
+                }
+                let p = model_params(&m, scope, DIODE_KEYS, &[], &pos[3], &mut ctx.circuit.warnings)?;
+                let area = match pos.get(4).cloned().or_else(|| pair("area")) {
+                    Some(x) => value(&x, scope)?,
+                    None => 1.0,
+                };
+                let mult = match pair("m") {
+                    Some(x) => value(&x, scope)?,
+                    None => 1.0,
+                };
+                ctx.circuit.add(&name, Kind::Diode { a, k, model: DiodeModel::from_params(&p), area: area * mult });
+            }
+            'q' => {
+                need(5)?;
+                // q c b e [s] model [area]
+                let (model_at, has_sub) = if pos.len() > 5 && ctx.models.contains_key(&pos[5]) { (5, true) } else { (4, false) };
+                let m = ctx.models.get(&pos[model_at]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[model_at]))?;
+                if m.kind != "npn" && m.kind != "pnp" {
+                    bail!("{line}: model {:?} is not a bipolar transistor model", pos[model_at]);
+                }
+                let (c, b, e) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map), node(ctx, &pos[3], prefix, map));
+                let s = if has_sub { node(ctx, &pos[4], prefix, map) } else { 0 };
+                let p = model_params(&m, scope, BJT_KEYS, BJT_UNMODELLED, &pos[model_at], &mut ctx.circuit.warnings)?;
+                let area = match pos.get(model_at + 1).cloned().or_else(|| pair("area")) {
+                    Some(x) => value(&x, scope)?,
+                    None => 1.0,
+                };
+                let mult = match pair("m") {
+                    Some(x) => value(&x, scope)?,
+                    None => 1.0,
+                };
+                ctx.circuit.add(&name, Kind::Bjt { c, b, e, s, model: BjtModel::from_params(&p, m.kind == "npn"), area: area * mult });
+            }
+            'm' => {
+                need(6)?;
+                let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
+                let m = ctx.models.get(&pos[5]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?;
+                if m.kind != "nmos" && m.kind != "pmos" {
+                    bail!("{line}: model {:?} is not a MOSFET model", pos[5]);
+                }
+                let p = model_params(&m, scope, MOS_KEYS, &[], &pos[5], &mut ctx.circuit.warnings)?;
+                let level = p.get("level").copied().unwrap_or(1.0);
+                if level != 1.0 {
+                    bail!("{line}: MOSFET level {level} is not implemented (level 1 is; see the roadmap for BSIM)");
+                }
+                let mut geom = |k: &str, d: f64| -> Result<f64> {
+                    match pair(k) {
+                        Some(x) => value(&x, scope),
+                        None => Ok(d),
+                    }
+                };
+                let (w, l) = (geom("w", 1e-4)?, geom("l", 1e-4)?);
+                let kind = Kind::Mosfet { d: n[0], g: n[1], s: n[2], b: n[3], model: MosModel::from_params(&p, m.kind == "nmos"), w, l, ad: geom("ad", 0.0)?, as_: geom("as", 0.0)?, pd: geom("pd", 0.0)?, ps: geom("ps", 0.0)?, m: geom("m", 1.0)? };
+                ctx.circuit.add(&name, kind);
+            }
+            's' => {
+                need(6)?;
+                let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
+                let m = ctx.models.get(&pos[5]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?;
+                if m.kind != "sw" && m.kind != "vswitch" {
+                    bail!("{line}: model {:?} is not a switch model", pos[5]);
+                }
+                let p = model_params(&m, scope, SWITCH_KEYS, &[], &pos[5], &mut ctx.circuit.warnings)?;
+                ctx.circuit.add(&name, Kind::Switch { p: n[0], n: n[1], cp: n[2], cn: n[3], model: SwitchModel::from_params(&p) });
+            }
+            'x' => {
+                need(2)?;
+                let pos: Vec<String> = pos.into_iter().filter(|p| p != "params:").collect();
+                let sub_name = pos.last().unwrap().clone();
+                let sub = ctx.subckts.get(&sub_name).cloned().ok_or_else(|| anyhow!("{line}: subcircuit {sub_name:?} is not defined"))?;
+                let actual = &pos[1..pos.len() - 1];
+                if actual.len() != sub.ports.len() {
+                    bail!("{line}: subcircuit {sub_name} has {} terminals, {} given", sub.ports.len(), actual.len());
+                }
+                let mut inner_map = HashMap::new();
+                for (formal, act) in sub.ports.iter().zip(actual) {
+                    inner_map.insert(formal.clone(), node_name(ctx, act, prefix, map));
+                }
+                // parameters: instance values (evaluated here) over the defaults (evaluated inside)
+                let mut inner = Scope { params: scope.params.clone(), rng: scope.rng.take() };
+                let mut given = HashMap::new();
+                for (k, v) in &pairs {
+                    let mut outer = Scope { params: scope.params.clone(), rng: inner.rng.take() };
+                    given.insert(k.clone(), value(v, &mut outer).with_context(|| line.to_string())?);
+                    inner.rng = outer.rng.take();
+                }
+                for (k, v) in &sub.params {
+                    let x = match given.get(k) {
+                        Some(x) => *x,
+                        None => value(v, &mut inner).with_context(|| format!("subcircuit {sub_name}, parameter {k}"))?,
+                    };
+                    inner.params.insert(k.clone(), x);
+                }
+                for (k, x) in &given {
+                    inner.params.insert(k.clone(), *x);
+                }
+                // nested definitions and local parameters
+                let mut body = vec![];
+                let mut i = 0;
+                while i < sub.lines.len() {
+                    if sub.lines[i].starts_with(".subckt") {
+                        let (n, s, next) = read_subckt(&sub.lines, i)?;
+                        ctx.subckts.insert(n, s);
+                        i = next;
+                    } else {
+                        body.push(sub.lines[i].clone());
+                        i += 1;
+                    }
+                }
+                resolve_params(&body, &mut inner, &HashMap::new())?;
+                instantiate(&body, &mut inner, &format!("{name}."), &inner_map, ctx, depth + 1)?;
+                scope.rng = inner.rng.take();
+            }
+            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H D Q M S X)"),
+        }
+    }
+    Ok(())
+}
+
+fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> Result<()> {
+    let head = toks[0].as_str();
+    let num = |i: usize, scope: &mut Scope| -> Result<f64> { value(toks.get(i).ok_or_else(|| anyhow!("{line}: a value is missing"))?, scope).with_context(|| line.to_string()) };
+    match head {
+        ".param" | ".model" | ".global" | ".title" | ".end" | ".endc" => {}
+        ".op" => ctx.circuit.analyses.push(Analysis::Op),
+        ".dc" => {
+            let mut sweeps = vec![];
+            let mut i = 1;
+            while i + 3 < toks.len() {
+                sweeps.push(DcSweep { source: toks[i].clone(), start: num(i + 1, scope)?, stop: num(i + 2, scope)?, step: num(i + 3, scope)? });
+                i += 4;
+            }
+            if sweeps.is_empty() || i != toks.len() {
+                bail!("{line}: .dc takes source start stop step (once or twice)");
+            }
+            ctx.circuit.analyses.push(Analysis::Dc { sweeps });
+        }
+        ".ac" => {
+            if toks.len() < 5 {
+                bail!("{line}: .ac takes dec|oct|lin points fstart fstop");
+            }
+            ctx.circuit.analyses.push(Analysis::Ac { kind: sweep_kind(&toks[1])?, points: num(2, scope)? as usize, fstart: num(3, scope)?, fstop: num(4, scope)? });
+        }
+        ".tran" => {
+            let uic = toks.iter().any(|t| t == "uic");
+            let nums: Vec<f64> = toks[1..].iter().filter(|t| *t != "uic").map(|t| value(t, scope)).collect::<Result<_>>().with_context(|| line.to_string())?;
+            if nums.len() < 2 {
+                bail!("{line}: .tran takes tstep tstop [tstart [tmax]] [uic]");
+            }
+            ctx.circuit.analyses.push(Analysis::Tran { tstep: nums[0], tstop: nums[1], tstart: nums.get(2).copied().unwrap_or(0.0), tmax: nums.get(3).copied(), uic });
+        }
+        ".noise" => {
+            let refs = voltage_refs(line);
+            let (o, r) = refs.first().cloned().ok_or_else(|| anyhow!("{line}: .noise takes v(out[,ref]) source dec|oct|lin points fstart fstop"))?;
+            let after = &line[line.find(')').unwrap() + 1..];
+            let t = tokens(after);
+            if t.len() < 5 {
+                bail!("{line}: .noise takes v(out[,ref]) source dec|oct|lin points fstart fstop");
+            }
+            let (out, reference) = (ctx.circuit.find_node(&o).ok_or_else(|| anyhow!("{line}: node {o:?} does not exist"))?, ctx.circuit.find_node(&r).ok_or_else(|| anyhow!("{line}: node {r:?} does not exist"))?);
+            ctx.circuit.analyses.push(Analysis::Noise { out, reference, input: t[0].clone(), kind: sweep_kind(&t[1])?, points: value(&t[2], scope)? as usize, fstart: value(&t[3], scope)?, fstop: value(&t[4], scope)? });
+        }
+        ".tf" => {
+            let refs = voltage_refs(line);
+            let (o, r) = refs.first().cloned().ok_or_else(|| anyhow!("{line}: .tf takes v(out[,ref]) source"))?;
+            let after = &line[line.find(')').unwrap() + 1..];
+            let t = tokens(after);
+            let (out, reference) = (ctx.circuit.find_node(&o).ok_or_else(|| anyhow!("{line}: node {o:?} does not exist"))?, ctx.circuit.find_node(&r).ok_or_else(|| anyhow!("{line}: node {r:?} does not exist"))?);
+            ctx.circuit.analyses.push(Analysis::Tf { out, reference, input: t.first().cloned().ok_or_else(|| anyhow!("{line}: the input source is missing"))? });
+        }
+        ".temp" => ctx.circuit.options.temp = num(1, scope)?,
+        ".options" | ".option" => {
+            let (pos, pairs) = split_pairs(toks);
+            for (k, v) in pairs {
+                let x = value(&v, scope).unwrap_or(f64::NAN);
+                let o = &mut ctx.circuit.options;
+                match k.as_str() {
+                    "temp" => o.temp = x,
+                    "tnom" => o.tnom = x,
+                    "gmin" => o.gmin = x,
+                    "reltol" => o.reltol = x,
+                    "abstol" => o.abstol = x,
+                    "vntol" => o.vntol = x,
+                    "chgtol" => o.chgtol = x,
+                    "trtol" => o.trtol = x,
+                    "itl1" => o.itl1 = x as usize,
+                    "itl4" => o.itl4 = x as usize,
+                    "method" => o.method = v.clone(),
+                    _ => ctx.circuit.warnings.push(format!("option {k} is not used")),
+                }
+            }
+            for p in pos.iter().skip(1) {
+                ctx.circuit.warnings.push(format!("option {p} is not used"));
+            }
+        }
+        ".ic" | ".nodeset" => {
+            let mut rest = line;
+            while let Some(p) = rest.find("v(") {
+                let after = &rest[p + 2..];
+                let q = after.find(')').ok_or_else(|| anyhow!("{line}: unbalanced parenthesis"))?;
+                let name = after[..q].trim();
+                let tail = after[q + 1..].trim_start().strip_prefix('=').ok_or_else(|| anyhow!("{line}: expected v(node)=value"))?.trim_start();
+                let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+                let x = value(&tail[..end], scope).with_context(|| line.to_string())?;
+                let n = ctx.circuit.find_node(name).ok_or_else(|| anyhow!("{line}: node {name:?} does not exist"))?;
+                if head == ".ic" {
+                    ctx.circuit.ics.push((n, x));
+                } else {
+                    ctx.circuit.nodesets.push((n, x));
+                }
+                rest = &tail[end..];
+            }
+        }
+        ".print" | ".plot" | ".save" | ".probe" => {
+            let body = line[head.len()..].trim();
+            for item in body.split_whitespace() {
+                if !["dc", "ac", "tran", "noise", "op", "all"].contains(&item) {
+                    ctx.circuit.outputs.push(item.to_string());
+                }
+            }
+        }
+        ".measure" | ".meas" | ".four" | ".func" | ".step" | ".width" | ".csparam" => ctx.circuit.warnings.push(format!("{head} is not supported and was skipped: {line}")),
+        _ => ctx.circuit.warnings.push(format!("unknown directive skipped: {line}")),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_elements_sources_and_analyses() {
+        let c = parse(
+            "divider with a diode
+* a comment
+.param rtop=1k ratio={rtop/2}
+V1 in 0 DC 5 AC 1 SIN(0 1 1k)
+R1 in mid {rtop}
+R2 mid 0 'ratio'  ; half
+C1 mid 0 1n ic=0.5
+L1 mid out 1u
+D1 out 0 dmod 2
+.model dmod D (is=1e-14 n=1.05
++ cjo=2p)
+.op
+.dc V1 0 5 0.1
+.ac dec 10 1 1meg
+.tran 1n 1u uic
+.ic v(mid)=0.5
+.print tran v(out) i(v1)
+.end
+",
+        )
+        .unwrap();
+        assert_eq!(c.title, "divider with a diode");
+        assert_eq!(c.nodes, vec!["0", "in", "mid", "out"]);
+        assert_eq!(c.devices.len(), 6);
+        match &c.devices[0].kind {
+            Kind::Vsource { src, .. } => {
+                assert_eq!((src.dc, src.ac_mag), (5.0, 1.0));
+                assert!(matches!(src.wave, Some(Waveform::Sin { freq, .. }) if freq == 1e3));
+            }
+            _ => panic!(),
+        }
+        assert!(matches!(c.devices[1].kind, Kind::Resistor { r, .. } if r == 1e3));
+        assert!(matches!(c.devices[2].kind, Kind::Resistor { r, .. } if r == 500.0));
+        assert!(matches!(c.devices[3].kind, Kind::Capacitor { c, ic: Some(v), .. } if c == 1e-9 && v == 0.5));
+        match &c.devices[5].kind {
+            Kind::Diode { model, area, .. } => {
+                assert_eq!((model.is, model.n, model.cjo, *area), (1e-14, 1.05, 2e-12, 2.0));
+            }
+            _ => panic!(),
+        }
+        assert_eq!(c.analyses.len(), 4);
+        assert!(matches!(c.analyses[3], Analysis::Tran { tstop, uic: true, .. } if tstop == 1e-6));
+        assert_eq!(c.ics, vec![(2, 0.5)]);
+        assert_eq!(c.outputs, vec!["v(out)", "i(v1)"]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn expands_subcircuits_with_parameters() {
+        let c = parse(
+            "two stages
+.subckt stage in out vdd params: rl=10k w=1u
+M1 out in 0 0 nch w={w} l=0.5u
+R1 vdd out {rl}
+.ends
+.model nch nmos (vto=0.5 kp=200u)
+Vdd vdd 0 3
+X1 a b vdd stage rl=5k
+X2 b c vdd stage w=4u
+Vin a 0 1
+.op
+",
+        )
+        .unwrap();
+        let names: Vec<&str> = c.devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["vdd", "x1.m1", "x1.r1", "x2.m1", "x2.r1", "vin"]);
+        assert!(matches!(c.devices[2].kind, Kind::Resistor { r, .. } if r == 5e3));
+        assert!(matches!(c.devices[4].kind, Kind::Resistor { r, .. } if r == 1e4));
+        assert!(matches!(&c.devices[3].kind, Kind::Mosfet { w, model, .. } if *w == 4e-6 && model.vto == 0.5));
+        // x1.m1: drain b, gate a
+        let (a, b) = (c.find_node("a").unwrap(), c.find_node("b").unwrap());
+        assert!(matches!(c.devices[1].kind, Kind::Mosfet { d, g, .. } if d == b && g == a));
+    }
+
+    #[test]
+    fn controlled_sources_and_coupling() {
+        let c = parse(
+            "transformer and current mirror
+V1 p 0 ac 1
+L1 p 0 1m
+L2 s 0 4m
+K1 L1 L2 0.99
+Vs s x 0
+F1 0 y Vs 2
+H1 z 0 Vs 50
+E1 e 0 p 0 10
+G1 0 g p 0 1m
+R1 x 0 1k
+R2 y 0 1k
+R3 z 0 1k
+R4 e 0 1k
+R5 g 0 1k
+",
+        )
+        .unwrap();
+        let vs = c.find_device("vs").unwrap();
+        assert!(matches!(c.devices[c.find_device("f1").unwrap()].kind, Kind::Cccs { ctrl, gain, .. } if ctrl == vs && gain == 2.0));
+        assert!(matches!(c.devices[c.find_device("k1").unwrap()].kind, Kind::Mutual { l1, l2, k } if l1 == 1 && l2 == 2 && k == 0.99));
+    }
+
+    #[test]
+    fn errors_name_the_line() {
+        let e = parse("t\nR1 a 0 1k\nD1 a 0 nomodel\n").unwrap_err();
+        assert!(format!("{e:#}").contains("nomodel"));
+        let e = parse("t\nR1 a 0 {undefined_param}\n").unwrap_err();
+        assert!(format!("{e:#}").contains("undefined_param"));
+        let e = parse("t\nX1 a b missing\n").unwrap_err();
+        assert!(format!("{e:#}").contains("missing"));
+        assert!(parse("R1 a 0 1k\n").is_err());
+    }
+
+    #[test]
+    fn monte_carlo_parameters() {
+        let text = "mc\n.param r0={gauss(1k, 0.05, 1)}\nR1 a 0 {r0}\nV1 a 0 1\n";
+        let nominal = parse(text).unwrap();
+        assert!(matches!(nominal.devices[0].kind, Kind::Resistor { r, .. } if r == 1e3));
+        let s1 = parse_with(text, &ParseOptions { seed: Some(1), ..Default::default() }).unwrap();
+        let s2 = parse_with(text, &ParseOptions { seed: Some(2), ..Default::default() }).unwrap();
+        let r = |c: &Circuit| if let Kind::Resistor { r, .. } = c.devices[0].kind { r } else { 0.0 };
+        assert!(r(&s1) != 1e3 && r(&s1) != r(&s2) && (r(&s1) - 1e3).abs() < 300.0);
+        let o = parse_with(text, &ParseOptions { overrides: [("r0".to_string(), 2e3)].into_iter().collect(), ..Default::default() }).unwrap();
+        assert_eq!(r(&o), 2e3);
+    }
+}

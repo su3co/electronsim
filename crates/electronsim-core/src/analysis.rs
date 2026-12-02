@@ -1,0 +1,650 @@
+//! The analyses: operating point, DC sweep, AC, transient, noise and
+//! transfer function.
+
+use crate::circuit::{Analysis, DcSweep, Kind, SweepKind};
+use crate::engine::{Engine, Load};
+use crate::sparse::Solver;
+use anyhow::{Result, anyhow, bail};
+use num_complex::Complex64;
+
+/// A converged DC solution.
+#[derive(Clone, Debug)]
+pub struct OpPoint {
+    pub x: Vec<f64>,
+    pub iterations: usize,
+    /// How it was reached: `newton`, `gmin stepping` or `source stepping`.
+    pub method: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct DcResult {
+    /// Name and values of the (inner) swept source.
+    pub sweep: String,
+    pub values: Vec<f64>,
+    /// Second sweep, when there is one: its value at each point.
+    pub outer: Option<(String, Vec<f64>)>,
+    /// One solution vector per point.
+    pub x: Vec<Vec<f64>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AcResult {
+    pub freqs: Vec<f64>,
+    /// One complex solution vector per frequency.
+    pub x: Vec<Vec<Complex64>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TranResult {
+    pub time: Vec<f64>,
+    /// One solution vector per time point.
+    pub x: Vec<Vec<f64>>,
+    pub accepted: usize,
+    pub rejected: usize,
+    /// Newton iterations in total.
+    pub iterations: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct NoiseResult {
+    pub freqs: Vec<f64>,
+    /// Output noise density (V^2/Hz).
+    pub output: Vec<f64>,
+    /// Input-referred density (V^2/Hz or A^2/Hz, by the kind of the input).
+    pub input: Vec<f64>,
+    /// |gain|^2 from the input source to the output.
+    pub gain2: Vec<f64>,
+    /// Output density of each source: (device, kind, values).
+    pub contributions: Vec<(String, String, Vec<f64>)>,
+    /// Integrated output noise over the band (V^2).
+    pub total_output: f64,
+    /// Integrated input-referred noise over the band.
+    pub total_input: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TfResult {
+    pub gain: f64,
+    pub input_resistance: f64,
+    pub output_resistance: f64,
+}
+
+/// Frequencies of a sweep.
+pub fn sweep_points(kind: SweepKind, points: usize, start: f64, stop: f64) -> Result<Vec<f64>> {
+    if !(start > 0.0 || kind == SweepKind::Lin) || stop < start || points == 0 {
+        bail!("a frequency sweep needs 0 < fstart <= fstop and at least one point");
+    }
+    Ok(match kind {
+        SweepKind::Lin => (0..points).map(|i| if points == 1 { start } else { start + (stop - start) * i as f64 / (points - 1) as f64 }).collect(),
+        SweepKind::Dec | SweepKind::Oct => {
+            let base: f64 = if kind == SweepKind::Dec { 10.0 } else { 2.0 };
+            let n = ((stop / start).ln() / base.ln() * points as f64 - 1e-9).ceil() as usize;
+            (0..=n).map(|i| (start * base.powf(i as f64 / points as f64)).min(stop)).collect()
+        }
+    })
+}
+
+impl Engine {
+    /// Newton iteration from `x`. Returns the iteration count.
+    fn newton(&mut self, x: &mut Vec<f64>, ld: Load, maxit: usize) -> Result<usize> {
+        let o = self.ckt.options.clone();
+        let mut ld = ld;
+        for it in 0..maxit {
+            self.load(x, &ld);
+            ld.init = false;
+            self.solver.factor()?;
+            let mut xn = self.rhs.clone();
+            self.solver.solve(&mut xn);
+            if xn.iter().any(|v| !v.is_finite()) {
+                bail!("the iteration diverged (non-finite solution)");
+            }
+            let mut conv = !self.noncon && it > 0;
+            if conv {
+                for i in 0..self.n {
+                    let tol = o.reltol * xn[i].abs().max(x[i].abs()) + if self.is_voltage[i] { o.vntol } else { o.abstol };
+                    if (xn[i] - x[i]).abs() > tol {
+                        conv = false;
+                        break;
+                    }
+                }
+            }
+            *x = xn;
+            if conv {
+                // make the stored charges those of the solution
+                self.load(x, &ld);
+                return Ok(it + 1);
+            }
+        }
+        bail!("no convergence in {maxit} iterations")
+    }
+
+    /// The DC operating point.
+    pub fn op(&mut self) -> Result<OpPoint> {
+        let o = self.ckt.options.clone();
+        let start = |e: &Engine| {
+            let mut x = vec![0.0; e.n];
+            for (node, v) in &e.ckt.nodesets {
+                if *node > 0 {
+                    x[*node - 1] = *v;
+                }
+            }
+            x
+        };
+        let mut x = start(self);
+        let base = Load { init: true, ..Load::dc(o.gmin) };
+        if let Ok(it) = self.newton(&mut x, base, o.itl1) {
+            return Ok(OpPoint { x, iterations: it, method: "newton" });
+        }
+        // gmin stepping: a conductance from every node to ground, removed in decades
+        let mut x = start(self);
+        let mut total = 0;
+        let mut ok = true;
+        let mut g = 1e-2;
+        let mut first = true;
+        while g >= o.gmin * 0.999 {
+            match self.newton(&mut x, Load { gshunt: g, init: first, ..Load::dc(o.gmin) }, o.itl1) {
+                Ok(it) => total += it,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+            first = false;
+            g /= 10.0;
+        }
+        if ok {
+            if let Ok(it) = self.newton(&mut x, Load::dc(o.gmin), o.itl1) {
+                return Ok(OpPoint { x, iterations: total + it, method: "gmin stepping" });
+            }
+        }
+        // source stepping: ramp the sources from zero
+        let mut x = vec![0.0; self.n];
+        let mut total = 0;
+        let (mut s, mut ds) = (0.0f64, 0.1f64);
+        let mut first = true;
+        let mut last_err = None;
+        while s < 1.0 {
+            let target = (s + ds).min(1.0);
+            let mut trial = x.clone();
+            match self.newton(&mut trial, Load { src_scale: target, init: first, ..Load::dc(o.gmin) }, o.itl1) {
+                Ok(it) => {
+                    total += it;
+                    x = trial;
+                    s = target;
+                    first = false;
+                    ds = (ds * 1.5).min(0.25);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    ds /= 4.0;
+                    if ds < 1e-6 {
+                        break;
+                    }
+                }
+            }
+        }
+        if s >= 1.0 {
+            return Ok(OpPoint { x, iterations: total, method: "source stepping" });
+        }
+        Err(anyhow!("the operating point did not converge (plain Newton, gmin stepping and source stepping all failed): {}", last_err.map(|e| e.to_string()).unwrap_or_default()))
+    }
+
+    /// DC sweep of one or two independent sources.
+    pub fn dc_sweep(&mut self, sweeps: &[DcSweep]) -> Result<DcResult> {
+        let o = self.ckt.options.clone();
+        let points = |s: &DcSweep| -> Result<Vec<f64>> {
+            if s.step == 0.0 || (s.stop - s.start) * s.step < 0.0 {
+                bail!("sweep of {}: the step must be non-zero and point from start to stop", s.source);
+            }
+            let n = ((s.stop - s.start) / s.step + 1e-9).floor() as usize;
+            Ok((0..=n).map(|i| s.start + s.step * i as f64).collect())
+        };
+        let inner = &sweeps[0];
+        let iv = points(inner)?;
+        let outer_vals = match sweeps.get(1) {
+            Some(s) => points(s)?,
+            None => vec![f64::NAN],
+        };
+        let mut out = DcResult { sweep: inner.source.clone(), values: vec![], outer: sweeps.get(1).map(|s| (s.source.clone(), vec![])), x: vec![] };
+        for ov in &outer_vals {
+            if let Some(s) = sweeps.get(1) {
+                self.set_source(&s.source, *ov)?;
+            }
+            let mut prev: Option<Vec<f64>> = None;
+            for v in &iv {
+                self.set_source(&inner.source, *v)?;
+                let x = match prev.clone() {
+                    // continuation from the previous point
+                    Some(mut x) => match self.newton(&mut x, Load::dc(o.gmin), o.itl1) {
+                        Ok(_) => x,
+                        Err(_) => self.op()?.x,
+                    },
+                    None => self.op()?.x,
+                };
+                prev = Some(x.clone());
+                out.values.push(*v);
+                if let Some((_, vals)) = &mut out.outer {
+                    vals.push(*ov);
+                }
+                out.x.push(x);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Small-signal frequency response around the operating point.
+    pub fn ac(&mut self, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<AcResult> {
+        let op = self.op()?;
+        let freqs = sweep_points(kind, points, fstart, fstop)?;
+        let mut solver: Solver<Complex64> = Solver::new(self.solver.pattern.clone(), self.names.clone());
+        let mut out = AcResult { freqs: freqs.clone(), x: Vec::with_capacity(freqs.len()) };
+        for f in &freqs {
+            let mut rhs = self.load_ac(&op.x, 2.0 * std::f64::consts::PI * f, &mut solver);
+            solver.factor()?;
+            solver.solve(&mut rhs);
+            out.x.push(rhs);
+        }
+        Ok(out)
+    }
+
+    /// Transient analysis from the operating point (or, with `uic`, from
+    /// the initial conditions), with adaptive time steps.
+    pub fn tran(&mut self, tstep: f64, tstop: f64, tstart: f64, tmax: Option<f64>, uic: bool) -> Result<TranResult> {
+        if !(tstop > 0.0) || !(tstep > 0.0) {
+            bail!("a transient analysis needs positive tstep and tstop");
+        }
+        let o = self.ckt.options.clone();
+        let mut x = if uic {
+            self.start_uic()
+        } else {
+            let op = self.op()?;
+            self.start_transient(&op.x, o.gmin);
+            op.x
+        };
+        let hmax = tmax.unwrap_or_else(|| tstep.min((tstop - tstart) / 50.0)).min(tstop);
+        let hmin = 1e-13 * tstop;
+        let mut bps = self.breakpoints(tstop);
+        bps.push(tstop);
+        let mut next_bp = 0usize;
+        let mut res = TranResult { time: vec![], x: vec![], accepted: 0, rejected: 0, iterations: 0 };
+        if tstart <= 0.0 {
+            res.time.push(0.0);
+            res.x.push(x.clone());
+        }
+        let mut t = 0.0;
+        let mut h = (hmax / 10.0).min(tstep / 10.0).max(hmin * 10.0);
+        let mut trap = false;
+        let use_trap = o.method != "gear" && o.method != "euler";
+        let mut xprev: Option<(Vec<f64>, f64)> = None;
+        while t < tstop * (1.0 - 1e-12) {
+            while next_bp < bps.len() && bps[next_bp] <= t * (1.0 + 1e-12) + 1e-300 {
+                next_bp += 1;
+            }
+            let bp = bps.get(next_bp).copied().unwrap_or(tstop);
+            h = h.min(hmax);
+            let mut at_bp = false;
+            if t + h >= bp * (1.0 - 1e-12) || bp - (t + h) < 0.1 * h {
+                h = bp - t;
+                at_bp = true;
+            }
+            // predictor: linear extrapolation of the last two points
+            let xp: Option<Vec<f64>> = xprev.as_ref().map(|(xo, ho)| (0..self.n).map(|i| x[i] + (x[i] - xo[i]) * h / ho).collect());
+            let mut xn = xp.clone().unwrap_or_else(|| x.clone());
+            let ld = Load { dc: false, a0: if trap { 2.0 / h } else { 1.0 / h }, trap, time: t + h, src_scale: 1.0, gmin: o.gmin, gshunt: 0.0, init: false, uic: false };
+            match self.newton(&mut xn, ld, o.itl4.max(10)) {
+                Err(e) => {
+                    res.rejected += 1;
+                    h /= 8.0;
+                    trap = false;
+                    if h < hmin {
+                        bail!("transient analysis: the time step fell below {hmin:.3e} s at t = {t:.6e} s ({e})");
+                    }
+                    continue;
+                }
+                Ok(it) => {
+                    res.iterations += it;
+                    // local error from the distance to the predictor
+                    let mut err = 0.0f64;
+                    if let Some(xp) = &xp {
+                        for i in 0..self.n {
+                            if self.is_voltage[i] {
+                                let tol = o.reltol * xn[i].abs().max(xp[i].abs()) + o.vntol;
+                                err = err.max((xn[i] - xp[i]).abs() / tol);
+                            }
+                        }
+                    }
+                    let ratio = err / o.trtol;
+                    if ratio > 4.0 && h > 16.0 * hmin && !at_bp_forced(h, hmin) {
+                        res.rejected += 1;
+                        h *= (0.9 / ratio.sqrt()).clamp(0.2, 0.7);
+                        continue;
+                    }
+                    self.accept(&xn);
+                    res.accepted += 1;
+                    t += h;
+                    if t >= tstart {
+                        res.time.push(t);
+                        res.x.push(xn.clone());
+                    }
+                    xprev = Some((std::mem::replace(&mut x, xn), h));
+                    let grow = if ratio > 0.0 { (0.9 / ratio.sqrt()).clamp(0.3, 2.0) } else { 2.0 };
+                    h *= grow;
+                    if at_bp {
+                        // a corner of a source: restart with a short backward-Euler step
+                        trap = false;
+                        let gap = bps.get(next_bp + 1).copied().unwrap_or(tstop) - t;
+                        h = h.min(0.05 * gap.max(hmin * 100.0)).min(hmax / 10.0).max(hmin * 10.0);
+                        xprev = None;
+                    } else {
+                        trap = use_trap;
+                    }
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    /// Noise analysis: output density at the node pair, referred to the
+    /// input source, with the contribution of every device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn noise(&mut self, out: usize, reference: usize, input: &str, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<NoiseResult> {
+        let op = self.op()?;
+        let freqs = sweep_points(kind, points, fstart, fstop)?;
+        let sources = self.noise_sources(&op.x);
+        let di = self.ckt.find_device(input).ok_or_else(|| anyhow!("noise: no source named {input:?}"))?;
+        // where a unit input enters the right-hand side
+        let input_rhs: Vec<(usize, f64)> = match &self.ckt.devices[di].kind {
+            Kind::Vsource { .. } => vec![(self.unknown(&format!("i({})", self.ckt.devices[di].name)).unwrap(), 1.0)],
+            Kind::Isource { p, n, .. } => [(*p, -1.0), (*n, 1.0)].into_iter().filter(|(node, _)| *node > 0).map(|(node, s)| (node - 1, s)).collect(),
+            _ => bail!("noise: {input} is not an independent source"),
+        };
+        let mut solver: Solver<Complex64> = Solver::new(self.solver.pattern.clone(), self.names.clone());
+        let mut r = NoiseResult { freqs: freqs.clone(), output: vec![], input: vec![], gain2: vec![], contributions: sources.iter().map(|s| (s.device.clone(), s.kind.to_string(), vec![])).collect(), total_output: 0.0, total_input: 0.0 };
+        let zero = Complex64::new(0.0, 0.0);
+        for f in &freqs {
+            let _ = self.load_ac(&op.x, 2.0 * std::f64::consts::PI * f, &mut solver);
+            solver.factor()?;
+            // adjoint: transfer impedance from every unknown's equation to the output
+            let mut y = vec![zero; self.n];
+            if out > 0 {
+                y[out - 1] += 1.0;
+            }
+            if reference > 0 {
+                y[reference - 1] -= 1.0;
+            }
+            solver.solve_transposed(&mut y);
+            let at = |i: i32| if i < 0 { zero } else { y[i as usize] };
+            let mut total = 0.0;
+            for (k, s) in sources.iter().enumerate() {
+                let z = at(s.n) - at(s.p);
+                let d = z.norm_sqr() * (s.white + s.flicker / f);
+                r.contributions[k].2.push(d);
+                total += d;
+            }
+            let gain: Complex64 = input_rhs.iter().map(|(i, s)| y[*i] * *s).sum();
+            let g2 = gain.norm_sqr();
+            r.output.push(total);
+            r.gain2.push(g2);
+            r.input.push(if g2 > 0.0 { total / g2 } else { f64::INFINITY });
+        }
+        for i in 1..freqs.len() {
+            let df = freqs[i] - freqs[i - 1];
+            r.total_output += 0.5 * (r.output[i] + r.output[i - 1]) * df;
+            r.total_input += 0.5 * (r.input[i] + r.input[i - 1]) * df;
+        }
+        Ok(r)
+    }
+
+    /// DC small-signal transfer function from a source to an output, with
+    /// the input and output resistances.
+    pub fn tf(&mut self, out: usize, reference: usize, input: &str) -> Result<TfResult> {
+        let op = self.op()?;
+        let di = self.ckt.find_device(input).ok_or_else(|| anyhow!("tf: no source named {input:?}"))?;
+        let mut solver: Solver<Complex64> = Solver::new(self.solver.pattern.clone(), self.names.clone());
+        let _ = self.load_ac(&op.x, 0.0, &mut solver);
+        solver.factor()?;
+        let zero = Complex64::new(0.0, 0.0);
+        let vout = |x: &[Complex64]| (if out > 0 { x[out - 1] } else { zero } - if reference > 0 { x[reference - 1] } else { zero }).re;
+        let mut rhs = vec![zero; self.n];
+        let (gain, rin) = match &self.ckt.devices[di].kind {
+            Kind::Vsource { .. } => {
+                let br = self.unknown(&format!("i({})", self.ckt.devices[di].name)).unwrap();
+                rhs[br] += 1.0;
+                solver.solve(&mut rhs);
+                (vout(&rhs), if rhs[br].re != 0.0 { -1.0 / rhs[br].re } else { f64::INFINITY })
+            }
+            Kind::Isource { p, n, .. } => {
+                if *p > 0 {
+                    rhs[*p - 1] -= 1.0;
+                }
+                if *n > 0 {
+                    rhs[*n - 1] += 1.0;
+                }
+                solver.solve(&mut rhs);
+                let vin = (if *n > 0 { rhs[*n - 1] } else { zero } - if *p > 0 { rhs[*p - 1] } else { zero }).re;
+                (vout(&rhs), vin)
+            }
+            _ => bail!("tf: {input} is not an independent source"),
+        };
+        // output resistance: a unit current into the output with the input source at zero
+        let mut rhs = vec![zero; self.n];
+        if out > 0 {
+            rhs[out - 1] += 1.0;
+        }
+        if reference > 0 {
+            rhs[reference - 1] -= 1.0;
+        }
+        solver.solve(&mut rhs);
+        Ok(TfResult { gain, input_resistance: rin, output_resistance: vout(&rhs) })
+    }
+
+    /// Run the analyses the netlist asks for.
+    pub fn run_all(&mut self) -> Result<Vec<Outcome>> {
+        let mut out = vec![];
+        for a in self.ckt.analyses.clone() {
+            out.push(match a {
+                Analysis::Op => Outcome::Op(self.op()?),
+                Analysis::Dc { sweeps } => Outcome::Dc(self.dc_sweep(&sweeps)?),
+                Analysis::Ac { kind, points, fstart, fstop } => Outcome::Ac(self.ac(kind, points, fstart, fstop)?),
+                Analysis::Tran { tstep, tstop, tstart, tmax, uic } => Outcome::Tran(self.tran(tstep, tstop, tstart, tmax, uic)?),
+                Analysis::Noise { out: o, reference, input, kind, points, fstart, fstop } => Outcome::Noise(self.noise(o, reference, &input, kind, points, fstart, fstop)?),
+                Analysis::Tf { out: o, reference, input } => Outcome::Tf(self.tf(o, reference, &input)?),
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// A step that cannot shrink further is taken as it is.
+fn at_bp_forced(h: f64, hmin: f64) -> bool {
+    h <= 32.0 * hmin
+}
+
+/// The result of one analysis.
+#[derive(Clone, Debug)]
+pub enum Outcome {
+    Op(OpPoint),
+    Dc(DcResult),
+    Ac(AcResult),
+    Tran(TranResult),
+    Noise(NoiseResult),
+    Tf(TfResult),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit::K_OVER_Q;
+    use crate::parse::parse;
+
+    fn engine(netlist: &str) -> Engine {
+        Engine::new(parse(netlist).unwrap()).unwrap()
+    }
+    fn v(e: &Engine, x: &[f64], name: &str) -> f64 {
+        x[e.unknown(name).unwrap_or_else(|| panic!("{name} missing in {:?}", e.names))]
+    }
+
+    #[test]
+    fn divider_and_bridge() {
+        let mut e = engine("divider\nV1 in 0 10\nR1 in out 3k\nR2 out 0 1k\nI1 0 x 1m\nR3 x 0 2k\n");
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(out)") - 2.5).abs() < 1e-12);
+        assert!((v(&e, &op.x, "v(x)") - 2.0).abs() < 1e-12);
+        // current through the source: 10 V / 4k, flowing out of its + terminal
+        assert!((v(&e, &op.x, "i(v1)") + 2.5e-3).abs() < 1e-15);
+        let tf = e.tf(e.ckt.find_node("out").unwrap(), 0, "v1").unwrap();
+        assert!((tf.gain - 0.25).abs() < 1e-12 && (tf.input_resistance - 4e3).abs() < 1e-9 && (tf.output_resistance - 750.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn controlled_sources() {
+        let mut e = engine("controlled\nV1 a 0 1\nR1 a 0 1k\nE1 e 0 a 0 5\nRe e 0 1k\nG1 0 g a 0 2m\nRg g 0 1k\nVs a s 0\nRs s 0 500\nF1 0 f Vs 3\nRf f 0 1k\nH1 h 0 Vs 2k\nRh h 0 1k\n");
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(e)") - 5.0).abs() < 1e-12);
+        assert!((v(&e, &op.x, "v(g)") - 2.0).abs() < 1e-12);
+        // 2 mA through Vs: F gives 6 mA into 1k, H gives 4 V
+        assert!((v(&e, &op.x, "v(f)") - 6.0).abs() < 1e-12);
+        assert!((v(&e, &op.x, "v(h)") - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn diode_operating_point_solves_the_diode_equation() {
+        let mut e = engine("diode\nV1 in 0 5\nR1 in d 1k\nD1 d 0 dm\n.model dm D (is=1e-14 n=1)\n");
+        let op = e.op().unwrap();
+        let vd = v(&e, &op.x, "v(d)");
+        let vt = K_OVER_Q * 300.15;
+        let id = 1e-14 * ((vd / vt).exp() - 1.0);
+        // Kirchhoff's law holds to the Newton tolerance (reltol = 1e-3 on the last update)
+        assert!(((5.0 - vd) / 1e3 - id).abs() < 1e-3 * id, "vd {vd}");
+        assert!(vd > 0.6 && vd < 0.75);
+        // a hard case: a string of diodes from a current source
+        let mut e = engine("string\nI1 0 a 1\nD1 a b dm\nD2 b c dm\nD3 c 0 dm\n.model dm D (is=1e-15 rs=0.1)\n");
+        let op = e.op().unwrap();
+        assert!(v(&e, &op.x, "v(a)") > 2.4 && v(&e, &op.x, "v(a)") < 3.5);
+    }
+
+    #[test]
+    fn mos_inverter_transfer_curve() {
+        let mut e = engine(
+            "cmos inverter
+Vdd vdd 0 3.3
+Vin in 0 0
+M1 out in 0 0 nch w=2u l=0.5u
+M2 out in vdd vdd pch w=4u l=0.5u
+.model nch nmos (vto=0.7 kp=120u lambda=0.05)
+.model pch pmos (vto=-0.8 kp=50u lambda=0.05)
+",
+        );
+        let r = e.dc_sweep(&[DcSweep { source: "vin".into(), start: 0.0, stop: 3.3, step: 0.05 }]).unwrap();
+        let out: Vec<f64> = r.x.iter().map(|x| v(&e, x, "v(out)")).collect();
+        assert!((out[0] - 3.3).abs() < 1e-6 && out[out.len() - 1].abs() < 1e-6);
+        assert!(out.windows(2).all(|w| w[1] <= w[0] + 1e-9), "the transfer curve must fall");
+        // switching threshold where both devices are saturated:
+        // sqrt(bn/bp) (vm - vtn) = vdd - vm - |vtp| (lambda neglected)
+        let k = (120e-6f64 * 4.0 / (50e-6 * 8.0)).sqrt();
+        let vm = (3.3 - 0.8 + k * 0.7) / (1.0 + k);
+        let i = out.iter().position(|o| *o < 1.65).unwrap();
+        let cross = r.values[i - 1] + (r.values[i] - r.values[i - 1]) * (out[i - 1] - 1.65) / (out[i - 1] - out[i]);
+        assert!((cross - vm).abs() < 0.02, "threshold {cross} vs {vm}");
+    }
+
+    #[test]
+    fn bjt_amplifier_bias_and_gain() {
+        let mut e = engine(
+            "common emitter
+Vcc vcc 0 12
+Vin in 0 dc 0 ac 1
+Cin in b 10u
+R1 vcc b 100k
+R2 b 0 22k
+Rc vcc c 4.7k
+Re e 0 1k
+Ce e 0 100u
+Q1 c b e qn
+.model qn npn (is=1e-14 bf=200 vaf=100)
+",
+        );
+        let op = e.op().unwrap();
+        let (vb, ve, vc) = (v(&e, &op.x, "v(b)"), v(&e, &op.x, "v(e)"), v(&e, &op.x, "v(c)"));
+        assert!(vb - ve > 0.55 && vb - ve < 0.75 && vc > ve + 1.0, "{vb} {ve} {vc}");
+        let ic = (12.0 - vc) / 4.7e3;
+        // mid-band gain: -gm (rc || ro), gm = ic / vt
+        let vt = K_OVER_Q * 300.15;
+        let ro = (100.0 + (vc - ve)) / ic;
+        let gain = ic / vt * (4.7e3 * ro / (4.7e3 + ro));
+        let ac = e.ac(SweepKind::Lin, 1, 10e3, 10e3).unwrap();
+        let g = ac.x[0][e.unknown("v(c)").unwrap()].norm();
+        assert!((g - gain).abs() < 0.03 * gain, "gain {g} vs {gain}");
+    }
+
+    #[test]
+    fn rc_step_and_rlc_ringing() {
+        let mut e = engine("rc\nV1 in 0 pulse(0 1 0 1n 1n 1 2)\nR1 in out 1k\nC1 out 0 1u\n");
+        let r = e.tran(10e-6, 5e-3, 0.0, None, false).unwrap();
+        let k = e.unknown("v(out)").unwrap();
+        for (t, x) in r.time.iter().zip(&r.x) {
+            if *t > 1e-8 {
+                let exact = 1.0 - (-(t - 0.5e-9) / 1e-3).exp();
+                assert!((x[k] - exact).abs() < 2e-3, "t {t}: {} vs {exact}", x[k]);
+            }
+        }
+        // series RLC released from a charged capacitor: decaying oscillation
+        let mut e = engine("rlc\nC1 a 0 1u ic=1\nL1 a b 1m\nR1 b 0 2\n");
+        let r = e.tran(1e-6, 2e-3, 0.0, Some(2e-6), true).unwrap();
+        let k = e.unknown("v(a)").unwrap();
+        let (alpha, w0) = (2.0 / (2.0 * 1e-3), 1.0 / (1e-3f64 * 1e-6).sqrt());
+        let wd = (w0 * w0 - alpha * alpha).sqrt();
+        for (t, x) in r.time.iter().zip(&r.x) {
+            let exact = (-alpha * t).exp() * ((wd * t).cos() + alpha / wd * (wd * t).sin());
+            assert!((x[k] - exact).abs() < 5e-3, "t {t}: {} vs {exact}", x[k]);
+        }
+    }
+
+    #[test]
+    fn ac_low_pass_and_transformer() {
+        let mut e = engine("rc\nV1 in 0 ac 1\nR1 in out 1k\nC1 out 0 159.154943n\n");
+        let r = e.ac(SweepKind::Dec, 5, 10.0, 100e3).unwrap();
+        let k = e.unknown("v(out)").unwrap();
+        for (f, x) in r.freqs.iter().zip(&r.x) {
+            let exact = Complex64::new(1.0, 0.0) / Complex64::new(1.0, f / 1e3);
+            assert!((x[k] - exact).norm() < 1e-9, "{f}");
+        }
+        // ideal-ish transformer: 1:2 turns ratio
+        let mut e = engine("xfmr\nV1 p 0 ac 1\nRs p p1 1m\nL1 p1 0 1\nL2 s 0 4\nK1 L1 L2 0.999999\nRl s 0 1meg\n");
+        let r = e.ac(SweepKind::Lin, 1, 1e3, 1e3).unwrap();
+        assert!((r.x[0][e.unknown("v(s)").unwrap()].norm() - 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn noise_of_a_resistor_divider() {
+        // two resistors: output noise 4 k T (r1 || r2), gain r2 / (r1 + r2)
+        let mut e = engine("noise\nV1 in 0 dc 0 ac 1\nR1 in out 10k\nR2 out 0 10k\n");
+        let out = e.ckt.find_node("out").unwrap();
+        let r = e.noise(out, 0, "v1", SweepKind::Dec, 2, 10.0, 1e3).unwrap();
+        let kt4 = 4.0 * 1.380649e-23 * 300.15;
+        for i in 0..r.freqs.len() {
+            assert!((r.output[i] - kt4 * 5e3).abs() < 1e-9 * kt4 * 5e3);
+            assert!((r.gain2[i] - 0.25).abs() < 1e-12);
+            assert!((r.input[i] - kt4 * 20e3).abs() < 1e-9 * kt4 * 20e3);
+        }
+        assert_eq!(r.contributions.len(), 2);
+        assert!((r.total_output - kt4 * 5e3 * 990.0).abs() < 1e-6 * kt4 * 5e3 * 990.0);
+    }
+
+    #[test]
+    fn ring_oscillator_runs() {
+        let mut net = String::from("ring\nVdd vdd 0 3.3\n.model nch nmos (vto=0.7 kp=120u lambda=0.02 cgso=0.3n cgdo=0.3n tox=10n)\n.model pch pmos (vto=-0.8 kp=50u lambda=0.02 cgso=0.3n cgdo=0.3n tox=10n)\n");
+        for i in 0..5 {
+            let (a, b) = (format!("n{i}"), format!("n{}", (i + 1) % 5));
+            net.push_str(&format!("Mn{i} {b} {a} 0 0 nch w=2u l=0.5u\nMp{i} {b} {a} vdd vdd pch w=4u l=0.5u\nC{i} {b} 0 20f\n"));
+        }
+        net.push_str(".ic v(n0)=0 v(n1)=3.3 v(n2)=0 v(n3)=3.3 v(n4)=0\n");
+        let mut e = engine(&net);
+        let r = e.tran(20e-12, 6e-9, 0.0, None, true).unwrap();
+        let k = e.unknown("v(n0)").unwrap();
+        let s: Vec<f64> = r.x.iter().map(|x| x[k]).collect();
+        let crossings = s.windows(2).filter(|w| (w[0] - 1.65) * (w[1] - 1.65) < 0.0).count();
+        assert!(crossings >= 4, "the ring should oscillate: {crossings} crossings");
+        assert!(s.iter().cloned().fold(f64::MIN, f64::max) > 3.0 && s.iter().cloned().fold(f64::MAX, f64::min) < 0.3);
+    }
+}

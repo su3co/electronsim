@@ -1,0 +1,938 @@
+//! The circuit equations: modified nodal analysis of a [`Circuit`].
+//!
+//! Unknowns are the node voltages (ground excluded), the internal nodes of
+//! devices with series resistances, and the branch currents of voltage
+//! sources and inductors. Every nonlinear device is a set of *branches*: a
+//! current or a charge between two nodes that depends on a few controlling
+//! voltages. A device evaluates its branches (value and derivatives); one
+//! routine stamps them, for the Newton iteration of DC and transient
+//! analyses and for the small-signal matrices of AC and noise analyses.
+
+use crate::circuit::*;
+use crate::models::*;
+use crate::sparse::{Pattern, Solver};
+use anyhow::{Result, bail};
+use num_complex::Complex64;
+
+/// Slot marker of an entry in a ground row or column.
+const NONE: usize = usize::MAX;
+
+fn slot(p: &mut Pattern, r: i32, c: i32) -> usize {
+    if r < 0 || c < 0 { NONE } else { p.slot(r as usize, c as usize) }
+}
+
+/// Slots `(p,cp) (p,cn) (n,cp) (n,cn)`: a current from `p` to `n`
+/// controlled by the voltage between `cp` and `cn`.
+fn quad(pat: &mut Pattern, p: i32, n: i32, cp: i32, cn: i32) -> [usize; 4] {
+    [slot(pat, p, cp), slot(pat, p, cn), slot(pat, n, cp), slot(pat, n, cn)]
+}
+
+#[derive(Clone, Debug)]
+struct Ctrl {
+    cp: i32,
+    cn: i32,
+    s: [usize; 4],
+}
+
+/// A current (or, with `charge`, a charge) from `p` to `n`.
+#[derive(Clone, Debug)]
+struct Branch {
+    p: i32,
+    n: i32,
+    ctrl: Vec<Ctrl>,
+    /// Index of the charge state.
+    charge: Option<usize>,
+}
+
+/// A Meyer gate capacitance: a capacitance (not a charge) that depends on
+/// the bias, integrated with the mean of two time points as in SPICE.
+#[derive(Clone, Debug)]
+struct Meyer {
+    p: i32,
+    n: i32,
+    s: [usize; 4],
+    st: usize,
+    /// Half capacitance at the previous accepted time point, and now.
+    half1: f64,
+    half0: f64,
+    /// Voltage at the previous accepted time point.
+    v1: f64,
+    overlap: f64,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+enum Elem {
+    Res { a: i32, b: i32, s: [usize; 4], g: f64 },
+    Cap { a: i32, b: i32, s: [usize; 4], c: f64, st: usize, ic: Option<f64> },
+    Ind { a: i32, b: i32, br: usize, s: [usize; 4], sbb: usize, l: f64, st: usize, coupled: Vec<(usize, f64, usize)>, ic: Option<f64> },
+    Vsrc { p: i32, n: i32, br: usize, s: [usize; 4], src: Source },
+    Isrc { p: i32, n: i32, src: Source },
+    Vcvs { p: i32, n: i32, br: usize, s: [usize; 6], gain: f64 },
+    Vccs { s: [usize; 4], gm: f64 },
+    Cccs { s: [usize; 2], gain: f64 },
+    Ccvs { br: usize, s: [usize; 5], r: f64 },
+    Diode { op: DiodeOp, cur: Branch, chg: Branch, rs: Option<[usize; 4]>, vold: f64 },
+    Bjt { op: BjtOp, br: Vec<Branch>, res: Vec<([usize; 4], f64)>, vbe: f64, vbc: f64, cs: Option<Branch> },
+    Mos { op: MosOp, br: Vec<Branch>, meyer: Vec<Meyer>, res: Vec<([usize; 4], f64)>, vgs: f64, vds: f64, vbs: f64, ev: MosEval },
+    Switch { br: Branch, model: SwitchModel },
+}
+
+/// What one load of the equations is for.
+#[derive(Clone, Copy, Debug)]
+pub struct Load {
+    /// DC: capacitors open, inductors shorted.
+    pub dc: bool,
+    /// Integration coefficient: `1/h` (backward Euler) or `2/h` (trapezoidal).
+    pub a0: f64,
+    pub trap: bool,
+    pub time: f64,
+    /// Factor on the independent sources (source stepping).
+    pub src_scale: f64,
+    pub gmin: f64,
+    /// Conductance from every node to ground (gmin stepping).
+    pub gshunt: f64,
+    /// First iteration: junctions start from their initial voltages.
+    pub init: bool,
+    /// Transient from given initial conditions: charges start from `.ic`
+    /// and the `ic=` of the elements.
+    pub uic: bool,
+}
+
+impl Load {
+    pub fn dc(gmin: f64) -> Load {
+        Load { dc: true, a0: 0.0, trap: false, time: 0.0, src_scale: 1.0, gmin, gshunt: 0.0, init: false, uic: false }
+    }
+}
+
+/// A noise current source between two unknowns.
+#[derive(Clone, Debug)]
+pub struct NoiseSource {
+    pub device: String,
+    pub kind: &'static str,
+    pub p: i32,
+    pub n: i32,
+    /// White density (A^2/Hz).
+    pub white: f64,
+    /// Flicker density at 1 Hz (A^2/Hz), falling as 1/f.
+    pub flicker: f64,
+}
+
+pub struct Engine {
+    pub ckt: Circuit,
+    /// Names of the unknowns: `v(node)`, `i(device)`.
+    pub names: Vec<String>,
+    /// Number of unknowns.
+    pub n: usize,
+    /// Unknowns that are voltages (nodes and internal nodes).
+    pub is_voltage: Vec<bool>,
+    elems: Vec<Elem>,
+    pub solver: Solver<f64>,
+    pub rhs: Vec<f64>,
+    /// Charge (or flux) of each storage branch: this iteration, previous step.
+    q0: Vec<f64>,
+    q1: Vec<f64>,
+    /// Current (or inductor voltage) of each storage branch.
+    i0: Vec<f64>,
+    i1: Vec<f64>,
+    diag: Vec<usize>,
+    /// A device limited its voltages in the last load.
+    pub noncon: bool,
+    pub temp: f64,
+}
+
+fn idx(node: Node) -> i32 {
+    node as i32 - 1
+}
+
+impl Engine {
+    pub fn new(ckt: Circuit) -> Result<Engine> {
+        let temp = ckt.options.temp;
+        let tnom = ckt.options.tnom;
+        let mut names: Vec<String> = ckt.nodes.iter().skip(1).map(|n| format!("v({n})")).collect();
+        let mut is_voltage = vec![true; names.len()];
+        // extra unknowns, in device order
+        let mut extra: Vec<Vec<i32>> = vec![vec![]; ckt.devices.len()];
+        for (di, d) in ckt.devices.iter().enumerate() {
+            let mut add = |name: String, volt: bool| -> i32 {
+                names.push(name);
+                is_voltage.push(volt);
+                names.len() as i32 - 1
+            };
+            match &d.kind {
+                Kind::Inductor { .. } | Kind::Vsource { .. } | Kind::Vcvs { .. } | Kind::Ccvs { .. } => extra[di].push(add(format!("i({})", d.name), false)),
+                Kind::Diode { model, .. } if model.rs > 0.0 => extra[di].push(add(format!("v({}#anode)", d.name), true)),
+                Kind::Bjt { model, .. } => {
+                    for (r, tag) in [(model.rc, "collector"), (model.rb, "base"), (model.re, "emitter")] {
+                        extra[di].push(if r > 0.0 { add(format!("v({}#{tag})", d.name), true) } else { -2 });
+                    }
+                }
+                Kind::Mosfet { model, .. } => {
+                    for (r, tag) in [(model.rd, "drain"), (model.rs, "source")] {
+                        extra[di].push(if r > 0.0 { add(format!("v({}#{tag})", d.name), true) } else { -2 });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let n = names.len();
+        if n == 0 {
+            bail!("the circuit has no node besides ground");
+        }
+        let mut pat = Pattern::new(n);
+        let mut nstate = 0usize;
+        let mut state = || {
+            nstate += 1;
+            nstate - 1
+        };
+        let mut elems = vec![];
+        let branch_of = |di: usize| -> Result<usize> {
+            match extra[di].first() {
+                Some(b) if *b >= 0 => Ok(*b as usize),
+                _ => bail!("{} carries no branch current", ckt.devices[di].name),
+            }
+        };
+        for (di, d) in ckt.devices.iter().enumerate() {
+            let e = match &d.kind {
+                Kind::Resistor { a, b, r, tc1, tc2 } => {
+                    let dt = temp - tnom;
+                    let rt = r * (1.0 + tc1 * dt + tc2 * dt * dt);
+                    let (a, b) = (idx(*a), idx(*b));
+                    Elem::Res { a, b, s: quad(&mut pat, a, b, a, b), g: 1.0 / rt }
+                }
+                Kind::Capacitor { a, b, c, ic } => {
+                    let (a, b) = (idx(*a), idx(*b));
+                    Elem::Cap { a, b, s: quad(&mut pat, a, b, a, b), c: *c, st: state(), ic: *ic }
+                }
+                Kind::Inductor { a, b, l, ic } => {
+                    let (a, b) = (idx(*a), idx(*b));
+                    let br = extra[di][0];
+                    let s = [slot(&mut pat, a, br), slot(&mut pat, b, br), slot(&mut pat, br, a), slot(&mut pat, br, b)];
+                    Elem::Ind { a, b, br: br as usize, s, sbb: slot(&mut pat, br, br), l: *l, st: state(), coupled: vec![], ic: *ic }
+                }
+                Kind::Mutual { .. } => continue,
+                Kind::Vsource { p, n, src } => {
+                    let (p, n) = (idx(*p), idx(*n));
+                    let br = extra[di][0];
+                    Elem::Vsrc { p, n, br: br as usize, s: [slot(&mut pat, p, br), slot(&mut pat, n, br), slot(&mut pat, br, p), slot(&mut pat, br, n)], src: src.clone() }
+                }
+                Kind::Isource { p, n, src } => Elem::Isrc { p: idx(*p), n: idx(*n), src: src.clone() },
+                Kind::Vcvs { p, n, cp, cn, gain } => {
+                    let (p, n, cp, cn) = (idx(*p), idx(*n), idx(*cp), idx(*cn));
+                    let br = extra[di][0];
+                    let s = [slot(&mut pat, p, br), slot(&mut pat, n, br), slot(&mut pat, br, p), slot(&mut pat, br, n), slot(&mut pat, br, cp), slot(&mut pat, br, cn)];
+                    Elem::Vcvs { p, n, br: br as usize, s, gain: *gain }
+                }
+                Kind::Vccs { p, n, cp, cn, gm } => Elem::Vccs { s: quad(&mut pat, idx(*p), idx(*n), idx(*cp), idx(*cn)), gm: *gm },
+                Kind::Cccs { p, n, ctrl, gain } => {
+                    let cbr = branch_of(*ctrl)? as i32;
+                    Elem::Cccs { s: [slot(&mut pat, idx(*p), cbr), slot(&mut pat, idx(*n), cbr)], gain: *gain }
+                }
+                Kind::Ccvs { p, n, ctrl, r } => {
+                    let (p, n) = (idx(*p), idx(*n));
+                    let cbr = branch_of(*ctrl)? as i32;
+                    let br = extra[di][0];
+                    Elem::Ccvs { br: br as usize, s: [slot(&mut pat, p, br), slot(&mut pat, n, br), slot(&mut pat, br, p), slot(&mut pat, br, n), slot(&mut pat, br, cbr)], r: *r }
+                }
+                Kind::Diode { a, k, model, area } => {
+                    let op = DiodeOp::new(model, *area, temp, tnom);
+                    let (a, k) = (idx(*a), idx(*k));
+                    let ai = if op.gs > 0.0 { extra[di][0] } else { a };
+                    let rs = if op.gs > 0.0 { Some(quad(&mut pat, a, ai, a, ai)) } else { None };
+                    let mk = |pat: &mut Pattern, charge| Branch { p: ai, n: k, ctrl: vec![Ctrl { cp: ai, cn: k, s: quad(pat, ai, k, ai, k) }], charge };
+                    let cur = mk(&mut pat, None);
+                    let chg = mk(&mut pat, Some(state()));
+                    Elem::Diode { vold: op.vcrit, op, cur, chg, rs }
+                }
+                Kind::Bjt { c, b, e, s, model, area } => {
+                    let op = BjtOp::new(model, *area, temp, tnom);
+                    let (c, b, e, s) = (idx(*c), idx(*b), idx(*e), idx(*s));
+                    let pick = |k: usize, ext: i32| if extra[di][k] >= 0 { extra[di][k] } else { ext };
+                    let (ci, bi, ei) = (pick(0, c), pick(1, b), pick(2, e));
+                    let mut res = vec![];
+                    for (ext, int, g) in [(c, ci, op.gc), (b, bi, op.gb), (e, ei, op.ge)] {
+                        if g > 0.0 {
+                            res.push((quad(&mut pat, ext, int, ext, int), g));
+                        }
+                    }
+                    let mut mk = |p: i32, n: i32, ctrls: &[(i32, i32)], charge: Option<usize>| Branch { p, n, ctrl: ctrls.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: quad(&mut pat, p, n, *cp, *cn) }).collect(), charge };
+                    // transport current c' -> e', the two junction currents, the two charges
+                    let br = vec![mk(ci, ei, &[(bi, ei), (bi, ci)], None), mk(bi, ei, &[(bi, ei)], None), mk(bi, ci, &[(bi, ci)], None), mk(bi, ei, &[(bi, ei), (bi, ci)], Some(state())), mk(bi, ci, &[(bi, ci)], Some(state()))];
+                    // collector-substrate junction capacitance
+                    let cs = if op.cjs > 0.0 { Some(mk(s, ci, &[(s, ci)], Some(state()))) } else { None };
+                    Elem::Bjt { vbe: op.vcrit, vbc: 0.0, op, br, res, cs }
+                }
+                Kind::Mosfet { d: dn, g, s, b, model, w, l, ad, as_, pd, ps, m } => {
+                    let op = MosOp::new(model, *w, *l, *ad, *as_, *pd, *ps, *m, temp, tnom);
+                    let (dn, g, s, b) = (idx(*dn), idx(*g), idx(*s), idx(*b));
+                    let pick = |k: usize, ext: i32| if extra[di][k] >= 0 { extra[di][k] } else { ext };
+                    let (dint, sint) = (pick(0, dn), pick(1, s));
+                    let mut res = vec![];
+                    for (ext, int, gc) in [(dn, dint, op.gd), (s, sint, op.gs)] {
+                        if gc > 0.0 {
+                            res.push((quad(&mut pat, ext, int, ext, int), gc));
+                        }
+                    }
+                    let mut mk = |p: i32, n: i32, ctrls: &[(i32, i32)], charge: Option<usize>| Branch { p, n, ctrl: ctrls.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: quad(&mut pat, p, n, *cp, *cn) }).collect(), charge };
+                    // channel d' -> s' controlled by vgs, vds, vbs; bulk diodes; bulk charges
+                    let mut br = vec![mk(dint, sint, &[(g, sint), (dint, sint), (b, sint)], None), mk(b, dint, &[(b, dint)], None), mk(b, sint, &[(b, sint)], None)];
+                    br.push(mk(b, dint, &[(b, dint)], Some(state())));
+                    br.push(mk(b, sint, &[(b, sint)], Some(state())));
+                    let mut meyer = vec![];
+                    for (p, n, overlap) in [(g, sint, op.cgso), (g, dint, op.cgdo), (g, b, op.cgbo)] {
+                        meyer.push(Meyer { p, n, s: quad(&mut pat, p, n, p, n), st: state(), half1: 0.0, half0: 0.0, v1: 0.0, overlap });
+                    }
+                    Elem::Mos { vgs: op.vto * op.polarity, vds: 0.0, vbs: -1.0, ev: MosEval::default(), op, br, meyer, res }
+                }
+                Kind::Switch { p, n, cp, cn, model } => {
+                    let (p, n, cp, cn) = (idx(*p), idx(*n), idx(*cp), idx(*cn));
+                    let br = Branch { p, n, ctrl: vec![Ctrl { cp: p, cn: n, s: quad(&mut pat, p, n, p, n) }, Ctrl { cp, cn, s: quad(&mut pat, p, n, cp, cn) }], charge: None };
+                    Elem::Switch { br, model: model.clone() }
+                }
+            };
+            elems.push(e);
+        }
+        // mutual inductances couple the branch equations of two inductors
+        for d in &ckt.devices {
+            if let Kind::Mutual { l1, l2, k } = &d.kind {
+                let (b1, b2) = (branch_of(*l1)?, branch_of(*l2)?);
+                let lv = |i: usize| if let Kind::Inductor { l, .. } = &ckt.devices[i].kind { *l } else { 0.0 };
+                let m = k * (lv(*l1) * lv(*l2)).sqrt();
+                let (s12, s21) = (pat.slot(b1, b2), pat.slot(b2, b1));
+                for e in elems.iter_mut() {
+                    if let Elem::Ind { br, coupled, .. } = e {
+                        if *br == b1 {
+                            coupled.push((b2, m, s12));
+                        } else if *br == b2 {
+                            coupled.push((b1, m, s21));
+                        }
+                    }
+                }
+            }
+        }
+        // diagonal of every voltage unknown (gmin stepping needs it in the pattern)
+        let diag: Vec<usize> = (0..n).map(|i| if is_voltage[i] { pat.slot(i, i) } else { NONE }).collect();
+        let solver = Solver::new(pat, names.clone());
+        Ok(Engine { ckt, names, n, is_voltage, elems, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp })
+    }
+
+    #[inline]
+    fn add(&mut self, s: usize, v: f64) {
+        if s != NONE {
+            self.solver.values[s] += v;
+        }
+    }
+    #[inline]
+    fn radd(&mut self, r: i32, v: f64) {
+        if r >= 0 {
+            self.rhs[r as usize] += v;
+        }
+    }
+    #[inline]
+    fn quad_add(&mut self, s: &[usize; 4], g: f64) {
+        self.add(s[0], g);
+        self.add(s[1], -g);
+        self.add(s[2], -g);
+        self.add(s[3], g);
+    }
+
+    /// Stamp a branch: `value` is its current or charge at the controlling
+    /// voltages `vc`, `der` the derivatives.
+    fn stamp(&mut self, b: &Branch, value: f64, der: &[f64], vc: &[f64], ld: &Load) {
+        let (i, scale) = match b.charge {
+            None => (value, 1.0),
+            Some(st) => {
+                self.q0[st] = value;
+                if ld.dc {
+                    self.i0[st] = 0.0;
+                    return;
+                }
+                let i = ld.a0 * (value - self.q1[st]) - if ld.trap { self.i1[st] } else { 0.0 };
+                self.i0[st] = i;
+                (i, ld.a0)
+            }
+        };
+        let mut ieq = i;
+        for (k, c) in b.ctrl.iter().enumerate() {
+            let g = der[k] * scale;
+            ieq -= g * vc[k];
+            self.quad_add(&c.s, g);
+        }
+        self.radd(b.p, -ieq);
+        self.radd(b.n, ieq);
+    }
+
+    /// Fill the matrix and the right-hand side for the iterate `x`.
+    pub fn load(&mut self, x: &[f64], ld: &Load) {
+        self.solver.clear();
+        self.rhs.iter_mut().for_each(|v| *v = 0.0);
+        self.noncon = false;
+        let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
+        let mut elems = std::mem::take(&mut self.elems);
+        for e in elems.iter_mut() {
+            match e {
+                Elem::Res { s, g, .. } => {
+                    let s = *s;
+                    self.quad_add(&s, *g);
+                }
+                Elem::Cap { a, b, s, c, st, ic } => {
+                    let vab = if ld.uic && ld.init { ic.unwrap_or(v(*a) - v(*b)) } else { v(*a) - v(*b) };
+                    let br = Branch { p: *a, n: *b, ctrl: vec![Ctrl { cp: *a, cn: *b, s: *s }], charge: Some(*st) };
+                    self.stamp(&br, *c * vab, &[*c], &[vab], ld);
+                }
+                Elem::Ind { a, b, br, s, sbb, l, st, coupled, .. } => {
+                    // current a -> b through the branch
+                    self.add(s[0], 1.0);
+                    self.add(s[1], -1.0);
+                    self.add(s[2], 1.0);
+                    self.add(s[3], -1.0);
+                    let mut flux = *l * x[*br];
+                    for (ob, m, _) in coupled.iter() {
+                        flux += m * x[*ob];
+                    }
+                    self.q0[*st] = flux;
+                    if ld.dc {
+                        self.i0[*st] = 0.0;
+                    } else {
+                        // v = a0 (flux - flux1) - v1 (trapezoidal)
+                        self.add(*sbb, -ld.a0 * *l);
+                        for (_, m, sl) in coupled.iter() {
+                            self.add(*sl, -ld.a0 * m);
+                        }
+                        let hist = -ld.a0 * self.q1[*st] - if ld.trap { self.i1[*st] } else { 0.0 };
+                        self.rhs[*br] += hist;
+                        self.i0[*st] = v(*a) - v(*b);
+                    }
+                }
+                Elem::Vsrc { br, s, src, .. } => {
+                    self.add(s[0], 1.0);
+                    self.add(s[1], -1.0);
+                    self.add(s[2], 1.0);
+                    self.add(s[3], -1.0);
+                    let val = if ld.dc { src.dc_value() } else { src.at(ld.time) };
+                    self.rhs[*br] += val * ld.src_scale;
+                }
+                Elem::Isrc { p, n, src } => {
+                    let val = if ld.dc { src.dc_value() } else { src.at(ld.time) } * ld.src_scale;
+                    self.radd(*p, -val);
+                    self.radd(*n, val);
+                }
+                Elem::Vcvs { s, gain, .. } => {
+                    self.add(s[0], 1.0);
+                    self.add(s[1], -1.0);
+                    self.add(s[2], 1.0);
+                    self.add(s[3], -1.0);
+                    self.add(s[4], -*gain);
+                    self.add(s[5], *gain);
+                }
+                Elem::Vccs { s, gm } => {
+                    let s = *s;
+                    self.quad_add(&s, *gm);
+                }
+                Elem::Cccs { s, gain } => {
+                    self.add(s[0], *gain);
+                    self.add(s[1], -*gain);
+                }
+                Elem::Ccvs { s, r, .. } => {
+                    self.add(s[0], 1.0);
+                    self.add(s[1], -1.0);
+                    self.add(s[2], 1.0);
+                    self.add(s[3], -1.0);
+                    self.add(s[4], -*r);
+                }
+                Elem::Diode { op, cur, chg, rs, vold } => {
+                    if let Some(s) = rs {
+                        let s = *s;
+                        self.quad_add(&s, op.gs);
+                    }
+                    let mut vd = v(cur.p) - v(cur.n);
+                    if ld.init {
+                        vd = op.vcrit;
+                    } else {
+                        let (lim, limited) = if op.bv > 0.0 && vd < (-op.bv + 10.0 * op.vte).min(0.0) {
+                            // reverse breakdown: limit on the mirrored characteristic
+                            let (l, f) = pnjlim(-(vd + op.bv), -(*vold + op.bv), op.vte, op.vcrit);
+                            (-(l + op.bv), f)
+                        } else {
+                            pnjlim(vd, *vold, op.vte, op.vcrit)
+                        };
+                        vd = lim;
+                        self.noncon |= limited;
+                    }
+                    *vold = vd;
+                    let (i, g) = op.current(vd, ld.gmin);
+                    self.stamp(cur, i, &[g], &[vd], ld);
+                    let (q, c) = op.charge(vd, i - ld.gmin * vd, g - ld.gmin);
+                    self.stamp(chg, q, &[c], &[vd], ld);
+                }
+                Elem::Bjt { op, br, res, vbe, vbc, cs } => {
+                    for (s, g) in res.iter() {
+                        let s = *s;
+                        self.quad_add(&s, *g);
+                    }
+                    let pol = op.polarity;
+                    let (bi, ei, ci) = (br[1].p, br[1].n, br[2].n);
+                    let (mut ve, mut vc) = (pol * (v(bi) - v(ei)), pol * (v(bi) - v(ci)));
+                    if ld.init {
+                        ve = op.vcrit;
+                        vc = 0.0;
+                    } else {
+                        let (l1, f1) = pnjlim(ve, *vbe, op.m.nf * op.vt, op.vcrit);
+                        let (l2, f2) = pnjlim(vc, *vbc, op.m.nr * op.vt, op.vcrit);
+                        ve = l1;
+                        vc = l2;
+                        self.noncon |= f1 || f2;
+                    }
+                    *vbe = ve;
+                    *vbc = vc;
+                    let e = op.eval(ve, vc, ld.gmin);
+                    // currents in the device frame: multiply by the polarity;
+                    // derivatives with respect to node voltages are unchanged
+                    let (pve, pvc) = (pol * ve, pol * vc);
+                    self.stamp(&br[0], pol * e.it, &[e.dit_dvbe, e.dit_dvbc], &[pve, pvc], ld);
+                    self.stamp(&br[1], pol * e.ibe, &[e.gpi], &[pve], ld);
+                    self.stamp(&br[2], pol * e.ibc, &[e.gmu], &[pvc], ld);
+                    self.stamp(&br[3], pol * e.qbe, &[e.cbe_dvbe, e.cbe_dvbc], &[pve, pvc], ld);
+                    self.stamp(&br[4], pol * e.qbc, &[e.cbc], &[pvc], ld);
+                    if let Some(b) = cs {
+                        let vs = pol * (v(b.p) - v(b.n));
+                        let (q, c) = depletion(vs, op.cjs, op.m.vjs, op.m.mjs, op.m.fc);
+                        self.stamp(b, pol * q, &[c], &[pol * vs], ld);
+                    }
+                }
+                Elem::Mos { op, br, meyer, res, vgs, vds, vbs, ev } => {
+                    for (s, g) in res.iter() {
+                        let s = *s;
+                        self.quad_add(&s, *g);
+                    }
+                    let pol = op.polarity;
+                    let (d, s, b) = (br[0].p, br[0].n, br[1].p);
+                    let g = br[0].ctrl[0].cp;
+                    let (mut vg, mut vd, mut vb) = (pol * (v(g) - v(s)), pol * (v(d) - v(s)), pol * (v(b) - v(s)));
+                    if ld.init {
+                        vg = op.vto * pol;
+                        vd = 0.0;
+                        vb = -1.0;
+                        if op.vto * pol <= 0.0 {
+                            // depletion device or zero threshold: start on
+                            vg = op.vto * pol + 0.5;
+                        }
+                    } else {
+                        // limit in the frame of the conducting direction, as SPICE does
+                        let von = ev.von;
+                        if *vds >= 0.0 {
+                            vg = fetlim(vg, *vgs, von);
+                            vd = limvds(vd, *vds);
+                        } else {
+                            let vgd = fetlim(vg - vd, *vgs - *vds, von);
+                            vd = -limvds(-vd, -*vds);
+                            vg = vgd + vd;
+                        }
+                        let (lb, f) = if vd >= 0.0 { pnjlim(vb, *vbs, op.vt, vcrit(op.iss.max(1e-30), op.vt)) } else { (pnjlim(vb - vd, *vbs - *vds, op.vt, vcrit(op.isd.max(1e-30), op.vt)).0 + vd, false) };
+                        vb = lb;
+                        self.noncon |= f;
+                    }
+                    *vgs = vg;
+                    *vds = vd;
+                    *vbs = vb;
+                    let e = op.eval(vg, vd, vb);
+                    *ev = e;
+                    self.stamp(&br[0], pol * e.ids, &[e.gm, e.gds, e.gmbs], &[pol * vg, pol * vd, pol * vb], ld);
+                    let vbd = vb - vd;
+                    let (ibd, gbd) = op.bulk_diode(vbd, op.isd, ld.gmin);
+                    let (ibs, gbs) = op.bulk_diode(vb, op.iss, ld.gmin);
+                    self.stamp(&br[1], pol * ibd, &[gbd], &[pol * vbd], ld);
+                    self.stamp(&br[2], pol * ibs, &[gbs], &[pol * vb], ld);
+                    let (qbd, cbd) = op.bulk_charge(vbd, op.cbd, op.cbdsw);
+                    let (qbs, cbs) = op.bulk_charge(vb, op.cbs, op.cbssw);
+                    self.stamp(&br[3], pol * qbd, &[cbd], &[pol * vbd], ld);
+                    self.stamp(&br[4], pol * qbs, &[cbs], &[pol * vb], ld);
+                    // Meyer capacitances, in the frame of the conducting direction
+                    let (hgs, hgd, hgb) = if !e.reversed {
+                        op.meyer(vg - e.von, vd, e.vdsat)
+                    } else {
+                        let (a, b2, c) = op.meyer(vg - vd - e.von, -vd, e.vdsat);
+                        (b2, a, c)
+                    };
+                    let volts = [pol * vg, pol * (vg - vd), pol * (vg - vb)];
+                    for (k, (m, half)) in meyer.iter_mut().zip([hgs, hgd, hgb]).enumerate() {
+                        m.half0 = half;
+                        if ld.dc {
+                            self.q0[m.st] = (2.0 * half + m.overlap) * volts[k];
+                            self.i0[m.st] = 0.0;
+                            continue;
+                        }
+                        let c = half + m.half1 + m.overlap;
+                        let q = self.q1[m.st] + c * (volts[k] - m.v1);
+                        let br = Branch { p: m.p, n: m.n, ctrl: vec![Ctrl { cp: m.p, cn: m.n, s: m.s }], charge: Some(m.st) };
+                        self.stamp(&br, q, &[c], &[volts[k]], ld);
+                    }
+                }
+                Elem::Switch { br, model } => {
+                    let vsw = v(br.p) - v(br.n);
+                    let vctl = v(br.ctrl[1].cp) - v(br.ctrl[1].cn);
+                    let (g, dg) = switch_g(model, vctl);
+                    self.stamp(br, g * vsw, &[g, dg * vsw], &[vsw, vctl], ld);
+                }
+            }
+        }
+        self.elems = elems;
+        if ld.gshunt > 0.0 {
+            for i in 0..self.n {
+                let s = self.diag[i];
+                self.add(s, ld.gshunt);
+            }
+        }
+    }
+
+    /// Accept the last load as a time point: its charges and currents
+    /// become the history of the next step.
+    pub fn accept(&mut self, x: &[f64]) {
+        self.q1.copy_from_slice(&self.q0);
+        self.i1.copy_from_slice(&self.i0);
+        let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
+        for e in self.elems.iter_mut() {
+            if let Elem::Mos { meyer, .. } = e {
+                for m in meyer.iter_mut() {
+                    m.half1 = m.half0;
+                    m.v1 = v(m.p) - v(m.n);
+                }
+            }
+        }
+    }
+
+    /// Start a transient from the DC solution `x`: charges from the
+    /// operating point, no current in the capacitors, no voltage across the
+    /// inductors.
+    pub fn start_transient(&mut self, x: &[f64], gmin: f64) {
+        let ld = Load::dc(gmin);
+        // a load without limiting side effects: the solution is converged
+        self.load(x, &ld);
+        self.accept(x);
+        self.i1.iter_mut().for_each(|v| *v = 0.0);
+    }
+
+    /// Start a transient from initial conditions (`uic`): node voltages
+    /// from `.ic`, element `ic=` values where given, zero elsewhere.
+    pub fn start_uic(&mut self) -> Vec<f64> {
+        let mut x = vec![0.0; self.n];
+        for (node, val) in self.ckt.ics.clone() {
+            if node > 0 {
+                x[node - 1] = val;
+            }
+        }
+        // inductor currents, and the voltage of a node held by a grounded
+        // capacitor with an initial condition (unless `.ic` already set it)
+        let set: Vec<bool> = (0..self.n).map(|i| self.ckt.ics.iter().any(|(node, _)| *node == i + 1)).collect();
+        for e in self.elems.iter() {
+            match e {
+                Elem::Ind { br, ic: Some(i), .. } => x[*br] = *i,
+                Elem::Cap { a, b, ic: Some(v), .. } => {
+                    if *b < 0 && *a >= 0 && !set[*a as usize] {
+                        x[*a as usize] = *v;
+                    } else if *a < 0 && *b >= 0 && !set[*b as usize] {
+                        x[*b as usize] = -*v;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ld = Load { init: true, uic: true, ..Load::dc(self.ckt.options.gmin) };
+        self.load(&x, &ld);
+        self.accept(&x);
+        self.i1.iter_mut().for_each(|v| *v = 0.0);
+        x
+    }
+
+    /// Change the value of an independent source (DC sweeps, source stepping).
+    pub fn set_source(&mut self, name: &str, value: f64) -> Result<()> {
+        let di = self.ckt.find_device(name).ok_or_else(|| anyhow::anyhow!("no source named {name:?}"))?;
+        let mut hit = false;
+        if let Kind::Vsource { src, .. } | Kind::Isource { src, .. } = &mut self.ckt.devices[di].kind {
+            src.dc = value;
+            src.wave = None;
+            hit = true;
+        }
+        if !hit {
+            bail!("{name} is not an independent source");
+        }
+        // the prepared elements are in device order without the couplings
+        let pos = self.ckt.devices[..di].iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).count();
+        if let Elem::Vsrc { src, .. } | Elem::Isrc { src, .. } = &mut self.elems[pos] {
+            src.dc = value;
+            src.wave = None;
+        }
+        Ok(())
+    }
+
+    /// Times at which a source has a corner, sorted, up to `tstop`.
+    pub fn breakpoints(&self, tstop: f64) -> Vec<f64> {
+        let mut b = vec![];
+        for e in &self.elems {
+            if let Elem::Vsrc { src, .. } | Elem::Isrc { src, .. } = e {
+                if let Some(w) = &src.wave {
+                    b.extend(w.breakpoints(tstop));
+                }
+            }
+        }
+        b.retain(|t| *t > 0.0 && *t < tstop);
+        b.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        b.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * tstop);
+        b
+    }
+
+    /// The small-signal system at the operating point `x` and angular
+    /// frequency `omega`: fills `solver` (same pattern) and returns the
+    /// right-hand side of the AC sources.
+    pub fn load_ac(&mut self, x: &[f64], omega: f64, solver: &mut Solver<Complex64>) -> Vec<Complex64> {
+        solver.clear();
+        let mut rhs = vec![Complex64::new(0.0, 0.0); self.n];
+        let gmin = self.ckt.options.gmin;
+        let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
+        let j = Complex64::new(0.0, omega);
+        let add = |solver: &mut Solver<Complex64>, s: usize, val: Complex64| {
+            if s != NONE {
+                solver.values[s] += val;
+            }
+        };
+        let quadc = |solver: &mut Solver<Complex64>, s: &[usize; 4], g: Complex64| {
+            add(solver, s[0], g);
+            add(solver, s[1], -g);
+            add(solver, s[2], -g);
+            add(solver, s[3], g);
+        };
+        let one = Complex64::new(1.0, 0.0);
+        let branch = |solver: &mut Solver<Complex64>, b: &Branch, der: &[f64]| {
+            let f = if b.charge.is_some() { j } else { one };
+            for (k, c) in b.ctrl.iter().enumerate() {
+                quadc(solver, &c.s, f * der[k]);
+            }
+        };
+        for e in &self.elems {
+            match e {
+                Elem::Res { s, g, .. } => quadc(solver, s, one * *g),
+                Elem::Cap { s, c, .. } => quadc(solver, s, j * *c),
+                Elem::Ind { s, sbb, l, coupled, .. } => {
+                    add(solver, s[0], one);
+                    add(solver, s[1], -one);
+                    add(solver, s[2], one);
+                    add(solver, s[3], -one);
+                    add(solver, *sbb, -j * *l);
+                    for (_, m, sl) in coupled {
+                        add(solver, *sl, -j * *m);
+                    }
+                }
+                Elem::Vsrc { br, s, src, .. } => {
+                    add(solver, s[0], one);
+                    add(solver, s[1], -one);
+                    add(solver, s[2], one);
+                    add(solver, s[3], -one);
+                    rhs[*br] += Complex64::from_polar(src.ac_mag, src.ac_phase.to_radians());
+                }
+                Elem::Isrc { p, n, src } => {
+                    let val = Complex64::from_polar(src.ac_mag, src.ac_phase.to_radians());
+                    if *p >= 0 {
+                        rhs[*p as usize] -= val;
+                    }
+                    if *n >= 0 {
+                        rhs[*n as usize] += val;
+                    }
+                }
+                Elem::Vcvs { s, gain, .. } => {
+                    add(solver, s[0], one);
+                    add(solver, s[1], -one);
+                    add(solver, s[2], one);
+                    add(solver, s[3], -one);
+                    add(solver, s[4], -one * *gain);
+                    add(solver, s[5], one * *gain);
+                }
+                Elem::Vccs { s, gm } => quadc(solver, s, one * *gm),
+                Elem::Cccs { s, gain } => {
+                    add(solver, s[0], one * *gain);
+                    add(solver, s[1], -one * *gain);
+                }
+                Elem::Ccvs { s, r, .. } => {
+                    add(solver, s[0], one);
+                    add(solver, s[1], -one);
+                    add(solver, s[2], one);
+                    add(solver, s[3], -one);
+                    add(solver, s[4], -one * *r);
+                }
+                Elem::Diode { op, cur, chg, rs, .. } => {
+                    if let Some(s) = rs {
+                        quadc(solver, s, one * op.gs);
+                    }
+                    let vd = v(cur.p) - v(cur.n);
+                    let (i, g) = op.current(vd, gmin);
+                    branch(solver, cur, &[g]);
+                    let (_, c) = op.charge(vd, i - gmin * vd, g - gmin);
+                    branch(solver, chg, &[c]);
+                }
+                Elem::Bjt { op, br, res, cs, .. } => {
+                    for (s, g) in res {
+                        quadc(solver, s, one * *g);
+                    }
+                    let pol = op.polarity;
+                    let (bi, ei, ci) = (br[1].p, br[1].n, br[2].n);
+                    let ev = op.eval(pol * (v(bi) - v(ei)), pol * (v(bi) - v(ci)), gmin);
+                    branch(solver, &br[0], &[ev.dit_dvbe, ev.dit_dvbc]);
+                    branch(solver, &br[1], &[ev.gpi]);
+                    branch(solver, &br[2], &[ev.gmu]);
+                    branch(solver, &br[3], &[ev.cbe_dvbe, ev.cbe_dvbc]);
+                    branch(solver, &br[4], &[ev.cbc]);
+                    if let Some(b) = cs {
+                        let (_, c) = depletion(pol * (v(b.p) - v(b.n)), op.cjs, op.m.vjs, op.m.mjs, op.m.fc);
+                        branch(solver, b, &[c]);
+                    }
+                }
+                Elem::Mos { op, br, meyer, res, .. } => {
+                    for (s, g) in res {
+                        quadc(solver, s, one * *g);
+                    }
+                    let pol = op.polarity;
+                    let (d, s, b) = (br[0].p, br[0].n, br[1].p);
+                    let g = br[0].ctrl[0].cp;
+                    let (vg, vd, vb) = (pol * (v(g) - v(s)), pol * (v(d) - v(s)), pol * (v(b) - v(s)));
+                    let ev = op.eval(vg, vd, vb);
+                    branch(solver, &br[0], &[ev.gm, ev.gds, ev.gmbs]);
+                    let vbd = vb - vd;
+                    branch(solver, &br[1], &[op.bulk_diode(vbd, op.isd, gmin).1]);
+                    branch(solver, &br[2], &[op.bulk_diode(vb, op.iss, gmin).1]);
+                    branch(solver, &br[3], &[op.bulk_charge(vbd, op.cbd, op.cbdsw).1]);
+                    branch(solver, &br[4], &[op.bulk_charge(vb, op.cbs, op.cbssw).1]);
+                    let (hgs, hgd, hgb) = if !ev.reversed {
+                        op.meyer(vg - ev.von, vd, ev.vdsat)
+                    } else {
+                        let (a, b2, c) = op.meyer(vg - vd - ev.von, -vd, ev.vdsat);
+                        (b2, a, c)
+                    };
+                    for (m, half) in meyer.iter().zip([hgs, hgd, hgb]) {
+                        quadc(solver, &m.s, j * (2.0 * half + m.overlap));
+                    }
+                }
+                Elem::Switch { br, model } => {
+                    let vsw = v(br.p) - v(br.n);
+                    let (g, dg) = switch_g(model, v(br.ctrl[1].cp) - v(br.ctrl[1].cn));
+                    branch(solver, br, &[g, dg * vsw]);
+                }
+            }
+        }
+        rhs
+    }
+
+    /// The noise sources of the circuit at the operating point `x`.
+    pub fn noise_sources(&self, x: &[f64]) -> Vec<NoiseSource> {
+        let kt4 = 4.0 * BOLTZMANN * (self.temp + 273.15);
+        let gmin = self.ckt.options.gmin;
+        let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
+        let mut out = vec![];
+        let names: Vec<&str> = self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).map(|d| d.name.as_str()).collect();
+        let thermal = |out: &mut Vec<NoiseSource>, name: &str, kind: &'static str, p: i32, n: i32, g: f64| out.push(NoiseSource { device: name.into(), kind, p, n, white: kt4 * g, flicker: 0.0 });
+        for (e, name) in self.elems.iter().zip(names) {
+            match e {
+                Elem::Res { a, b, g, .. } => thermal(&mut out, name, "thermal", *a, *b, *g),
+                Elem::Diode { op, cur, rs, .. } => {
+                    let vd = v(cur.p) - v(cur.n);
+                    let i = op.current(vd, gmin).0;
+                    out.push(NoiseSource { device: name.into(), kind: "shot", p: cur.p, n: cur.n, white: shot(i), flicker: op.kf * i.abs().powf(op.af) });
+                    if rs.is_some() {
+                        // between the external anode and the junction
+                        let ext = self.ckt.find_device(name).and_then(|d| if let Kind::Diode { a, .. } = &self.ckt.devices[d].kind { Some(idx(*a)) } else { None }).unwrap_or(-1);
+                        thermal(&mut out, name, "thermal rs", ext, cur.p, op.gs);
+                    }
+                }
+                Elem::Bjt { op, br, .. } => {
+                    let pol = op.polarity;
+                    let (ci, bi, ei) = (br[0].p, br[1].p, br[1].n);
+                    let ev = op.eval(pol * (v(bi) - v(ei)), pol * (v(bi) - v(ci)), gmin);
+                    out.push(NoiseSource { device: name.into(), kind: "shot ic", p: ci, n: ei, white: shot(ev.it), flicker: 0.0 });
+                    out.push(NoiseSource { device: name.into(), kind: "shot ib", p: bi, n: ei, white: shot(ev.ibe), flicker: op.m.kf * ev.ibe.abs().powf(op.m.af) });
+                    if let Some(d) = self.ckt.find_device(name) {
+                        if let Kind::Bjt { c, b, e, .. } = &self.ckt.devices[d].kind {
+                            for (ext, int, g, kind) in [(idx(*c), ci, op.gc, "thermal rc"), (idx(*b), bi, op.gb, "thermal rb"), (idx(*e), ei, op.ge, "thermal re")] {
+                                if g > 0.0 {
+                                    thermal(&mut out, name, kind, ext, int, g);
+                                }
+                            }
+                        }
+                    }
+                }
+                Elem::Mos { op, br, .. } => {
+                    let pol = op.polarity;
+                    let (d, s, b) = (br[0].p, br[0].n, br[1].p);
+                    let g = br[0].ctrl[0].cp;
+                    let ev = op.eval(pol * (v(g) - v(s)), pol * (v(d) - v(s)), pol * (v(b) - v(s)));
+                    // channel thermal noise 4 k T (2/3) gm, flicker kf id^af / (cox leff^2 f)
+                    let fl = if op.coxa > 0.0 { op.kf * ev.ids.abs().powf(op.af) / (op.coxa * op.leff * op.leff) } else { 0.0 };
+                    out.push(NoiseSource { device: name.into(), kind: "channel", p: d, n: s, white: kt4 * 2.0 / 3.0 * ev.gm.abs(), flicker: fl });
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Operating-point data of the nonlinear devices at the solution `x`.
+    pub fn op_info(&self, x: &[f64]) -> Vec<(String, Vec<(&'static str, f64)>)> {
+        let gmin = self.ckt.options.gmin;
+        let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
+        let names: Vec<&str> = self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).map(|d| d.name.as_str()).collect();
+        let mut out = vec![];
+        for (e, name) in self.elems.iter().zip(names) {
+            match e {
+                Elem::Diode { op, cur, .. } => {
+                    let vd = v(cur.p) - v(cur.n);
+                    let (i, g) = op.current(vd, gmin);
+                    out.push((name.to_string(), vec![("vd", vd), ("id", i), ("gd", g), ("cd", op.charge(vd, i, g).1)]));
+                }
+                Elem::Bjt { op, br, .. } => {
+                    let pol = op.polarity;
+                    let (ci, bi, ei) = (br[0].p, br[1].p, br[1].n);
+                    let (vbe, vbc) = (pol * (v(bi) - v(ei)), pol * (v(bi) - v(ci)));
+                    let ev = op.eval(vbe, vbc, gmin);
+                    let (ic, ib) = (ev.it - ev.ibc, ev.ibe + ev.ibc);
+                    out.push((name.to_string(), vec![("vbe", pol * vbe), ("vbc", pol * vbc), ("vce", pol * (vbe - vbc)), ("ic", pol * ic), ("ib", pol * ib), ("gm", ev.dit_dvbe + ev.dit_dvbc), ("gpi", ev.gpi), ("go", -ev.dit_dvbc), ("beta", if ib != 0.0 { ic / ib } else { 0.0 }), ("cpi", ev.cbe_dvbe), ("cmu", ev.cbc)]));
+                }
+                Elem::Mos { op, br, .. } => {
+                    let pol = op.polarity;
+                    let (d, s, b) = (br[0].p, br[0].n, br[1].p);
+                    let g = br[0].ctrl[0].cp;
+                    let (vg, vd, vb) = (pol * (v(g) - v(s)), pol * (v(d) - v(s)), pol * (v(b) - v(s)));
+                    let ev = op.eval(vg, vd, vb);
+                    let region = if ev.ids == 0.0 { 0.0 } else if vd.abs() >= ev.vdsat { 2.0 } else { 1.0 };
+                    let (hgs, hgd, hgb) = if !ev.reversed {
+                        op.meyer(vg - ev.von, vd, ev.vdsat)
+                    } else {
+                        let (a, b2, c) = op.meyer(vg - vd - ev.von, -vd, ev.vdsat);
+                        (b2, a, c)
+                    };
+                    out.push((
+                        name.to_string(),
+                        vec![("vgs", pol * vg), ("vds", pol * vd), ("vbs", pol * vb), ("id", pol * ev.ids), ("vth", pol * ev.von), ("vdsat", pol * ev.vdsat), ("gm", ev.gm.abs()), ("gds", ev.gds), ("gmbs", ev.gmbs.abs()), ("region", region), ("cgs", 2.0 * hgs + op.cgso), ("cgd", 2.0 * hgd + op.cgdo), ("cgb", 2.0 * hgb + op.cgbo)],
+                    ));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Index of an unknown by name (`v(out)`, `i(vdd)`).
+    pub fn unknown(&self, name: &str) -> Option<usize> {
+        let n = name.to_ascii_lowercase();
+        self.names.iter().position(|x| *x == n)
+    }
+}
+
+/// Conductance of a switch and its derivative with respect to the control
+/// voltage: a smooth step between `1/roff` and `1/ron`, centred on `vt` and
+/// `2 vh` wide (at least a millivolt).
+pub fn switch_g(m: &SwitchModel, vc: f64) -> (f64, f64) {
+    let w = m.vh.abs().max(1e-3);
+    let x = ((vc - m.vt) / w).clamp(-1.0, 1.0);
+    let s = 0.5 + 0.75 * x - 0.25 * x * x * x;
+    let ds = if x.abs() < 1.0 { (0.75 - 0.75 * x * x) / w } else { 0.0 };
+    let (lon, loff) = ((1.0 / m.ron).ln(), (1.0 / m.roff).ln());
+    let g = (loff + (lon - loff) * s).exp();
+    (g, g * (lon - loff) * ds)
+}

@@ -1,0 +1,16 @@
+[package]
+name = "electronsim-core"
+description = "electronsim: SPICE circuit simulator in Rust: netlists, device models, analyses and the batched engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+anyhow.workspace = true
+num-complex.workspace = true
+log.workspace = true
