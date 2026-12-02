@@ -9,6 +9,7 @@ pub mod engine;
 pub mod expr;
 pub mod models;
 pub mod parse;
+pub mod run;
 pub mod sparse;
 
 /// Version of the crate.

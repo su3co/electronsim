@@ -1,0 +1,171 @@
+//! `electronsim` command-line interface.
+//!
+//! ```text
+//! electronsim NETLIST.cir [--out DIR] [--param NAME=VALUE ...] [--seed N]
+//! electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR]
+//! electronsim info
+//! ```
+//!
+//! The first form runs the analyses of the netlist (`.op` when it has
+//! none), prints the operating point and writes one CSV file per analysis
+//! into `--out`. `mc` runs the first analysis of the netlist for `N` samples
+//! of its statistical parameters and writes the batch as CSV.
+
+use anyhow::{Context, Result, anyhow, bail};
+use electronsim_core::parse::{ParseOptions, parse_file};
+use electronsim_core::run::{Request, Table, monte_carlo, simulate};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
+}
+fn opts_all<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
+    args.iter().enumerate().filter(|(_, a)| *a == name).filter_map(|(i, _)| args.get(i + 1)).map(|s| s.as_str()).collect()
+}
+
+fn parse_options(path: &Path, args: &[String]) -> Result<ParseOptions> {
+    let mut o = ParseOptions { base_dir: path.parent().map(|p| p.to_path_buf()), ..Default::default() };
+    for p in opts_all(args, "--param") {
+        let (k, v) = p.split_once('=').ok_or_else(|| anyhow!("--param takes NAME=VALUE"))?;
+        o.overrides.insert(k.to_ascii_lowercase(), electronsim_core::expr::parse_number(v).ok_or_else(|| anyhow!("--param {k}: {v:?} is not a number"))?);
+    }
+    if let Some(s) = opt(args, "--seed") {
+        o.seed = Some(s.parse().context("--seed takes an integer")?);
+    }
+    Ok(o)
+}
+
+fn write_csv(path: &Path, t: &Table) -> Result<()> {
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?);
+    let mut head = vec![if t.sweep_name.is_empty() { "point".to_string() } else { t.sweep_name.clone() }];
+    for n in &t.names {
+        if t.imag.is_some() {
+            head.push(format!("re({n})"));
+            head.push(format!("im({n})"));
+        } else {
+            head.push(n.clone());
+        }
+    }
+    writeln!(f, "{}", head.join(","))?;
+    for p in 0..t.sweep.len() {
+        let mut row = vec![format!("{:e}", t.sweep[p])];
+        for s in 0..t.names.len() {
+            row.push(format!("{:e}", t.data[s][p]));
+            if let Some(im) = &t.imag {
+                row.push(format!("{:e}", im[s][p]));
+            }
+        }
+        writeln!(f, "{}", row.join(","))?;
+    }
+    Ok(())
+}
+
+fn print_op(t: &Table) {
+    println!("operating point ({} iterations, {}):", t.meta["iterations"], t.meta["method"].as_str().unwrap_or(""));
+    for (n, v) in t.names.iter().zip(&t.data) {
+        println!("  {n:<24} {:>14.6e}", v[0]);
+    }
+    if let Some(devs) = t.meta["devices"].as_object() {
+        for (name, vals) in devs {
+            let items: Vec<String> = vals.as_object().map(|o| o.iter().map(|(k, v)| format!("{k}={:.4e}", v.as_f64().unwrap_or(0.0))).collect()).unwrap_or_default();
+            println!("  {name}: {}", items.join(" "));
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<()> {
+    let path = PathBuf::from(&args[0]);
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let o = parse_options(&path, args)?;
+    let t0 = std::time::Instant::now();
+    let (tables, warnings) = simulate(&text, &[], &o)?;
+    for w in &warnings {
+        eprintln!("warning: {w}");
+    }
+    let out = opt(args, "--out").map(PathBuf::from);
+    if let Some(dir) = &out {
+        std::fs::create_dir_all(dir)?;
+    }
+    for (i, t) in tables.iter().enumerate() {
+        match t.kind.as_str() {
+            "op" => print_op(t),
+            "tf" => println!("transfer function: gain {:.6e}, input resistance {:.6e}, output resistance {:.6e}", t.data[0][0], t.data[1][0], t.data[2][0]),
+            "noise" => println!("noise: {} points, integrated output {:.4e} V^2, input-referred {:.4e}", t.sweep.len(), t.meta["total_output"].as_f64().unwrap_or(0.0), t.meta["total_input"].as_f64().unwrap_or(0.0)),
+            k => println!("{k}: {} points of {} signals", t.sweep.len(), t.names.len()),
+        }
+        if let Some(dir) = &out {
+            let p = dir.join(format!("{}{}.csv", t.kind, if tables.iter().filter(|x| x.kind == t.kind).count() > 1 { format!("{i}") } else { String::new() }));
+            write_csv(&p, t)?;
+            println!("  wrote {}", p.display());
+        }
+    }
+    eprintln!("{:.3} s", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn mc(args: &[String]) -> Result<()> {
+    let path = PathBuf::from(args.first().ok_or_else(|| anyhow!("usage: electronsim mc NETLIST --runs N"))?);
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let o = parse_options(&path, args)?;
+    let runs: usize = opt(args, "--runs").ok_or_else(|| anyhow!("--runs N is needed"))?.parse()?;
+    let seed = o.seed.unwrap_or(1);
+    let ckt = parse_file(&path, &o)?;
+    let request = match ckt.analyses.first() {
+        None | Some(electronsim_core::circuit::Analysis::Op) => Request::Op,
+        Some(electronsim_core::circuit::Analysis::Tran { tstep, tstop, tstart, tmax, uic }) => Request::Tran { tstep: *tstep, tstop: *tstop, tstart: *tstart, tmax: *tmax, uic: *uic },
+        Some(electronsim_core::circuit::Analysis::Dc { sweeps }) => Request::Dc { source: sweeps[0].source.clone(), start: sweeps[0].start, stop: sweeps[0].stop, step: sweeps[0].step, source2: None },
+        Some(electronsim_core::circuit::Analysis::Ac { kind, points, fstart, fstop }) => Request::Ac { sweep: format!("{kind:?}").to_ascii_lowercase(), points: *points, fstart: *fstart, fstop: *fstop },
+        _ => bail!("mc supports .op, .dc, .ac and .tran as the first analysis of the netlist"),
+    };
+    let signals: Vec<String> = opts_all(args, "--signal").into_iter().map(|s| s.to_string()).collect();
+    let t0 = std::time::Instant::now();
+    let b = monte_carlo(&text, &request, runs, seed, &signals, &ParseOptions { seed: None, ..o })?;
+    let dt = t0.elapsed().as_secs_f64();
+    println!("{runs} runs of {} in {dt:.3} s ({:.0} runs/s), {} failed", b.kind, runs as f64 / dt, b.failed.len());
+    for (s, name) in b.names.iter().enumerate() {
+        // statistics of the last point of each run
+        let v: Vec<f64> = b.data[s].iter().filter_map(|r| r.last().copied()).filter(|x| x.is_finite()).collect();
+        if v.is_empty() {
+            continue;
+        }
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt();
+        println!("  {name:<24} mean {mean:>13.6e}  sigma {sd:>12.5e}  (last point)");
+    }
+    if let Some(dir) = opt(args, "--out") {
+        std::fs::create_dir_all(dir)?;
+        for (s, name) in b.names.iter().enumerate() {
+            let p = Path::new(dir).join(format!("{}.csv", name.replace(['(', ')', '#', '.'], "_")));
+            let mut f = std::io::BufWriter::new(std::fs::File::create(&p)?);
+            writeln!(f, "{},{}", if b.sweep_name.is_empty() { "point" } else { &b.sweep_name }, (0..runs).map(|r| format!("run{r}")).collect::<Vec<_>>().join(","))?;
+            for pt in 0..b.sweep.len() {
+                writeln!(f, "{:e},{}", b.sweep[pt], (0..runs).map(|r| format!("{:e}", b.data[s][r][pt])).collect::<Vec<_>>().join(","))?;
+            }
+            println!("  wrote {}", p.display());
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.first().map(|s| s.as_str()) {
+        Some("info") | Some("--version") | Some("-V") => {
+            println!("electronsim {}", electronsim_core::VERSION);
+            println!("elements: R C L K V I E G F H D Q M S X; analyses: .op .dc .ac .tran .noise .tf");
+            println!("device models: diode, bipolar (Gummel-Poon), MOSFET level 1, voltage-controlled switch");
+            Ok(())
+        }
+        Some("mc") => mc(&args[1..]),
+        Some(p) if !p.starts_with('-') => run(&args),
+        _ => {
+            eprintln!("electronsim {}: SPICE circuit simulator\n\nusage:\n  electronsim NETLIST.cir [--out DIR] [--param NAME=VALUE ...] [--seed N]\n  electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR]\n  electronsim info", electronsim_core::VERSION);
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = r {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}

@@ -1,0 +1,66 @@
+{
+ "ngspice": "** ngspice-45.2 : Circuit level simulation program",
+ "electronsim": "0.1.0",
+ "cases": [
+  {
+   "case": "diode dc sweep",
+   "signal": "v(a)",
+   "deviation": 3.31071649225523e-05
+  },
+  {
+   "case": "bjt amplifier operating point",
+   "signal": "v(b)",
+   "deviation": 2.1690979570465555e-08
+  },
+  {
+   "case": "bjt amplifier operating point",
+   "signal": "v(c)",
+   "deviation": 9.60806094129524e-07
+  },
+  {
+   "case": "bjt amplifier operating point",
+   "signal": "v(e)",
+   "deviation": 9.58386007685076e-07
+  },
+  {
+   "case": "bjt amplifier frequency response",
+   "signal": "v(c)",
+   "deviation": 3.612234677783774e-05
+  },
+  {
+   "case": "nmos output characteristics",
+   "signal": "i(vd)",
+   "deviation": 5.66651083033112e-10
+  },
+  {
+   "case": "cmos inverter transfer curve",
+   "signal": "v(out)",
+   "deviation": 0.00022799971627813294
+  },
+  {
+   "case": "common-source amplifier frequency response",
+   "signal": "v(out)",
+   "deviation": 3.942137821073301e-09
+  },
+  {
+   "case": "rlc step response",
+   "signal": "v(out)",
+   "deviation": 1.214018893485064e-06
+  },
+  {
+   "case": "diode rectifier with a filter",
+   "signal": "v(out)",
+   "deviation": 0.00020396181533945918
+  },
+  {
+   "case": "cmos inverter switching",
+   "signal": "v(out)",
+   "deviation": 0.0006685137537881337
+  },
+  {
+   "case": "bjt switching",
+   "signal": "v(c)",
+   "deviation": 0.0006137440062301911
+  }
+ ]
+}

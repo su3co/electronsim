@@ -97,11 +97,14 @@ pub struct Load {
     /// Transient from given initial conditions: charges start from `.ic`
     /// and the `ic=` of the elements.
     pub uic: bool,
+    /// The operating point that starts a transient: sources take the value
+    /// of their waveform at time zero.
+    pub tran_op: bool,
 }
 
 impl Load {
     pub fn dc(gmin: f64) -> Load {
-        Load { dc: true, a0: 0.0, trap: false, time: 0.0, src_scale: 1.0, gmin, gshunt: 0.0, init: false, uic: false }
+        Load { dc: true, a0: 0.0, trap: false, time: 0.0, src_scale: 1.0, gmin, gshunt: 0.0, init: false, uic: false, tran_op: false }
     }
 }
 
@@ -409,11 +412,11 @@ impl Engine {
                     self.add(s[1], -1.0);
                     self.add(s[2], 1.0);
                     self.add(s[3], -1.0);
-                    let val = if ld.dc { src.dc_value() } else { src.at(ld.time) };
+                    let val = if ld.dc && !ld.tran_op { src.dc_value() } else { src.at(ld.time) };
                     self.rhs[*br] += val * ld.src_scale;
                 }
                 Elem::Isrc { p, n, src } => {
-                    let val = if ld.dc { src.dc_value() } else { src.at(ld.time) } * ld.src_scale;
+                    let val = if ld.dc && !ld.tran_op { src.dc_value() } else { src.at(ld.time) } * ld.src_scale;
                     self.radd(*p, -val);
                     self.radd(*n, val);
                 }
@@ -605,7 +608,7 @@ impl Engine {
     /// operating point, no current in the capacitors, no voltage across the
     /// inductors.
     pub fn start_transient(&mut self, x: &[f64], gmin: f64) {
-        let ld = Load::dc(gmin);
+        let ld = Load { tran_op: true, ..Load::dc(gmin) };
         // a load without limiting side effects: the solution is converged
         self.load(x, &ld);
         self.accept(x);

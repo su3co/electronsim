@@ -120,7 +120,15 @@ impl Engine {
 
     /// The DC operating point.
     pub fn op(&mut self) -> Result<OpPoint> {
+        self.op_for(false)
+    }
+
+    /// The operating point of a DC analysis, or (with `tran`) the one a
+    /// transient starts from: sources at the value of their waveform at
+    /// time zero.
+    pub fn op_for(&mut self, tran: bool) -> Result<OpPoint> {
         let o = self.ckt.options.clone();
+        let dc = |gmin: f64| Load { tran_op: tran, ..Load::dc(gmin) };
         let start = |e: &Engine| {
             let mut x = vec![0.0; e.n];
             for (node, v) in &e.ckt.nodesets {
@@ -131,7 +139,7 @@ impl Engine {
             x
         };
         let mut x = start(self);
-        let base = Load { init: true, ..Load::dc(o.gmin) };
+        let base = Load { init: true, ..dc(o.gmin) };
         if let Ok(it) = self.newton(&mut x, base, o.itl1) {
             return Ok(OpPoint { x, iterations: it, method: "newton" });
         }
@@ -142,7 +150,7 @@ impl Engine {
         let mut g = 1e-2;
         let mut first = true;
         while g >= o.gmin * 0.999 {
-            match self.newton(&mut x, Load { gshunt: g, init: first, ..Load::dc(o.gmin) }, o.itl1) {
+            match self.newton(&mut x, Load { gshunt: g, init: first, ..dc(o.gmin) }, o.itl1) {
                 Ok(it) => total += it,
                 Err(_) => {
                     ok = false;
@@ -153,7 +161,7 @@ impl Engine {
             g /= 10.0;
         }
         if ok {
-            if let Ok(it) = self.newton(&mut x, Load::dc(o.gmin), o.itl1) {
+            if let Ok(it) = self.newton(&mut x, dc(o.gmin), o.itl1) {
                 return Ok(OpPoint { x, iterations: total + it, method: "gmin stepping" });
             }
         }
@@ -166,7 +174,7 @@ impl Engine {
         while s < 1.0 {
             let target = (s + ds).min(1.0);
             let mut trial = x.clone();
-            match self.newton(&mut trial, Load { src_scale: target, init: first, ..Load::dc(o.gmin) }, o.itl1) {
+            match self.newton(&mut trial, Load { src_scale: target, init: first, ..dc(o.gmin) }, o.itl1) {
                 Ok(it) => {
                     total += it;
                     x = trial;
@@ -257,7 +265,7 @@ impl Engine {
         let mut x = if uic {
             self.start_uic()
         } else {
-            let op = self.op()?;
+            let op = self.op_for(true)?;
             self.start_transient(&op.x, o.gmin);
             op.x
         };
@@ -290,7 +298,7 @@ impl Engine {
             // predictor: linear extrapolation of the last two points
             let xp: Option<Vec<f64>> = xprev.as_ref().map(|(xo, ho)| (0..self.n).map(|i| x[i] + (x[i] - xo[i]) * h / ho).collect());
             let mut xn = xp.clone().unwrap_or_else(|| x.clone());
-            let ld = Load { dc: false, a0: if trap { 2.0 / h } else { 1.0 / h }, trap, time: t + h, src_scale: 1.0, gmin: o.gmin, gshunt: 0.0, init: false, uic: false };
+            let ld = Load { dc: false, a0: if trap { 2.0 / h } else { 1.0 / h }, trap, time: t + h, src_scale: 1.0, gmin: o.gmin, gshunt: 0.0, init: false, uic: false, tran_op: false };
             match self.newton(&mut xn, ld, o.itl4.max(10)) {
                 Err(e) => {
                     res.rejected += 1;

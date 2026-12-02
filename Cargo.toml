@@ -2,11 +2,13 @@
 resolver = "2"
 members = [
     "crates/electronsim-core",
+    "crates/electronsim-cli",
+    "crates/electronsim-py",
 ]
 # The GPU kernel crate under kernels/ (cuda-oxide) is a separate standalone
 # project, compiled to PTX by scripts/build_kernels.sh.
 exclude = ["kernels"]
-default-members = ["crates/electronsim-core"]
+default-members = ["crates/electronsim-core", "crates/electronsim-cli"]
 
 [workspace.package]
 version = "0.1.0"

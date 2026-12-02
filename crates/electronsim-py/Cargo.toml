@@ -1,0 +1,19 @@
+[package]
+name = "electronsim-py"
+description = "Python bindings for electronsim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+electronsim-core = { path = "../electronsim-core" }
+anyhow.workspace = true
+serde_json.workspace = true
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"] }
+numpy = "0.30"
