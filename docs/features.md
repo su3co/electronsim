@@ -8,9 +8,11 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 
 | Capability | electronsim |
 |---|---|
-| SPICE elements `R C L K V I E G F H B T D Q M S X` | yes |
+| SPICE elements `R C L K V I E G F H B T D Q M S X`, and `N` for compiled models | yes |
 | `.model`, nested `.subckt` with parameters, `.param`, expressions | yes |
 | `.include`, `.lib` sections, `.global`, `.temp`, `.options` | yes |
+| `.if`, `.elseif`, `.else`, `.endif` | yes |
+| Foundry model files for ngspice, read unmodified | partly: the IHP SG13G2 MOSFET library is read down to its devices; no compiled foundry model has been run yet |
 | `.ic`, `.nodeset`, `uic` | yes |
 | Behavioural sources (`B`), `value = {...}` on `E` and `G`, `POLY`, `TABLE`, `.func` | yes, with exact derivatives; no `ddt`/`idt` inside a formula (a charge is written `Q = ...`) |
 | Ideal transmission line (`T`) | yes |
@@ -26,8 +28,8 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | Diode with charge storage and breakdown | yes |
 | Bipolar transistor, Gummel-Poon | yes, without base-resistance modulation and bias-dependent transit time |
 | MOSFET level 1 | yes |
-| MOSFET levels 2, 3; BSIM3, BSIM4 | no |
-| BSIM-CMG, BSIM-SOI, PSP, HiSIM, EKV | no |
+| MOSFET levels 2, 3; BSIM3, BSIM4 built in | no |
+| Compact models compiled from Verilog-A (OSDI 0.3 and 0.4: PSP, BSIM-BULK, BSIM-CMG, BSIM-SOI, HiSIM, HICUM, ...) | partly: the interface is implemented and agrees with ngspice on a hand-written OSDI library (DC, AC, transient, noise); models compiled by OpenVAF have not been run yet |
 | Verilog-A models (OSDI, as compiled by OpenVAF) | no |
 | Temperature dependence | partly: saturation currents, gain, mobility |
 

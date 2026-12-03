@@ -11,6 +11,7 @@
 use crate::behav::{BVar, Program};
 use crate::circuit::*;
 use crate::models::*;
+use crate::osdi;
 use crate::rational::Rational;
 use crate::sparse::{Pattern, Solver};
 use crate::touchstone::Network;
@@ -63,7 +64,7 @@ struct Meyer {
     overlap: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 #[allow(dead_code)]
 enum Elem {
     Res { a: i32, b: i32, s: [usize; 4], g: f64 },
@@ -96,6 +97,45 @@ enum Elem {
     /// function, whose poles are states (`NState`) driven by the incident
     /// wave of each port.
     Nport(Box<NportElem>),
+    /// A compact model from an OSDI library.
+    Osdi(Box<OsdiElem>),
+}
+
+/// An OSDI device in the circuit. The device numbers its unknowns locally
+/// (0 is ground); `glob` gives the unknown of the circuit for each.
+#[derive(Debug)]
+struct OsdiElem {
+    name: String,
+    glob: Vec<i32>,
+    /// Matrix slot of each Jacobian entry.
+    slots: Vec<usize>,
+    /// Local index and charge state of each unknown that carries a charge.
+    charge: Vec<(usize, usize)>,
+    state: std::cell::RefCell<OsdiState>,
+}
+
+#[derive(Debug)]
+struct OsdiState {
+    inst: osdi::Instance,
+    /// The local iterate at which the small-signal Jacobians, the noise and
+    /// the operating-point variables in `inst` were evaluated.
+    small_at: Option<Vec<f64>>,
+}
+
+impl OsdiElem {
+    /// Evaluate the model for the small-signal analyses at the solution `x`
+    /// (once: the frequencies of a sweep share the operating point).
+    fn small_signal(&self, st: &mut OsdiState, x: &[f64], gmin: f64) {
+        let local: Vec<f64> = self.glob.iter().map(|g| if *g < 0 { 0.0 } else { x[*g as usize] }).collect();
+        if st.small_at.as_ref() == Some(&local) {
+            return;
+        }
+        st.inst.x.copy_from_slice(&local);
+        use osdi::abi::*;
+        st.inst.eval(CALC_RESIST_JACOBIAN | CALC_REACT_JACOBIAN | CALC_NOISE | CALC_OP | ANALYSIS_AC, 0.0, gmin, 1.0);
+        st.inst.load_small_signal();
+        st.small_at = Some(local);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -238,13 +278,16 @@ impl Load {
 #[derive(Clone, Debug)]
 pub struct NoiseSource {
     pub device: String,
-    pub kind: &'static str,
+    pub kind: String,
     pub p: i32,
     pub n: i32,
     /// White density (A^2/Hz).
     pub white: f64,
     /// Flicker density at 1 Hz (A^2/Hz), falling as 1/f.
     pub flicker: f64,
+    /// A source of an OSDI device (element and source index): its density
+    /// at each frequency comes from the model ([`Engine::model_noise`]).
+    pub model: Option<(usize, usize)>,
 }
 
 pub struct Engine {
@@ -274,6 +317,8 @@ pub struct Engine {
     /// arriving at the end of a transmission line); the transient analysis
     /// takes them with [`Engine::take_breakpoints`].
     bp_req: Vec<f64>,
+    /// A model stopped the evaluation (`$fatal`, `$finish`): the message.
+    pub fault: Option<String>,
 }
 
 fn idx(node: Node) -> i32 {
@@ -288,6 +333,8 @@ impl Engine {
         let mut is_voltage = vec![true; names.len()];
         // extra unknowns, in device order
         let mut extra: Vec<Vec<i32>> = vec![vec![]; ckt.devices.len()];
+        // OSDI devices are set up first: which internal nodes a model keeps depends on its parameters
+        let mut prepared: Vec<Option<osdi::Instance>> = ckt.devices.iter().map(|_| None).collect();
         for (di, d) in ckt.devices.iter().enumerate() {
             let mut add = |name: String, volt: bool| -> i32 {
                 names.push(name);
@@ -311,6 +358,13 @@ impl Engine {
                     }
                 }
                 Kind::Diode { model, .. } if model.rs > 0.0 => extra[di].push(add(format!("v({}#anode)", d.name), true)),
+                Kind::Osdi(dev) => {
+                    let inst = osdi::Instance::new(dev, &d.name, temp + 273.15, ckt.options.gmin, tnom)?;
+                    for int in &inst.internals {
+                        extra[di].push(if int.is_flow { add(format!("i({}#{})", d.name, int.name.to_ascii_lowercase()), false) } else { add(format!("v({}#{})", d.name, int.name.to_ascii_lowercase()), true) });
+                    }
+                    prepared[di] = Some(inst);
+                }
                 Kind::Bjt { model, .. } => {
                     for (r, tag) in [(model.rc, "collector"), (model.rb, "base"), (model.re, "emitter")] {
                         extra[di].push(if r > 0.0 { add(format!("v({}#{tag})", d.name), true) } else { -2 });
@@ -344,6 +398,19 @@ impl Engine {
         };
         for (di, d) in ckt.devices.iter().enumerate() {
             let e = match &d.kind {
+                Kind::Osdi(dev) => {
+                    let inst = prepared[di].take().expect("the device was set up above");
+                    let mut glob = vec![-1i32; inst.nlocal];
+                    for (t, l) in inst.terminals.iter().enumerate() {
+                        glob[*l] = idx(dev.nodes[t]);
+                    }
+                    for (k, int) in inst.internals.iter().enumerate() {
+                        glob[int.local] = extra[di][k];
+                    }
+                    let slots = inst.entries.iter().map(|(r, c)| slot(&mut pat, glob[*r], glob[*c])).collect();
+                    let charge = inst.charged.iter().map(|l| (*l, state())).collect();
+                    Elem::Osdi(Box::new(OsdiElem { name: d.name.clone(), glob, slots, charge, state: std::cell::RefCell::new(OsdiState { inst, small_at: None }) }))
+                }
                 Kind::Resistor { a, b, r, tc1, tc2 } => {
                     let dt = temp - tnom;
                     let rt = r * (1.0 + tc1 * dt + tc2 * dt * dt);
@@ -512,7 +579,7 @@ impl Engine {
         // diagonal of every voltage unknown (gmin stepping needs it in the pattern)
         let diag: Vec<usize> = (0..n).map(|i| if is_voltage[i] { pat.slot(i, i) } else { NONE }).collect();
         let solver = Solver::new(pat, names.clone());
-        Ok(Engine { ckt, names, n, is_voltage, elems, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, bp_req: vec![] })
+        Ok(Engine { ckt, names, n, is_voltage, elems, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, bp_req: vec![], fault: None })
     }
 
     #[inline]
@@ -839,6 +906,59 @@ impl Engine {
                     self.add(s[15], -lam * *z0);
                     self.rhs[*b1] += e1;
                     self.rhs[*b2] += e2;
+                }
+                Elem::Osdi(o) => {
+                    use osdi::abi::*;
+                    let st = o.state.get_mut();
+                    st.small_at = None;
+                    for (l, g) in o.glob.iter().enumerate() {
+                        st.inst.x[l] = v(*g);
+                    }
+                    let mut flags = CALC_RESIST_RESIDUAL | CALC_RESIST_JACOBIAN | CALC_RESIST_LIM_RHS | ENABLE_LIM;
+                    if ld.init {
+                        flags |= INIT_LIM;
+                    }
+                    if ld.dc {
+                        // the operating point a transient starts from also gives the charges
+                        flags |= if ld.tran_op { ANALYSIS_TRAN | ANALYSIS_IC | ANALYSIS_STATIC | CALC_REACT_RESIDUAL } else { ANALYSIS_DC | ANALYSIS_STATIC };
+                    } else {
+                        flags |= ANALYSIS_TRAN | CALC_REACT_RESIDUAL | CALC_REACT_JACOBIAN | CALC_REACT_LIM_RHS;
+                    }
+                    let ret = st.inst.eval(flags, ld.time, ld.gmin, ld.src_scale);
+                    if ret & EVAL_RET_FLAG_LIM != 0 {
+                        self.noncon = true;
+                    }
+                    if ret & (EVAL_RET_FLAG_FATAL | EVAL_RET_FLAG_FINISH | EVAL_RET_FLAG_STOP) != 0 && self.fault.is_none() {
+                        self.fault = Some(format!("{}: the model stopped the simulation{}", o.name, if ret & EVAL_RET_FLAG_FATAL != 0 { " with a fatal error" } else { "" }));
+                    }
+                    if ld.dc {
+                        st.inst.load_dc();
+                        if ld.tran_op {
+                            st.inst.charges();
+                        }
+                        for (l, cs) in &o.charge {
+                            self.q0[*cs] = st.inst.q[*l];
+                            self.i0[*cs] = 0.0;
+                        }
+                    } else {
+                        // J + a0 dq/dx, and the currents of the charges by the integration rule
+                        st.inst.load_tran(ld.a0);
+                        for (l, cs) in &o.charge {
+                            let q = st.inst.q[*l];
+                            self.q0[*cs] = q;
+                            let i = ld.a0 * (q - self.q1[*cs]) - if ld.trap { self.i1[*cs] } else { 0.0 };
+                            self.i0[*cs] = i;
+                            st.inst.rhs[*l] -= i;
+                        }
+                    }
+                    for (k, sl) in o.slots.iter().enumerate() {
+                        let val = st.inst.jac[k];
+                        self.add(*sl, val);
+                    }
+                    for (l, g) in o.glob.iter().enumerate() {
+                        let val = st.inst.rhs[l];
+                        self.radd(*g, val);
+                    }
                 }
                 Elem::Nport(np) => {
                     let n = np.ports.len();
@@ -1181,6 +1301,13 @@ impl Engine {
                         add(solver, s[r + 5], -ph * *z0);
                     }
                 }
+                Elem::Osdi(o) => {
+                    let mut st = o.state.borrow_mut();
+                    o.small_signal(&mut st, x, gmin);
+                    for (k, sl) in o.slots.iter().enumerate() {
+                        add(solver, *sl, Complex64::new(st.inst.jac[k], omega * st.inst.jac_react[k]));
+                    }
+                }
                 Elem::Nport(np) => {
                     let n = np.ports.len();
                     let f = omega / (2.0 * std::f64::consts::PI);
@@ -1236,14 +1363,22 @@ impl Engine {
         let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
         let mut out = vec![];
         let names: Vec<&str> = self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).map(|d| d.name.as_str()).collect();
-        let thermal = |out: &mut Vec<NoiseSource>, name: &str, kind: &'static str, p: i32, n: i32, g: f64| out.push(NoiseSource { device: name.into(), kind, p, n, white: kt4 * g, flicker: 0.0 });
-        for (e, name) in self.elems.iter().zip(names) {
+        let thermal = |out: &mut Vec<NoiseSource>, name: &str, kind: &'static str, p: i32, n: i32, g: f64| out.push(NoiseSource { device: name.into(), kind: kind.into(), p, n, white: kt4 * g, flicker: 0.0, model: None });
+        for (ei, (e, name)) in self.elems.iter().zip(names).enumerate() {
             match e {
+                Elem::Osdi(o) => {
+                    // the model evaluates its sources at the operating point; their densities are asked per frequency
+                    let mut st = o.state.borrow_mut();
+                    o.small_signal(&mut st, x, gmin);
+                    for (k, nb) in st.inst.noise.iter().enumerate() {
+                        out.push(NoiseSource { device: name.into(), kind: nb.name.clone(), p: o.glob[nb.p], n: o.glob[nb.n], white: 0.0, flicker: 0.0, model: Some((ei, k)) });
+                    }
+                }
                 Elem::Res { a, b, g, .. } => thermal(&mut out, name, "thermal", *a, *b, *g),
                 Elem::Diode { op, cur, rs, .. } => {
                     let vd = v(cur.p) - v(cur.n);
                     let i = op.current(vd, gmin).0;
-                    out.push(NoiseSource { device: name.into(), kind: "shot", p: cur.p, n: cur.n, white: shot(i), flicker: op.kf * i.abs().powf(op.af) });
+                    out.push(NoiseSource { device: name.into(), kind: "shot".into(), p: cur.p, n: cur.n, white: shot(i), flicker: op.kf * i.abs().powf(op.af), model: None });
                     if rs.is_some() {
                         // between the external anode and the junction
                         let ext = self.ckt.find_device(name).and_then(|d| if let Kind::Diode { a, .. } = &self.ckt.devices[d].kind { Some(idx(*a)) } else { None }).unwrap_or(-1);
@@ -1254,8 +1389,8 @@ impl Engine {
                     let pol = op.polarity;
                     let (ci, bi, ei) = (br[0].p, br[1].p, br[1].n);
                     let ev = op.eval(pol * (v(bi) - v(ei)), pol * (v(bi) - v(ci)), gmin);
-                    out.push(NoiseSource { device: name.into(), kind: "shot ic", p: ci, n: ei, white: shot(ev.it), flicker: 0.0 });
-                    out.push(NoiseSource { device: name.into(), kind: "shot ib", p: bi, n: ei, white: shot(ev.ibe), flicker: op.m.kf * ev.ibe.abs().powf(op.m.af) });
+                    out.push(NoiseSource { device: name.into(), kind: "shot ic".into(), p: ci, n: ei, white: shot(ev.it), flicker: 0.0, model: None });
+                    out.push(NoiseSource { device: name.into(), kind: "shot ib".into(), p: bi, n: ei, white: shot(ev.ibe), flicker: op.m.kf * ev.ibe.abs().powf(op.m.af), model: None });
                     if let Some(d) = self.ckt.find_device(name) {
                         if let Kind::Bjt { c, b, e, .. } = &self.ckt.devices[d].kind {
                             for (ext, int, g, kind) in [(idx(*c), ci, op.gc, "thermal rc"), (idx(*b), bi, op.gb, "thermal rb"), (idx(*e), ei, op.ge, "thermal re")] {
@@ -1273,7 +1408,7 @@ impl Engine {
                     let ev = op.eval(pol * (v(g) - v(s)), pol * (v(d) - v(s)), pol * (v(b) - v(s)));
                     // channel thermal noise 4 k T (2/3) gm, flicker kf id^af / (cox leff^2 f)
                     let fl = if op.coxa > 0.0 { op.kf * ev.ids.abs().powf(op.af) / (op.coxa * op.leff * op.leff) } else { 0.0 };
-                    out.push(NoiseSource { device: name.into(), kind: "channel", p: d, n: s, white: kt4 * 2.0 / 3.0 * ev.gm.abs(), flicker: fl });
+                    out.push(NoiseSource { device: name.into(), kind: "channel".into(), p: d, n: s, white: kt4 * 2.0 / 3.0 * ev.gm.abs(), flicker: fl, model: None });
                 }
                 _ => {}
             }
@@ -1281,8 +1416,35 @@ impl Engine {
         out
     }
 
+    /// Densities (A^2/Hz) at the frequency `f` of the noise sources that a
+    /// model computes itself (those with `model` set), as
+    /// `(element, densities of its sources)`. [`Engine::noise_sources`] has
+    /// evaluated the models at the operating point.
+    pub fn model_noise(&self, f: f64) -> Vec<(usize, Vec<f64>)> {
+        let mut out = vec![];
+        for (ei, e) in self.elems.iter().enumerate() {
+            if let Elem::Osdi(o) = e {
+                out.push((ei, o.state.borrow_mut().inst.noise_density(f)));
+            }
+        }
+        out
+    }
+
     /// Operating-point data of the nonlinear devices at the solution `x`.
-    pub fn op_info(&self, x: &[f64]) -> Vec<(String, Vec<(&'static str, f64)>)> {
+    pub fn op_info(&self, x: &[f64]) -> Vec<(String, Vec<(String, f64)>)> {
+        let mut all: Vec<(String, Vec<(String, f64)>)> = self.builtin_op_info(x).into_iter().map(|(n, v)| (n, v.into_iter().map(|(k, x)| (k.to_string(), x)).collect())).collect();
+        let gmin = self.ckt.options.gmin;
+        for e in &self.elems {
+            if let Elem::Osdi(o) = e {
+                let mut st = o.state.borrow_mut();
+                o.small_signal(&mut st, x, gmin);
+                all.push((o.name.clone(), st.inst.opvars()));
+            }
+        }
+        all
+    }
+
+    fn builtin_op_info(&self, x: &[f64]) -> Vec<(String, Vec<(&'static str, f64)>)> {
         let gmin = self.ckt.options.gmin;
         let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
         let names: Vec<&str> = self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).map(|d| d.name.as_str()).collect();

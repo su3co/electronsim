@@ -4,6 +4,8 @@ members = [
     "crates/electronsim-core",
     "crates/electronsim-cli",
     "crates/electronsim-py",
+    "crates/osdi-testmodels",
+    "crates/osdi-testmodels-v04",
 ]
 # The GPU kernel crate under kernels/ (cuda-oxide) is a separate standalone
 # project, compiled to PTX by scripts/build_kernels.sh.
@@ -28,6 +30,8 @@ num-complex = { version = "0.4", features = ["serde"] }
 log = "0.4"
 # dense least squares and eigenvalues (the fit of tabulated S-parameters, pole-zero analysis)
 faer = { version = "0.24", default-features = false, features = ["std", "rayon"] }
+# compact models compiled from Verilog-A are shared libraries (OSDI)
+libloading = "0.8"
 cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "8046b9e9d696d5ea8e7c068d73061bf8b9b64f64" }
 
 [profile.release]

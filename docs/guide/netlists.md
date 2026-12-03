@@ -43,6 +43,7 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Transmission line | `Tname p1+ p1- p2+ p2- z0=.. td=..` (or `f=.. nl=..`: `nl` wavelengths at `f`) |
 | S-parameter block | `YLINname p1+ p1- p2+ p2- ... file="network.s2p"` (or a model: `.model name lin tstonefile="..."`) |
 | Subcircuit instance | `Xname n1 n2 ... subckt [param=value ...]` |
+| Compiled model | `Nname n1 n2 ... model [param=value ...]`: a device of a model whose type is a module of an OSDI library ([compact models](compact-models.md)) |
 
 Waveforms: `pulse(v1 v2 td tr tf pw per)`, `sin(vo va freq td theta phase)`,
 `pwl(t1 v1 t2 v2 ...)`, `exp(v1 v2 td1 tau1 td2 tau2)`.
@@ -103,7 +104,8 @@ X1 a b vdd inverter wp=8u
 ```
 
 Model types: `d`, `npn`, `pnp`, `nmos`, `pmos`, `sw`
-([parameters](../reference/models.md)). Subcircuits nest, take parameters
+([parameters](../reference/models.md)), and the modules of loaded OSDI
+libraries ([compact models](compact-models.md)). Subcircuits nest, take parameters
 with defaults, and may hold their own `.param` lines. The devices of an
 instance are named `x1.m1`, its internal nodes `x1.node`.
 
@@ -114,15 +116,18 @@ instance are named `x1.m1`, its internal nodes `x1.node`.
 | `.param name=value ...` | parameters, in any order |
 | `.func name(a, b) = expression` | a function for formulas |
 | `.include file`, `.lib file section` | another file, or one section of a library |
+| `.if (expression)`, `.elseif (expression)`, `.else`, `.endif` | lines kept or left out by the value of parameters, also inside a subcircuit (where the parameters of the instance decide) |
+| `.osdi file` | load a library of compact models compiled from Verilog-A ([compact models](compact-models.md)) |
 | `.global node ...` | nodes shared by all subcircuits |
 | `.temp celsius`, `.options key=value ...` | temperature; `gmin reltol abstol vntol trtol itl1 itl4 tnom` |
 | `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient; first guess of the operating point |
-| `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf` | [analyses](analyses.md) |
+| `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf`, `.sp` | [analyses](analyses.md) |
 | `.print`, `.plot`, `.save`, `.probe` | accepted; every signal is kept |
 | `.end` | end of the netlist |
 
 Lines that electronsim does not act on (`.measure`, `.four`, `.step`,
-`.control` blocks) are skipped with a warning: `ckt.warnings` lists them.
+`.control` blocks besides their `pre_osdi` lines) are skipped with a
+warning: `ckt.warnings` lists them.
 
 ## Errors
 

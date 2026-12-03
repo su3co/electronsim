@@ -2,9 +2,15 @@
 //!
 //! Elements `R C L K V I E G F H B T D Q M S X`, `.model`, `.subckt`
 //! (nested, with parameters), `.param`, `.func`, `.include`, `.lib`,
-//! `.global`, `.temp`, `.options`, `.ic`, `.nodeset`, the analyses `.op .dc
-//! .ac .tran .noise .tf`, and `.print/.plot/.save/.probe`. The first line is
-//! the title, as in every SPICE. Expressions go in braces or quotes.
+//! `.if/.elseif/.else/.endif`, `.global`, `.temp`, `.options`, `.ic`,
+//! `.nodeset`, the analyses `.op .dc .ac .tran .noise .tf .sp`, and
+//! `.print/.plot/.save/.probe`. The first line is the title, as in every
+//! SPICE. Expressions go in braces or quotes.
+//!
+//! Compact models compiled from Verilog-A: `.osdi FILE` (or `pre_osdi FILE`
+//! in a `.control` block, as ngspice takes it) loads an OSDI library, a
+//! `.model` names one of its modules as its type, and an `N` element is a
+//! device of such a model.
 //!
 //! Sources given by a formula: `B` elements (`V = ...`, `I = ...`, and
 //! `Q = ...` for a nonlinear charge), `E` and `G` sources with
@@ -14,6 +20,7 @@
 use crate::behav::{self, BVar, Funcs, Program, VarText};
 use crate::circuit::*;
 use crate::expr::{Rng, Scope, value};
+use crate::osdi;
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,6 +35,9 @@ pub struct ParseOptions {
     /// Seed of the statistical functions (`gauss`, `agauss`, `unif`,
     /// `aunif`); without it they return their nominal values.
     pub seed: Option<u64>,
+    /// OSDI libraries (compact models compiled from Verilog-A) to load
+    /// besides those the netlist names with `.osdi`.
+    pub osdi: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -59,10 +69,97 @@ struct Ctx {
     pending_cur: Vec<(String, String)>,
     /// folder that file names are relative to
     base: PathBuf,
+    /// modules of the loaded OSDI libraries, by lower-case name
+    osdi: HashMap<String, osdi::Module>,
+}
+
+impl Ctx {
+    /// Load an OSDI library and make its modules known as model types.
+    fn load_osdi(&mut self, file: &str) -> Result<()> {
+        let file = file.trim().trim_matches(|c| c == '"' || c == '\'');
+        let path = if Path::new(file).is_absolute() { PathBuf::from(file) } else { self.base.join(file) };
+        for m in osdi::load(&path)?.modules() {
+            self.osdi.insert(m.name().to_ascii_lowercase(), m);
+        }
+        Ok(())
+    }
+}
+
+/// The lines of a block that its conditions keep: `.if (expr)`,
+/// `.elseif (expr)`, `.else`, `.endif`, nested. The parameters defined
+/// outside the conditions are resolved first (`overrides` replace them),
+/// then those inside the branches that are kept.
+fn active_lines(lines: &[String], scope: &mut Scope, overrides: &HashMap<String, f64>) -> Result<Vec<String>> {
+    let cond = |l: &str| l.starts_with(".if") || l.starts_with(".elseif") || l.starts_with(".else") || l.starts_with(".endif");
+    if !lines.iter().any(|l| cond(l)) {
+        resolve_params(lines, scope, overrides)?;
+        return Ok(lines.to_vec());
+    }
+    // parameters outside every condition, and outside nested subcircuits
+    let (mut depth, mut sub) = (0usize, 0usize);
+    let mut outer = vec![];
+    for l in lines {
+        if l.starts_with(".subckt") {
+            sub += 1;
+        } else if l.starts_with(".ends") {
+            sub = sub.saturating_sub(1);
+        } else if sub == 0 && l.starts_with(".if") {
+            depth += 1;
+        } else if sub == 0 && l.starts_with(".endif") {
+            depth = depth.checked_sub(1).ok_or_else(|| anyhow!(".endif without .if"))?;
+        } else if sub == 0 && depth == 0 && l.starts_with(".param") {
+            outer.push(l.clone());
+        }
+    }
+    if depth != 0 {
+        bail!(".if without .endif");
+    }
+    resolve_params(&outer, scope, overrides)?;
+    // one entry per open .if: (this branch is kept, a branch was already kept, the enclosing block is kept)
+    let mut stack: Vec<(bool, bool, bool)> = vec![];
+    let mut out = vec![];
+    let mut sub = 0usize;
+    for l in lines {
+        let live = stack.last().map(|s| s.0).unwrap_or(true);
+        if l.starts_with(".subckt") {
+            sub += 1;
+        } else if l.starts_with(".ends") {
+            sub = sub.saturating_sub(1);
+        } else if sub == 0 && cond(l) {
+            let test = |text: &str, scope: &mut Scope| -> Result<bool> { Ok(value(&format!("{{{}}}", text.trim()), scope).with_context(|| l.to_string())? != 0.0) };
+            if let Some(rest) = l.strip_prefix(".if") {
+                let on = live && test(rest, scope)?;
+                stack.push((on, on, live));
+            } else if let Some(rest) = l.strip_prefix(".elseif") {
+                let top = stack.last_mut().ok_or_else(|| anyhow!(".elseif without .if"))?;
+                let on = top.2 && !top.1 && test(rest, scope)?;
+                *top = (on, top.1 || on, top.2);
+            } else if l.starts_with(".else") {
+                let top = stack.last_mut().ok_or_else(|| anyhow!(".else without .if"))?;
+                *top = (top.2 && !top.1, true, top.2);
+            } else {
+                stack.pop();
+            }
+            continue;
+        }
+        if live {
+            if sub == 0 && !stack.is_empty() && l.starts_with(".param") {
+                // a parameter of a kept branch: it may decide a later condition
+                resolve_params(std::slice::from_ref(l), scope, overrides)?;
+            }
+            out.push(l.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// Lower case, except inside double quotes (file names keep their case).
 fn lower_outside_quotes(line: &str) -> String {
+    // the file of an OSDI library keeps its case, quoted or not
+    let head = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    if matches!(head.as_str(), ".osdi" | "pre_osdi" | "osdi") {
+        return format!("{head} {}", line.trim_start()[head.len()..].trim());
+    }
     let mut out = String::with_capacity(line.len());
     let mut quoted = false;
     for c in line.chars() {
@@ -302,7 +399,10 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     let (title, lines) = logical_lines(text, true);
     let base = opts.base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
     let lines: Vec<String> = expand_includes(lines, &base, 0)?.into_iter().map(|l| lower_outside_quotes(&l)).collect();
-    let mut ctx = Ctx { circuit: Circuit::new(&title), subckts: HashMap::new(), models: HashMap::new(), globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), funcs: Funcs::new(), pending_cur: vec![], base: base.clone() };
+    let mut ctx = Ctx { circuit: Circuit::new(&title), subckts: HashMap::new(), models: HashMap::new(), globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), funcs: Funcs::new(), pending_cur: vec![], base: base.clone(), osdi: HashMap::new() };
+    for lib in &opts.osdi {
+        ctx.load_osdi(&lib.to_string_lossy())?;
+    }
     // subcircuit definitions (nested ones are kept inside their parent's lines)
     let mut top = vec![];
     let mut i = 0;
@@ -313,9 +413,19 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
             ctx.subckts.insert(name, sub);
             i = next;
         } else if l.starts_with(".control") {
-            ctx.circuit.warnings.push(".control blocks are not executed: use the command line or the Python API".into());
+            // of a control block, only the loading of OSDI libraries is done
+            let mut other = false;
+            i += 1;
             while i < lines.len() && !lines[i].starts_with(".endc") {
+                let words: Vec<&str> = lines[i].split_whitespace().collect();
+                match words.as_slice() {
+                    ["pre_osdi" | "osdi", file] => ctx.load_osdi(file)?,
+                    _ => other = true,
+                }
                 i += 1;
+            }
+            if other {
+                ctx.circuit.warnings.push(".control blocks are not executed (besides pre_osdi): use the command line or the Python API".into());
             }
             i += 1;
         } else if l == ".end" {
@@ -327,7 +437,12 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     }
     // global parameters, models and globals first: they may be used above their definition
     let mut scope = Scope { params: HashMap::new(), rng: ctx.rng.take() };
-    resolve_params(&top, &mut scope, &opts.overrides)?;
+    let top = active_lines(&top, &mut scope, &opts.overrides)?;
+    for l in &top {
+        if let Some(file) = l.strip_prefix(".osdi ") {
+            ctx.load_osdi(file)?;
+        }
+    }
     for l in &top {
         if l.starts_with(".model") {
             read_model(l, &mut ctx)?;
@@ -963,11 +1078,60 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                         i += 1;
                     }
                 }
-                resolve_params(&body, &mut inner, &HashMap::new())?;
+                let body = active_lines(&body, &mut inner, &HashMap::new())?;
+                // the models of the block may be used above their definition
+                for l in &body {
+                    if l.starts_with(".model") {
+                        read_model(l, ctx)?;
+                    }
+                }
                 instantiate(&body, &mut inner, &format!("{name}."), &inner_map, ctx, depth + 1)?;
                 scope.rng = inner.rng.take();
             }
-            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q M S X)"),
+            'n' => {
+                need(3)?;
+                let model_name = pos.last().unwrap().clone();
+                let m = ctx.models.get(&model_name).cloned().ok_or_else(|| anyhow!("{line}: model {model_name:?} is not defined"))?;
+                let module = ctx.osdi.get(&m.kind).cloned().ok_or_else(|| {
+                    let known: Vec<&str> = ctx.osdi.keys().map(|k| k.as_str()).collect();
+                    anyhow!("{line}: model {model_name:?} has the type {:?}, which is not a module of a loaded OSDI library ({}); load the library with .osdi FILE", m.kind, if known.is_empty() { "none is loaded".to_string() } else { format!("loaded: {}", known.join(", ")) })
+                })?;
+                let terminals = &pos[1..pos.len() - 1];
+                if terminals.len() > module.terminals() {
+                    bail!("{line}: {} has {} terminals, {} nodes are given", module.name(), module.terminals(), terminals.len());
+                }
+                let nodes: Vec<Node> = terminals.iter().map(|t| node(ctx, t, prefix, map)).collect();
+                // a parameter value: a text for a text parameter, else an expression
+                let read = |p: &osdi::Param, raw: &str, scope: &mut Scope| -> Result<osdi::Value> {
+                    Ok(match p.ty {
+                        osdi::Type::Text => osdi::Value::Text(raw.trim_matches(|c| c == '"' || c == '\'').to_string()),
+                        _ => osdi::Value::Real(value(raw, scope).with_context(|| format!("parameter {}", p.names[0]))?),
+                    })
+                };
+                let mut model_params = vec![];
+                for (k, v) in &m.params {
+                    match module.param(k) {
+                        Some(p) => model_params.push((p.id, read(&p, v, scope).with_context(|| format!(".model {model_name}"))?)),
+                        None => {
+                            let w = format!(".model {model_name}: {} has no parameter {k}; it is ignored", module.name());
+                            if !ctx.circuit.warnings.contains(&w) {
+                                ctx.circuit.warnings.push(w);
+                            }
+                        }
+                    }
+                }
+                let mut inst_params = vec![];
+                for (k, v) in &pairs {
+                    // `m` is the multiplier of every device
+                    let p = module.param(k).or_else(|| if k == "m" { module.param("$mfactor") } else { None }).ok_or_else(|| anyhow!("{line}: {} has no parameter {k}", module.name()))?;
+                    if !p.instance {
+                        bail!("{line}: {k} is a parameter of the model {model_name}, not of its instances: give it on the .model line");
+                    }
+                    inst_params.push((p.id, read(&p, v, scope).with_context(|| line.to_string())?));
+                }
+                ctx.circuit.add(&name, Kind::Osdi(osdi::Device { module, nodes, model_params, inst_params }));
+            }
+            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q M S X, and N for a model of an OSDI library)"),
         }
     }
     Ok(())
@@ -977,7 +1141,7 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
     let head = toks[0].as_str();
     let num = |i: usize, scope: &mut Scope| -> Result<f64> { value(toks.get(i).ok_or_else(|| anyhow!("{line}: a value is missing"))?, scope).with_context(|| line.to_string()) };
     match head {
-        ".param" | ".model" | ".func" | ".global" | ".title" | ".end" | ".endc" => {}
+        ".param" | ".model" | ".func" | ".global" | ".title" | ".end" | ".endc" | ".osdi" => {}
         ".op" => ctx.circuit.analyses.push(Analysis::Op),
         ".dc" => {
             let mut sweeps = vec![];

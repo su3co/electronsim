@@ -17,6 +17,6 @@ netlist file, whose first line is its title.
 """
 
 from ._core import __version__  # noqa: F401
-from .circuit import Circuit, Result, SParameters, simulate  # noqa: F401
+from .circuit import Circuit, Result, SParameters, osdi_modules, simulate  # noqa: F401
 
-__all__ = ["Circuit", "Result", "SParameters", "simulate", "__version__"]
+__all__ = ["Circuit", "Result", "SParameters", "simulate", "osdi_modules", "__version__"]

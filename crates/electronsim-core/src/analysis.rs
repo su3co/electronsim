@@ -180,6 +180,9 @@ impl Engine {
         let mut ld = ld;
         for it in 0..maxit {
             self.load(x, &ld);
+            if let Some(f) = self.fault.take() {
+                bail!(f);
+            }
             ld.init = false;
             self.solver.factor()?;
             let mut xn = self.rhs.clone();
@@ -466,7 +469,7 @@ impl Engine {
             _ => bail!("noise: {input} is not an independent source"),
         };
         let mut solver: Solver<Complex64> = Solver::new(self.solver.pattern.clone(), self.names.clone());
-        let mut r = NoiseResult { freqs: freqs.clone(), output: vec![], input: vec![], gain2: vec![], contributions: sources.iter().map(|s| (s.device.clone(), s.kind.to_string(), vec![])).collect(), total_output: 0.0, total_input: 0.0 };
+        let mut r = NoiseResult { freqs: freqs.clone(), output: vec![], input: vec![], gain2: vec![], contributions: sources.iter().map(|s| (s.device.clone(), s.kind.clone(), vec![])).collect(), total_output: 0.0, total_input: 0.0 };
         let zero = Complex64::new(0.0, 0.0);
         for f in &freqs {
             let _ = self.load_ac(&op.x, 2.0 * std::f64::consts::PI * f, &mut solver);
@@ -482,9 +485,15 @@ impl Engine {
             solver.solve_transposed(&mut y);
             let at = |i: i32| if i < 0 { zero } else { y[i as usize] };
             let mut total = 0.0;
+            // sources whose spectrum a compiled model gives
+            let by_model = self.model_noise(*f);
             for (k, s) in sources.iter().enumerate() {
                 let z = at(s.n) - at(s.p);
-                let d = z.norm_sqr() * (s.white + s.flicker / f);
+                let density = match s.model {
+                    Some((e, src)) => by_model.iter().find(|(ei, _)| *ei == e).map(|(_, d)| d[src]).unwrap_or(0.0),
+                    None => s.white + s.flicker / f,
+                };
+                let d = z.norm_sqr() * density;
                 r.contributions[k].2.push(d);
                 total += d;
             }

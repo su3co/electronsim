@@ -1,0 +1,19 @@
+[package]
+name = "osdi-testmodels"
+description = "Two compact models written by hand against the OSDI interface (a diode and a MOSFET), for the tests of electronsim's OSDI loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+# the shared library is what a simulator loads (`libosdi_testmodels.so` is an OSDI library)
+crate-type = ["cdylib", "rlib"]
+
+[dev-dependencies]
+electronsim-core = { path = "../electronsim-core" }
+anyhow.workspace = true
+# built beside the tests: the same models as an OSDI 0.4 library
+osdi-testmodels-v04 = { path = "../osdi-testmodels-v04" }

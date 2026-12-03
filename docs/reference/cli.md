@@ -1,8 +1,9 @@
 # Command line
 
 ```text
-electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N]
+electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...]
 electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR]
+electronsim models LIBRARY.osdi [--json]
 electronsim info
 ```
 
@@ -15,7 +16,13 @@ names, sweep, values (`data`, and `imag` for complex signals) and scalars
 (`meta`), the warnings, and the signals the netlist asks for with `.print`,
 `.plot`, `.save` or `.probe` (`outputs`; the tables hold every signal, these
 are the ones to show). `--param` replaces the value of a `.param`;
-`--seed` draws one sample of the statistical parameters.
+`--seed` draws one sample of the statistical parameters. `--osdi` loads a
+library of compact models besides those the netlist names
+([compact models](../guide/compact-models.md)).
+
+`electronsim models LIBRARY.osdi` lists the modules of an OSDI library with
+their terminals, parameters and operating-point variables (`--json` for
+programs).
 
 `electronsim mc` runs the first analysis of the netlist for `N` samples and
 prints the mean and spread of every signal (of `--signal` when given) at the

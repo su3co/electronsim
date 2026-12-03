@@ -12,8 +12,8 @@ fn err(e: anyhow::Error) -> PyErr {
     PyRuntimeError::new_err(format!("{e:#}"))
 }
 
-fn options(params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<String>) -> ParseOptions {
-    ParseOptions { base_dir: base_dir.map(std::path::PathBuf::from), overrides: params.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect(), seed }
+fn options(params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<String>, osdi: Vec<String>) -> ParseOptions {
+    ParseOptions { base_dir: base_dir.map(std::path::PathBuf::from), overrides: params.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect(), seed, osdi: osdi.into_iter().map(std::path::PathBuf::from).collect() }
 }
 
 fn requests(json: &str) -> PyResult<Vec<Request>> {
@@ -38,10 +38,10 @@ fn table_to_py<'py>(py: Python<'py>, t: Table) -> PyResult<Bound<'py, PyDict>> {
 /// Run a netlist: its own analyses, or those of `requests` (JSON list).
 /// Returns the tables (dicts) and the warnings of the parser.
 #[pyfunction]
-#[pyo3(signature = (netlist, requests_json="[]", params=HashMap::new(), seed=None, base_dir=None))]
-fn simulate<'py>(py: Python<'py>, netlist: &str, requests_json: &str, params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<String>) -> PyResult<(Bound<'py, PyList>, Vec<String>)> {
+#[pyo3(signature = (netlist, requests_json="[]", params=HashMap::new(), seed=None, base_dir=None, osdi=vec![]))]
+fn simulate<'py>(py: Python<'py>, netlist: &str, requests_json: &str, params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<String>, osdi: Vec<String>) -> PyResult<(Bound<'py, PyList>, Vec<String>)> {
     let req = requests(requests_json)?;
-    let o = options(params, seed, base_dir);
+    let o = options(params, seed, base_dir, osdi);
     let (tables, warnings) = py.detach(|| electronsim_core::run::simulate(netlist, &req, &o)).map_err(err)?;
     let out = PyList::empty(py);
     for t in tables {
@@ -53,10 +53,11 @@ fn simulate<'py>(py: Python<'py>, netlist: &str, requests_json: &str, params: Ha
 /// Monte Carlo: one analysis for `runs` samples of the statistical
 /// parameters. Returns a dict with `data[signal, run, point]`.
 #[pyfunction]
-#[pyo3(signature = (netlist, request_json, runs, seed=1, signals=vec![], params=HashMap::new(), base_dir=None))]
-fn monte_carlo<'py>(py: Python<'py>, netlist: &str, request_json: &str, runs: usize, seed: u64, signals: Vec<String>, params: HashMap<String, f64>, base_dir: Option<String>) -> PyResult<Bound<'py, PyDict>> {
+#[pyo3(signature = (netlist, request_json, runs, seed=1, signals=vec![], params=HashMap::new(), base_dir=None, osdi=vec![]))]
+#[allow(clippy::too_many_arguments)]
+fn monte_carlo<'py>(py: Python<'py>, netlist: &str, request_json: &str, runs: usize, seed: u64, signals: Vec<String>, params: HashMap<String, f64>, base_dir: Option<String>, osdi: Vec<String>) -> PyResult<Bound<'py, PyDict>> {
     let req: Request = serde_json::from_str(request_json).map_err(|e| PyValueError::new_err(format!("bad analysis request: {e}")))?;
-    let o = options(params, None, base_dir);
+    let o = options(params, None, base_dir, osdi);
     let b = py.detach(|| electronsim_core::run::monte_carlo(netlist, &req, runs, seed, &signals, &o)).map_err(err)?;
     let d = PyDict::new(py);
     let (ns, np) = (b.names.len(), b.sweep.len());
@@ -74,10 +75,18 @@ fn monte_carlo<'py>(py: Python<'py>, netlist: &str, request_json: &str, runs: us
 
 /// Check a netlist: the nodes, the devices and the warnings of the parser.
 #[pyfunction]
-#[pyo3(signature = (netlist, params=HashMap::new(), base_dir=None))]
-fn inspect(netlist: &str, params: HashMap<String, f64>, base_dir: Option<String>) -> PyResult<(Vec<String>, Vec<String>, Vec<String>)> {
-    let c = electronsim_core::parse::parse_with(netlist, &options(params, None, base_dir)).map_err(err)?;
+#[pyo3(signature = (netlist, params=HashMap::new(), base_dir=None, osdi=vec![]))]
+fn inspect(netlist: &str, params: HashMap<String, f64>, base_dir: Option<String>, osdi: Vec<String>) -> PyResult<(Vec<String>, Vec<String>, Vec<String>)> {
+    let c = electronsim_core::parse::parse_with(netlist, &options(params, None, base_dir, osdi)).map_err(err)?;
     Ok((c.nodes, c.devices.iter().map(|d| d.name.clone()).collect(), c.warnings))
+}
+
+/// The modules of an OSDI library (compact models compiled from Verilog-A),
+/// as JSON: name, terminals, nodes, parameters and operating-point variables.
+#[pyfunction]
+fn osdi_modules(path: &str) -> PyResult<String> {
+    let lib = electronsim_core::osdi::load(std::path::Path::new(path)).map_err(err)?;
+    Ok(electronsim_core::osdi::describe(&lib).to_string())
 }
 
 /// Read a Touchstone file: the frequencies (Hz), the matrices as a flat
@@ -110,6 +119,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(simulate, m)?)?;
     m.add_function(wrap_pyfunction!(monte_carlo, m)?)?;
+    m.add_function(wrap_pyfunction!(osdi_modules, m)?)?;
     m.add_function(wrap_pyfunction!(inspect, m)?)?;
     m.add_function(wrap_pyfunction!(read_touchstone, m)?)?;
     m.add_function(wrap_pyfunction!(touchstone_text, m)?)?;

@@ -166,36 +166,39 @@ class Circuit:
     The text holds elements, `.model`, `.subckt` and `.param` lines; analyses
     are methods. `params` overrides `.param` values. Text given here needs no
     title line (one is added); pass `title=False` if the first line of the
-    text is a title, as in a netlist file.
+    text is a title, as in a netlist file. `osdi` lists OSDI libraries
+    (compact models compiled from Verilog-A) whose modules the `.model`
+    lines may name, besides those the netlist loads itself with `.osdi`.
     """
 
-    def __init__(self, netlist, params=None, title=True, base_dir=None):
+    def __init__(self, netlist, params=None, title=True, base_dir=None, osdi=()):
         self.netlist = ("* electronsim\n" + netlist) if title else netlist
         self.params = {k: float(v) for k, v in (params or {}).items()}
         self.base_dir = None if base_dir is None else str(base_dir)
-        self.nodes, self.devices, self.warnings = _core.inspect(self.netlist, self.params, self.base_dir)
+        self.osdi = [str(p) for p in ([osdi] if isinstance(osdi, (str, Path)) else osdi)]
+        self.nodes, self.devices, self.warnings = _core.inspect(self.netlist, self.params, self.base_dir, self.osdi)
 
     @classmethod
-    def from_file(cls, path, params=None):
+    def from_file(cls, path, params=None, osdi=()):
         """Read a netlist file (first line: title)."""
         path = Path(path)
-        return cls(path.read_text(), params=params, title=False, base_dir=path.parent)
+        return cls(path.read_text(), params=params, title=False, base_dir=path.parent, osdi=osdi)
 
     def with_params(self, **params):
         """A copy with parameter values changed."""
         c = Circuit.__new__(Circuit)
-        c.netlist, c.base_dir = self.netlist, self.base_dir
+        c.netlist, c.base_dir, c.osdi = self.netlist, self.base_dir, self.osdi
         c.params = {**self.params, **{k: float(v) for k, v in params.items()}}
-        c.nodes, c.devices, c.warnings = _core.inspect(c.netlist, c.params, c.base_dir)
+        c.nodes, c.devices, c.warnings = _core.inspect(c.netlist, c.params, c.base_dir, c.osdi)
         return c
 
     def _run(self, request, seed=None):
-        tables, _ = _core.simulate(self.netlist, json.dumps([request]), self.params, seed, self.base_dir)
+        tables, _ = _core.simulate(self.netlist, json.dumps([request]), self.params, seed, self.base_dir, self.osdi)
         return Result(tables[0])
 
     def run(self):
         """Run the analyses written in the netlist (`.op`, `.tran`, ...)."""
-        tables, _ = _core.simulate(self.netlist, "[]", self.params, None, self.base_dir)
+        tables, _ = _core.simulate(self.netlist, "[]", self.params, None, self.base_dir, self.osdi)
         return [Result(t) for t in tables]
 
     def op(self, seed=None):
@@ -254,13 +257,21 @@ class Circuit:
         arguments of that method as keywords. Transient signals come on the
         uniform grid of `tstep`."""
         request = {"type": analysis, **kwargs}
-        return Batch(_core.monte_carlo(self.netlist, json.dumps(request), int(runs), int(seed), [s for s in signals], self.params, self.base_dir))
+        return Batch(_core.monte_carlo(self.netlist, json.dumps(request), int(runs), int(seed), [s for s in signals], self.params, self.base_dir, self.osdi))
 
 
-def simulate(path_or_text, params=None):
+def simulate(path_or_text, params=None, osdi=()):
     """Run the analyses of a netlist file (or of netlist text with a title
     line) and return their results."""
     p = Path(str(path_or_text))
     if "\n" not in str(path_or_text) and p.exists():
-        return Circuit.from_file(p, params).run()
-    return Circuit(str(path_or_text), params, title=False).run()
+        return Circuit.from_file(p, params, osdi=osdi).run()
+    return Circuit(str(path_or_text), params, title=False, osdi=osdi).run()
+
+
+def osdi_modules(path):
+    """What an OSDI library holds: a dict with its `modules`, each with its
+    `name` (the type to give a `.model`), `terminals`, `parameters` (of the
+    instance or of the model, with units and descriptions) and
+    `operating_point` variables."""
+    return json.loads(_core.osdi_modules(str(path)))

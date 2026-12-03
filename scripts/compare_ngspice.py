@@ -7,6 +7,13 @@ Each case is a netlist body, one analysis and the signals to compare. ngspice
 runs in batch mode and writes the signals with `wrdata`; electronsim runs the
 same body through its Python API. The largest deviation of each signal is
 reported relative to the signal's range. Needs `ngspice` on the PATH.
+
+The last cases load an OSDI library into both programs: the two models
+written by hand in `crates/osdi-testmodels`, as a library of version 0.3 of
+the interface and as one of version 0.4 (build them first:
+`cargo build --release -p osdi-testmodels -p osdi-testmodels-v04`). They are
+skipped when a library is not built, or when the installed ngspice does not
+read that version.
 """
 
 import argparse
@@ -27,6 +34,30 @@ MODELS = """
 .model pch pmos (level=1 vto=-0.9 kp=45u gamma=0.5 phi=0.7 lambda=0.05 tox=14n cgso=0.25n cgdo=0.25n cgbo=0.1n cj=0.6m mj=0.5 cjsw=0.35n mjsw=0.33 pb=0.8 is=1e-14)
 """
 
+# models of the OSDI test library (a diode with series resistance, a square-law MOSFET);
+# both programs iterate to a tight tolerance: ngspice checks only node voltages for OSDI devices
+OSDI_MODELS = """
+.model dosdi es_diode is=2e-14 n=1.1 rs=2 cj0=3p tt=5n kf=1e-14
+.model nosdi es_mos type=1 vto=0.7 kp=110u lambda=0.04 cgso=0.25n cgdo=0.25n
+.model posdi es_mos type=-1 vto=-0.9 kp=45u lambda=0.05 cgso=0.25n cgdo=0.25n
+.options reltol=1e-6
+"""
+INVERTER = "Vdd vdd 0 3.3\nN1 out in 0 0 nosdi w=2u l=0.5u\nN2 out in vdd vdd posdi w=5u l=0.5u\nCl out 0 30f\n"
+
+
+def osdi_library(stem="osdi_testmodels"):
+    root = Path(__file__).resolve().parents[1]
+    for profile in ("release", "debug"):
+        for name in (f"lib{stem}.so", f"lib{stem}.dylib", f"{stem}.dll"):
+            if (root / "target" / profile / name).is_file():
+                return root / "target" / profile / name
+    return None
+
+
+class NotLoaded(Exception):
+    """ngspice does not read the OSDI library (its version of the interface)."""
+
+
 CASES = [
     dict(name="diode dc sweep", body="V1 in 0 1\nR1 in a 100\nD1 a 0 dm\n", ng="dc V1 -2 2 0.05", es=("dc", dict(source="v1", start=-2, stop=2, step=0.05)), signals=["v(a)"]),
     dict(name="bjt amplifier operating point", body="Vcc vcc 0 12\nVin in 0 dc 0 ac 1\nCin in b 10u\nR1 vcc b 100k\nR2 b 0 22k\nRc vcc c 4.7k\nRe e 0 1k\nCe e 0 100u\nQ1 c b e qn\n", ng="op", es=("op", {}), signals=["v(b)", "v(c)", "v(e)"]),
@@ -46,18 +77,30 @@ CASES = [
          es=("sp", dict(sweep="dec", points=20, fstart=10e6, fstop=3e9)), signals=["s11", "s21", "s12", "s22"]),
     dict(name="S-parameters: common-source amplifier", body="Vdd vdd 0 3.3\nV1 in 0 dc 1.0 portnum 1\nCg in g 1n\nRb g bias 100k\nVb bias 0 1.0\nM1 d g 0 0 nch w=40u l=0.5u ad=40p as=40p pd=42u ps=42u\nLd vdd d 20n\nRd vdd d 300\nCo d out 1n\nV2 out 0 dc 0 portnum 2\n", ng="sp dec 20 10meg 10g",
          es=("sp", dict(sweep="dec", points=20, fstart=10e6, fstop=10e9)), signals=["s11", "s21", "s12", "s22"]),
+    dict(name="OSDI diode: dc sweep", osdi=True, body="V1 in 0 1\nR1 in a 100\nN1 a 0 dosdi\n", ng="dc V1 -2 2 0.05", es=("dc", dict(source="v1", start=-2, stop=2, step=0.05)), signals=["v(a)"]),
+    dict(name="OSDI diode: frequency response", osdi=True, body="V1 in 0 dc 0.8 ac 1\nR1 in a 100\nN1 a 0 dosdi\n", ng="ac dec 10 10k 10g", es=("ac", dict(sweep="dec", points=10, fstart=1e4, fstop=1e10)), signals=["v(a)"]),
+    dict(name="OSDI diode: turn-off with stored charge", osdi=True, body="V1 in 0 pulse(5 -5 20n 1n 1n 100n 200n)\nR1 in a 1k\nN1 a 0 dosdi\n", ng="tran 0.2n 80n", es=("tran", dict(tstep=0.2e-9, tstop=80e-9)), signals=["v(a)"]),
+    dict(name="OSDI diode: noise", osdi=True, body="V1 in 0 dc 2 ac 1\nR1 in out 1k\nN1 out 0 dosdi\nC1 out 0 10p\n", ng="noise v(out) v1 dec 5 10 100meg", es=("noise", dict(output="v(out)", source="v1", sweep="dec", points=5, fstart=10, fstop=100e6)), signals=["onoise"]),
+    dict(name="OSDI inverter: transfer curve", osdi=True, body="Vin in 0 0\n" + INVERTER, ng="dc Vin 0 3.3 0.02", es=("dc", dict(source="vin", start=0, stop=3.3, step=0.02)), signals=["v(out)"]),
+    dict(name="OSDI inverter: frequency response", osdi=True, body="Vin in 0 dc 1.55 ac 1\n" + INVERTER, ng="ac dec 10 1k 100g", es=("ac", dict(sweep="dec", points=10, fstart=1e3, fstop=1e11)), signals=["v(out)"]),
+    dict(name="OSDI inverter: switching", osdi=True, body="Vin in 0 pulse(0 3.3 0.2n 0.1n 0.1n 1n 2.4n)\n" + INVERTER, ng="tran 5p 5n", es=("tran", dict(tstep=5e-12, tstop=5e-9)), signals=["v(out)"]),
     dict(name="formula source in a feedback loop (transient)", body="V1 in 0 sin(0 1 1meg)\nR1 in x 1k\nC1 x 0 100p\nB1 y 0 V = 2*v(x) - 0.5*v(x)*v(x)*v(x)\nR2 y z 2k\nC2 z 0 50p\nG1 x 0 cur = '0.1m*v(z)'\n", ng="tran 2n 4u", es=("tran", dict(tstep=2e-9, tstop=4e-6)), signals=["v(x)", "v(z)"]),
 ]
 
 
-def run_ngspice(case, tmp):
+def run_ngspice(case, tmp, library=None):
     out = tmp / "out.txt"
-    # ngspice names an S-parameter S_2_1
-    names = [f"S_{s[1]}_{s[2]}" if case["es"][0] == "sp" else s for s in case["signals"]]
-    net = f"* {case['name']}\n{case['body']}{MODELS}\n.control\nset wr_singlescale\n{case['ng']}\nwrdata {out} {' '.join(names)}\n.endc\n.end\n"
+    kind = case["es"][0]
+    # ngspice names an S-parameter S_2_1, and keeps the noise densities (V/rtHz) in a plot of their own
+    names = [f"S_{s[1]}_{s[2]}" if kind == "sp" else "onoise_spectrum" if kind == "noise" else s for s in case["signals"]]
+    load = f"pre_osdi {library}\n" if library else ""
+    plot = "setplot noise1\n" if kind == "noise" else ""
+    net = f"* {case['name']}\n{case['body']}{MODELS}{OSDI_MODELS if library else ''}\n.control\n{load}set wr_singlescale\n{case['ng']}\n{plot}wrdata {out} {' '.join(names)}\n.endc\n.end\n"
     path = tmp / "case.cir"
     path.write_text(net)
     r = subprocess.run(["ngspice", "-b", str(path)], capture_output=True, text=True, timeout=300)
+    if library and "couldn't be loaded" in r.stdout + r.stderr:
+        raise NotLoaded((r.stdout + r.stderr).strip().splitlines()[0])
     if not out.exists():
         raise RuntimeError(f"ngspice failed:\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
     d = np.loadtxt(out, ndmin=2)
@@ -68,14 +111,16 @@ def run_ngspice(case, tmp):
     return d[:, 0], [d[:, 1 + i] for i in range(len(case["signals"]))]
 
 
-def compare(case, tmp):
-    x_ng, y_ng = run_ngspice(case, tmp)
+def compare(case, tmp, library=None):
+    x_ng, y_ng = run_ngspice(case, tmp, library)
     kind, kw = case["es"]
-    ckt = es.Circuit(case["body"] + MODELS)
+    ckt = es.Circuit(case["body"] + MODELS + (OSDI_MODELS if library else ""), osdi=[library] if library else ())
     res = ckt.sparameters(None, **kw) if kind == "sp" else getattr(ckt, kind)(**kw)
     rows = []
     for name, ref in zip(case["signals"], y_ng):
         got = res[name]
+        if kind == "noise":
+            got = np.sqrt(got)      # ngspice writes the density in V/rtHz
         if kind == "op":
             ref = np.atleast_1d(ref)[-1]
             err, scale = abs(got - ref), max(abs(ref), 1e-12)
@@ -100,10 +145,36 @@ def main():
     print(f"electronsim {es.__version__} against {version}")
     report = []
     worst = 0.0
-    with tempfile.TemporaryDirectory() as tmp:
+    # the OSDI cases run once per version of the interface that is built
+    libraries = [(v, osdi_library(stem)) for v, stem in (("0.3", "osdi_testmodels"), ("0.4", "osdi_testmodels_v04"))]
+    for v, lib in libraries:
+        if lib is None:
+            print(f"  (the OSDI {v} cases are skipped: build the test libraries with `cargo build --release -p osdi-testmodels -p osdi-testmodels-v04`)")
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as libdir:
+        # ngspice takes a library by a name that ends in .osdi; one copy for the whole run
+        # (a loaded library must not be written over)
+        copies = []
+        for v, lib in libraries:
+            if lib is not None:
+                copy = Path(libdir) / f"testmodels-{v}.osdi"
+                copy.write_bytes(lib.read_bytes())
+                copies.append((v, copy))
+        unread = set()
+        runs = []
         for case in CASES:
+            if case.get("osdi"):
+                runs += [({**case, "name": case["name"].replace("OSDI", f"OSDI {v}")}, copy, v) for v, copy in copies]
+            else:
+                runs.append((case, None, None))
+        for case, library, v in runs:
+            if v in unread:
+                continue
             try:
-                rows = compare(case, Path(tmp))
+                rows = compare(case, Path(tmp), library)
+            except NotLoaded as e:
+                print(f"  (the OSDI {v} cases are skipped: {e})")
+                unread.add(v)
+                continue
             except Exception as e:  # noqa: BLE001
                 print(f"  {case['name']:<46} ERROR {e}")
                 report.append(dict(case=case["name"], error=str(e)))

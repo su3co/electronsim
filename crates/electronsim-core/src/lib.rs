@@ -9,6 +9,7 @@ pub mod circuit;
 pub mod engine;
 pub mod expr;
 pub mod models;
+pub mod osdi;
 pub mod parse;
 pub mod rational;
 pub mod run;

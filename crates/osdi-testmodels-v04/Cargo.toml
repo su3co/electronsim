@@ -1,0 +1,12 @@
+[package]
+name = "osdi-testmodels-v04"
+description = "The models of osdi-testmodels as a library that says it is OSDI 0.4 (descriptors with the added fields, their size exported)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]

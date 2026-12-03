@@ -1,0 +1,288 @@
+//! electronsim's OSDI loader, on the two hand-written models of this crate.
+//! Each model keeps to equations that a built-in device also has, so every
+//! circuit is run twice: with the OSDI device and with the built-in one.
+
+use electronsim_core::parse::ParseOptions;
+use electronsim_core::run::{Table, simulate};
+use std::path::PathBuf;
+
+/// The shared library of this crate, which cargo builds beside the tests.
+fn library() -> PathBuf {
+    built("osdi_testmodels")
+}
+
+fn built(stem: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let name = format!("{}{stem}{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
+    for dir in [exe.parent().unwrap(), exe.parent().unwrap().parent().unwrap()] {
+        if dir.join(&name).is_file() {
+            return dir.join(&name);
+        }
+    }
+    panic!("{name} is not beside {}", exe.display());
+}
+
+fn run(netlist: &str) -> Vec<Table> {
+    try_run(netlist).unwrap_or_else(|e| panic!("{e:#}\n{netlist}"))
+}
+
+fn try_run(netlist: &str) -> anyhow::Result<Vec<Table>> {
+    let opts = ParseOptions { osdi: vec![library()], ..Default::default() };
+    Ok(simulate(netlist, &[], &opts)?.0)
+}
+
+fn signal<'a>(t: &'a Table, name: &str) -> &'a [f64] {
+    t.signal(name).unwrap_or_else(|| panic!("no {name} in {:?}", t.names))
+}
+
+/// The two signals agree to `tol` of the larger one's range.
+fn same(t: &Table, a: &str, b: &str, tol: f64) {
+    let (x, y) = (signal(t, a), signal(t, b));
+    let scale = x.iter().chain(y).fold(0.0f64, |m, v| m.max(v.abs())).max(1e-30);
+    let worst = x.iter().zip(y).fold(0.0f64, |m, (p, q)| m.max((p - q).abs()));
+    assert!(worst <= tol * scale, "{} {a} and {b} differ by {worst:e} of {scale:e}", t.kind);
+    if let Some(im) = &t.imag {
+        let (i, j) = (t.names.iter().position(|n| n == a).unwrap(), t.names.iter().position(|n| n == b).unwrap());
+        let worst = im[i].iter().zip(&im[j]).fold(0.0f64, |m, (p, q)| m.max((p - q).abs()));
+        assert!(worst <= tol * scale, "{} imaginary parts of {a} and {b} differ by {worst:e}", t.kind);
+    }
+}
+
+const DIODES: &str = "
+.model dmod es_diode is=2e-14 n=1.1 rs=2 cj0=3p tt=5n kf=1e-14
+.model dref d (is=2e-14 n=1.1 rs=2 cjo=3p m=0 tt=5n kf=1e-14)
+.model dmod0 es_diode is=2e-14 n=1.1 cj0=3p tt=5n
+.model dref0 d (is=2e-14 n=1.1 cjo=3p m=0 tt=5n)
+.options reltol=1e-7
+";
+
+#[test]
+fn the_library_describes_its_modules() {
+    let lib = electronsim_core::osdi::load(&library()).unwrap();
+    assert_eq!(lib.version, (0, 3));
+    let names: Vec<String> = lib.modules().iter().map(|m| m.name()).collect();
+    assert_eq!(names, ["es_diode", "es_mos"]);
+    let d = lib.module("ES_DIODE").unwrap();
+    assert_eq!((d.terminals(), d.node_names()), (2, vec!["A".to_string(), "C".into(), "CI".into()]));
+    let p = d.param("RS").unwrap();
+    assert!(!p.instance && p.units == "Ohm" && p.description == "series resistance");
+    assert!(d.param("area").unwrap().instance && d.param("$mfactor").unwrap().instance);
+    // an operating-point variable is not a parameter
+    assert!(d.param("gd").is_none());
+    assert_eq!(d.opvars().iter().map(|p| p.names[0].clone()).collect::<Vec<_>>(), ["id", "gd", "vd"]);
+    let m = lib.module("es_mos").unwrap();
+    assert_eq!(m.param("type").unwrap().ty, electronsim_core::osdi::Type::Integer);
+    // loaded once
+    assert!(std::sync::Arc::ptr_eq(&lib, &electronsim_core::osdi::load(&library()).unwrap()));
+    assert!(electronsim_core::osdi::load(std::path::Path::new("/no/such/file.osdi")).is_err());
+}
+
+#[test]
+fn a_library_of_version_0_4_is_read_through_the_size_it_exports() {
+    let lib = electronsim_core::osdi::load(&built("osdi_testmodels_v04")).unwrap();
+    assert_eq!(lib.version, (0, 4));
+    // the second module is found past the fields that version added
+    let names: Vec<String> = lib.modules().iter().map(|m| m.name()).collect();
+    assert_eq!(names, ["es_diode", "es_mos"]);
+    let net = format!("x\nV1 a 0 1\nR1 a b 1k\nN1 b 0 dx\nR2 a c 1k\nD1 c 0 dr\n.model dx es_diode is=2e-14 rs=3\n.model dr d (is=2e-14 rs=3)\n.options reltol=1e-7\n.dc V1 0 2 0.1\n");
+    let t = simulate(&net, &[], &ParseOptions { osdi: vec![built("osdi_testmodels_v04")], ..Default::default() }).unwrap().0;
+    same(&t[0], "v(b)", "v(c)", 1e-6);
+}
+
+#[test]
+fn diode_with_its_series_resistance_as_an_internal_node() {
+    let t = run(&format!("d\nV1 in 0 dc 1 ac 1\nR1 in a 100\nN1 a 0 dmod\nR2 in b 100\nD1 b 0 dref\n{DIODES}.op\n.dc V1 -2 2 0.05\n.ac dec 10 10k 1g\n"));
+    // the internal node is an unknown, named after the model's node
+    assert!(t[0].names.contains(&"v(n1#ci)".to_string()), "{:?}", t[0].names);
+    for table in &t {
+        same(table, "v(a)", "v(b)", 1e-6);
+        same(table, "v(n1#ci)", "v(d1#anode)", 1e-6);
+    }
+    // the operating-point variables of the model
+    let dev = &t[0].meta["devices"];
+    let (id, gd) = (dev["n1"]["id"].as_f64().unwrap(), dev["n1"]["gd"].as_f64().unwrap());
+    assert!((id - dev["d1"]["id"].as_f64().unwrap()).abs() < 1e-9 * id && (gd - dev["d1"]["gd"].as_f64().unwrap()).abs() < 1e-9 * gd, "{dev}");
+}
+
+#[test]
+fn the_model_collapses_the_node_when_there_is_no_resistance() {
+    let t = run(&format!("d\nV1 in 0 dc 1 ac 1\nR1 in a 100\nN1 a 0 dmod0\nR2 in b 100\nD1 b 0 dref0\n{DIODES}.op\n.dc V1 -2 2 0.05\n.ac dec 10 10k 1g\n"));
+    assert!(!t[0].names.iter().any(|n| n.contains('#')), "{:?}", t[0].names);
+    for table in &t {
+        same(table, "v(a)", "v(b)", 1e-6);
+    }
+}
+
+#[test]
+fn area_and_multiplier_are_parameters_of_the_instance() {
+    // six devices in parallel, written three ways
+    let t = run(&format!("d\nV1 in 0 dc 1\nR1 in a 100\nN1 a 0 dmod area=2 m=3\nR2 in b 100\nN2 b 0 dmod area=6\nR3 in c 100\nD1 c 0 dref 6\n{DIODES}.dc V1 0 2 0.1\n"));
+    same(&t[0], "v(a)", "v(b)", 1e-9);
+    same(&t[0], "v(a)", "v(c)", 1e-6);
+}
+
+#[test]
+fn rectifier_in_time() {
+    let t = run(&format!("r\nV1 in 0 sin(0 5 1meg)\nN1 in a dmod\nR1 a 0 1k\nC1 a 0 1n\nD1 in b dref\nR2 b 0 1k\nC2 b 0 1n\n{DIODES}.tran 2n 4u\n"));
+    let va = signal(&t[0], "v(a)");
+    assert!(va.iter().cloned().fold(0.0, f64::max) > 3.5, "the output follows the peaks");
+    same(&t[0], "v(a)", "v(b)", 2e-5);
+}
+
+#[test]
+fn switching_with_stored_charge() {
+    // the diode turns off: its diffusion charge keeps it conducting for a while
+    let t = run(&format!("s\nV1 in 0 pulse(5 -5 20n 1n 1n 100n 200n)\nR1 in a 1k\nN1 a 0 dmod\nR2 in b 1k\nD1 b 0 dref\n{DIODES}.tran 0.2n 80n\n"));
+    same(&t[0], "v(a)", "v(b)", 2e-4);
+    let (time, va) = (&t[0].sweep, signal(&t[0], "v(a)"));
+    let at = |when: f64| va[time.iter().position(|x| *x >= when).unwrap()];
+    // 1.5 ns after the source reached -5 V the junction still holds its forward voltage
+    assert!(at(22.5e-9) > 0.6 && at(60e-9) < -4.9, "{} {}", at(22.5e-9), at(60e-9));
+}
+
+#[test]
+fn noise_of_the_model_against_the_built_in_sources() {
+    let net = |dev: &str| format!("n\nV1 in 0 dc 2 ac 1\nR1 in out 1k\n{dev}\nC1 out 0 10p\n{DIODES}.noise v(out) v1 dec 5 10 100meg\n");
+    let a = run(&net("N1 out 0 dmod"));
+    let b = run(&net("D1 out 0 dref"));
+    let (x, y) = (signal(&a[0], "onoise"), signal(&b[0], "onoise"));
+    for (p, q) in x.iter().zip(y) {
+        assert!((p - q).abs() <= 1e-6 * q.abs(), "{p} {q}");
+    }
+    // flicker noise dominates at 10 Hz, shot noise at 1 MHz; the sources carry the model's names
+    let col = |name: &str| signal(&a[0], name).to_vec();
+    let (shot, flicker, thermal) = (col("onoise(n1:shot)"), col("onoise(n1:flicker)"), col("onoise(n1:thermal)"));
+    assert!(flicker[0] > 10.0 * shot[0] && shot[25] > 10.0 * flicker[25], "{} {} {} {}", flicker[0], shot[0], flicker[25], shot[25]);
+    assert!(thermal.iter().all(|v| *v > 0.0));
+}
+
+const MOS: &str = "
+.model nmod es_mos type=1 vto=0.7 kp=110u lambda=0.04 cgso=0.25n cgdo=0.25n
+.model pmod es_mos type=-1 vto=-0.9 kp=45u lambda=0.05 cgso=0.25n cgdo=0.25n
+.model nref nmos (level=1 vto=0.7 kp=110u lambda=0.04 cgso=0.25n cgdo=0.25n)
+.model pref pmos (level=1 vto=-0.9 kp=45u lambda=0.05 cgso=0.25n cgdo=0.25n)
+.options reltol=1e-7
+";
+
+#[test]
+fn transistor_characteristics_of_both_polarities() {
+    // both devices on one drain source, each behind a meter (a source of zero volts)
+    let t = run(&format!("m\nVd d 0 1\nVg g 0 2\nVa d da 0\nN1 da g 0 0 nmod w=10u l=1u\nVb d db 0\nM1 db g 0 0 nref w=10u l=1u\n{MOS}.dc Vd -0.2 3.3 0.05 Vg 0 3 1\n"));
+    // (the built-in transistor also has junctions to the bulk, which leak picoamperes)
+    same(&t[0], "i(va)", "i(vb)", 1e-7);
+    // with the drain below the source the channel conducts the other way
+    let i = signal(&t[0], "i(va)");
+    assert!(i.iter().cloned().fold(0.0, f64::max) > 1e-3 && i.iter().cloned().fold(0.0, f64::min) < -1e-5, "{i:?}");
+    let t = run(&format!("m\nVs s 0 3.3\nVd d 0 1\nVg g 0 1\nVa d da 0\nN1 da g s s pmod w=20u l=1u m=2\nVb d db 0\nM1 db g s s pref w=20u l=1u m=2\n{MOS}.dc Vd 0 3.3 0.05\n"));
+    same(&t[0], "i(va)", "i(vb)", 1e-7);
+    assert!(signal(&t[0], "i(va)")[0].abs() > 1e-4, "the p-channel device conducts");
+}
+
+#[test]
+fn inverter_transfer_gain_and_switching() {
+    let both = |kind: &str| {
+        format!(
+            "inv\nVdd vdd 0 3.3\nVin in 0 dc 1.55 ac 1 pulse(0 3.3 0.2n 0.1n 0.1n 1n 2.4n)\n\
+             N1 o1 in 0 0 nmod w=2u l=0.5u\nN2 o1 in vdd vdd pmod w=5u l=0.5u\nC1 o1 0 30f\n\
+             M1 o2 in 0 0 nref w=2u l=0.5u\nM2 o2 in vdd vdd pref w=5u l=0.5u\nC2 o2 0 30f\n{MOS}{kind}\n"
+        )
+    };
+    let dc = run(&both(".dc Vin 0 3.3 0.02"));
+    same(&dc[0], "v(o1)", "v(o2)", 1e-7);
+    let ac = run(&both(".ac dec 10 1k 100g"));
+    same(&ac[0], "v(o1)", "v(o2)", 1e-7);
+    assert!(signal(&ac[0], "v(o1)")[0].abs() > 5.0, "the inverter has gain at its threshold");
+    let tran = run(&both(".tran 5p 5n"));
+    same(&tran[0], "v(o1)", "v(o2)", 2e-4);
+    let op = run(&both(".op"));
+    let dev = &op[0].meta["devices"];
+    assert!((dev["n1"]["gm"].as_f64().unwrap() - dev["m1"]["gm"].as_f64().unwrap()).abs() < 1e-9, "{dev}");
+}
+
+#[test]
+fn ring_oscillator_of_five_inverters() {
+    let stage = |dev: &str, n: &str, p: &str, pre: &str| -> String {
+        (0..5).map(|k| format!("{dev}n{pre}{k} {pre}{} {pre}{k} 0 0 {n} w=2u l=0.5u\n{dev}p{pre}{k} {pre}{} {pre}{k} vdd vdd {p} w=5u l=0.5u\nC{pre}{k} {pre}{} 0 20f\n", (k + 1) % 5, (k + 1) % 5, (k + 1) % 5)).collect()
+    };
+    let net = format!("ring\nVdd vdd 0 3.3\n{}{}{MOS}.ic v(a0)=0 v(b0)=0 v(a1)=3.3 v(b1)=3.3\n.tran 5p 6n uic\n", stage("N", "nmod", "pmod", "a"), stage("M", "nref", "pref", "b"));
+    let t = run(&net);
+    let (time, a, b) = (&t[0].sweep, signal(&t[0], "v(a2)"), signal(&t[0], "v(b2)"));
+    // rising crossings of half the supply
+    let crossings = |v: &[f64]| -> Vec<f64> { (1..v.len()).filter(|i| v[i - 1] < 1.65 && v[*i] >= 1.65).map(|i| time[i - 1] + (time[i] - time[i - 1]) * (1.65 - v[i - 1]) / (v[i] - v[i - 1])).collect() };
+    let (ca, cb) = (crossings(a), crossings(b));
+    assert!(ca.len() >= 3 && ca.len() == cb.len(), "{ca:?} {cb:?}");
+    let period = |c: &[f64]| (c[c.len() - 1] - c[1]) / (c.len() - 2) as f64;
+    assert!((period(&ca) - period(&cb)).abs() < 2e-3 * period(&cb), "{} {}", period(&ca), period(&cb));
+}
+
+#[test]
+fn what_a_netlist_gets_wrong_is_said() {
+    let err = |net: &str| format!("{:#}", try_run(net).unwrap_err());
+    let e = err("x\nV1 a 0 1\nN1 a 0 dx\n.model dx es_diode n=-1\n.op\n");
+    assert!(e.contains("parameter n is outside its range"), "{e}");
+    let e = err("x\nV1 a 0 1\nN1 a 0 dx area=-2\n.model dx es_diode\n.op\n");
+    assert!(e.contains("parameter area is outside its range"), "{e}");
+    let e = err("x\nV1 a 0 1\nN1 a 0 dx rs=3\n.model dx es_diode\n.op\n");
+    assert!(e.contains("rs is a parameter of the model dx"), "{e}");
+    let e = err("x\nV1 a 0 1\nN1 a 0 dx width=3\n.model dx es_diode\n.op\n");
+    assert!(e.contains("es_diode has no parameter width"), "{e}");
+    let e = err("x\nV1 a 0 1\nN1 a 0 b dx\n.model dx es_diode\n.op\n");
+    assert!(e.contains("2 terminals, 3 nodes"), "{e}");
+    let e = err("x\nV1 a 0 1\nN1 a 0 dx\n.model dx psp103va\n.op\n");
+    assert!(e.contains("not a module of a loaded OSDI library") && e.contains("es_diode"), "{e}");
+    let e = err("x\nV1 a 0 1\nN1 a 0 0 0 mx\n.model mx es_mos type=2\n.op\n");
+    assert!(e.contains("parameter type is outside its range"), "{e}");
+    let e = err("x\nV1 a 0 1\nN1 a 0 0 0 mx\n.model mx es_mos type=0.5\n.op\n");
+    assert!(e.contains("takes a whole number"), "{e}");
+    // a parameter the module does not have is reported, and the circuit still runs
+    let (tables, warnings) = simulate("x\nV1 a 0 1\nR1 a b 1k\nN1 b 0 dx\n.model dx es_diode level=3\n.op\n", &[], &ParseOptions { osdi: vec![library()], ..Default::default() }).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("no parameter level")), "{warnings:?}");
+    assert!(signal(&tables[0], "v(b)")[0] > 0.5);
+}
+
+#[test]
+fn libraries_named_in_the_netlist_and_conditional_blocks() {
+    let lib = library();
+    // `.osdi` in the netlist, and the `pre_osdi` of an ngspice control block
+    for load in [format!(".osdi \"{}\"", lib.display()), format!(".control\npre_osdi \"{}\"\n.endc", lib.display())] {
+        let net = format!("x\n{load}\nV1 a 0 1\nR1 a b 1k\nN1 b 0 dx\n.model dx es_diode\n.op\n");
+        let t = simulate(&net, &[], &ParseOptions::default()).unwrap().0;
+        assert!(signal(&t[0], "v(b)")[0] > 0.5);
+    }
+    // a subcircuit that chooses its device by a parameter, as foundry libraries do, with the
+    // model defined after its use and a model parameter that depends on the instance
+    let sub = "
+.subckt dio a c big=0 scale=1
+.if (big == 1)
+  N1 a c dx area=10
+.elseif (big == 2)
+  N1 a c dx area=100
+.else
+  N1 a c dx area='1*scale'
+.endif
+.model dx es_diode is='1e-14*scale'
+.ends
+";
+    let one = |inst: &str| {
+        let net = format!("x\nV1 a 0 1\nR1 a b 1k\n{inst}\n{sub}.op\n");
+        let t = run(&net);
+        signal(&t[0], "v(b)")[0]
+    };
+    let plain = |area: f64, is: f64| {
+        let t = run(&format!("x\nV1 a 0 1\nR1 a b 1k\nN1 b 0 dx area={area}\n.model dx es_diode is={is}\n.op\n"));
+        signal(&t[0], "v(b)")[0]
+    };
+    assert!((one("X1 b 0 dio") - plain(1.0, 1e-14)).abs() < 1e-12);
+    assert!((one("X1 b 0 dio big=1") - plain(10.0, 1e-14)).abs() < 1e-12);
+    assert!((one("X1 b 0 dio big=2") - plain(100.0, 1e-14)).abs() < 1e-12);
+    assert!((one("X1 b 0 dio big=3 scale=4") - plain(4.0, 4e-14)).abs() < 1e-12);
+    assert!(one("X1 b 0 dio big=2") < one("X1 b 0 dio big=1"));
+    // conditions at the top level, with a parameter defined inside a branch
+    let top = |sel: i32| {
+        let t = run(&format!("x\n.param sel={sel}\n.if (sel > 0)\n.param r=2k\n.else\n.param r=1k\n.endif\nV1 a 0 1\nR1 a b {{r}}\nR2 b 0 1k\n.op\n"));
+        signal(&t[0], "v(b)")[0]
+    };
+    assert!((top(1) - 1.0 / 3.0).abs() < 1e-12 && (top(0) - 0.5).abs() < 1e-12);
+    let e = format!("{:#}", try_run("x\n.if (1)\nV1 a 0 1\nR1 a 0 1\n.op\n").unwrap_err());
+    assert!(e.contains(".if without .endif"), "{e}");
+}

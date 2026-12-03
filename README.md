@@ -13,17 +13,25 @@ solver, analyses), a command-line program and a Python package.
 ## Status
 
 Version 0.1.0 is a private preview. Its results agree with ngspice 45 to
-within 0.09 % of the signal range on seventeen circuits that cover every device
-model, the formula sources, the transmission line and every analysis
-([validation](docs/validation.md)). The MOSFET model is
-level 1; the models that foundry kits use (BSIM) are the first item of the
-[roadmap](docs/features.md), as is the GPU engine for Monte Carlo batches.
+within 0.09 % of the signal range on twenty-four circuits that cover every
+device model, the formula sources, the transmission line, compiled models
+and every analysis ([validation](docs/validation.md)). The built-in MOSFET
+model is level 1. The models that foundry kits use come as OSDI libraries
+compiled from Verilog-A, which electronsim loads; that interface agrees with
+ngspice on a hand-written library, and no compiled foundry model has been
+run yet ([compact models](docs/guide/compact-models.md)). The GPU engine for
+Monte Carlo batches is on the [roadmap](docs/features.md).
 
 ## Features
 
-- **Netlists:** elements `R C L K V I E G F H B T D Q M S X`, `.model`,
+- **Netlists:** elements `R C L K V I E G F H B T D Q M S X N`, `.model`,
   nested `.subckt` with parameters, `.param` with expressions, `.func`,
-  `.include`, `.lib`, `.ic`, `.nodeset`, `.options`, `.temp`.
+  `.include`, `.lib`, `.if`/`.else`/`.endif`, `.ic`, `.nodeset`, `.options`,
+  `.temp`.
+- **Compact models from Verilog-A:** OSDI libraries (versions 0.3 and 0.4,
+  as OpenVAF writes them and ngspice loads them) with `.osdi FILE`; their
+  modules are model types and `N` elements their devices, with internal
+  nodes, limiting, noise and operating-point variables.
 - **Sources by formula:** `B` sources (a voltage, a current or a nonlinear
   charge), `value = {...}`, `POLY` and `TABLE` on controlled sources, with
   exact derivatives.

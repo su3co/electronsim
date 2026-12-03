@@ -165,3 +165,31 @@ def test_s_parameters_between_the_ports_of_a_netlist():
     table = res[0] if isinstance(res, (list, tuple)) else res
     np.testing.assert_allclose(table["s21"], sp["s21"])
 
+
+def osdi_library():
+    for profile in ("release", "debug"):
+        for name in ("libosdi_testmodels.so", "libosdi_testmodels.dylib", "osdi_testmodels.dll"):
+            if (ROOT / "target" / profile / name).is_file():
+                return ROOT / "target" / profile / name
+    return None
+
+
+@pytest.mark.skipif(osdi_library() is None, reason="the OSDI test library is not built (cargo build --release -p osdi-testmodels -p osdi-testmodels-v04)")
+def test_compact_models_from_an_osdi_library():
+    lib = osdi_library()
+    info = es.osdi_modules(lib)
+    assert [m["name"] for m in info["modules"]] == ["es_diode", "es_mos"]
+    diode = info["modules"][0]
+    assert diode["terminals"] == ["A", "C"] and diode["internal_nodes"] == ["CI"]
+    assert {p["name"]: p["of"] for p in diode["parameters"]}["rs"] == "model"
+    # the compiled diode beside the built-in one of the same equations
+    net = "V1 in 0 dc 1\nR1 in a 100\nN1 a 0 dx\nR2 in b 100\nD1 b 0 dr\n.model dx es_diode is=2e-14 n=1.1 rs=2\n.model dr d (is=2e-14 n=1.1 rs=2)\n.options reltol=1e-7\n"
+    dc = es.Circuit(net, osdi=[lib]).dc("v1", -1, 2, 0.05)
+    np.testing.assert_allclose(dc["v(a)"], dc["v(b)"], atol=1e-7)
+    assert "v(n1#ci)" in dc.names
+    # the library named by the netlist itself
+    op = es.Circuit(f'.osdi "{lib}"\n' + net).op()
+    assert abs(op["v(a)"] - op["v(b)"]) < 1e-7
+    with pytest.raises(RuntimeError, match="not a module of a loaded OSDI library"):
+        es.Circuit(net)
+

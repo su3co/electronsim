@@ -1,8 +1,9 @@
 //! `electronsim` command-line interface.
 //!
 //! ```text
-//! electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N]
+//! electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...]
 //! electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR]
+//! electronsim models LIBRARY.osdi [--json]
 //! electronsim info
 //! ```
 //!
@@ -34,6 +35,7 @@ fn parse_options(path: &Path, args: &[String]) -> Result<ParseOptions> {
     if let Some(s) = opt(args, "--seed") {
         o.seed = Some(s.parse().context("--seed takes an integer")?);
     }
+    o.osdi = opts_all(args, "--osdi").into_iter().map(PathBuf::from).collect();
     Ok(o)
 }
 
@@ -163,6 +165,35 @@ fn mc(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// What an OSDI library holds: its modules, their terminals and parameters.
+fn models(args: &[String]) -> Result<()> {
+    let path = args.first().ok_or_else(|| anyhow!("usage: electronsim models LIBRARY.osdi [--json]"))?;
+    let lib = electronsim_core::osdi::load(Path::new(path))?;
+    let d = electronsim_core::osdi::describe(&lib);
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::to_string_pretty(&d)?);
+        return Ok(());
+    }
+    println!("{} (OSDI {})", lib.path.display(), d["osdi"].as_str().unwrap_or(""));
+    for m in d["modules"].as_array().into_iter().flatten() {
+        let list = |k: &str| m[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        println!("\nmodule {}: terminals {}{}", m["name"].as_str().unwrap_or(""), list("terminals"), if list("internal_nodes").is_empty() { String::new() } else { format!("; internal nodes {}", list("internal_nodes")) });
+        for of in ["instance", "model"] {
+            let ps: Vec<&serde_json::Value> = m["parameters"].as_array().into_iter().flatten().filter(|p| p["of"] == of).collect();
+            println!("  parameters of the {of} ({}):", ps.len());
+            for p in ps {
+                let units = p["units"].as_str().filter(|u| !u.is_empty()).map(|u| format!(" [{u}]")).unwrap_or_default();
+                println!("    {:<14} {:<8} {}{units}", p["name"].as_str().unwrap_or(""), p["type"].as_str().unwrap_or(""), p["description"].as_str().unwrap_or(""));
+            }
+        }
+        let ops = m["operating_point"].as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        if !ops.is_empty() {
+            println!("  operating point: {ops}");
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(|s| s.as_str()) {
@@ -174,13 +205,14 @@ fn main() {
             println!("electronsim {}", electronsim_core::VERSION);
             println!("elements: R C L K V I E G F H B T Y D Q M S X; analyses: .op .dc .ac .tran .noise .tf .sp");
             println!("sources and blocks: formulas (B, value=, POLY, TABLE, .func), ideal transmission lines, S-parameter blocks from Touchstone files");
-            println!("device models: diode, bipolar (Gummel-Poon), MOSFET level 1, voltage-controlled switch");
+            println!("device models: diode, bipolar (Gummel-Poon), MOSFET level 1, voltage-controlled switch; compact models from OSDI libraries (N elements)");
             Ok(())
         }
         Some("mc") => mc(&args[1..]),
+        Some("models") => models(&args[1..]),
         Some(p) if !p.starts_with('-') => run(&args),
         _ => {
-            eprintln!("electronsim {}: SPICE circuit simulator\n\nusage:\n  electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N]\n  electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR]\n  electronsim info", electronsim_core::VERSION);
+            eprintln!("electronsim {}: SPICE circuit simulator\n\nusage:\n  electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...]\n  electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR]\n  electronsim models LIBRARY.osdi [--json]\n  electronsim info", electronsim_core::VERSION);
             std::process::exit(2);
         }
     };

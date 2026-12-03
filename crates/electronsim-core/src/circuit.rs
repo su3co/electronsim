@@ -408,6 +408,8 @@ pub enum BMode {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Kind {
+    /// A compact model from an OSDI library (compiled from Verilog-A).
+    Osdi(crate::osdi::Device),
     Resistor { a: Node, b: Node, r: f64, tc1: f64, tc2: f64 },
     Capacitor { a: Node, b: Node, c: f64, ic: Option<f64> },
     Inductor { a: Node, b: Node, l: f64, ic: Option<f64> },
