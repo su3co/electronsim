@@ -66,6 +66,11 @@ maturin develop --release                   # the Python package
 cargo build --release -p electronsim-cli    # the `electronsim` command
 ```
 
+It builds and passes its tests on Linux (x86_64 and aarch64), macOS (Apple
+silicon and Intel) and Windows (x86_64): the `wheels` workflow builds a wheel
+for each, installs it in a clean environment with Python 3.10 and 3.14 and
+runs the tests there. One wheel per platform serves every Python from 3.10.
+
 ## Example
 
 ```python
