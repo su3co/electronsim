@@ -1,0 +1,27 @@
+"""Smoke test of an installed electronsim wheel: import and a small circuit
+through every kind of analysis.
+
+    python smoke_test.py
+"""
+
+import numpy as np
+
+import electronsim as es
+
+print(f"electronsim {es.__version__}")
+ckt = es.Circuit("V1 in 0 dc 1 ac 1 pulse(0 1 0 1n 1n 1m 2m)\nR1 in out 1k\nC1 out 0 159.154943n\n")
+assert abs(ckt.op()["v(out)"] - 1.0) < 1e-9
+ac = ckt.ac("lin", 1, 1e3, 1e3)
+assert abs(ac["v(out)"][0] - (0.5 - 0.5j)) < 1e-6, ac["v(out)"]
+tran = ckt.tran(1e-6, 1e-3)
+k = np.argmin(abs(tran.time - 159.154943e-6))
+assert abs(tran["v(out)"][k] - (1 - np.exp(-1))) < 2e-3, tran["v(out)"][k]
+noise = ckt.noise("v(out)", "v1", "dec", 2, 10, 1e5)
+assert noise["onoise"][0] > 0
+# a nonlinear circuit: an inverter of two transistors
+inv = es.Circuit("Vdd vdd 0 3.3\nVin in 0 0\nM1 out in 0 0 nch w=2u l=0.5u\nM2 out in vdd vdd pch w=5u l=0.5u\n.model nch nmos (vto=0.7 kp=110u)\n.model pch pmos (vto=-0.9 kp=45u)\n")
+dc = inv.dc("vin", 0, 3.3, 0.1)
+assert dc["v(out)"][0] > 3.2 and dc["v(out)"][-1] < 0.1
+sp = es.Circuit("V1 a 0 dc 0 portnum 1\nR1 a b 50\nV2 b 0 dc 0 portnum 2\n").sparameters(None, "lin", 1, 1e6, 1e6)
+assert abs(sp["s21"][0] - 2 / 3) < 1e-9
+print("smoke test passed")
