@@ -4,7 +4,7 @@ use std::process::Command;
 
 fn netlist(dir: &std::path::Path) -> std::path::PathBuf {
     let p = dir.join("rc.cir");
-    std::fs::write(&p, "rc filter\nV1 in 0 dc 1 ac 1\nR1 in out 1k\nC1 out 0 159.154943n\n.op\n.ac lin 1 1k 1k\n.end\n").unwrap();
+    std::fs::write(&p, "rc filter\nV1 in 0 dc 1 ac 1\nR1 in out 1k\nC1 out 0 159.154943n\n.op\n.ac lin 1 1k 1k\n.print ac v(out)\n.end\n").unwrap();
     p
 }
 
@@ -17,6 +17,7 @@ fn json_document_holds_every_table() {
     assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
     let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     assert_eq!(doc["format"], "electronsim/1");
+    assert_eq!(doc["outputs"], serde_json::json!(["v(out)"]));
     let tables = doc["tables"].as_array().unwrap();
     assert_eq!(tables.len(), 2);
     assert_eq!(tables[0]["kind"], "op");

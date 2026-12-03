@@ -12,7 +12,9 @@ device and, with `--out`, writes one CSV file per analysis (`op.csv`,
 `tran.csv`, ...; complex signals as `re(...)` and `im(...)` columns).
 `--json` writes one JSON document for programs: every table with its signal
 names, sweep, values (`data`, and `imag` for complex signals) and scalars
-(`meta`), and the warnings. `--param` replaces the value of a `.param`;
+(`meta`), the warnings, and the signals the netlist asks for with `.print`,
+`.plot`, `.save` or `.probe` (`outputs`; the tables hold every signal, these
+are the ones to show). `--param` replaces the value of a `.param`;
 `--seed` draws one sample of the statistical parameters.
 
 `electronsim mc` runs the first analysis of the netlist for `N` samples and

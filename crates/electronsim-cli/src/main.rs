@@ -102,7 +102,9 @@ fn run(args: &[String]) -> Result<()> {
         }
     }
     if let Some(file) = opt(args, "--json") {
-        let doc = serde_json::json!({"format": "electronsim/1", "version": electronsim_core::VERSION, "netlist": path.display().to_string(), "seconds": t0.elapsed().as_secs_f64(), "warnings": warnings, "tables": tables});
+        // the signals the netlist asks for (.print, .plot, .save, .probe): every signal is in the tables, these are the ones to show
+        let outputs = electronsim_core::parse::parse_with(&text, &o).map(|c| c.outputs).unwrap_or_default();
+        let doc = serde_json::json!({"format": "electronsim/1", "version": electronsim_core::VERSION, "netlist": path.display().to_string(), "seconds": t0.elapsed().as_secs_f64(), "warnings": warnings, "outputs": outputs, "tables": tables});
         std::fs::write(file, serde_json::to_string(&doc)?).with_context(|| format!("writing {file}"))?;
         println!("wrote {file}");
     }
@@ -157,9 +159,14 @@ fn mc(args: &[String]) -> Result<()> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(|s| s.as_str()) {
-        Some("info") | Some("--version") | Some("-V") => {
+        Some("--version") | Some("-V") => {
             println!("electronsim {}", electronsim_core::VERSION);
-            println!("elements: R C L K V I E G F H D Q M S X; analyses: .op .dc .ac .tran .noise .tf");
+            Ok(())
+        }
+        Some("info") => {
+            println!("electronsim {}", electronsim_core::VERSION);
+            println!("elements: R C L K V I E G F H B T Y D Q M S X; analyses: .op .dc .ac .tran .noise .tf .sp");
+            println!("sources and blocks: formulas (B, value=, POLY, TABLE, .func), ideal transmission lines, S-parameter blocks from Touchstone files");
             println!("device models: diode, bipolar (Gummel-Poon), MOSFET level 1, voltage-controlled switch");
             Ok(())
         }
