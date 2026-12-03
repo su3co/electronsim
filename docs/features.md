@@ -136,13 +136,14 @@ transmission line or an S-parameter block, a mesh, and a factorisation of
 more than 100 000 updates stay on the CPU altogether.
 
 The GPU agrees with the CPU to rounding (tests of `electronsim-wgpu`, on an
-NVIDIA RTX PRO 6000 and an AMD Radeon 8060S). It is not faster than these
-machines' CPUs. `cargo run --release -p electronsim-wgpu --example
+NVIDIA RTX PRO 6000 and an AMD Radeon 8065S; the sweep test of the Python
+package, with the wheels the release workflow builds, on these two and on an
+NVIDIA GB10 under arm64 Linux). It is not faster than these machines' CPUs. `cargo run --release -p electronsim-wgpu --example
 batch_bench` solves the same batches on both (an amplifier with a ladder
 behind it at three sizes, then two meshes; samples times frequencies;
 seconds, best of three, the GPU's with the transfer of the results):
 
-| Unknowns | Updates of the factorisation | Systems | 128 CPU threads | RTX PRO 6000 | 32 CPU threads | Radeon 8060S |
+| Unknowns | Updates of the factorisation | Systems | 128 CPU threads | RTX PRO 6000 | 32 CPU threads | Radeon 8065S |
 |---|---|---|---|---|---|---|
 | 20 | 19 | 400 000 | 0.007 | 0.031 | 0.012 | 0.055 |
 | 210 | 209 | 100 000 | 0.012 | 0.031 | 0.032 | 0.089 |
