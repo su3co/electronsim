@@ -48,7 +48,8 @@ BSIM-CMG (FinFET): running a kit is what the first roadmap item unlocks.
 | Noise with per-device contributions | yes |
 | Transfer function | yes |
 | S-parameters of a circuit (`.sp` between RF ports, or between named nodes from Python), written as a Touchstone file | yes: each port with its own reference resistance |
-| Sensitivity, pole-zero, distortion | no |
+| Pole-zero | yes, for circuits of lumped elements up to a few thousand unknowns |
+| Sensitivity, distortion | no |
 | Periodic steady state, harmonic balance, envelope | no |
 | Monte Carlo | yes, in parallel on CPU cores |
 | Corners and parameter sweeps | through parameters and the Python API |

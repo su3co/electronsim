@@ -472,6 +472,8 @@ pub enum Analysis {
     Tf { out: Node, reference: Node, input: String },
     /// S-parameters between the RF ports of the circuit (`.sp`).
     Sp { kind: SweepKind, points: usize, fstart: f64, fstop: f64 },
+    /// Poles and zeros of the transfer function from a source to an output (`.pz`).
+    Pz { out: Node, reference: Node, input: String },
 }
 
 /// An RF port: a voltage source written with `portnum`. It stands for a

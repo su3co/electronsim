@@ -57,6 +57,48 @@ integrated over the band.
 `.tf v(out[,ref]) source`, `ckt.tf(output, source)`: the DC small-signal
 gain, the resistance seen by the source and the resistance at the output.
 
+## Poles and zeros
+
+`.pz v(out[,ref]) source`, `ckt.pz(output, source)`: the poles and zeros of
+the small-signal transfer function from an independent source to an output
+voltage, at the operating point, in rad/s, with the gain at zero frequency.
+
+```python
+import electronsim as es
+
+# two gain stages and a compensation capacitor between them
+ckt = es.Circuit("""
+Vin in 0 dc 0 ac 1
+G1 0 a in 0 1m
+R1 a 0 100k
+C1 a 0 1p
+G2 0 out a 0 -10m
+R2 out 0 10k
+C2 out 0 5p
+Cc a out 2p
+""")
+pz = ckt.pz("v(out)", "vin")
+print([f"{abs(p):.4g}" for p in pz.poles_hz], [f"{z.real:.4g}" for z in pz.zeros_hz], f"{pz.gain:.0f}")
+```
+
+```text
+['7814', '1.907e+08'] ['7.958e+08'] -10000
+```
+
+The capacitor splits the poles (7.8 kHz and 191 MHz) and feeds forward: a
+zero in the right half-plane at `gm2 / Cc`. `pz.at(frequencies)` is the
+transfer function from the poles, the zeros and the gain; it agrees with the
+AC analysis of the same circuit to eight digits.
+
+The linearised circuit is `(G + s C) x = b u`. The poles are the finite
+eigenvalues of that matrix pencil and the zeros those of the pencil with the
+input and the output added; each candidate is then polished on the circuit's
+own sparse matrix and kept only if the circuit has a root there, which
+removes the eigenvalues at infinity that rounding makes finite. The
+eigenvalue step works on dense matrices, so the analysis is for circuits of
+up to a few thousand unknowns, and of lumped elements: a transmission line
+or an S-parameter block has no finite set of poles.
+
 ## S-parameters
 
 `ckt.sparameters(ports, sweep, points, fstart, fstop, z0=50)` gives the

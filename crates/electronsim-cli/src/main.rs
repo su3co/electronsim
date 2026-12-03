@@ -95,6 +95,13 @@ fn run(args: &[String]) -> Result<()> {
             "op" => print_op(t),
             "tf" => println!("transfer function: gain {:.6e}, input resistance {:.6e}, output resistance {:.6e}", t.data[0][0], t.data[1][0], t.data[2][0]),
             "noise" => println!("noise: {} points, integrated output {:.4e} V^2, input-referred {:.4e}", t.sweep.len(), t.meta["total_output"].as_f64().unwrap_or(0.0), t.meta["total_input"].as_f64().unwrap_or(0.0)),
+            "pz" => {
+                println!("poles and zeros (gain at zero frequency: {}):", t.meta["gain"].as_f64().map(|g| format!("{g:.6e}")).unwrap_or_else(|| "infinite".into()));
+                for (i, n) in t.names.iter().enumerate() {
+                    let (re, im) = (t.data[i][0], t.imag.as_ref().map(|m| m[i][0]).unwrap_or(0.0));
+                    println!("  {n:<8} {re:>14.6e} {im:>+14.6e}j rad/s   ({:.6e} Hz)", (re * re + im * im).sqrt() / (2.0 * std::f64::consts::PI));
+                }
+            }
             k => println!("{k}: {} points of {} signals", t.sweep.len(), t.names.len()),
         }
         if let Some(dir) = &out {
@@ -203,7 +210,7 @@ fn main() {
         }
         Some("info") => {
             println!("electronsim {}", electronsim_core::VERSION);
-            println!("elements: R C L K V I E G F H B T Y D Q M S X; analyses: .op .dc .ac .tran .noise .tf .sp");
+            println!("elements: R C L K V I E G F H B T Y D Q M S X; analyses: .op .dc .ac .tran .noise .tf .pz .sp");
             println!("sources and blocks: formulas (B, value=, POLY, TABLE, .func), ideal transmission lines, S-parameter blocks from Touchstone files");
             println!("device models: diode, bipolar (Gummel-Poon), MOSFET level 1, voltage-controlled switch; compact models from OSDI libraries (N elements)");
             Ok(())

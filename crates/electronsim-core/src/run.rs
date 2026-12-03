@@ -46,6 +46,8 @@ pub enum Request {
     Tran { tstep: f64, tstop: f64, #[serde(default)] tstart: f64, #[serde(default)] tmax: Option<f64>, #[serde(default)] uic: bool },
     Noise { output: String, #[serde(default)] reference: Option<String>, input: String, sweep: String, points: usize, fstart: f64, fstop: f64 },
     Tf { output: String, #[serde(default)] reference: Option<String>, input: String },
+    /// Poles and zeros of the transfer function from `input` to `output`.
+    Pz { output: String, #[serde(default)] reference: Option<String>, input: String },
     /// S-parameters seen from `ports` (pairs of node names, the second one
     /// often `0`), every port with the reference resistance `z0`.
     Sp { ports: Vec<(String, String)>, #[serde(default = "fifty")] z0: f64, sweep: String, points: usize, fstart: f64, fstop: f64 },
@@ -106,6 +108,10 @@ impl Request {
                 None => 0,
             }, input: input.to_ascii_lowercase(), kind: kind_of(sweep)?, points: *points, fstart: *fstart, fstop: *fstop },
             Request::Tf { output, reference, input } => Analysis::Tf { out: node_of(e, output)?, reference: match reference {
+                Some(r) => node_of(e, r)?,
+                None => 0,
+            }, input: input.to_ascii_lowercase() },
+            Request::Pz { output, reference, input } => Analysis::Pz { out: node_of(e, output)?, reference: match reference {
                 Some(r) => node_of(e, r)?,
                 None => 0,
             }, input: input.to_ascii_lowercase() },
@@ -170,6 +176,19 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
             Table { kind: "noise".into(), sweep_name: "frequency".into(), sweep: r.freqs.clone(), names, data, imag: None, meta: json!({"total_output": r.total_output, "total_input": r.total_input}) }
         }
         Outcome::Sp(r) => sp_table(r),
+        // one row per pole, then per zero: real and imaginary part in rad/s
+        Outcome::Pz(r) => {
+            let all: Vec<(String, num_complex::Complex64)> = r.poles.iter().enumerate().map(|(i, p)| (format!("pole{}", i + 1), *p)).chain(r.zeros.iter().enumerate().map(|(i, z)| (format!("zero{}", i + 1), *z))).collect();
+            Table {
+                kind: "pz".into(),
+                sweep_name: String::new(),
+                sweep: vec![0.0],
+                names: all.iter().map(|(n, _)| n.clone()).collect(),
+                data: all.iter().map(|(_, s)| vec![s.re]).collect(),
+                imag: Some(all.iter().map(|(_, s)| vec![s.im]).collect()),
+                meta: json!({"poles": r.poles.len(), "zeros": r.zeros.len(), "gain": if r.gain.is_finite() { json!(r.gain) } else { Value::Null }, "unit": "rad/s"}),
+            }
+        }
         Outcome::Tf(r) => Table { kind: "tf".into(), sweep_name: String::new(), sweep: vec![0.0], names: vec!["gain".into(), "input_resistance".into(), "output_resistance".into()], data: vec![vec![r.gain], vec![r.input_resistance], vec![r.output_resistance]], imag: None, meta: json!({}) },
     }
 }

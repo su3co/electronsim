@@ -3,7 +3,7 @@
 //! Elements `R C L K V I E G F H B T D Q M S X`, `.model`, `.subckt`
 //! (nested, with parameters), `.param`, `.func`, `.include`, `.lib`,
 //! `.if/.elseif/.else/.endif`, `.global`, `.temp`, `.options`, `.ic`,
-//! `.nodeset`, the analyses `.op .dc .ac .tran .noise .tf .sp`, and
+//! `.nodeset`, the analyses `.op .dc .ac .tran .noise .tf .pz .sp`, and
 //! `.print/.plot/.save/.probe`. The first line is the title, as in every
 //! SPICE. Expressions go in braces or quotes.
 //!
@@ -1193,6 +1193,14 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             let t = tokens(after);
             let (out, reference) = (ctx.circuit.find_node(&o).ok_or_else(|| anyhow!("{line}: node {o:?} does not exist"))?, ctx.circuit.find_node(&r).ok_or_else(|| anyhow!("{line}: node {r:?} does not exist"))?);
             ctx.circuit.analyses.push(Analysis::Tf { out, reference, input: t.first().cloned().ok_or_else(|| anyhow!("{line}: the input source is missing"))? });
+        }
+        ".pz" => {
+            let refs = voltage_refs(line);
+            let (o, r) = refs.first().cloned().ok_or_else(|| anyhow!("{line}: .pz takes v(out[,ref]) source"))?;
+            let after = &line[line.find(')').unwrap() + 1..];
+            let t = tokens(after);
+            let (out, reference) = (ctx.circuit.find_node(&o).ok_or_else(|| anyhow!("{line}: node {o:?} does not exist"))?, ctx.circuit.find_node(&r).ok_or_else(|| anyhow!("{line}: node {r:?} does not exist"))?);
+            ctx.circuit.analyses.push(Analysis::Pz { out, reference, input: t.first().cloned().ok_or_else(|| anyhow!("{line}: the input source is missing"))? });
         }
         ".temp" => ctx.circuit.options.temp = num(1, scope)?,
         ".options" | ".option" => {

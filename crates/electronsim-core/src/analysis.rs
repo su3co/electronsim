@@ -69,6 +69,15 @@ pub struct TfResult {
     pub output_resistance: f64,
 }
 
+/// Poles and zeros (rad/s) of a transfer function, with its gain at zero
+/// frequency (infinite with a pole there, zero with a zero there).
+#[derive(Clone, Debug)]
+pub struct PzResult {
+    pub poles: Vec<Complex64>,
+    pub zeros: Vec<Complex64>,
+    pub gain: f64,
+}
+
 /// The S-parameters of a circuit over frequency.
 #[derive(Clone, Debug)]
 pub struct SpResult {
@@ -511,6 +520,181 @@ impl Engine {
         Ok(r)
     }
 
+    /// Poles and zeros of the small-signal transfer function from an
+    /// independent source to the voltage between `out` and `reference`, at
+    /// the operating point.
+    ///
+    /// The linearised circuit is `(G + s C) x = b u`, `y = c^T x`. Its poles
+    /// are the finite eigenvalues of the pencil `(G, -C)`; its zeros those
+    /// of the pencil of the system matrix `[[G, -b], [c^T, 0]]` (the values
+    /// of `s` at which an input gives no output). Both come from faer's
+    /// dense LU and eigenvalue solvers on the shift-inverted matrices: the
+    /// analysis is for circuits of up to a few thousand unknowns. Entries
+    /// that are common to the two lists (modes the output does not see)
+    /// cancel and are removed from both.
+    pub fn pz(&mut self, out: usize, reference: usize, input: &str) -> Result<PzResult> {
+        if self.ckt.devices.iter().any(|d| matches!(d.kind, Kind::Tline { .. } | Kind::Nport { .. })) {
+            bail!("a pole-zero analysis needs a circuit of lumped elements: a transmission line or an S-parameter block has no finite set of poles");
+        }
+        let op = self.op()?;
+        let di = self.ckt.find_device(input).ok_or_else(|| anyhow!("pz: no source named {input:?}"))?;
+        let n = self.n;
+        let mut solver: Solver<Complex64> = Solver::new(self.solver.pattern.clone(), self.names.clone());
+        // G is the matrix at zero frequency, C the imaginary part at one radian per second
+        let _ = self.load_ac(&op.x, 0.0, &mut solver);
+        let g: Vec<f64> = solver.values.iter().map(|v| v.re).collect();
+        let _ = self.load_ac(&op.x, 1.0, &mut solver);
+        let c: Vec<f64> = solver.values.iter().map(|v| v.im).collect();
+        let entries = solver.pattern.entries.clone();
+        let mut b = vec![0.0; n];
+        match &self.ckt.devices[di].kind {
+            Kind::Vsource { .. } => b[self.unknown(&format!("i({})", self.ckt.devices[di].name)).unwrap()] = 1.0,
+            Kind::Isource { p, n: nn, .. } => {
+                if *p > 0 {
+                    b[*p - 1] -= 1.0;
+                }
+                if *nn > 0 {
+                    b[*nn - 1] += 1.0;
+                }
+            }
+            _ => bail!("pz: {input} is not an independent source"),
+        }
+        let mut cv = vec![0.0; n];
+        if out > 0 {
+            cv[out - 1] += 1.0;
+        }
+        if reference > 0 {
+            cv[reference - 1] -= 1.0;
+        }
+        // frequencies in units of w0, so that the two matrices have entries of one size
+        let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let (gn, cn) = (norm(&g), norm(&c));
+        if cn == 0.0 {
+            // no capacitor, no inductor: no dynamics
+            return Ok(PzResult { poles: vec![], zeros: vec![], gain: self.tf(out, reference, input)?.gain });
+        }
+        let w0 = gn / cn;
+        // The finite eigenvalues `s` of `A + s B` (`A = G`, `B = C`, or the system matrix with
+        // the input and output lines added): with a shift `w0` on the positive real axis, where
+        // a stable circuit has no pole, `(A + w0 B)^-1 B` has the eigenvalues `1 / (w0 - s)`,
+        // and zero for every equation without dynamics. faer's dense LU and eigenvalue solver.
+        let finite = |m: usize, with_io: bool| -> Result<Vec<Complex64>> {
+            use faer::linalg::solvers::Solve;
+            let mut a = faer::Mat::<f64>::zeros(m, m);
+            let mut bm = faer::Mat::<f64>::zeros(m, m);
+            for (k, (r, col)) in entries.iter().enumerate() {
+                a[(*r as usize, *col as usize)] += g[k] + w0 * c[k];
+                bm[(*r as usize, *col as usize)] += w0 * c[k];
+            }
+            if with_io {
+                // the two added lines get the size of the other entries
+                let scale = gn / (n as f64).sqrt();
+                for i in 0..n {
+                    a[(i, n)] = -b[i] * scale;
+                    a[(n, i)] = cv[i] * scale;
+                }
+            }
+            let mu = a.partial_piv_lu().solve(&bm).eigenvalues().map_err(|e| anyhow!("the eigenvalue solver failed: {e:?}"))?;
+            if mu.iter().any(|x| !x.re.is_finite() || !x.im.is_finite()) {
+                bail!("the circuit has a pole at the shift of the analysis ({w0:.3e} rad/s): it is unstable there");
+            }
+            let mut out = vec![];
+            for x in mu {
+                // in units of w0: mu = 1 / (1 - s / w0); nearly zero for an eigenvalue at infinity
+                if x.norm() > 1e-10 {
+                    let s = (Complex64::new(1.0, 0.0) - Complex64::new(1.0, 0.0) / x) * w0;
+                    // tidy the imaginary part of a real eigenvalue
+                    out.push(if s.im.abs() < 1e-9 * s.norm() { Complex64::new(s.re, 0.0) } else { s });
+                }
+            }
+            Ok(out)
+        };
+        // An eigenvalue at infinity that roundoff has made finite (they come in blocks, and a
+        // block of k is perturbed by the k-th root of the rounding error) is told from a root
+        // by what the circuit does there: `u^T (G + s C)^-1 v` is evaluated with the sparse
+        // solver, the candidate is polished by the secant rule, and it is kept if a root lies
+        // where it was. The same step gives each root the full accuracy of the solver.
+        let mut transfer = |s: Complex64, u: &[f64], v: &[f64]| -> Option<Complex64> {
+            for k in 0..g.len() {
+                solver.values[k] = Complex64::new(g[k], 0.0) + s * c[k];
+            }
+            solver.factor().ok()?;
+            let mut x: Vec<Complex64> = v.iter().map(|q| Complex64::new(*q, 0.0)).collect();
+            solver.solve(&mut x);
+            let y: Complex64 = u.iter().zip(&x).map(|(a, q)| q * *a).sum();
+            y.re.is_finite().then_some(y)
+        };
+        let floor = 1e-9 * w0;
+        let polish = |z0: Complex64, f: &mut dyn FnMut(Complex64) -> Option<Complex64>| -> Option<Complex64> {
+            let (mut a, mut b) = (z0, z0 + 1e-4 * z0.norm().max(1e3 * floor));
+            let (mut fa, mut fb) = (f(a)?, f(b)?);
+            for _ in 0..12 {
+                if fb == fa || fb.norm() == 0.0 {
+                    break;
+                }
+                let next = b - fb * (b - a) / (fb - fa);
+                (a, fa) = (b, fb);
+                b = next;
+                fb = match f(b) {
+                    Some(v) => v,
+                    // the matrix is singular to rounding: this is the root
+                    None => break,
+                };
+                if (b - a).norm() <= 1e-13 * b.norm().max(floor) {
+                    break;
+                }
+            }
+            ((b - z0).norm() <= 1e-2 * z0.norm().max(1e3 * floor)).then_some(if b.norm() < floor {
+                Complex64::new(0.0, 0.0)
+            } else if b.im.abs() < 1e-9 * b.norm() {
+                Complex64::new(b.re, 0.0)
+            } else {
+                b
+            })
+        };
+        // two fixed vectors without a pattern: a natural frequency of the circuit shows between them
+        let probe = |seed: f64| -> Vec<f64> { (0..n).map(|i| ((i as f64 + 1.0) * seed).sin() + 0.1).collect() };
+        let (u1, u2) = (probe(1.7), probe(2.9));
+        let mut poles: Vec<Complex64> = finite(n, false)?.into_iter().filter_map(|z| polish(z, &mut |s| transfer(s, &u1, &u2).map(|y| if y.norm() > 0.0 { 1.0 / y } else { Complex64::new(f64::INFINITY, 0.0) }).or(Some(Complex64::new(0.0, 0.0))))).collect();
+        let mut zeros: Vec<Complex64> = finite(n + 1, true)?.into_iter().filter_map(|z| polish(z, &mut |s| transfer(s, &cv, &b))).collect();
+        // a root found twice (two candidates polished onto it) counts once per multiplicity seen
+        let dedup = |v: &mut Vec<Complex64>| {
+            let mut out: Vec<Complex64> = vec![];
+            for z in v.drain(..) {
+                if !out.iter().any(|o| (*o - z).norm() <= 1e-9 * z.norm().max(floor)) {
+                    out.push(z);
+                }
+            }
+            *v = out;
+        };
+        dedup(&mut poles);
+        dedup(&mut zeros);
+        // a mode that the output does not see, or the input does not move, is in both lists
+        let mut k = 0;
+        while k < poles.len() {
+            let p = poles[k];
+            match zeros.iter().position(|z| (*z - p).norm() <= 1e-6 * p.norm().max(1e-6 * w0)) {
+                Some(j) => {
+                    zeros.swap_remove(j);
+                    poles.swap_remove(k);
+                }
+                None => k += 1,
+            }
+        }
+        let order = |v: &mut Vec<Complex64>| v.sort_by(|x, y| x.norm().total_cmp(&y.norm()).then(x.im.total_cmp(&y.im)));
+        order(&mut poles);
+        order(&mut zeros);
+        let at_zero = |v: &[Complex64]| v.iter().any(|s| s.norm() <= 1e-9 * w0);
+        let gain = if at_zero(&poles) {
+            f64::INFINITY
+        } else if at_zero(&zeros) {
+            0.0
+        } else {
+            self.tf(out, reference, input)?.gain
+        };
+        Ok(PzResult { poles, zeros, gain })
+    }
+
     /// DC small-signal transfer function from a source to an output, with
     /// the input and output resistances.
     pub fn tf(&mut self, out: usize, reference: usize, input: &str) -> Result<TfResult> {
@@ -566,6 +750,7 @@ impl Engine {
                 Analysis::Noise { out: o, reference, input, kind, points, fstart, fstop } => Outcome::Noise(self.noise(o, reference, &input, kind, points, fstart, fstop)?),
                 Analysis::Tf { out: o, reference, input } => Outcome::Tf(self.tf(o, reference, &input)?),
                 Analysis::Sp { kind, points, fstart, fstop } => Outcome::Sp(self.sp(kind, points, fstart, fstop)?),
+                Analysis::Pz { out: o, reference, input } => Outcome::Pz(self.pz(o, reference, &input)?),
             });
         }
         Ok(out)
@@ -587,6 +772,7 @@ pub enum Outcome {
     Noise(NoiseResult),
     Tf(TfResult),
     Sp(SpResult),
+    Pz(PzResult),
 }
 
 #[cfg(test)]
@@ -844,6 +1030,62 @@ R2 b 0 1k
         let op = e.op().unwrap();
         // 2 * 1.5 + 1k * 1.5 mA
         assert!((v(&e, &op.x, "v(b)") - 4.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn poles_and_zeros() {
+        let pz = |net: &str, out: &str, src: &str| {
+            let mut e = engine(net);
+            let o = e.ckt.find_node(out).unwrap();
+            e.pz(o, 0, src).unwrap()
+        };
+        let near = |a: Complex64, re: f64, im: f64| (a - Complex64::new(re, im)).norm() < 1e-8 * (re.abs() + im.abs()).max(1.0);
+        // RC low-pass: one pole at -1/RC
+        let r = pz("lp\nV1 in 0 ac 1\nR1 in out 1k\nC1 out 0 1u\n", "out", "v1");
+        assert!(r.poles.len() == 1 && r.zeros.is_empty() && near(r.poles[0], -1000.0, 0.0) && (r.gain - 1.0).abs() < 1e-12, "{r:?}");
+        // RC high-pass: the same pole and a zero at the origin
+        let r = pz("hp\nV1 in 0 ac 1\nC1 in out 1u\nR1 out 0 1k\n", "out", "v1");
+        assert!(r.poles.len() == 1 && near(r.poles[0], -1000.0, 0.0) && r.zeros.len() == 1 && r.zeros[0].norm() < 1e-6 && r.gain == 0.0, "{r:?}");
+        // series RLC: a complex pair, -R/2L +- j sqrt(1/LC - (R/2L)^2)
+        let r = pz("rlc\nV1 in 0 ac 1\nR1 in a 10\nL1 a out 1m\nC1 out 0 1u\n", "out", "v1");
+        let wd = (1e9f64 - 25e6).sqrt();
+        assert!(r.poles.len() == 2 && r.zeros.is_empty(), "{r:?}");
+        assert!(near(r.poles[0], -5000.0, -wd) && near(r.poles[1], -5000.0, wd), "{r:?}");
+        // lead network: zero at -1/(R1 C1), pole at -(R1 + R2)/(R1 R2 C1)
+        let r = pz("lead\nV1 in 0 ac 1\nR1 in out 9k\nC1 in out 1n\nR2 out 0 1k\n", "out", "v1");
+        assert!(r.zeros.len() == 1 && near(r.zeros[0], -1.0 / 9e-6, 0.0) && r.poles.len() == 1 && near(r.poles[0], -1.0 / 0.9e-6, 0.0) && (r.gain - 0.1).abs() < 1e-12, "{r:?}");
+        // a current source as the input: the impedance of R parallel C
+        let r = pz("z\nI1 0 a ac 1\nR1 a 0 2k\nC1 a 0 1n\n", "a", "i1");
+        assert!(r.poles.len() == 1 && near(r.poles[0], -5e5, 0.0) && (r.gain - 2000.0).abs() < 1e-9, "{r:?}");
+        // an amplifier: the product over the poles and zeros reproduces the frequency response
+        let net = "amp\nVdd vdd 0 3.3\nVin in 0 dc 1.0 ac 1\nRs in g 2k\nRd vdd d 20k\nM1 d g 0 0 nch w=20u l=1u ad=20p as=20p pd=24u ps=24u\nCl d 0 50f\n\
+                   .model nch nmos (level=1 vto=0.7 kp=110u lambda=0.04 tox=14n cgso=0.25n cgdo=0.25n cj=0.5m mj=0.5 cjsw=0.3n mjsw=0.33 pb=0.8)\n";
+        let mut e = engine(net);
+        let d = e.ckt.find_node("d").unwrap();
+        let r = e.pz(d, 0, "vin").unwrap();
+        // the gate-drain capacitance feeds forward: a zero in the right half-plane at gm / Cgd
+        assert!(r.poles.len() == 2 && r.zeros.len() == 1 && r.zeros[0].re > 0.0 && r.gain < -1.0, "{r:?}");
+        assert!(r.poles.iter().all(|p| p.re < 0.0));
+        let ac = e.ac(SweepKind::Dec, 5, 1e3, 1e11).unwrap();
+        let col = e.unknown("v(d)").unwrap();
+        for (f, x) in ac.freqs.iter().zip(&ac.x) {
+            let jw = Complex64::new(0.0, 2.0 * std::f64::consts::PI * f);
+            let mut h = Complex64::new(r.gain, 0.0);
+            for z in &r.zeros {
+                h *= (jw - z) / (-z);
+            }
+            for p in &r.poles {
+                h *= (-p) / (jw - p);
+            }
+            assert!((h - x[col]).norm() < 1e-6 * x[col].norm().max(1e-9), "at {f} Hz: {h} against {}", x[col]);
+        }
+        // a line has no finite set of poles
+        let mut e = engine("t\nV1 in 0 ac 1\nT1 in 0 out 0 z0=50 td=1n\nR1 out 0 50\n");
+        let o = e.ckt.find_node("out").unwrap();
+        assert!(e.pz(o, 0, "v1").unwrap_err().to_string().contains("lumped"));
+        // the directive
+        let ckt = parse("d\nV1 in 0 ac 1\nR1 in out 1k\nC1 out 0 1u\n.pz v(out) v1\n").unwrap();
+        assert!(matches!(ckt.analyses[0], Analysis::Pz { .. }));
     }
 
     #[test]

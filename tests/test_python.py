@@ -193,3 +193,31 @@ def test_compact_models_from_an_osdi_library():
     with pytest.raises(RuntimeError, match="not a module of a loaded OSDI library"):
         es.Circuit(net)
 
+
+def test_poles_and_zeros_reproduce_the_frequency_response():
+    # a two-stage amplifier of controlled sources with a compensation capacitor
+    net = """
+Vin in 0 dc 0 ac 1
+G1 0 a in 0 1m
+R1 a 0 100k
+C1 a 0 1p
+G2 0 out a 0 -10m
+R2 out 0 10k
+C2 out 0 5p
+Cc a out 2p
+"""
+    ckt = es.Circuit(net)
+    pz = ckt.pz("v(out)", "vin")
+    assert len(pz.poles) == 2 and len(pz.zeros) == 1
+    assert np.all(pz.poles.real < 0)
+    # the compensation capacitor feeds forward: a zero at gm2 / Cc
+    np.testing.assert_allclose(pz.zeros[0], 10e-3 / 2e-12, rtol=1e-9)
+    np.testing.assert_allclose(pz.gain, -1e-3 * 100e3 * 10e-3 * 10e3, rtol=1e-9)
+    ac = ckt.ac("dec", 5, 1e2, 1e11)
+    np.testing.assert_allclose(pz.at(ac.sweep), ac["v(out)"], rtol=1e-8)
+    # the dominant pole, by Miller's estimate: 1 / (R1 (C1 + Cc (1 + gm2 R2)))
+    estimate = 1 / (100e3 * (1e-12 + 2e-12 * (1 + 100)))
+    assert abs(abs(pz.poles[0]) / estimate - 1) < 0.05
+    with pytest.raises(RuntimeError, match="lumped"):
+        es.Circuit("V1 in 0 ac 1\nT1 in 0 out 0 z0=50 td=1n\nR1 out 0 50\n").pz("v(out)", "v1")
+

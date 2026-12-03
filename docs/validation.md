@@ -91,7 +91,7 @@ ngspice takes `|x| ** y`. `pwr(x, y)` is `|x| ** y` in both.
 
 ## Against closed forms
 
-`cargo test -p electronsim-core` runs 45 tests. They include:
+`cargo test -p electronsim-core` runs 46 tests. They include:
 
 | Subject | Check |
 |---|---|

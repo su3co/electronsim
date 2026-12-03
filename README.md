@@ -47,8 +47,9 @@ Monte Carlo batches is on the [roadmap](docs/features.md).
   controlled sources.
 - **Analyses:** `.op` (with gmin and source stepping), `.dc` (one or two
   sources), `.ac`, `.tran` (trapezoidal, adaptive step, breakpoints), `.noise`
-  (per-device contributions), `.tf`, and `.sp`: the S-parameters between the
-  RF ports of a circuit, written as a Touchstone file.
+  (per-device contributions), `.tf`, `.pz` (poles and zeros of a transfer
+  function), and `.sp`: the S-parameters between the RF ports of a circuit,
+  written as a Touchstone file.
 - **Monte Carlo:** `gauss`, `agauss`, `unif`, `aunif` in parameters; batches
   run in parallel and come back as arrays over runs.
 - **Solver:** sparse LU with Markowitz ordering that records its pivoting

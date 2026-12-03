@@ -160,6 +160,42 @@ class SParameters:
         return f'YLIN{name} {" ".join(nodes)} file="{path.resolve()}"'
 
 
+class PoleZero:
+    """Poles and zeros of a transfer function (complex, in rad/s), and its
+    gain at zero frequency (infinite with a pole at the origin, zero with a
+    zero there)."""
+
+    def __init__(self, poles, zeros, gain):
+        self.poles = np.asarray(poles, dtype=complex)
+        self.zeros = np.asarray(zeros, dtype=complex)
+        self.gain = float(gain)
+
+    @property
+    def poles_hz(self):
+        return self.poles / (2 * np.pi)
+
+    @property
+    def zeros_hz(self):
+        return self.zeros / (2 * np.pi)
+
+    def at(self, frequency):
+        """The transfer function at frequencies (Hz), from the poles, the
+        zeros and the gain at zero frequency (which must be finite and not
+        zero: no pole or zero at the origin)."""
+        if not np.isfinite(self.gain) or self.gain == 0.0:
+            raise ValueError("the response from poles and zeros needs a finite, non-zero gain at zero frequency")
+        s = 2j * np.pi * np.asarray(frequency, dtype=float)
+        h = np.full(s.shape, self.gain, dtype=complex)
+        for z in self.zeros:
+            h *= (s - z) / (-z)
+        for p in self.poles:
+            h *= (-p) / (s - p)
+        return h
+
+    def __repr__(self):
+        return f"PoleZero({len(self.poles)} poles, {len(self.zeros)} zeros, gain {self.gain:g})"
+
+
 class Circuit:
     """A circuit from SPICE netlist text.
 
@@ -249,6 +285,18 @@ class Circuit:
     def tf(self, output, source, reference=None):
         """DC small-signal gain, input resistance and output resistance."""
         return self._run({"type": "tf", "output": output, "reference": reference, "input": source})
+
+    def pz(self, output, source, reference=None):
+        """Poles and zeros of the small-signal transfer function from an
+        independent source to an output voltage, at the operating point.
+        Returns `PoleZero`: `poles` and `zeros` (complex, rad/s), `gain` (at
+        zero frequency) and the response `at(frequencies)`. For circuits of
+        lumped elements (no transmission line or S-parameter block)."""
+        res = self._run({"type": "pz", "output": output, "reference": reference, "input": source})
+        s = np.asarray(res.data[:, 0], dtype=complex)
+        n = int(res.meta["poles"])
+        gain = res.meta["gain"]
+        return PoleZero(s[:n], s[n:], float("inf") if gain is None else gain)
 
     def monte_carlo(self, runs, analysis="op", signals=(), seed=1, **kwargs):
         """One analysis for `runs` samples of the statistical parameters of
