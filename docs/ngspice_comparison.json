@@ -61,6 +61,56 @@
    "case": "bjt switching",
    "signal": "v(c)",
    "deviation": 0.0006137440062301911
+  },
+  {
+   "case": "transmission line: step into a mismatched line",
+   "signal": "v(a)",
+   "deviation": 4.978559490532546e-06
+  },
+  {
+   "case": "transmission line: step into a mismatched line",
+   "signal": "v(b)",
+   "deviation": 6.763216896925084e-07
+  },
+  {
+   "case": "transmission line: frequency response with a reactive load",
+   "signal": "v(a)",
+   "deviation": 9.103776080231058e-10
+  },
+  {
+   "case": "transmission line: frequency response with a reactive load",
+   "signal": "v(b)",
+   "deviation": 3.433787343126659e-09
+  },
+  {
+   "case": "formula sources: product, cubic and limiter",
+   "signal": "v(m)",
+   "deviation": 0.0006761363636364029
+  },
+  {
+   "case": "formula sources: product, cubic and limiter",
+   "signal": "v(l)",
+   "deviation": 0.0008710054195635517
+  },
+  {
+   "case": "polynomial sources (E and F with POLY)",
+   "signal": "v(o)",
+   "deviation": 8.929368693675998e-05
+  },
+  {
+   "case": "polynomial sources (E and F with POLY)",
+   "signal": "v(f)",
+   "deviation": 0.0002279635258361449
+  },
+  {
+   "case": "formula source in a feedback loop (transient)",
+   "signal": "v(x)",
+   "deviation": 1.1009993145234103e-05
+  },
+  {
+   "case": "formula source in a feedback loop (transient)",
+   "signal": "v(z)",
+   "deviation": 1.3914280938852203e-05
   }
  ]
 }

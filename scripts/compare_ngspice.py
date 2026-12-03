@@ -38,6 +38,11 @@ CASES = [
     dict(name="diode rectifier with a filter", body="V1 in 0 sin(0 5 1meg)\nD1 in out dm\nR1 out 0 1k\nC1 out 0 1n\n", ng="tran 2n 4u", es=("tran", dict(tstep=2e-9, tstop=4e-6)), signals=["v(out)"]),
     dict(name="cmos inverter switching", body="Vdd vdd 0 3.3\nVin in 0 pulse(0 3.3 0.2n 0.1n 0.1n 1n 2.4n)\nM1 out in 0 0 nch w=2u l=0.5u ad=2p as=2p pd=6u ps=6u\nM2 out in vdd vdd pch w=5u l=0.5u ad=5p as=5p pd=12u ps=12u\nCl out 0 30f\n", ng="tran 5p 5n", es=("tran", dict(tstep=5e-12, tstop=5e-9)), signals=["v(out)"]),
     dict(name="bjt switching", body="Vcc vcc 0 5\nVin in 0 pulse(0 3 2n 1n 1n 20n 60n)\nRb in b 4.7k\nRc vcc c 1k\nQ1 c b 0 qn\n", ng="tran 0.1n 60n", es=("tran", dict(tstep=0.1e-9, tstop=60e-9)), signals=["v(c)"]),
+    dict(name="transmission line: step into a mismatched line", body="V1 in 0 pulse(0 1 0 10p 10p 1 2)\nRs in a 25\nT1 a 0 b 0 z0=50 td=1n\nRl b 0 100\n", ng="tran 10p 8n 0 10p", es=("tran", dict(tstep=10e-12, tstop=8e-9, tmax=10e-12)), signals=["v(a)", "v(b)"]),
+    dict(name="transmission line: frequency response with a reactive load", body="V1 in 0 dc 0 ac 1\nRs in a 50\nT1 a 0 b 0 z0=75 td=0.5n\nRl b 0 30\nC1 b 0 1p\n", ng="ac dec 50 10meg 10g", es=("ac", dict(sweep="dec", points=50, fstart=10e6, fstop=10e9)), signals=["v(a)", "v(b)"]),
+    dict(name="formula sources: product, cubic and limiter", body="V1 a 0 1\nV2 b 0 0.7\nB1 m 0 V = v(a)*v(b) + 0.1*v(a)*v(a)*v(a)\nR1 m 0 1k\nB2 0 l I = 1m*tanh(3*v(a))\nR2 l 0 1k\n", ng="dc V1 -2 2 0.05", es=("dc", dict(source="v1", start=-2, stop=2, step=0.05)), signals=["v(m)", "v(l)"]),
+    dict(name="polynomial sources (E and F with POLY)", body="V1 a 0 1\nV2 b 0 2\nE1 o 0 poly(2) a 0 b 0 0.5 1 2 0.1 0.2 0.3\nR1 o 0 1k\nVs a s 0\nRs s 0 1k\nF1 0 f poly(1) Vs 1m 2 300\nRf f 0 1k\n", ng="dc V1 -1 1 0.05", es=("dc", dict(source="v1", start=-1, stop=1, step=0.05)), signals=["v(o)", "v(f)"]),
+    dict(name="formula source in a feedback loop (transient)", body="V1 in 0 sin(0 1 1meg)\nR1 in x 1k\nC1 x 0 100p\nB1 y 0 V = 2*v(x) - 0.5*v(x)*v(x)*v(x)\nR2 y z 2k\nC2 z 0 50p\nG1 x 0 cur = '0.1m*v(z)'\n", ng="tran 2n 4u", es=("tran", dict(tstep=2e-9, tstop=4e-6)), signals=["v(x)", "v(z)"]),
 ]
 
 

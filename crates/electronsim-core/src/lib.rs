@@ -4,6 +4,7 @@
 //! batched engine.
 
 pub mod analysis;
+pub mod behav;
 pub mod circuit;
 pub mod engine;
 pub mod expr;

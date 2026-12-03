@@ -1,11 +1,17 @@
 //! The netlist reader: SPICE syntax to a [`Circuit`].
 //!
-//! Elements `R C L K V I E G F H D Q M S X`, `.model`, `.subckt` (nested,
-//! with parameters), `.param`, `.include`, `.lib`, `.global`, `.temp`,
-//! `.options`, `.ic`, `.nodeset`, the analyses `.op .dc .ac .tran .noise
-//! .tf`, and `.print/.plot/.save/.probe`. The first line is the title, as in
-//! every SPICE. Expressions go in braces or quotes.
+//! Elements `R C L K V I E G F H B T D Q M S X`, `.model`, `.subckt`
+//! (nested, with parameters), `.param`, `.func`, `.include`, `.lib`,
+//! `.global`, `.temp`, `.options`, `.ic`, `.nodeset`, the analyses `.op .dc
+//! .ac .tran .noise .tf`, and `.print/.plot/.save/.probe`. The first line is
+//! the title, as in every SPICE. Expressions go in braces or quotes.
+//!
+//! Sources given by a formula: `B` elements (`V = ...`, `I = ...`, and
+//! `Q = ...` for a nonlinear charge), `E` and `G` sources with
+//! `value = {...}` (`vol =`, `cur =`), with `POLY(n)` and with
+//! `TABLE {...} = (x, y) ...`, and `F` and `H` sources with `POLY(n)`.
 
+use crate::behav::{self, BVar, Funcs, Program, VarText};
 use crate::circuit::*;
 use crate::expr::{Rng, Scope, value};
 use anyhow::{Context, Result, anyhow, bail};
@@ -47,6 +53,59 @@ struct Ctx {
     /// (device index, referenced name, prefix it was used under)
     pending: Vec<(usize, String, String)>,
     rng: Option<Rng>,
+    /// user functions (`.func`)
+    funcs: Funcs,
+    /// currents named in formulas: (name under the instance's prefix, name as written)
+    pending_cur: Vec<(String, String)>,
+}
+
+/// What follows the first `n` fields of a line.
+fn rest_after(line: &str, n: usize) -> &str {
+    let mut r = line.trim_start();
+    for _ in 0..n {
+        r = match r.find(char::is_whitespace) {
+            Some(k) => r[k..].trim_start(),
+            None => "",
+        };
+    }
+    r
+}
+
+/// Compile a formula written inside the subcircuit instance `prefix`.
+fn formula(text: &str, scope: &Scope, prefix: &str, map: &HashMap<String, String>, ctx: &mut Ctx, line: &str) -> Result<Program> {
+    let funcs = std::mem::take(&mut ctx.funcs);
+    let mut cur = vec![];
+    let r = {
+        let mut resolve = |v: &VarText| -> Result<BVar> {
+            Ok(match v {
+                VarText::V(p, n) => BVar::V(node(ctx, p, prefix, map), n.as_deref().map(|n| node(ctx, n, prefix, map)).unwrap_or(0)),
+                VarText::I(d) => {
+                    cur.push((format!("{prefix}{d}"), d.clone()));
+                    BVar::I(format!("{prefix}{d}"))
+                }
+            })
+        };
+        behav::compile(text, scope, &funcs, &mut resolve).with_context(|| line.to_string())
+    };
+    ctx.funcs = funcs;
+    ctx.pending_cur.extend(cur);
+    r
+}
+
+/// Read `.func name(a, b) = expr` (or with the body in braces).
+fn read_func(line: &str, ctx: &mut Ctx) -> Result<()> {
+    let r = rest_after(line, 1);
+    let open = r.find('(').ok_or_else(|| anyhow!("{line}: .func takes name(arguments) = expression"))?;
+    let close = r.find(')').ok_or_else(|| anyhow!("{line}: missing ')'"))?;
+    let name = r[..open].trim().to_string();
+    let args: Vec<String> = r[open + 1..close].split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
+    let body = r[close + 1..].trim().trim_start_matches('=').trim();
+    let body = body.strip_prefix('{').and_then(|b| b.strip_suffix('}')).unwrap_or(body);
+    if name.is_empty() || body.is_empty() {
+        bail!("{line}: .func takes name(arguments) = expression");
+    }
+    ctx.funcs.insert(name, (args, body.to_string()));
+    Ok(())
 }
 
 /// Split a line into tokens: whitespace, commas and parentheses separate,
@@ -216,7 +275,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     let (title, lines) = logical_lines(text, true);
     let base = opts.base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
     let lines: Vec<String> = expand_includes(lines, &base, 0)?.into_iter().map(|l| l.to_ascii_lowercase()).collect();
-    let mut ctx = Ctx { circuit: Circuit::new(&title), subckts: HashMap::new(), models: HashMap::new(), globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new) };
+    let mut ctx = Ctx { circuit: Circuit::new(&title), subckts: HashMap::new(), models: HashMap::new(), globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), funcs: Funcs::new(), pending_cur: vec![] };
     // subcircuit definitions (nested ones are kept inside their parent's lines)
     let mut top = vec![];
     let mut i = 0;
@@ -245,6 +304,8 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     for l in &top {
         if l.starts_with(".model") {
             read_model(l, &mut ctx)?;
+        } else if l.starts_with(".func") {
+            read_func(l, &mut ctx)?;
         } else if l.starts_with(".global") {
             for n in tokens(l).into_iter().skip(1) {
                 ctx.globals.insert(n);
@@ -276,6 +337,29 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
                 }
             }
             _ => {}
+        }
+    }
+    // currents named in formulas: the element of the same subcircuit
+    // instance if there is one, else the top-level element of that name
+    for di in 0..ctx.circuit.devices.len() {
+        let mut fixes = vec![];
+        if let Kind::Behav { prog, .. } = &ctx.circuit.devices[di].kind {
+            for (k, v) in prog.vars.iter().enumerate() {
+                if let BVar::I(name) = v {
+                    if ctx.circuit.find_device(name).is_none() {
+                        let bare = ctx.pending_cur.iter().find(|(full, _)| full == name).map(|(_, b)| b.clone());
+                        match bare.filter(|b| ctx.circuit.find_device(b).is_some()) {
+                            Some(b) => fixes.push((k, b)),
+                            None => bail!("{}: i({name}) refers to an element that does not exist", ctx.circuit.devices[di].name),
+                        }
+                    }
+                }
+            }
+        }
+        if let Kind::Behav { prog, .. } = &mut ctx.circuit.devices[di].kind {
+            for (k, b) in fixes {
+                prog.vars[k] = BVar::I(b);
+            }
         }
     }
     if ctx.circuit.devices.is_empty() {
@@ -480,6 +564,8 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 directive(line, &toks, scope, ctx)?;
             } else if head == ".model" {
                 read_model(line, ctx)?;
+            } else if head == ".func" {
+                read_func(line, ctx)?;
             }
             continue;
         }
@@ -536,18 +622,114 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 let src = read_source(&toks[3..].iter().filter(|t| *t != "=").cloned().collect::<Vec<_>>(), scope, line)?;
                 ctx.circuit.add(&name, if kind == 'v' { Kind::Vsource { p, n, src } } else { Kind::Isource { p, n, src } });
             }
-            'e' | 'g' => {
-                need(6)?;
+            'b' => {
+                need(3)?;
+                let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
+                let rest = rest_after(line, 3);
+                let (key, text) = rest.split_once('=').ok_or_else(|| anyhow!("{line}: a B source takes V = ..., I = ... or Q = ..."))?;
+                let mode = match key.trim() {
+                    "v" => BMode::Voltage,
+                    "i" => BMode::Current,
+                    "q" => BMode::Charge,
+                    other => bail!("{line}: a B source takes V = ..., I = ... or Q = ..., not {other:?} = ..."),
+                };
+                let prog = formula(text, scope, prefix, map, ctx, line)?;
+                ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog });
+            }
+            't' => {
+                need(5)?;
                 let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
-                let v = value(&pos[5], scope)?;
-                ctx.circuit.add(&name, if kind == 'e' { Kind::Vcvs { p: n[0], n: n[1], cp: n[2], cn: n[3], gain: v } } else { Kind::Vccs { p: n[0], n: n[1], cp: n[2], cn: n[3], gm: v } });
+                let mut num = |k: &str| -> Result<Option<f64>> {
+                    match pair(k) {
+                        Some(x) => Ok(Some(value(&x, scope).with_context(|| line.to_string())?)),
+                        None => Ok(None),
+                    }
+                };
+                let z0 = num("z0")?.or(num("zo")?).ok_or_else(|| anyhow!("{line}: a transmission line needs z0 = (its characteristic impedance)"))?;
+                let td = match num("td")? {
+                    Some(td) => td,
+                    None => {
+                        // an electrical length at a frequency: nl wavelengths (a quarter by default) at f
+                        let f = num("f")?.ok_or_else(|| anyhow!("{line}: a transmission line needs td = (its delay), or f = with nl ="))?;
+                        num("nl")?.unwrap_or(0.25) / f
+                    }
+                };
+                if !(z0 > 0.0) || !(td > 0.0) {
+                    bail!("{line}: z0 and the delay of a transmission line must be positive");
+                }
+                ctx.circuit.add(&name, Kind::Tline { p1: n[0], n1: n[1], p2: n[2], n2: n[3], z0, td });
+            }
+            'e' | 'g' => {
+                need(3)?;
+                let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
+                let mode = if kind == 'e' { BMode::Voltage } else { BMode::Current };
+                let rest = rest_after(line, 3);
+                let keyword = |k: &str| -> Option<&str> { rest.strip_prefix(k).map(str::trim_start).and_then(|r| r.strip_prefix('=')) };
+                if pos.get(3).map(String::as_str) == Some("poly") {
+                    // POLY(n) c1+ c1- ... cn+ cn- p0 p1 ...
+                    need(5)?;
+                    let nd = value(&pos[4], scope)? as usize;
+                    if nd == 0 || pos.len() < 5 + 2 * nd + 1 {
+                        bail!("{line}: POLY(n) takes n pairs of controlling nodes, then the coefficients");
+                    }
+                    let vars: Vec<BVar> = (0..nd).map(|k| BVar::V(node(ctx, &pos[5 + 2 * k], prefix, map), node(ctx, &pos[6 + 2 * k], prefix, map))).collect();
+                    let mut coeffs = vec![];
+                    for c in &pos[5 + 2 * nd..] {
+                        coeffs.push(value(c, scope).with_context(|| line.to_string())?);
+                    }
+                    ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog: behav::poly(vars, &coeffs) });
+                } else if let Some(text) = keyword("value").or_else(|| keyword("vol")).or_else(|| keyword("cur")) {
+                    let prog = formula(text, scope, prefix, map, ctx, line)?;
+                    ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog });
+                } else if let Some(r) = rest.strip_prefix("table") {
+                    // TABLE {expression} = (x1, y1) (x2, y2) ...
+                    let r = r.trim_start();
+                    let close = r.find('}').filter(|_| r.starts_with('{')).ok_or_else(|| anyhow!("{line}: TABLE takes {{expression}} = (x1, y1) (x2, y2) ..."))?;
+                    let input = formula(&r[..=close], scope, prefix, map, ctx, line)?;
+                    let mut nums = vec![];
+                    for t in tokens(&r[close + 1..]).iter().filter(|t| *t != "=") {
+                        nums.push(value(t, scope).with_context(|| line.to_string())?);
+                    }
+                    if nums.len() < 4 || nums.len() % 2 != 0 {
+                        bail!("{line}: TABLE needs at least two (x, y) points");
+                    }
+                    let pts: Vec<(f64, f64)> = nums.chunks(2).map(|c| (c[0], c[1])).collect();
+                    if pts.windows(2).any(|w| w[1].0 <= w[0].0) {
+                        bail!("{line}: the abscissae of a TABLE must increase");
+                    }
+                    ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog: behav::table_of(input, pts) });
+                } else {
+                    need(6)?;
+                    let (cp, cn) = (node(ctx, &pos[3], prefix, map), node(ctx, &pos[4], prefix, map));
+                    let v = value(&pos[5], scope).with_context(|| line.to_string())?;
+                    ctx.circuit.add(&name, if kind == 'e' { Kind::Vcvs { p, n, cp, cn, gain: v } } else { Kind::Vccs { p, n, cp, cn, gm: v } });
+                }
             }
             'f' | 'h' => {
                 need(5)?;
                 let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
-                let v = value(&pos[4], scope)?;
-                let d = ctx.circuit.add(&name, if kind == 'f' { Kind::Cccs { p, n, ctrl: usize::MAX, gain: v } } else { Kind::Ccvs { p, n, ctrl: usize::MAX, r: v } });
-                ctx.pending.push((d, pos[3].clone(), prefix.to_string()));
+                if pos[3] == "poly" {
+                    // POLY(n) v1 ... vn p0 p1 ...: the currents of n voltage sources
+                    let nd = value(&pos[4], scope)? as usize;
+                    if nd == 0 || pos.len() < 5 + nd + 1 {
+                        bail!("{line}: POLY(n) takes n controlling voltage sources, then the coefficients");
+                    }
+                    let mut vars = vec![];
+                    for k in 0..nd {
+                        ctx.pending_cur.push((format!("{prefix}{}", pos[5 + k]), pos[5 + k].clone()));
+                        vars.push(BVar::I(format!("{prefix}{}", pos[5 + k])));
+                    }
+                    let mut coeffs = vec![];
+                    for c in &pos[5 + nd..] {
+                        coeffs.push(value(c, scope).with_context(|| line.to_string())?);
+                    }
+                    let mode = if kind == 'f' { BMode::Current } else { BMode::Voltage };
+                    ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog: behav::poly(vars, &coeffs) });
+                } else {
+                    let v = value(&pos[4], scope)?;
+                    let d = ctx.circuit.add(&name, if kind == 'f' { Kind::Cccs { p, n, ctrl: usize::MAX, gain: v } } else { Kind::Ccvs { p, n, ctrl: usize::MAX, r: v } });
+                    ctx.pending.push((d, pos[3].clone(), prefix.to_string()));
+                }
             }
             'd' => {
                 need(4)?;
@@ -668,7 +850,7 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 instantiate(&body, &mut inner, &format!("{name}."), &inner_map, ctx, depth + 1)?;
                 scope.rng = inner.rng.take();
             }
-            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H D Q M S X)"),
+            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T D Q M S X)"),
         }
     }
     Ok(())
@@ -678,7 +860,7 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
     let head = toks[0].as_str();
     let num = |i: usize, scope: &mut Scope| -> Result<f64> { value(toks.get(i).ok_or_else(|| anyhow!("{line}: a value is missing"))?, scope).with_context(|| line.to_string()) };
     match head {
-        ".param" | ".model" | ".global" | ".title" | ".end" | ".endc" => {}
+        ".param" | ".model" | ".func" | ".global" | ".title" | ".end" | ".endc" => {}
         ".op" => ctx.circuit.analyses.push(Analysis::Op),
         ".dc" => {
             let mut sweeps = vec![];
@@ -776,7 +958,7 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                 }
             }
         }
-        ".measure" | ".meas" | ".four" | ".func" | ".step" | ".width" | ".csparam" => ctx.circuit.warnings.push(format!("{head} is not supported and was skipped: {line}")),
+        ".measure" | ".meas" | ".four" | ".step" | ".width" | ".csparam" => ctx.circuit.warnings.push(format!("{head} is not supported and was skipped: {line}")),
         _ => ctx.circuit.warnings.push(format!("unknown directive skipped: {line}")),
     }
     Ok(())

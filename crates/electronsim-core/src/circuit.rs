@@ -1,6 +1,7 @@
 //! The circuit: nodes, devices with their model parameters, sources and the
 //! requested analyses.
 
+use crate::behav::Program;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -391,6 +392,18 @@ impl SwitchModel {
     }
 }
 
+/// What a behavioural source sets between its terminals.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum BMode {
+    /// `V = ...`: the voltage from `p` to `n`.
+    Voltage,
+    /// `I = ...`: the current from `p` through the source to `n`.
+    Current,
+    /// `Q = ...`: the charge of a nonlinear capacitor between `p` and `n`
+    /// (its current is the time derivative, taken by the integrator).
+    Charge,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Kind {
     Resistor { a: Node, b: Node, r: f64, tc1: f64, tc2: f64 },
@@ -409,6 +422,12 @@ pub enum Kind {
     Bjt { c: Node, b: Node, e: Node, s: Node, model: BjtModel, area: f64 },
     Mosfet { d: Node, g: Node, s: Node, b: Node, model: MosModel, w: f64, l: f64, ad: f64, as_: f64, pd: f64, ps: f64, m: f64 },
     Switch { p: Node, n: Node, cp: Node, cn: Node, model: SwitchModel },
+    /// A source given by a formula of voltages, currents and time (`B`
+    /// elements, `E` and `G` sources with `value =`, `POLY` and `TABLE`).
+    Behav { p: Node, n: Node, mode: BMode, prog: Program },
+    /// An ideal (lossless) transmission line between two ports: its
+    /// characteristic impedance and its delay.
+    Tline { p1: Node, n1: Node, p2: Node, n2: Node, z0: f64, td: f64 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

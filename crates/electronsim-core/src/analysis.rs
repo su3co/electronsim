@@ -330,6 +330,16 @@ impl Engine {
                     self.accept(&xn);
                     res.accepted += 1;
                     t += h;
+                    // time points asked for by elements (wave corners arriving at the end of a line)
+                    for tb in self.take_breakpoints() {
+                        if tb > t + 10.0 * hmin && tb < tstop {
+                            let pos = bps.partition_point(|b| *b < tb);
+                            let near = |b: Option<&f64>| b.is_some_and(|b| (*b - tb).abs() <= 1e-9 * tstop.max(tb));
+                            if !near(bps.get(pos)) && !(pos > 0 && near(bps.get(pos - 1))) {
+                                bps.insert(pos, tb);
+                            }
+                        }
+                    }
                     if t >= tstart {
                         res.time.push(t);
                         res.x.push(xn.clone());
@@ -654,5 +664,121 @@ Q1 c b e qn
         let crossings = s.windows(2).filter(|w| (w[0] - 1.65) * (w[1] - 1.65) < 0.0).count();
         assert!(crossings >= 4, "the ring should oscillate: {crossings} crossings");
         assert!(s.iter().cloned().fold(f64::MIN, f64::max) > 3.0 && s.iter().cloned().fold(f64::MAX, f64::min) < 0.3);
+    }
+
+    /// Value of unknown `k` at time `t` (linear interpolation of the time points).
+    fn at(r: &TranResult, k: usize, t: f64) -> f64 {
+        let i = r.time.partition_point(|x| *x < t).clamp(1, r.time.len() - 1);
+        let f = (t - r.time[i - 1]) / (r.time[i] - r.time[i - 1]);
+        r.x[i - 1][k] + f * (r.x[i][k] - r.x[i - 1][k])
+    }
+
+    #[test]
+    fn formula_sources() {
+        let net = "formulas
+.param k=1
+.func sq(x) = x*x
+V1 in 0 1
+Vsense in x 0
+R1 x 0 1k
+Va a 0 2
+Vb b 0 3
+* a voltage, a product, a current into a load, the two POLY forms
+B1 o1 0 V = 2*v(a) + 1
+E1 o2 0 value = {v(a)*v(b)}
+G1 0 o3 cur = 'v(a)/1k'
+R3 o3 0 2k
+E2 o4 0 poly(2) a 0 b 0 0 1 1 0 0.5
+F1 0 o5 poly(1) vsense 0 2
+R5 o5 0 1k
+H1 o6 0 poly(1) vsense 0 3k
+B2 o7 0 V = 1k*i(vsense) + sq(v(a)) + k
+E3 o8 0 table {v(a)} = (0,0) (1,10) (5,50)
+* a nonlinear conductance: (5 - v)/1k = 1m v^2
+V5 s 0 5
+R6 s q 1k
+B3 q 0 I = 1m*v(q)*v(q)
+";
+        let mut e = engine(net);
+        let op = e.op().unwrap();
+        let get = |n: &str| v(&e, &op.x, n);
+        assert!((get("v(o1)") - 5.0).abs() < 1e-9);
+        assert!((get("v(o2)") - 6.0).abs() < 1e-9);
+        assert!((get("v(o3)") - 4.0).abs() < 1e-9);
+        // 0 + a + b + 0 a^2 + 0.5 a b
+        assert!((get("v(o4)") - (2.0 + 3.0 + 0.5 * 6.0)).abs() < 1e-9);
+        assert!((get("v(o5)") - 2.0).abs() < 1e-9);
+        assert!((get("v(o6)") - 3.0).abs() < 1e-9);
+        assert!((get("v(o7)") - (1.0 + 4.0 + 1.0)).abs() < 1e-9);
+        assert!((get("v(o8)") - 20.0).abs() < 1e-9);
+        assert!((get("v(q)") - (21f64.sqrt() - 1.0) / 2.0).abs() < 1e-6, "{}", get("v(q)"));
+
+        // small signal: d(v^2)/dv = 2 v at the operating point
+        let mut e = engine("square\nV1 in 0 dc 3 ac 1\nB1 out 0 V = v(in)*v(in)\nR1 out 0 1k\n");
+        let ac = e.ac(SweepKind::Lin, 1, 1e3, 1e3).unwrap();
+        let k = e.unknown("v(out)").unwrap();
+        assert!((ac.x[0][k].re - 6.0).abs() < 1e-9 && ac.x[0][k].im.abs() < 1e-12);
+
+        // a charge Q = C v is a capacitor: the RC step response
+        let mut e = engine("charge\nV1 in 0 pulse(0 1 0 1n 1n 1 2)\nR1 in out 1k\nB1 out 0 Q = 1u*v(out)\n");
+        let r = e.tran(10e-6, 5e-3, 0.0, None, false).unwrap();
+        let k = e.unknown("v(out)").unwrap();
+        for t in [0.5e-3, 1e-3, 3e-3] {
+            assert!((at(&r, k, t) - (1.0 - (-t / 1e-3f64).exp())).abs() < 2e-3, "t {t}: {}", at(&r, k, t));
+        }
+    }
+
+    #[test]
+    fn formula_inside_a_subcircuit_uses_its_nodes() {
+        let net = "sub
+.subckt doubler in out
+Vs in mid 0
+R1 mid 0 1k
+B1 out 0 V = 2*v(mid) + 1k*i(vs)
+.ends
+V1 a 0 1.5
+X1 a b doubler
+R2 b 0 1k
+";
+        let mut e = engine(net);
+        let op = e.op().unwrap();
+        // 2 * 1.5 + 1k * 1.5 mA
+        assert!((v(&e, &op.x, "v(b)") - 4.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn transmission_line() {
+        // DC: a line is a pair of wires
+        let mut e = engine("dc\nV1 in 0 1\nRs in a 50\nT1 a 0 b 0 z0=50 td=1n\nRl b 0 150\n");
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(a)") - 0.75).abs() < 1e-12 && (v(&e, &op.x, "v(b)") - 0.75).abs() < 1e-12);
+
+        // a step into a mismatched line: the bounce diagram.
+        // Source 25 ohm, line 50 ohm, load 100 ohm: reflections -1/3 and +1/3.
+        let mut e = engine("bounce\nV1 in 0 pulse(0 1 0 10p 10p 1 2)\nRs in a 25\nT1 a 0 b 0 z0=50 td=1n\nRl b 0 100\n");
+        let r = e.tran(20e-12, 8e-9, 0.0, Some(20e-12), false).unwrap();
+        let (ka, kb) = (e.unknown("v(a)").unwrap(), e.unknown("v(b)").unwrap());
+        let first = 2.0 / 3.0;
+        for (t, va, vb) in [(0.5e-9, first, 0.0), (1.5e-9, first, first * 4.0 / 3.0), (2.5e-9, first + first / 3.0 * (2.0 / 3.0), first * 4.0 / 3.0)] {
+            assert!((at(&r, ka, t) - va).abs() < 2e-3, "v(a) at {t}: {} vs {va}", at(&r, ka, t));
+            assert!((at(&r, kb, t) - vb).abs() < 2e-3, "v(b) at {t}: {} vs {vb}", at(&r, kb, t));
+        }
+        // ... and it settles at the divider 100 / 125
+        assert!((at(&r, kb, 7.9e-9) - 0.8).abs() < 5e-3, "{}", at(&r, kb, 7.9e-9));
+
+        // AC: a quarter-wave line of 70.71 ohm turns 100 ohm into 50 ohm
+        let mut e = engine("quarter wave\nV1 in 0 ac 1\nRs in a 50\nT1 a 0 b 0 z0=70.710678 f=1g nl=0.25\nRl b 0 100\n");
+        let ac = e.ac(SweepKind::Lin, 1, 1e9, 1e9).unwrap();
+        let (ka, kb) = (e.unknown("v(a)").unwrap(), e.unknown("v(b)").unwrap());
+        assert!((ac.x[0][ka].norm() - 0.5).abs() < 1e-6, "{}", ac.x[0][ka]);
+        assert!((ac.x[0][kb].norm() - 0.5f64.sqrt()).abs() < 1e-6, "{}", ac.x[0][kb]);
+
+        // time steps much longer than the delay: the line is a wire, and the run is stable
+        let mut e = engine("long steps\nV1 in 0 pulse(0 1 1u 1u 1u 1 2)\nRs in a 50\nT1 a 0 b 0 z0=50 td=100p\nRl b 0 50\nC1 b 0 10n\n");
+        let r = e.tran(1e-6, 50e-6, 0.0, None, false).unwrap();
+        let kb = e.unknown("v(b)").unwrap();
+        assert!(r.time.len() < 2000, "{} time points", r.time.len());
+        assert!((at(&r, kb, 49e-6) - 0.5).abs() < 1e-3, "{}", at(&r, kb, 49e-6));
+        assert!(r.x.iter().all(|x| x[kb] > -0.01 && x[kb] < 0.51));
     }
 }

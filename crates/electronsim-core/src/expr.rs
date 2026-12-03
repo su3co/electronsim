@@ -124,13 +124,13 @@ pub fn parse_number(s: &str) -> Option<f64> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Tok {
+pub(crate) enum Tok {
     Num(f64),
     Ident(String),
     Op(&'static str),
 }
 
-fn tokenize(s: &str) -> Result<Vec<Tok>> {
+pub(crate) fn tokenize(s: &str) -> Result<Vec<Tok>> {
     let b: Vec<char> = s.chars().collect();
     let mut out = vec![];
     let mut i = 0;
