@@ -18,6 +18,7 @@ read that version.
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -79,7 +80,9 @@ CASES = [
          es=("sp", dict(sweep="dec", points=20, fstart=10e6, fstop=10e9)), signals=["s11", "s21", "s12", "s22"]),
     dict(name="OSDI diode: dc sweep", osdi=True, body="V1 in 0 1\nR1 in a 100\nN1 a 0 dosdi\n", ng="dc V1 -2 2 0.05", es=("dc", dict(source="v1", start=-2, stop=2, step=0.05)), signals=["v(a)"]),
     dict(name="OSDI diode: frequency response", osdi=True, body="V1 in 0 dc 0.8 ac 1\nR1 in a 100\nN1 a 0 dosdi\n", ng="ac dec 10 10k 10g", es=("ac", dict(sweep="dec", points=10, fstart=1e4, fstop=1e10)), signals=["v(a)"]),
-    dict(name="OSDI diode: turn-off with stored charge", osdi=True, body="V1 in 0 pulse(5 -5 20n 1n 1n 100n 200n)\nR1 in a 1k\nN1 a 0 dosdi\n", ng="tran 0.2n 80n", es=("tran", dict(tstep=0.2e-9, tstop=80e-9)), signals=["v(a)"]),
+    # ngspice 42 integrates this one wrongly (its output leaves the supply range by orders of
+    # magnitude); ngspice 45 gives the curve of the built-in diode, as electronsim does
+    dict(name="OSDI diode: turn-off with stored charge", osdi=True, ngspice_min=45, body="V1 in 0 pulse(5 -5 20n 1n 1n 100n 200n)\nR1 in a 1k\nN1 a 0 dosdi\n", ng="tran 0.2n 80n", es=("tran", dict(tstep=0.2e-9, tstop=80e-9)), signals=["v(a)"]),
     dict(name="OSDI diode: noise", osdi=True, body="V1 in 0 dc 2 ac 1\nR1 in out 1k\nN1 out 0 dosdi\nC1 out 0 10p\n", ng="noise v(out) v1 dec 5 10 100meg", es=("noise", dict(output="v(out)", source="v1", sweep="dec", points=5, fstart=10, fstop=100e6)), signals=["onoise"]),
     dict(name="OSDI inverter: transfer curve", osdi=True, body="Vin in 0 0\n" + INVERTER, ng="dc Vin 0 3.3 0.02", es=("dc", dict(source="vin", start=0, stop=3.3, step=0.02)), signals=["v(out)"]),
     dict(name="OSDI inverter: frequency response", osdi=True, body="Vin in 0 dc 1.55 ac 1\n" + INVERTER, ng="ac dec 10 1k 100g", es=("ac", dict(sweep="dec", points=10, fstart=1e3, fstop=1e11)), signals=["v(out)"]),
@@ -143,6 +146,8 @@ def main():
     a = ap.parse_args()
     version = subprocess.run(["ngspice", "--version"], capture_output=True, text=True).stdout.split("\n")[1].strip()
     print(f"electronsim {es.__version__} against {version}")
+    found = re.search(r"ngspice-(\d+)", version)
+    major = int(found.group(1)) if found else 0
     report = []
     worst = 0.0
     # the OSDI cases run once per version of the interface that is built
@@ -168,6 +173,9 @@ def main():
                 runs.append((case, None, None))
         for case, library, v in runs:
             if v in unread:
+                continue
+            if case.get("ngspice_min", 0) > major:
+                print(f"  ({case['name']} is skipped: it is compared with ngspice {case['ngspice_min']} or later)")
                 continue
             try:
                 rows = compare(case, Path(tmp), library)

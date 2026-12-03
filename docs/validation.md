@@ -77,7 +77,9 @@ noise; a MOSFET of both polarities). Each runs twice, with the library built
 for version 0.3 of the interface and for version 0.4. They check the
 simulator's side of the interface, with the tolerance of the Newton
 iterations tightened in both programs (ngspice tests only node voltages for
-such devices). They say
+such devices). One of them, the diode turning off, is compared from ngspice
+45 on: ngspice 42 returns voltages far outside the supply for it, where
+ngspice 45, electronsim and the built-in diode of the same equations agree. They say
 nothing about a model compiled from Verilog-A, none of which has been run
 yet ([compact models](guide/compact-models.md)).
 
