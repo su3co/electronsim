@@ -1,5 +1,6 @@
 """Python API and examples."""
 
+import os
 import shutil
 import subprocess
 import sys
@@ -110,6 +111,47 @@ def test_power_grid_example():
         value, ref = by[name]
         assert value == pytest.approx(ref, rel=tol), name
     assert by["peak of the impedance"][0] > 500
+
+
+def test_frequency_sweeps_on_a_gpu():
+    # an amplifier with a spread load resistor and gain
+    net = """
+    .param rc={agauss(4.7k, 300, 3)}
+    .param bf={aunif(150, 30)}
+    Vcc vcc 0 12
+    Vin in 0 dc 0 ac 1
+    Cin in b 10u
+    R1 vcc b 100k
+    R2 b 0 22k
+    Rc vcc c {rc}
+    Re e 0 1k
+    Ce e 0 100u
+    Q1 c b e qn
+    Cl c 0 20p
+    .model qn npn (is=2e-15 bf={bf} vaf=80 rb=120 cje=2p cjc=1p tf=0.4n)
+    """
+    ckt = es.Circuit(net)
+    listed = es.devices()
+    assert listed[0] == "cpu"
+    with pytest.raises(RuntimeError, match="unknown device|no GPU support"):
+        ckt.ac("dec", 5, 10, 1e9, device="gpu:7")
+    cpu = ckt.ac("dec", 5, 10, 1e9)
+    assert np.allclose(ckt.ac("dec", 5, 10, 1e9, device="cpu")["v(c)"], cpu["v(c)"], rtol=0, atol=0)
+    # the GPU named by ELECTRONSIM_TEST_DEVICE (a test run does not take a GPU by itself: it may be someone's)
+    dev = os.environ.get("ELECTRONSIM_TEST_DEVICE")
+    if not dev:
+        pytest.skip(f"ELECTRONSIM_TEST_DEVICE names no GPU (the devices here: {listed})")
+    on = ckt.ac("dec", 5, 10, 1e9, device=dev)
+    assert on.names == cpu.names
+    assert np.allclose(on.data, cpu.data, rtol=1e-9, atol=1e-12 * abs(cpu.data).max())
+    a = ckt.monte_carlo(40, "ac", signals=["v(c)", "i(vin)"], seed=3, sweep="dec", points=5, fstart=10, fstop=1e9)
+    b = ckt.monte_carlo(40, "ac", signals=["v(c)", "i(vin)"], seed=3, device=dev, sweep="dec", points=5, fstart=10, fstop=1e9)
+    assert a["v(c)"].shape == b["v(c)"].shape == (40, len(cpu.frequency))
+    assert np.allclose(a["v(c)"], b["v(c)"], rtol=1e-9) and np.allclose(a["i(vin)"], b["i(vin)"], rtol=1e-9)
+    assert abs(a["v(c)"][:, 10]).std() > 0          # the samples differ
+    # a circuit with a line is not a batch: the device is passed by, the answer is the same
+    line = es.Circuit("V1 in 0 dc 0 ac 1\nRs in a 50\nT1 a 0 b 0 z0=75 td=0.5n\nRl b 0 30\n")
+    assert np.array_equal(line.ac("dec", 5, 1e6, 1e9, device=dev)["v(b)"], line.ac("dec", 5, 1e6, 1e9)["v(b)"])
 
 
 def test_many_signals_at_once():

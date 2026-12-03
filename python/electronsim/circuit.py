@@ -245,8 +245,8 @@ class Circuit:
         c.nodes, c.devices, c.warnings = _core.inspect(c.netlist, c.params, c.base_dir, c.osdi)
         return c
 
-    def _run(self, request, seed=None):
-        tables, _ = _core.simulate(self.netlist, json.dumps([request]), self.params, seed, self.base_dir, self.osdi)
+    def _run(self, request, seed=None, device=None):
+        tables, _ = _core.simulate(self.netlist, json.dumps([request]), self.params, seed, self.base_dir, self.osdi, device)
         return Result(tables[0])
 
     def run(self):
@@ -263,9 +263,13 @@ class Circuit:
         second sweep (the result then has `meta["outer"]`)."""
         return self._run({"type": "dc", "source": source, "start": start, "stop": stop, "step": step, "source2": source2})
 
-    def ac(self, sweep, points, fstart, fstop):
-        """Small-signal frequency response: `sweep` is "dec", "oct" or "lin"."""
-        return self._run({"type": "ac", "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop})
+    def ac(self, sweep, points, fstart, fstop, device=None):
+        """Small-signal frequency response: `sweep` is "dec", "oct" or "lin".
+        `device` names a GPU (`"vulkan:0"`, see `electronsim.devices()`) that
+        solves the frequencies as one batch; the CPU does otherwise, and for
+        a circuit whose equations are not a batch (a transmission line, an
+        S-parameter block, a mesh)."""
+        return self._run({"type": "ac", "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop}, device=device)
 
     def tran(self, tstep, tstop, tstart=0.0, tmax=None, uic=False):
         """Transient analysis. The time points are those the integrator
@@ -315,14 +319,24 @@ class Circuit:
         gain = res.meta["gain"]
         return PoleZero(s[:n], s[n:], float("inf") if gain is None else gain)
 
-    def monte_carlo(self, runs, analysis="op", signals=(), seed=1, **kwargs):
+    def monte_carlo(self, runs, analysis="op", signals=(), seed=1, device=None, **kwargs):
         """One analysis for `runs` samples of the statistical parameters of
         the netlist (`gauss`, `agauss`, `unif`, `aunif` in `.param`), in
         parallel. `analysis` is "op", "dc", "ac" or "tran" with the
         arguments of that method as keywords. Transient signals come on the
-        uniform grid of `tstep`."""
+        uniform grid of `tstep`. With `analysis="ac"`, `device` names a GPU
+        that solves every sample at every frequency as one batch (the
+        operating points stay on the CPU)."""
         request = {"type": analysis, **kwargs}
-        return Batch(_core.monte_carlo(self.netlist, json.dumps(request), int(runs), int(seed), [s for s in signals], self.params, self.base_dir, self.osdi))
+        return Batch(_core.monte_carlo(self.netlist, json.dumps(request), int(runs), int(seed), [s for s in signals], self.params, self.base_dir, self.osdi, device))
+
+
+def devices():
+    """The devices of this machine: `"cpu"`, and the GPUs that can take the
+    frequency sweeps of `Circuit.ac` and of Monte Carlo batches, as
+    `"vulkan:N name"`. A GPU needs double precision for that; one without
+    it (an Apple GPU) is listed with a note and not used."""
+    return list(_core.devices())
 
 
 def simulate(path_or_text, params=None, osdi=()):

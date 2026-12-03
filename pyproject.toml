@@ -49,3 +49,5 @@ python-source = "python"
 module-name = "electronsim._core"
 manifest-path = "crates/electronsim-py/Cargo.toml"
 strip = true
+# the GPU crate is an optional path dependency that cargo must still find
+include = [{ path = "crates/electronsim-wgpu/**/*", format = "sdist" }]

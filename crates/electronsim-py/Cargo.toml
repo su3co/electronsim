@@ -11,8 +11,14 @@ repository.workspace = true
 name = "_core"
 crate-type = ["cdylib"]
 
+[features]
+default = []
+# GPUs with double precision through Vulkan (vulkan:N): batches of small-signal systems
+vulkan = ["dep:electronsim-wgpu"]
+
 [dependencies]
 electronsim-core = { path = "../electronsim-core" }
+electronsim-wgpu = { path = "../electronsim-wgpu", optional = true }
 anyhow.workspace = true
 serde_json.workspace = true
 num-complex.workspace = true

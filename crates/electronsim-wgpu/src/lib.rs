@@ -1,0 +1,384 @@
+//! # electronsim-wgpu
+//!
+//! GPU device of electronsim for batches of small-signal systems
+//! ([`electronsim_core::batch`]): a sweep over frequencies, and a Monte
+//! Carlo batch of sweeps, is a set of systems `(G_s + j w_k C_s) x = b_s`
+//! with one sparsity pattern, and one GPU thread per system replays the
+//! recorded factorisation on it (`kernels.wgsl`). The kernel runs through
+//! wgpu on Vulkan (AMD through RADV, NVIDIA, Intel; device strings
+//! `vulkan:N`). It needs double precision, which Metal does not have: an
+//! Apple GPU is listed and refused with that reason.
+//!
+//! A dispatch is kept short (some drivers reset a GPU job that runs for
+//! seconds and tell no one): the systems go in chunks sized from the
+//! measured time of the chunk before, and every chunk is checked to have
+//! run in full before its numbers are used.
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use electronsim_core::batch::{Device, SmallSignal, check};
+use electronsim_core::sparse::{Lu, Pattern};
+use num_complex::Complex64;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const KERNEL: &str = include_str!("kernels.wgsl");
+
+/// Which wgpu backend a device string names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Api {
+    Vulkan,
+    Metal,
+}
+
+impl Api {
+    fn backends(self) -> wgpu::Backends {
+        match self {
+            Api::Vulkan => wgpu::Backends::VULKAN,
+            Api::Metal => wgpu::Backends::METAL,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Api::Vulkan => "vulkan",
+            Api::Metal => "metal",
+        }
+    }
+    /// The APIs this build can use on this platform.
+    pub fn available() -> Vec<Api> {
+        let mut v = vec![Api::Vulkan];
+        if cfg!(target_vendor = "apple") {
+            v.push(Api::Metal);
+        }
+        v
+    }
+    /// The API a device string names (`vulkan`, `vulkan:1`, `metal:0`) and
+    /// the device's number.
+    pub fn parse(s: &str) -> Option<(Api, usize)> {
+        let (name, n) = s.split_once(':').unwrap_or((s, "0"));
+        let api = match name {
+            "vulkan" => Api::Vulkan,
+            "metal" => Api::Metal,
+            _ => return None,
+        };
+        Some((api, n.parse().ok()?))
+    }
+}
+
+/// What a device offers.
+#[derive(Clone, Debug)]
+pub struct DeviceInfo {
+    pub api: Api,
+    pub index: usize,
+    pub name: String,
+    /// "integrated GPU", "discrete GPU", "CPU", ...
+    pub kind: String,
+    /// Double precision in shaders: the kernel needs it.
+    pub double: bool,
+    max_buffer: u64,
+    max_storage_buffers: u32,
+    max_immediates: u32,
+    max_workgroups: u32,
+}
+
+impl DeviceInfo {
+    /// The device string (`vulkan:0`, `metal:0`).
+    pub fn id(&self) -> String {
+        format!("{}:{}", self.api.name(), self.index)
+    }
+}
+
+fn adapters(api: Api) -> Vec<wgpu::Adapter> {
+    if !Api::available().contains(&api) {
+        return vec![];
+    }
+    // (a platform without the API's loader has no adapters: not an error)
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = api.backends();
+    desc.flags = wgpu::InstanceFlags::empty().with_env();
+    let inst = wgpu::Instance::new(desc);
+    pollster::block_on(inst.enumerate_adapters(api.backends()))
+}
+
+fn info_of(api: Api, index: usize, a: &wgpu::Adapter) -> DeviceInfo {
+    let i = a.get_info();
+    let l = a.limits();
+    DeviceInfo {
+        api,
+        index,
+        name: i.name.clone(),
+        kind: match i.device_type {
+            wgpu::DeviceType::IntegratedGpu => "integrated GPU",
+            wgpu::DeviceType::DiscreteGpu => "discrete GPU",
+            wgpu::DeviceType::VirtualGpu => "virtual GPU",
+            wgpu::DeviceType::Cpu => "CPU",
+            _ => "other",
+        }
+        .to_string(),
+        double: a.features().contains(wgpu::Features::SHADER_F64),
+        max_buffer: l.max_buffer_size.min(l.max_storage_buffer_binding_size),
+        max_storage_buffers: l.max_storage_buffers_per_shader_stage,
+        max_immediates: l.max_immediate_size,
+        max_workgroups: l.max_compute_workgroups_per_dimension,
+    }
+}
+
+/// The devices of one API, in the order `vulkan:N` / `metal:N` count them.
+pub fn devices(api: Api) -> Vec<DeviceInfo> {
+    adapters(api).iter().enumerate().map(|(i, a)| info_of(api, i, a)).collect()
+}
+
+/// Every device of every API available here.
+pub fn all_devices() -> Vec<DeviceInfo> {
+    Api::available().into_iter().flat_map(devices).collect()
+}
+
+/// Invocations per workgroup of the kernel.
+const THREADS: u32 = 64;
+/// Operations of the first chunk of a batch; the size then follows the
+/// measured rate, growing by at most a factor of 4 per chunk.
+const WORK_FIRST: f64 = 2e8;
+/// Updates of a factorisation beyond which a batch is left to the CPU: one
+/// GPU thread replays the program of one system from end to end, and a long
+/// one keeps it for seconds (half a million updates stalled both GPUs
+/// tried).
+pub const MAX_UPDATES: usize = 100_000;
+/// Time one chunk should take at most.
+const CHUNK_TARGET: Duration = Duration::from_millis(150);
+/// Longest wait for one chunk before the device is declared hung.
+const CHUNK_WAIT: Duration = Duration::from_secs(120);
+/// Bytes of work space one chunk may take.
+const WORK_BYTES: u64 = 1 << 30;
+/// What `status` holds for a system the kernel has not touched.
+const UNTOUCHED: u32 = u32::MAX;
+
+/// One GPU.
+pub struct Gpu {
+    info: DeviceInfo,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+impl Gpu {
+    /// Open device `index` of `api` and build the kernel.
+    pub fn new(api: Api, index: usize) -> Result<Gpu> {
+        let list = adapters(api);
+        let found = list.len();
+        let Some(adapter) = list.into_iter().nth(index) else {
+            bail!("{}:{index} was requested, but this machine has {found} {} device(s)", api.name(), api.name());
+        };
+        let info = info_of(api, index, &adapter);
+        if !info.double {
+            bail!("{} ({}) has no double precision, which the equations of a circuit need: its analyses run on the CPU", info.name, api.name());
+        }
+        if !adapter.features().contains(wgpu::Features::IMMEDIATES) || info.max_storage_buffers < 8 || info.max_immediates < 32 {
+            bail!("{} ({}) lacks what the kernel uses (immediates, eight storage buffers)", info.name, api.name());
+        }
+        let desc = wgpu::DeviceDescriptor { label: Some("electronsim"), required_features: wgpu::Features::IMMEDIATES | wgpu::Features::SHADER_F64, required_limits: adapter.limits(), ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).map_err(|e| anyhow!("opening {} ({}): {e}", info.name, api.name()))?;
+        let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let e2 = error.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            let mut g = e2.lock().unwrap_or_else(|p| p.into_inner());
+            if g.is_none() {
+                let mut msg = e.to_string();
+                let mut src = std::error::Error::source(&e);
+                while let Some(s) = src {
+                    msg.push_str(&format!(": {s}"));
+                    src = s.source();
+                }
+                *g = Some(msg);
+            }
+        }));
+        // (the kernel indexes its buffers with the program's own indices, as the CPU does: no bounds checks)
+        let module = unsafe { device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("small-signal batch"), source: wgpu::ShaderSource::Wgsl(KERNEL.into()) }, wgpu::ShaderRuntimeChecks::unchecked()) };
+        let read_only = [true, true, true, true, true, false, false, false];
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = read_only
+            .iter()
+            .enumerate()
+            .map(|(b, ro)| wgpu::BindGroupLayoutEntry {
+                binding: b as u32,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: *ro }, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            })
+            .collect();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 32 });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("small-signal batch"), layout: Some(&pl), module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
+        let gpu = Gpu { info, device, queue, pipeline, layout, error };
+        gpu.check().context("building the kernel")?;
+        Ok(gpu)
+    }
+
+    /// The device this is.
+    pub fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn check(&self) -> Result<()> {
+        if let Some(e) = self.error.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            bail!("{} ({}): {e}", self.info.name, self.info.api.name());
+        }
+        Ok(())
+    }
+
+    fn buffer(&self, bytes: u64, data: Option<&[u8]>) -> Result<wgpu::Buffer> {
+        let size = bytes.max(16).next_multiple_of(16);
+        if size > self.info.max_buffer {
+            bail!("a buffer of {:.2} GB exceeds the largest storage buffer of {} ({:.2} GB)", size as f64 / 1e9, self.info.name, self.info.max_buffer as f64 / 1e9);
+        }
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        if let Some(d) = data.filter(|d| !d.is_empty()) {
+            let mut padded;
+            let bytes = if d.len().is_multiple_of(4) {
+                d
+            } else {
+                padded = d.to_vec();
+                padded.resize(d.len().next_multiple_of(4), 0);
+                &padded
+            };
+            self.queue.write_buffer(&buf, 0, bytes);
+        }
+        self.check().with_context(|| format!("allocating {:.3} GB on {}", size as f64 / 1e9, self.info.name))?;
+        Ok(buf)
+    }
+
+    /// Read `bytes` bytes of each buffer after everything submitted has run.
+    fn read(&self, parts: &[(&wgpu::Buffer, u64)]) -> Result<Vec<Vec<u8>>> {
+        let total: u64 = parts.iter().map(|p| p.1.next_multiple_of(4)).sum();
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: total.max(4), usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let mut off = 0;
+        for (b, bytes) in parts {
+            enc.copy_buffer_to_buffer(b, 0, &staging, off, bytes.next_multiple_of(4));
+            off += bytes.next_multiple_of(4);
+        }
+        let idx = self.queue.submit(Some(enc.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: Some(CHUNK_WAIT) }).map_err(|e| anyhow!("waiting for {}: {e}", self.info.name))?;
+        rx.recv().map_err(|e| anyhow!("{e}"))?.map_err(|e| anyhow!("reading back from {}: {e}", self.info.name))?;
+        let all = slice.get_mapped_range().map_err(|e| anyhow!("mapping a read-back buffer: {e:?}"))?.to_vec();
+        staging.unmap();
+        self.check()?;
+        let mut out = vec![];
+        let mut off = 0usize;
+        for (_, bytes) in parts {
+            out.push(all[off..off + *bytes as usize].to_vec());
+            off += bytes.next_multiple_of(4) as usize;
+        }
+        Ok(out)
+    }
+}
+
+/// The program as the kernel reads it: twelve offsets, then the arrays.
+fn pack(lu: &Lu) -> Vec<u32> {
+    let arrays: [&[u32]; 11] = [&lu.prow, &lu.pcol, &lu.pslot, &lu.lstart, &lu.lslot, &lu.lrow, &lu.ustart, &lu.uslot, &lu.ucol, &lu.tstart, &lu.tslot];
+    let mut out = vec![0u32; 12];
+    for (i, a) in arrays.iter().enumerate() {
+        out[i] = out.len() as u32;
+        out.extend_from_slice(a);
+    }
+    out
+}
+
+impl Device for Gpu {
+    fn name(&self) -> String {
+        format!("{} ({})", self.info.id(), self.info.name)
+    }
+
+    fn accepts(&self, lu: &Lu) -> bool {
+        lu.tslot.len() <= MAX_UPDATES
+    }
+
+    fn solve(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<Vec<Vec<Option<Vec<Complex64>>>>> {
+        check(lu, pattern, samples)?;
+        let (n, nnz, nslots, nfreq, nsel) = (lu.n, pattern.len(), lu.nslots, omegas.len(), select.len());
+        let systems = samples.len() * nfreq;
+        if systems == 0 || nsel == 0 {
+            return Ok(samples.iter().map(|_| omegas.iter().map(|_| Some(vec![])).collect()).collect());
+        }
+        let program = pack(lu);
+        if program.len() as u64 * 4 > self.info.max_buffer || systems > u32::MAX as usize {
+            bail!("the factorisation ({} updates) or the batch ({systems} systems) is more than {} holds", lu.tslot.len(), self.info.name);
+        }
+        // per sample: G and C by entry, and the right-hand side
+        let mut gc = Vec::with_capacity(samples.len() * 2 * nnz);
+        let mut rhs = Vec::with_capacity(samples.len() * 2 * n);
+        for s in samples {
+            gc.extend_from_slice(&s.g);
+            gc.extend_from_slice(&s.c);
+            rhs.extend(s.b.iter().flat_map(|c| [c.re, c.im]));
+        }
+        let select: Vec<u32> = select.iter().map(|i| *i as u32).collect();
+        // what one system costs: operations, and bytes of work space
+        let ops = (2 * lu.tslot.len() + 4 * nslots + 8 * n) as f64;
+        let per_work = ((nslots + 2 * n) * 16) as u64;
+        let hold = (WORK_BYTES.min(self.info.max_buffer) / per_work).min(self.info.max_buffer / (nsel as u64 * 16)).max(1) as usize;
+        if per_work > self.info.max_buffer {
+            bail!("one system of {nslots} slots is more than {} holds", self.info.name);
+        }
+        let most = hold.min(systems);
+        let bufs = [
+            self.buffer(program.len() as u64 * 4, Some(bytes_of(&program)))?,
+            self.buffer(gc.len() as u64 * 8, Some(bytes_of(&gc)))?,
+            self.buffer(rhs.len() as u64 * 8, Some(bytes_of(&rhs)))?,
+            self.buffer(nfreq as u64 * 8, Some(bytes_of(omegas)))?,
+            self.buffer(nsel as u64 * 4, Some(bytes_of(&select)))?,
+            self.buffer(most as u64 * per_work, None)?,
+            self.buffer((most * nsel * 16) as u64, None)?,
+            self.buffer(most as u64 * 4, None)?,
+        ];
+        let entries: Vec<wgpu::BindGroupEntry> = bufs.iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.layout, entries: &entries });
+        self.check()?;
+        let mut out: Vec<Vec<Option<Vec<Complex64>>>> = samples.iter().map(|_| Vec::with_capacity(nfreq)).collect();
+        // (the rate of one circuit says little about another: every batch starts small)
+        let mut budget = WORK_FIRST;
+        let mut first = 0usize;
+        while first < systems {
+            let count = ((budget / ops) as usize).clamp(1, most).min(systems - first);
+            // every system of the chunk must report: the marks say whether the kernel reached it
+            self.queue.write_buffer(&bufs[7], 0, bytes_of(&vec![UNTOUCHED; count]));
+            let groups = (count as u32).div_ceil(THREADS);
+            let per_row = self.info.max_workgroups.min(65535);
+            let (gx, gy) = if groups <= per_row { (groups, 1) } else { (per_row, groups.div_ceil(per_row)) };
+            let words = [count as u32, gx * THREADS, first as u32, n as u32, nnz as u32, nslots as u32, nfreq as u32, nsel as u32];
+            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.set_immediates(0, bytes_of(&words));
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            let t0 = Instant::now();
+            self.queue.submit(Some(enc.finish()));
+            let got = self.read(&[(&bufs[6], (count * nsel * 16) as u64), (&bufs[7], count as u64 * 4)])?;
+            let dt = t0.elapsed().as_secs_f64().max(1e-6);
+            let status: Vec<u32> = got[1].as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+            if status.contains(&UNTOUCHED) {
+                bail!("{} ({}) dropped queued work: {} of {count} systems of a chunk did not run. The driver reset the GPU (on Linux, `journalctl -k` names it), and the results are not valid", self.info.name, self.info.api.name(), status.iter().filter(|s| **s == UNTOUCHED).count());
+            }
+            let values: Vec<f64> = got[0].as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect();
+            for (item, st) in status.iter().enumerate() {
+                let x = (*st == 0).then(|| (0..nsel).map(|i| Complex64::new(values[(item * nsel + i) * 2], values[(item * nsel + i) * 2 + 1])).collect());
+                out[(first + item) / nfreq].push(x);
+            }
+            let rate = count as f64 * ops / dt;
+            budget = (rate * CHUNK_TARGET.as_secs_f64()).min(4.0 * budget).max(ops);
+            first += count;
+        }
+        Ok(out)
+    }
+}

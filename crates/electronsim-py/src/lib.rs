@@ -16,6 +16,37 @@ fn options(params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<Str
     ParseOptions { base_dir: base_dir.map(std::path::PathBuf::from), overrides: params.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect(), seed, osdi: osdi.into_iter().map(std::path::PathBuf::from).collect() }
 }
 
+/// The batch device a string names: none for the CPU, a GPU for `vulkan:N`.
+fn batch_device(name: Option<&str>) -> anyhow::Result<Option<std::sync::Arc<dyn electronsim_core::batch::Device>>> {
+    match name {
+        None | Some("cpu") => Ok(None),
+        Some(s) if s.starts_with("vulkan") || s.starts_with("metal") => {
+            #[cfg(feature = "vulkan")]
+            {
+                let (api, index) = electronsim_wgpu::Api::parse(s).ok_or_else(|| anyhow::anyhow!("device {s:?}: expected vulkan:N"))?;
+                Ok(Some(std::sync::Arc::new(electronsim_wgpu::Gpu::new(api, index)?)))
+            }
+            #[cfg(not(feature = "vulkan"))]
+            {
+                anyhow::bail!("this electronsim build has no GPU support: use the CPU")
+            }
+        }
+        Some(s) => anyhow::bail!("unknown device {s:?}: use cpu or vulkan:N"),
+    }
+}
+
+/// The devices of this machine: the CPU, and the GPUs this build can use
+/// (one without double precision is listed with that note: it is refused).
+fn device_list() -> Vec<String> {
+    #[allow(unused_mut)]
+    let mut d = vec!["cpu".to_string()];
+    #[cfg(feature = "vulkan")]
+    for g in electronsim_wgpu::all_devices() {
+        d.push(format!("{} {}{}", g.id(), g.name, if g.double { "" } else { " (no double precision: not used)" }));
+    }
+    d
+}
+
 fn requests(json: &str) -> PyResult<Vec<Request>> {
     serde_json::from_str(json).map_err(|e| PyValueError::new_err(format!("bad analysis request: {e}")))
 }
@@ -38,11 +69,13 @@ fn table_to_py<'py>(py: Python<'py>, t: Table) -> PyResult<Bound<'py, PyDict>> {
 /// Run a netlist: its own analyses, or those of `requests` (JSON list).
 /// Returns the tables (dicts) and the warnings of the parser.
 #[pyfunction]
-#[pyo3(signature = (netlist, requests_json="[]", params=HashMap::new(), seed=None, base_dir=None, osdi=vec![]))]
-fn simulate<'py>(py: Python<'py>, netlist: &str, requests_json: &str, params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<String>, osdi: Vec<String>) -> PyResult<(Bound<'py, PyList>, Vec<String>)> {
+#[pyo3(signature = (netlist, requests_json="[]", params=HashMap::new(), seed=None, base_dir=None, osdi=vec![], device=None))]
+#[allow(clippy::too_many_arguments)]
+fn simulate<'py>(py: Python<'py>, netlist: &str, requests_json: &str, params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<String>, osdi: Vec<String>, device: Option<&str>) -> PyResult<(Bound<'py, PyList>, Vec<String>)> {
     let req = requests(requests_json)?;
     let o = options(params, seed, base_dir, osdi);
-    let (tables, warnings) = py.detach(|| electronsim_core::run::simulate(netlist, &req, &o)).map_err(err)?;
+    let dev = batch_device(device).map_err(err)?;
+    let (tables, warnings) = py.detach(|| electronsim_core::run::simulate_on(netlist, &req, &o, dev)).map_err(err)?;
     let out = PyList::empty(py);
     for t in tables {
         out.append(table_to_py(py, t)?)?;
@@ -53,12 +86,13 @@ fn simulate<'py>(py: Python<'py>, netlist: &str, requests_json: &str, params: Ha
 /// Monte Carlo: one analysis for `runs` samples of the statistical
 /// parameters. Returns a dict with `data[signal, run, point]`.
 #[pyfunction]
-#[pyo3(signature = (netlist, request_json, runs, seed=1, signals=vec![], params=HashMap::new(), base_dir=None, osdi=vec![]))]
+#[pyo3(signature = (netlist, request_json, runs, seed=1, signals=vec![], params=HashMap::new(), base_dir=None, osdi=vec![], device=None))]
 #[allow(clippy::too_many_arguments)]
-fn monte_carlo<'py>(py: Python<'py>, netlist: &str, request_json: &str, runs: usize, seed: u64, signals: Vec<String>, params: HashMap<String, f64>, base_dir: Option<String>, osdi: Vec<String>) -> PyResult<Bound<'py, PyDict>> {
+fn monte_carlo<'py>(py: Python<'py>, netlist: &str, request_json: &str, runs: usize, seed: u64, signals: Vec<String>, params: HashMap<String, f64>, base_dir: Option<String>, osdi: Vec<String>, device: Option<&str>) -> PyResult<Bound<'py, PyDict>> {
     let req: Request = serde_json::from_str(request_json).map_err(|e| PyValueError::new_err(format!("bad analysis request: {e}")))?;
     let o = options(params, None, base_dir, osdi);
-    let b = py.detach(|| electronsim_core::run::monte_carlo(netlist, &req, runs, seed, &signals, &o)).map_err(err)?;
+    let dev = batch_device(device).map_err(err)?;
+    let b = py.detach(|| electronsim_core::run::monte_carlo_on(netlist, &req, runs, seed, &signals, &o, dev)).map_err(err)?;
     let d = PyDict::new(py);
     let (ns, np) = (b.names.len(), b.sweep.len());
     d.set_item("kind", &b.kind)?;
@@ -71,6 +105,13 @@ fn monte_carlo<'py>(py: Python<'py>, netlist: &str, request_json: &str, runs: us
     }
     d.set_item("failed", b.failed)?;
     Ok(d)
+}
+
+/// The devices of this machine: `cpu`, and the GPUs that can take batches
+/// of frequency sweeps (`vulkan:N name`).
+#[pyfunction]
+fn devices() -> Vec<String> {
+    device_list()
 }
 
 /// Check a netlist: the nodes, the devices and the warnings of the parser.
@@ -119,6 +160,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(simulate, m)?)?;
     m.add_function(wrap_pyfunction!(monte_carlo, m)?)?;
+    m.add_function(wrap_pyfunction!(devices, m)?)?;
     m.add_function(wrap_pyfunction!(osdi_modules, m)?)?;
     m.add_function(wrap_pyfunction!(inspect, m)?)?;
     m.add_function(wrap_pyfunction!(read_touchstone, m)?)?;

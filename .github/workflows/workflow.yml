@@ -32,7 +32,7 @@ jobs:
   # ------------------------------------------------------------------ builds
 
   linux:
-    name: build linux ${{ matrix.arch }}
+    name: build linux ${{ matrix.arch }} (Vulkan)
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -48,13 +48,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build wheel (manylinux_2_28)
+      - name: Build wheel (manylinux_2_28, --features vulkan)
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           maturin-version: ${{ env.MATURIN_VERSION }}
           target: ${{ matrix.arch }}-unknown-linux-gnu
           manylinux: "2_28"
-          args: --release --locked --out dist
+          # the Vulkan loader is opened at run time: building needs no SDK, and the wheel runs without a GPU
+          args: --release --locked --features vulkan --out dist
           sccache: "true"
       - name: Wheel contents
         run: |
@@ -308,7 +309,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --locked --release -p electronsim-core -p electronsim-cli -p osdi-testmodels
+      - run: cargo test --locked --release -p electronsim-core -p electronsim-cli -p osdi-testmodels -p electronsim-wgpu
 
   # ----------------------------------------------------------------- release
 

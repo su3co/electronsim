@@ -63,7 +63,7 @@ library: running a kit is the first roadmap item.
 | A circuit of linear elements solves each time step once and keeps its factorisation while the step is unchanged | yes |
 | Parallel batches | yes, one circuit per thread |
 | Parallel device evaluation within one circuit | no |
-| GPU | no |
+| GPU | frequency sweeps and Monte Carlo batches of them, as batches of systems on a GPU with double precision (Vulkan: NVIDIA, AMD, Intel); verified against the CPU, and slower than the CPU of both machines it was measured on (below); operating points, transients and everything else run on the CPU |
 | Fast-SPICE table models, partitioning | no |
 
 ### The linear solver
@@ -71,10 +71,9 @@ library: running a kit is the first roadmap item.
 Every Newton iteration and every time step factorises a matrix with the
 same pattern and new numbers. For the matrices of circuits (a few entries
 per row, little fill-in) electronsim records one factorisation, pivot search
-included, as a program of index arrays and replays it on the new numbers. It
-was built for the GPU step too: one GPU thread per circuit can replay the
-program, so a Monte Carlo batch of ten thousand samples costs one launch per
-Newton iteration.
+included, as a program of index arrays and replays it on the new numbers.
+The program is plain data, so the same replay runs on the cores of the CPU
+for a batch and, one system per thread, on a GPU (below).
 
 On a mesh the fill-in of the elimination forms dense blocks and the program
 grows with the cube of their size. Such a matrix goes to faer's sparse LU,
@@ -121,6 +120,41 @@ transient is where a linear circuit gains: its matrix changes only with the
 time step, so the step only halves or doubles and steps of equal length
 share one factorisation.
 
+### Frequency sweeps on a GPU
+
+The small-signal equations of lumped elements depend on the frequency as
+`G + j w C`. A sweep, and a Monte Carlo batch of sweeps, is therefore a set
+of systems with one pattern, and `device="vulkan:0"` (in `Circuit.ac`, in
+`Circuit.monte_carlo` with `analysis="ac"`, `--device` on the command line)
+gives them to a GPU: one thread per system fills its matrix, replays the
+recorded factorisation and solves. `electronsim.devices()` lists the GPUs;
+one needs double precision, which the Vulkan drivers of NVIDIA, AMD and
+Intel GPUs have and Metal has not (an Apple GPU is listed with that note and
+not used). A system whose recorded pivots do not hold comes back marked and
+is solved on the CPU with a pivot search of its own; a circuit with a
+transmission line or an S-parameter block, a mesh, and a factorisation of
+more than 100 000 updates stay on the CPU altogether.
+
+The GPU agrees with the CPU to rounding (tests of `electronsim-wgpu`, on an
+NVIDIA RTX PRO 6000 and an AMD Radeon 8060S). It is not faster than these
+machines' CPUs. `cargo run --release -p electronsim-wgpu --example
+batch_bench` solves the same batches on both (an amplifier with a ladder
+behind it at three sizes, then two meshes; samples times frequencies;
+seconds, best of three, the GPU's with the transfer of the results):
+
+| Unknowns | Updates of the factorisation | Systems | 128 CPU threads | RTX PRO 6000 | 32 CPU threads | Radeon 8060S |
+|---|---|---|---|---|---|---|
+| 20 | 19 | 400 000 | 0.007 | 0.031 | 0.012 | 0.055 |
+| 210 | 209 | 100 000 | 0.012 | 0.031 | 0.032 | 0.089 |
+| 2 010 | 2 009 | 10 000 | 0.011 | 0.049 | 0.035 | 0.049 |
+| 146 (mesh) | 6 891 | 20 000 | 0.008 | 0.027 | 0.023 | 0.108 |
+| 578 (mesh) | 93 329 | 10 000 | 0.030 | 0.285 | 0.100 | 0.579 |
+
+By the time one thread takes per system, the RTX card does the work of 14
+to 48 threads of its CPU and the integrated Radeon that of 6 to 23 threads
+of its own: a machine with fewer cores than that and such a GPU gains from
+`device=`, these two do not. The CPU is the default everywhere.
+
 ## Roadmap
 
 In the order planned:
@@ -128,8 +162,10 @@ In the order planned:
 1. Foundry models compiled by OpenVAF (PSP of the IHP SG13G2 kit, BSIM4,
    BSIM-CMG) run through the OSDI interface and checked against ngspice, so
    that open process design kits run.
-2. The GPU engine for batches: Monte Carlo, corners and parameter sweeps of
-   one topology on one GPU.
+2. Batches on a GPU beyond frequency sweeps: the device models evaluated
+   there, so that operating points and transients of Monte Carlo batches run
+   on it. The measurement below sets the bar: a GPU thread per system only
+   matches some tens of CPU threads.
 3. `.measure`, lossy and coupled lines.
 4. Gear integration; periodic steady state; sensitivity.
 5. Co-simulation with atomsim: a MEMS device as a circuit element with its

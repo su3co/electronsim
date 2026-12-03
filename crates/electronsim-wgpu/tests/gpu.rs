@@ -1,0 +1,114 @@
+//! The batch solver on a GPU against the CPU: the same systems, the same
+//! recorded factorisation. The tests run on the device named by
+//! `ELECTRONSIM_WGPU_DEVICE` (`vulkan:0`, ...; `auto` takes the first GPU
+//! with double precision) and pass without running when it is not set: a
+//! test run must not take a GPU that someone else is using.
+
+use electronsim_core::batch::{self, Cpu, Device, SmallSignal};
+use electronsim_core::circuit::SweepKind;
+use electronsim_core::engine::Engine;
+use electronsim_core::parse::parse;
+use electronsim_core::sparse::Lu;
+use electronsim_wgpu::{Api, Gpu};
+
+fn gpu() -> Option<Gpu> {
+    let named = match std::env::var("ELECTRONSIM_WGPU_DEVICE") {
+        Ok(s) => s,
+        Err(_) => {
+            eprintln!("ELECTRONSIM_WGPU_DEVICE is not set: skipping");
+            return None;
+        }
+    };
+    let (api, index) = if named == "auto" {
+        match electronsim_wgpu::all_devices().iter().find(|d| d.kind != "CPU" && d.double) {
+            Some(d) => (d.api, d.index),
+            None => {
+                eprintln!("no GPU with double precision: skipping");
+                return None;
+            }
+        }
+    } else {
+        Api::parse(&named).unwrap_or_else(|| panic!("ELECTRONSIM_WGPU_DEVICE={named}: expected vulkan:N, metal:N or auto"))
+    };
+    let dev = Gpu::new(api, index).expect("opening the device");
+    eprintln!("device: {}", dev.name());
+    Some(dev)
+}
+
+/// An amplifier with a tuned load, and a ladder of `stages` RC sections behind it.
+fn amplifier(stages: usize, spread: f64) -> String {
+    let mut s = format!("amplifier\nVcc vcc 0 12\nVin in 0 dc 0 ac 1\nCin in b 10u\nR1 vcc b {}\nR2 b 0 22k\nRc vcc c 4.7k\nRe e 0 1k\nCe e 0 100u\nQ1 c b e qn\nL1 c n0 10u\nCl n0 0 1n\n.model qn npn (is=2e-15 bf={} vaf=80 rb=120 cje=2p cjc=1p tf=0.4n)\n", 100e3 * spread, 150.0 * spread);
+    for k in 0..stages {
+        s += &format!("Rs{k} n{k} n{} {}\nCs{k} n{} 0 {}p\n", k + 1, 100.0 + 7.0 * (k % 5) as f64, k + 1, 2 + k % 3);
+    }
+    s + &format!("Rl n{stages} 0 10k\n")
+}
+
+/// The small-signal equations of a circuit, its engine and its sweep on the CPU.
+fn equations(netlist: &str) -> (Engine, SmallSignal) {
+    let mut e = Engine::new(parse(netlist).unwrap()).unwrap();
+    let op = e.op().unwrap();
+    let ss = e.small_signal(&op.x).expect("lumped elements only");
+    (e, ss)
+}
+
+#[test]
+fn a_sweep_on_the_gpu_equals_the_cpu() {
+    let Some(dev) = gpu() else { return };
+    let (mut e, ss) = equations(&amplifier(40, 1.0));
+    let ac = e.ac(SweepKind::Dec, 25, 10.0, 1e9).unwrap();
+    let omegas: Vec<f64> = ac.freqs.iter().map(|f| 2.0 * std::f64::consts::PI * f).collect();
+    let pattern = e.solver.pattern.clone();
+    let (lu, _) = Lu::analyze(&pattern, &ss.values(omegas[omegas.len() / 2]), &|i| format!("x{i}")).unwrap();
+    let select: Vec<usize> = (0..e.n).collect();
+    let got = batch::solve(&dev, &lu, &pattern, std::slice::from_ref(&ss), &omegas, &select).unwrap();
+    let mut worst = 0.0f64;
+    for (k, x) in ac.x.iter().enumerate() {
+        let scale = x.iter().fold(0.0f64, |m, v| m.max(v.norm()));
+        worst = worst.max(x.iter().zip(&got[0][k]).fold(0.0f64, |m, (a, b)| m.max((a - b).norm())) / scale);
+    }
+    eprintln!("{} frequencies of {} unknowns: the GPU differs from the CPU sweep by {worst:.1e}", omegas.len(), e.n);
+    assert!(worst < 1e-9, "{worst}");
+}
+
+#[test]
+fn a_batch_of_samples_equals_the_cpu_and_reports_failed_pivots() {
+    let Some(dev) = gpu() else { return };
+    // samples of one circuit with spread parameters, a few unknowns asked for
+    let spreads: Vec<f64> = (0..37).map(|i| 0.8 + 0.01 * i as f64).collect();
+    let mut samples = vec![];
+    let mut first = None;
+    for s in &spreads {
+        let (e, ss) = equations(&amplifier(12, *s));
+        samples.push(ss);
+        first.get_or_insert(e);
+    }
+    let e = first.unwrap();
+    let omegas: Vec<f64> = (0..53).map(|k| 2.0 * std::f64::consts::PI * 10f64.powf(1.0 + 8.0 * k as f64 / 52.0)).collect();
+    let pattern = e.solver.pattern.clone();
+    let (lu, _) = Lu::analyze(&pattern, &samples[0].values(omegas[20]), &|i| format!("x{i}")).unwrap();
+    let select = vec![e.unknown("v(n12)").unwrap(), e.unknown("v(c)").unwrap(), e.unknown("i(vin)").unwrap()];
+    // one sample whose recorded first pivot vanishes: the device must say so, not return numbers
+    let mut odd = samples[5].clone();
+    let p = lu.pslot[0] as usize;
+    (odd.g[p], odd.c[p]) = (0.0, 0.0);
+    samples[5] = odd;
+    let cpu = Cpu.solve(&lu, &pattern, &samples, &omegas, &select).unwrap();
+    let got = dev.solve(&lu, &pattern, &samples, &omegas, &select).unwrap();
+    let mut worst = 0.0f64;
+    for s in 0..samples.len() {
+        for k in 0..omegas.len() {
+            match (&cpu[s][k], &got[s][k]) {
+                (Some(a), Some(b)) => {
+                    let scale = a.iter().fold(0.0f64, |m, v| m.max(v.norm()));
+                    worst = worst.max(a.iter().zip(b).fold(0.0f64, |m, (x, y)| m.max((x - y).norm())) / scale);
+                }
+                (None, None) => assert_eq!(s, 5, "only the changed sample fails"),
+                (a, b) => panic!("sample {s}, frequency {k}: the CPU has {}, the GPU {}", a.is_some(), b.is_some()),
+            }
+        }
+    }
+    assert!(got[5].iter().all(|x| x.is_none()));
+    eprintln!("{} samples x {} frequencies: the GPU differs from the CPU batch by {worst:.1e}", samples.len(), omegas.len());
+    assert!(worst < 1e-9, "{worst}");
+}

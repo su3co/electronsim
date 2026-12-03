@@ -23,7 +23,11 @@ Change it there only, then refresh the lock file with `cargo update --workspace`
    workflow"), is green: every wheel built, installed in a clean environment
    and tested on its platform, the sdist built from source, the Rust tests
    passed on macOS and Windows.
-3. The version in `Cargo.toml` is the one to release and has never been
+3. The GPU path, which CI cannot run: on a machine with an NVIDIA or AMD
+   GPU, install the Linux wheel from that run's artifacts in a fresh virtual
+   environment and run `python .github/scripts/smoke_test.py`: it lists the
+   GPU and compares a frequency sweep on it with the CPU.
+4. The version in `Cargo.toml` is the one to release and has never been
    uploaded to PyPI before. A file name cannot be uploaded twice, also not
    after deleting it.
 

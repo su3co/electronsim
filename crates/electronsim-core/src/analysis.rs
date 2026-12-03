@@ -230,6 +230,11 @@ impl Engine {
         solver
     }
 
+    /// The same solver for the batch module (it only fills its values).
+    pub(crate) fn complex_solver_for_batch(&self) -> Solver<Complex64> {
+        self.complex_solver()
+    }
+
     /// The DC operating point.
     pub fn op(&mut self) -> Result<OpPoint> {
         self.op_for(false)
@@ -356,6 +361,21 @@ impl Engine {
     pub fn ac(&mut self, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<AcResult> {
         let op = self.op()?;
         let freqs = sweep_points(kind, points, fstart, fstop)?;
+        // On a batch device: every frequency as one system of a batch, when
+        // the equations have the form for it and the recorded program serves
+        // the matrix (not a mesh).
+        if let Some(dev) = self.batch.clone()
+            && self.solver.pattern.long != Some(true)
+            && let Some(ss) = self.small_signal(&op.x)
+        {
+            let omegas: Vec<f64> = freqs.iter().map(|f| 2.0 * std::f64::consts::PI * f).collect();
+            let pattern = self.solver.pattern.clone();
+            let names = &self.names;
+            let (lu, _) = crate::sparse::Lu::analyze(&pattern, &ss.values(omegas[omegas.len() / 2]), &|i| names.get(i).cloned().unwrap_or_else(|| format!("unknown {i}")))?;
+            let all: Vec<usize> = (0..self.n).collect();
+            let x = crate::batch::solve(dev.as_ref(), &lu, &pattern, std::slice::from_ref(&ss), &omegas, &all)?;
+            return Ok(AcResult { freqs, x: x.into_iter().next().unwrap_or_default() });
+        }
         let mut solver = self.complex_solver();
         let mut out = AcResult { freqs: freqs.clone(), x: Vec::with_capacity(freqs.len()) };
         for f in &freqs {

@@ -1,0 +1,15 @@
+[package]
+name = "electronsim-wgpu"
+description = "electronsim GPU device: batches of small-signal systems, one GPU thread per system, through wgpu on Vulkan (AMD, NVIDIA, Intel)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+electronsim-core = { path = "../electronsim-core" }
+wgpu.workspace = true
+pollster.workspace = true
+anyhow.workspace = true
+num-complex.workspace = true

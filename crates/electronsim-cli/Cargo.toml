@@ -11,7 +11,13 @@ repository.workspace = true
 name = "electronsim"
 path = "src/main.rs"
 
+[features]
+default = []
+# GPUs with double precision through Vulkan (vulkan:N): batches of small-signal systems
+vulkan = ["dep:electronsim-wgpu"]
+
 [dependencies]
 electronsim-core = { path = "../electronsim-core" }
+electronsim-wgpu = { path = "../electronsim-wgpu", optional = true }
 anyhow.workspace = true
 serde_json.workspace = true

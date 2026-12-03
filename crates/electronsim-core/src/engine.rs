@@ -322,6 +322,10 @@ pub struct Engine {
     bp_req: Vec<f64>,
     /// A model stopped the evaluation (`$fatal`, `$finish`): the message.
     pub fault: Option<String>,
+    /// What solves the systems of a frequency sweep as a batch (a GPU),
+    /// when the caller named one; the sweep runs frequency by frequency
+    /// here otherwise.
+    pub batch: Option<std::sync::Arc<dyn crate::batch::Device>>,
 }
 
 fn idx(node: Node) -> i32 {
@@ -587,7 +591,7 @@ impl Engine {
         let mut solver = solver;
         solver.reuse = linear;
         solver.method = ckt.options.solver;
-        Ok(Engine { ckt, names, n, is_voltage, elems, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, bp_req: vec![], fault: None })
+        Ok(Engine { ckt, names, n, is_voltage, elems, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, bp_req: vec![], fault: None, batch: None })
     }
 
     #[inline]

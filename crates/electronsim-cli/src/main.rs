@@ -15,7 +15,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use electronsim_core::parse::{ParseOptions, parse_file};
-use electronsim_core::run::{Request, Table, monte_carlo, simulate};
+use electronsim_core::run::{Request, Table};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -82,7 +82,8 @@ fn run(args: &[String]) -> Result<()> {
     let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let o = parse_options(&path, args)?;
     let t0 = std::time::Instant::now();
-    let (tables, warnings) = simulate(&text, &[], &o)?;
+    let device = batch_device(opt(args, "--device"))?;
+    let (tables, warnings) = electronsim_core::run::simulate_on(&text, &[], &o, device)?;
     for w in &warnings {
         eprintln!("warning: {w}");
     }
@@ -144,7 +145,8 @@ fn mc(args: &[String]) -> Result<()> {
     };
     let signals: Vec<String> = opts_all(args, "--signal").into_iter().map(|s| s.to_string()).collect();
     let t0 = std::time::Instant::now();
-    let b = monte_carlo(&text, &request, runs, seed, &signals, &ParseOptions { seed: None, ..o })?;
+    let device = batch_device(opt(args, "--device"))?;
+    let b = electronsim_core::run::monte_carlo_on(&text, &request, runs, seed, &signals, &ParseOptions { seed: None, ..o }, device)?;
     let dt = t0.elapsed().as_secs_f64();
     println!("{runs} runs of {} in {dt:.3} s ({:.0} runs/s), {} failed", b.kind, runs as f64 / dt, b.failed.len());
     for (s, name) in b.names.iter().enumerate() {
@@ -201,6 +203,37 @@ fn models(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The batch device a string names: none for the CPU, a GPU for `vulkan:N`.
+fn batch_device(name: Option<&str>) -> anyhow::Result<Option<std::sync::Arc<dyn electronsim_core::batch::Device>>> {
+    match name {
+        None | Some("cpu") => Ok(None),
+        Some(s) if s.starts_with("vulkan") || s.starts_with("metal") => {
+            #[cfg(feature = "vulkan")]
+            {
+                let (api, index) = electronsim_wgpu::Api::parse(s).ok_or_else(|| anyhow::anyhow!("device {s:?}: expected vulkan:N"))?;
+                Ok(Some(std::sync::Arc::new(electronsim_wgpu::Gpu::new(api, index)?)))
+            }
+            #[cfg(not(feature = "vulkan"))]
+            {
+                anyhow::bail!("this electronsim build has no GPU support: build with --features vulkan, or leave --device out")
+            }
+        }
+        Some(s) => anyhow::bail!("unknown device {s:?}: use cpu or vulkan:N"),
+    }
+}
+
+/// The devices of this machine: the CPU, and the GPUs this build can use
+/// (one without double precision is listed with that note: it is refused).
+fn device_list() -> Vec<String> {
+    #[allow(unused_mut)]
+    let mut d = vec![format!("cpu ({} threads)", std::thread::available_parallelism().map_or(1, |n| n.get()))];
+    #[cfg(feature = "vulkan")]
+    for g in electronsim_wgpu::all_devices() {
+        d.push(format!("{} {}{}", g.id(), g.name, if g.double { "" } else { " (no double precision: not used)" }));
+    }
+    d
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(|s| s.as_str()) {
@@ -213,13 +246,17 @@ fn main() {
             println!("elements: R C L K V I E G F H B T Y D Q M S X; analyses: .op .dc .ac .tran .noise .tf .pz .sp");
             println!("sources and blocks: formulas (B, value=, POLY, TABLE, .func), ideal transmission lines, S-parameter blocks from Touchstone files");
             println!("device models: diode, bipolar (Gummel-Poon), MOSFET level 1, voltage-controlled switch; compact models from OSDI libraries (N elements)");
+            println!("devices (--device, for frequency sweeps and Monte Carlo batches of them):");
+            for d in device_list() {
+                println!("  {d}");
+            }
             Ok(())
         }
         Some("mc") => mc(&args[1..]),
         Some("models") => models(&args[1..]),
         Some(p) if !p.starts_with('-') => run(&args),
         _ => {
-            eprintln!("electronsim {}: SPICE circuit simulator\n\nusage:\n  electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...]\n  electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR]\n  electronsim models LIBRARY.osdi [--json]\n  electronsim info", electronsim_core::VERSION);
+            eprintln!("electronsim {}: SPICE circuit simulator\n\nusage:\n  electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...] [--device vulkan:N]\n  electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR] [--device vulkan:N]\n  electronsim models LIBRARY.osdi [--json]\n  electronsim info", electronsim_core::VERSION);
             std::process::exit(2);
         }
     };

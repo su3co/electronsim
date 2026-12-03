@@ -19,8 +19,10 @@ and every analysis ([validation](docs/validation.md)). The built-in MOSFET
 model is level 1. The models that foundry kits use come as OSDI libraries
 compiled from Verilog-A, which electronsim loads; that interface agrees with
 ngspice on a hand-written library, and no compiled foundry model has been
-run yet ([compact models](docs/guide/compact-models.md)). The GPU engine for
-Monte Carlo batches is on the [roadmap](docs/features.md).
+run yet ([compact models](docs/guide/compact-models.md)). Frequency sweeps,
+and Monte Carlo batches of them, can run on a GPU with double precision
+(Vulkan: NVIDIA, AMD); on the two machines measured the CPU is the faster
+of the two, and it stays the default ([features](docs/features.md)).
 
 ## Features
 

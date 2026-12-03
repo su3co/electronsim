@@ -196,6 +196,11 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
 /// Parse a netlist and run its analyses, or the requested ones when given.
 /// Returns the tables and the warnings of the parser.
 pub fn simulate(netlist: &str, requests: &[Request], opts: &ParseOptions) -> Result<(Vec<Table>, Vec<String>)> {
+    simulate_on(netlist, requests, opts, None)
+}
+
+/// [`simulate`] with a batch device (a GPU) for the frequency sweeps.
+pub fn simulate_on(netlist: &str, requests: &[Request], opts: &ParseOptions, device: Option<std::sync::Arc<dyn crate::batch::Device>>) -> Result<(Vec<Table>, Vec<String>)> {
     let ckt = parse_with(netlist, opts)?;
     let warnings = ckt.warnings.clone();
     // S-parameters are measured on the circuit with its ports terminated: a circuit of their own
@@ -218,6 +223,7 @@ pub fn simulate(netlist: &str, requests: &[Request], opts: &ParseOptions) -> Res
         return Ok((tables, warnings));
     }
     let mut e = Engine::new(ckt)?;
+    e.batch = device;
     if !requests.is_empty() {
         e.ckt.analyses = requests.iter().map(|r| r.to_analysis(&e)).collect::<Result<_>>()?;
     }
@@ -249,6 +255,76 @@ pub struct Batch {
 /// netlist (seeds `seed, seed + 1, ...`), in parallel on the CPU. `signals`
 /// selects what is kept (all signals when empty).
 pub fn monte_carlo(netlist: &str, request: &Request, runs: usize, seed: u64, signals: &[String], opts: &ParseOptions) -> Result<Batch> {
+    monte_carlo_on(netlist, request, runs, seed, signals, opts, None)
+}
+
+/// The frequency sweeps of a Monte Carlo batch as one batch of systems on a
+/// device: the samples are read and brought to their operating points on
+/// the CPU, in parallel, and every (sample, frequency) is then a system of
+/// one pattern. `None` when the batch does not have that shape (an element
+/// with another dependence on frequency, a mesh, a signal that is not an
+/// unknown): the caller runs the samples one by one.
+#[allow(clippy::too_many_arguments)]
+fn monte_carlo_ac(netlist: &str, request: &Request, runs: usize, seed: u64, wanted: &[String], nom: &Table, opts: &ParseOptions, dev: &dyn crate::batch::Device) -> Result<Option<Batch>> {
+    let Request::Ac { .. } = request else { return Ok(None) };
+    type Sample = (crate::batch::SmallSignal, crate::sparse::Pattern, Vec<Option<usize>>);
+    let per: Vec<std::result::Result<Option<Sample>, String>> = (0..runs as u64)
+        .into_par_iter()
+        .map(|i| {
+            let run = || -> Result<Option<Sample>> {
+                let mut e = Engine::new(parse_with(netlist, &ParseOptions { seed: Some(seed + i), ..opts.clone() })?)?;
+                let op = e.op()?;
+                if e.solver.pattern.long == Some(true) {
+                    return Ok(None);
+                }
+                let select = wanted.iter().map(|w| e.unknown(w)).collect();
+                Ok(e.small_signal(&op.x).map(|ss| (ss, e.solver.pattern.clone(), select)))
+            };
+            run().map_err(|e| format!("{e:#}"))
+        })
+        .collect();
+    // one pattern and the same unknowns for all, or this is not a batch
+    let Some((first, pattern, select)) = per.iter().find_map(|p| p.as_ref().ok().and_then(|s| s.clone())) else { return Ok(None) };
+    let Some(select): Option<Vec<usize>> = select.iter().copied().collect() else { return Ok(None) };
+    let differs = |p: &std::result::Result<Option<Sample>, String>| match p {
+        Ok(None) => true,
+        Ok(Some((_, pat, sel))) => pat.entries != pattern.entries || sel.iter().copied().collect::<Option<Vec<usize>>>().as_ref() != Some(&select),
+        Err(_) => false,
+    };
+    if per.iter().any(differs) {
+        return Ok(None);
+    }
+    let omegas: Vec<f64> = nom.sweep.iter().map(|f| 2.0 * std::f64::consts::PI * f).collect();
+    let (lu, _) = crate::sparse::Lu::analyze(&pattern, &first.values(omegas[omegas.len() / 2]), &|i| format!("unknown {i}"))?;
+    let good: Vec<crate::batch::SmallSignal> = per.iter().filter_map(|p| p.as_ref().ok().and_then(|s| s.as_ref()).map(|s| s.0.clone())).collect();
+    let solved = crate::batch::solve(dev, &lu, &pattern, &good, &omegas, &select)?;
+    let np = omegas.len();
+    let (mut data, mut imag, mut failed) = (vec![Vec::with_capacity(runs); wanted.len()], vec![Vec::with_capacity(runs); wanted.len()], vec![]);
+    let mut next = solved.into_iter();
+    for (i, p) in per.iter().enumerate() {
+        match p {
+            Ok(_) => {
+                let x = next.next().expect("one solution per good sample");
+                for s in 0..wanted.len() {
+                    data[s].push((0..np).map(|k| x[k][s].re).collect());
+                    imag[s].push((0..np).map(|k| x[k][s].im).collect());
+                }
+            }
+            Err(msg) => {
+                failed.push((seed + i as u64, msg.clone()));
+                for s in 0..wanted.len() {
+                    data[s].push(vec![f64::NAN; np]);
+                    imag[s].push(vec![f64::NAN; np]);
+                }
+            }
+        }
+    }
+    Ok(Some(Batch { kind: nom.kind.clone(), sweep_name: nom.sweep_name.clone(), sweep: nom.sweep.clone(), names: wanted.to_vec(), data, imag: Some(imag), failed }))
+}
+
+/// [`monte_carlo`] with a batch device (a GPU) for the frequency sweeps of
+/// the samples.
+pub fn monte_carlo_on(netlist: &str, request: &Request, runs: usize, seed: u64, signals: &[String], opts: &ParseOptions, device: Option<std::sync::Arc<dyn crate::batch::Device>>) -> Result<Batch> {
     // the nominal run fixes the signal list and the sweep
     let (nominal, _) = simulate(netlist, std::slice::from_ref(request), opts)?;
     let nom = &nominal[0];
@@ -257,6 +333,11 @@ pub fn monte_carlo(netlist: &str, request: &Request, runs: usize, seed: u64, sig
         if !nom.names.contains(w) {
             bail!("signal {w:?} does not exist; the signals are {:?}", nom.names);
         }
+    }
+    if let Some(dev) = &device
+        && let Some(batch) = monte_carlo_ac(netlist, request, runs, seed, &wanted, nom, opts, dev.as_ref())?
+    {
+        return Ok(batch);
     }
     let grid = |t: &Table| -> (Vec<f64>, Vec<Vec<f64>>, Option<Vec<Vec<f64>>>) {
         let idx: Vec<usize> = wanted.iter().map(|w| t.names.iter().position(|n| n == w).unwrap()).collect();
@@ -317,6 +398,45 @@ pub fn monte_carlo(netlist: &str, request: &Request, runs: usize, seed: u64, sig
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweeps_through_a_batch_device_equal_the_sweeps() {
+        // an amplifier whose load resistor and transistor gain are spread
+        let net = "amp\n.param rc={agauss(4.7k, 300, 3)}\n.param bf={aunif(150, 30)}\nVcc vcc 0 12\nVin in 0 dc 0 ac 1\nCin in b 10u\nR1 vcc b 100k\nR2 b 0 22k\nRc vcc c {rc}\nRe e 0 1k\nCe e 0 100u\nQ1 c b e qn\nCl c 0 20p\n.model qn npn (is=2e-15 bf={bf} vaf=80 rb=120 cje=2p cjc=1p tf=0.4n)\n";
+        let ac = Request::Ac { sweep: "dec".into(), points: 7, fstart: 10.0, fstop: 1e9 };
+        let dev: std::sync::Arc<dyn crate::batch::Device> = std::sync::Arc::new(crate::batch::Cpu);
+        let o = ParseOptions::default();
+        // one circuit: the same table
+        let (plain, _) = simulate(net, std::slice::from_ref(&ac), &o).unwrap();
+        let (batched, _) = simulate_on(net, std::slice::from_ref(&ac), &o, Some(dev.clone())).unwrap();
+        assert_eq!(plain[0].names, batched[0].names);
+        let k = plain[0].names.iter().position(|n| n == "v(c)").unwrap();
+        for p in 0..plain[0].sweep.len() {
+            let (a, b) = ((plain[0].data[k][p], plain[0].imag.as_ref().unwrap()[k][p]), (batched[0].data[k][p], batched[0].imag.as_ref().unwrap()[k][p]));
+            assert!((a.0 - b.0).hypot(a.1 - b.1) < 1e-9 * a.0.hypot(a.1), "point {p}: {a:?} {b:?}");
+        }
+        // a Monte Carlo batch: the same samples, the same numbers
+        let signals = vec!["v(c)".to_string(), "i(vin)".to_string()];
+        let a = monte_carlo(net, &ac, 24, 5, &signals, &o).unwrap();
+        let b = monte_carlo_on(net, &ac, 24, 5, &signals, &o, Some(dev.clone())).unwrap();
+        assert_eq!((a.names.clone(), a.sweep.clone(), a.failed.len()), (b.names.clone(), b.sweep.clone(), b.failed.len()));
+        let mut spread = 0.0f64;
+        for s in 0..2 {
+            for r in 0..24 {
+                for p in 0..a.sweep.len() {
+                    let (x, y) = ((a.data[s][r][p], a.imag.as_ref().unwrap()[s][r][p]), (b.data[s][r][p], b.imag.as_ref().unwrap()[s][r][p]));
+                    assert!((x.0 - y.0).hypot(x.1 - y.1) <= 1e-9 * x.0.hypot(x.1), "signal {s}, run {r}, point {p}");
+                }
+            }
+            spread = spread.max((a.data[s][0][3] - a.data[s][1][3]).abs());
+        }
+        assert!(spread > 0.0, "the samples differ");
+        // a circuit with a line is not a batch: the device is passed by, the answer is the same
+        let line = "line\nV1 in 0 dc 0 ac 1\nRs in a 50\nT1 a 0 b 0 z0=75 td=0.5n\nRl b 0 30\n";
+        let (p, _) = simulate(line, std::slice::from_ref(&ac), &o).unwrap();
+        let (q, _) = simulate_on(line, std::slice::from_ref(&ac), &o, Some(dev)).unwrap();
+        assert_eq!(p[0].data, q[0].data);
+    }
 
     #[test]
     fn netlist_analyses_become_tables() {

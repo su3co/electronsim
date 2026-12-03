@@ -108,7 +108,7 @@ ngspice takes `|x| ** y`. `pwr(x, y)` is `|x| ** y` in both.
 
 ## Against closed forms
 
-`cargo test -p electronsim-core` runs 52 tests. They include:
+`cargo test -p electronsim-core` runs 55 tests. They include:
 
 | Subject | Check |
 |---|---|
@@ -116,6 +116,8 @@ ngspice takes `|x| ** y`. `pwr(x, y)` is `|x| ** y` in both.
 | The factorisations | the recorded program and faer's two factorisations solve the same real and complex systems, transposed ones included, to 1e-9; a mesh of 110 x 110 nodes goes to the supernodal one and a chain of 50 000 stays with the program; the count of updates from the pattern is within a factor two of the recorded program; a singular matrix is reported by all three |
 | The factorisations in a circuit | a mesh with a diode and a transistor: operating point, frequency response, noise and transient agree between the program and faer to 1e-9 (1e-6 in time) |
 | Linear circuits | a ladder of resistors, inductors and capacitors: one solution per time step, and the same numbers to the last bit whether a factorisation is kept or redone |
+| Sweeps as batches | the small-signal equations as `G + j w C` reproduce the frequency sweep to 1e-9; a transmission line is recognised as not of that form; a sweep and a Monte Carlo batch of sweeps through a batch device equal the plain ones; a system whose recorded pivot vanishes is marked and solved with its own pivot search |
+| Batches on a GPU (`cargo test -p electronsim-wgpu`, on a GPU with double precision) | a sweep of 201 frequencies and a batch of 37 samples by 53 frequencies equal the CPU to 1e-9 (6e-14 on an RTX PRO 6000, 3e-11 on a Radeon 8060S); the sample with a vanished pivot is reported, not answered |
 | Device physics | every derivative of the diode, bipolar and MOSFET equations against finite differences, in every region; the symmetry of the MOSFET under exchange of drain and source |
 | Divider, controlled sources | exact voltages and currents; gain and resistances of `.tf` |
 | Inverter | switching threshold where both transistors saturate, within 20 mV |
