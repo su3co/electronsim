@@ -8,7 +8,13 @@ runs in batch mode and writes the signals with `wrdata`; electronsim runs the
 same body through its Python API. The largest deviation of each signal is
 reported relative to the signal's range. Needs `ngspice` on the PATH.
 
-The last cases load an OSDI library into both programs: the two models
+Three cases are the supply network of `examples/power_grid.py`: a mesh of
+100 x 100 nodes, whose matrix electronsim gives to the sparse LU for meshes,
+and one of 40 x 40 on which that factorisation is asked for with
+`.options solver=general` (the transient of the large one takes ngspice
+twenty seconds with KLU: `scripts/bench_power_grid.py` runs it).
+
+The OSDI cases load a library into both programs: the two models
 written by hand in `crates/osdi-testmodels`, as a library of version 0.3 of
 the interface and as one of version 0.4 (build them first:
 `cargo build --release -p osdi-testmodels -p osdi-testmodels-v04`). They are
@@ -27,6 +33,9 @@ from pathlib import Path
 import numpy as np
 
 import electronsim as es
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+import power_grid  # noqa: E402
 
 MODELS = """
 .model dm d (is=2e-14 n=1.1 rs=2 cjo=3p vj=0.8 m=0.4 tt=5n bv=40 ibv=1m)
@@ -87,6 +96,9 @@ CASES = [
     dict(name="OSDI inverter: transfer curve", osdi=True, body="Vin in 0 0\n" + INVERTER, ng="dc Vin 0 3.3 0.02", es=("dc", dict(source="vin", start=0, stop=3.3, step=0.02)), signals=["v(out)"]),
     dict(name="OSDI inverter: frequency response", osdi=True, body="Vin in 0 dc 1.55 ac 1\n" + INVERTER, ng="ac dec 10 1k 100g", es=("ac", dict(sweep="dec", points=10, fstart=1e3, fstop=1e11)), signals=["v(out)"]),
     dict(name="OSDI inverter: switching", osdi=True, body="Vin in 0 pulse(0 3.3 0.2n 0.1n 0.1n 1n 2.4n)\n" + INVERTER, ng="tran 5p 5n", es=("tran", dict(tstep=5e-12, tstop=5e-9)), signals=["v(out)"]),
+    dict(name="power grid, 100 x 100: static voltages", body=power_grid.netlist(100), ng="op", es=("op", {}), signals=[f"v({power_grid.hot_node(100)})", "v(n0_0)", "v(n50_50)"]),
+    dict(name="power grid, 100 x 100: impedance", body=power_grid.netlist(100), ng="ac dec 10 1meg 10g", es=("ac", dict(sweep="dec", points=10, fstart=1e6, fstop=1e10)), signals=[f"v({power_grid.hot_node(100)})", "v(n0_0)"]),
+    dict(name="power grid, 40 x 40: wake-up", body=power_grid.netlist(40), es_only=".options solver=general\n", ng="tran 5p 6n", es=("tran", dict(tstep=5e-12, tstop=6e-9)), signals=[f"v({power_grid.hot_node(40)})", "v(n0_0)"]),
     dict(name="formula source in a feedback loop (transient)", body="V1 in 0 sin(0 1 1meg)\nR1 in x 1k\nC1 x 0 100p\nB1 y 0 V = 2*v(x) - 0.5*v(x)*v(x)*v(x)\nR2 y z 2k\nC2 z 0 50p\nG1 x 0 cur = '0.1m*v(z)'\n", ng="tran 2n 4u", es=("tran", dict(tstep=2e-9, tstop=4e-6)), signals=["v(x)", "v(z)"]),
 ]
 
@@ -117,7 +129,7 @@ def run_ngspice(case, tmp, library=None):
 def compare(case, tmp, library=None):
     x_ng, y_ng = run_ngspice(case, tmp, library)
     kind, kw = case["es"]
-    ckt = es.Circuit(case["body"] + MODELS + (OSDI_MODELS if library else ""), osdi=[library] if library else ())
+    ckt = es.Circuit(case["body"] + case.get("es_only", "") + MODELS + (OSDI_MODELS if library else ""), osdi=[library] if library else ())
     res = ckt.sparameters(None, **kw) if kind == "sp" else getattr(ckt, kind)(**kw)
     rows = []
     for name, ref in zip(case["signals"], y_ng):

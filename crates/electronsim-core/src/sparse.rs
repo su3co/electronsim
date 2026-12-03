@@ -11,13 +11,27 @@
 //!
 //! The program is plain index arrays, so the same factorisation runs per
 //! circuit instance on a GPU thread (`kernels/cuda`).
+//!
+//! A program holds one entry per update of the elimination. On the matrices
+//! of circuits (few entries per row, little fill-in) it is short and nothing
+//! replays faster. On a mesh (a power grid, extracted interconnect) the
+//! fill-in forms dense blocks and the program grows with the cube of their
+//! size: such a matrix goes to faer's sparse LU instead ([`General`]), which
+//! orders the columns for little fill-in and factorises the dense blocks as
+//! blocks (supernodes). [`Solver`] chooses from the pattern alone, by the
+//! number of updates an elimination of it takes, see [`LONG`].
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::sparse::linalg::amd as faer_amd;
+use faer::sparse::linalg::lu as faer_lu;
+use faer::sparse::{SparseColMatRef, SymbolicSparseColMat};
+use faer::{Conj, MatMut, Par};
 use num_complex::Complex64;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
-pub trait Num: Copy + Default + Send + Sync + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> + Neg<Output = Self> + AddAssign + SubAssign {
+pub trait Num: Copy + Default + PartialEq + Send + Sync + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> + Neg<Output = Self> + AddAssign + SubAssign + faer::traits::ComplexField {
     fn mag(self) -> f64;
     fn from_f64(x: f64) -> Self;
 }
@@ -51,11 +65,15 @@ pub struct Pattern {
     pub n: usize,
     slots: HashMap<(u32, u32), u32>,
     pub entries: Vec<(u32, u32)>,
+    /// Whether the elimination of this pattern is long (see [`LONG`]), once
+    /// a solver has found out: a solver of a copy of the pattern (the
+    /// small-signal solver of the same circuit) does not ask again.
+    pub long: Option<bool>,
 }
 
 impl Pattern {
     pub fn new(n: usize) -> Pattern {
-        Pattern { n, slots: HashMap::new(), entries: vec![] }
+        Pattern { n, slots: HashMap::new(), entries: vec![], long: None }
     }
     /// The slot of entry `(r, c)`, created on first use.
     pub fn slot(&mut self, r: usize, c: usize) -> usize {
@@ -75,6 +93,39 @@ impl Pattern {
     }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+    /// The pattern in compressed columns (rows sorted within a column), and
+    /// the position of each slot in it.
+    fn columns(&self) -> (SymbolicSparseColMat<usize>, Vec<usize>) {
+        let n = self.n;
+        let mut order: Vec<usize> = (0..self.len()).collect();
+        order.sort_unstable_by_key(|s| (self.entries[*s].1, self.entries[*s].0));
+        let mut col_ptr = vec![0usize; n + 1];
+        let mut row_idx = Vec::with_capacity(order.len());
+        let mut place = vec![0usize; order.len()];
+        for (k, s) in order.iter().enumerate() {
+            let (r, c) = self.entries[*s];
+            col_ptr[c as usize + 1] += 1;
+            row_idx.push(r as usize);
+            place[*s] = k;
+        }
+        for c in 0..n {
+            col_ptr[c + 1] += col_ptr[c];
+        }
+        (SymbolicSparseColMat::<usize>::new_checked(n, n, col_ptr, None, row_idx), place)
+    }
+    /// The number of updates an elimination of this pattern takes when the
+    /// pivots are taken in an order of least fill-in, counted without doing
+    /// it: faer's approximate minimum-degree ordering of the pattern of
+    /// `A + A^T` returns the count. The recorded program holds about as
+    /// many (its pivot search follows the same rule).
+    pub fn predicted_updates(&self) -> Result<f64> {
+        let n = self.n;
+        let (structure, _) = self.columns();
+        let (mut perm, mut inverse) = (vec![0usize; n], vec![0usize; n]);
+        let mut work = MemBuffer::try_new(faer_amd::order_scratch::<usize>(n, self.len())).map_err(|e| anyhow!("ordering of {n} unknowns: {e:?}"))?;
+        let count = faer_amd::order(&mut perm, &mut inverse, structure.as_ref(), Default::default(), MemStack::new(&mut work)).map_err(|e| anyhow!("ordering of {n} unknowns: {e:?}"))?;
+        Ok(count.n_mult_subs_lu)
     }
 }
 
@@ -110,15 +161,39 @@ pub struct SmallPivot {
 
 /// Relative pivot threshold of the analysis.
 const THRESHOLD: f64 = 1e-3;
+/// Columns and rows of the fewest entries in which a pivot is searched.
+const SEARCH: usize = 4;
 /// A pivot this far below its row is a failed refactorisation.
 const REFACTOR_TOL: f64 = 1e-11;
+/// Updates per matrix entry (as [`Pattern::predicted_updates`] counts them)
+/// above which the recorded program gives way to faer's supernodal
+/// factorisation. Measured with `examples/lu_bench.rs` on resistor meshes:
+/// at 60 x 60 nodes (111 per entry) the program refactorises in 1.3 ms and
+/// faer in 1.6 ms; at 70 x 70 (135 per entry) in 2.5 ms and 2.2 ms; at
+/// 200 x 200 (595 per entry) in 86 ms and 34 ms, and recording the program
+/// takes 2.8 s there against 56 ms for faer's ordering. Circuits without
+/// such meshes stay below one update per entry.
+pub const LONG: usize = 128;
+/// Matrices up to this size are not asked: no elimination of them is long.
+const SMALL: usize = 100;
 
 impl Lu {
     /// Factorise `values` (one per pattern slot) and record the program.
     /// Returns the program and the factorised values (fill-in included).
     /// `names` labels the unknowns for the error of a singular matrix.
     pub fn analyze<T: Num>(pattern: &Pattern, values: &[T], names: &dyn Fn(usize) -> String) -> Result<(Lu, Vec<T>)> {
+        match Lu::analyze_within(pattern, values, names, u32::MAX as usize)? {
+            Some(done) => Ok(done),
+            None => bail!("the elimination of this matrix of {} unknowns takes more than {} updates: too long to record", pattern.n, u32::MAX),
+        }
+    }
+
+    /// [`Lu::analyze`] that gives up (`None`) once the program holds more
+    /// than `budget` updates.
+    pub fn analyze_within<T: Num>(pattern: &Pattern, values: &[T], names: &dyn Fn(usize) -> String, budget: usize) -> Result<Option<(Lu, Vec<T>)>> {
         let n = pattern.n;
+        // the program indexes its arrays with 32 bits
+        let budget = budget.min(u32::MAX as usize);
         let mut v: Vec<T> = values.to_vec();
         let mut rows: Vec<BTreeMap<u32, u32>> = vec![BTreeMap::new(); n];
         let mut cols: Vec<BTreeMap<u32, u32>> = vec![BTreeMap::new(); n];
@@ -134,34 +209,70 @@ impl Lu {
         for (s, &(_, c)) in pattern.entries.iter().enumerate() {
             colscale[c as usize] = colscale[c as usize].max(v[s].mag());
         }
+        // the largest remaining entry of each column, kept up to date: the pivot search asks for it per candidate
+        let mut colmax = colscale.clone();
+        // Active columns and rows ordered by their number of entries. The
+        // pivot of a step is searched in the few columns and the few rows
+        // with the fewest entries (a limited Markowitz search): an entry of a
+        // column with `nc` entries and a row with `nr` creates at most
+        // `(nc - 1) (nr - 1)` fill-ins, so the best pivots are there, and the
+        // search does not grow with the size of the matrix.
+        let mut col_order: BTreeSet<(u32, u32)> = (0..n).map(|c| (cols[c].len() as u32, c as u32)).collect();
+        let mut row_order: BTreeSet<(u32, u32)> = (0..n).map(|r| (rows[r].len() as u32, r as u32)).collect();
         for step in 0..n {
             // Markowitz: the entry that creates the least fill-in among those
             // large enough in their column; the diagonal, then the larger
             // entry, win ties
-            let mut best: Option<(usize, usize, u32)> = None;
-            let (mut best_cost, mut best_diag, mut best_mag) = (usize::MAX, false, 0.0f64);
-            for c in 0..n {
-                if col_done[c] {
-                    continue;
+            // (pivot, its cost, whether it is on the diagonal, its magnitude)
+            let mut best: (Option<(usize, usize, u32)>, usize, bool, f64) = (None, usize::MAX, false, 0.0);
+            let consider = |best: &mut (Option<(usize, usize, u32)>, usize, bool, f64), r: usize, c: usize, s: u32, cmax: f64, v: &[T]| {
+                let m = v[s as usize].mag();
+                if m < THRESHOLD * cmax {
+                    return;
                 }
-                let cmax = cols[c].values().map(|s| v[*s as usize].mag()).fold(0.0f64, f64::max);
-                if !(cmax > 1e-13 * colscale[c]) {
-                    continue;
+                let cost = (rows[r].len() - 1) * (cols[c].len() - 1);
+                let diag = r == c;
+                if cost < best.1 || (cost == best.1 && ((diag && !best.2) || (diag == best.2 && m > best.3))) {
+                    *best = (Some((r, c, s)), cost, diag, m);
                 }
-                let nc = cols[c].len();
-                for (&r, &s) in &cols[c] {
-                    let m = v[s as usize].mag();
-                    if m < THRESHOLD * cmax {
+            };
+            // `limit` columns and rows are looked at; all of them when nothing passes (a
+            // matrix whose sparsest lines have cancelled)
+            for limit in [SEARCH, usize::MAX] {
+                let mut seen = 0;
+                for &(_, c) in col_order.iter() {
+                    let c = c as usize;
+                    let cmax = colmax[c];
+                    // a column whose entries have cancelled to rounding offers no pivot
+                    if !(cmax > 1e-13 * colscale[c]) {
                         continue;
                     }
-                    let cost = (rows[r as usize].len() - 1) * (nc - 1);
-                    let diag = r as usize == c;
-                    if cost < best_cost || (cost == best_cost && ((diag && !best_diag) || (diag == best_diag && m > best_mag))) {
-                        best = Some((r as usize, c, s));
-                        (best_cost, best_diag, best_mag) = (cost, diag, m);
+                    for (&r, &s) in &cols[c] {
+                        consider(&mut best, r as usize, c, s, cmax, &v);
+                    }
+                    seen += 1;
+                    if seen >= limit {
+                        break;
                     }
                 }
+                let mut seen = 0;
+                for &(_, r) in row_order.iter() {
+                    for (&c, &s) in &rows[r as usize] {
+                        let cmax = colmax[c as usize];
+                        if cmax > 1e-13 * colscale[c as usize] {
+                            consider(&mut best, r as usize, c as usize, s, cmax, &v);
+                        }
+                    }
+                    seen += 1;
+                    if seen >= limit {
+                        break;
+                    }
+                }
+                if best.0.is_some() {
+                    break;
+                }
             }
+            let best = best.0;
             let Some((r, c, ps)) = best else {
                 // no usable pivot: name an unknown that is left without an equation
                 let who = (0..n).find(|c| !col_done[*c]).map(names).unwrap_or_default();
@@ -175,6 +286,15 @@ impl Lu {
             // remove the pivot row and column from the active structure
             let prow: Vec<(u32, u32)> = rows[r].iter().filter(|(cc, _)| **cc as usize != c).map(|(a, b)| (*a, *b)).collect();
             let pcol: Vec<(u32, u32)> = cols[c].iter().filter(|(rr, _)| **rr as usize != r).map(|(a, b)| (*a, *b)).collect();
+            // the lines this step changes leave the two orders, and come back with their new counts
+            col_order.remove(&(cols[c].len() as u32, c as u32));
+            row_order.remove(&(rows[r].len() as u32, r as u32));
+            for (cc, _) in &prow {
+                col_order.remove(&(cols[*cc as usize].len() as u32, *cc));
+            }
+            for (rr, _) in &pcol {
+                row_order.remove(&(rows[*rr as usize].len() as u32, *rr));
+            }
             for (cc, _) in &prow {
                 cols[*cc as usize].remove(&(r as u32));
             }
@@ -209,12 +329,22 @@ impl Lu {
                     lu.tslot.push(t);
                 }
             }
+            for (cc, _) in &prow {
+                col_order.insert((cols[*cc as usize].len() as u32, *cc));
+                colmax[*cc as usize] = cols[*cc as usize].values().map(|s| v[*s as usize].mag()).fold(0.0f64, f64::max);
+            }
+            for (rr, _) in &pcol {
+                row_order.insert((rows[*rr as usize].len() as u32, *rr));
+            }
+            if lu.tslot.len() > budget || v.len() > u32::MAX as usize {
+                return Ok(None);
+            }
             lu.lstart.push(lu.lslot.len() as u32);
             lu.ustart.push(lu.uslot.len() as u32);
             lu.tstart.push(lu.tslot.len() as u32);
         }
         lu.nslots = v.len();
-        Ok((lu, v))
+        Ok(Some((lu, v)))
     }
 
     /// Factorise new values in place with the recorded program. `values`
@@ -298,23 +428,156 @@ impl Lu {
     }
 }
 
+/// faer's sparse LU of a matrix with the same pattern: the columns ordered
+/// for little fill-in (COLAMD), the numbers factorised column by column or,
+/// where the fill-in forms dense blocks, block by block (supernodes), with
+/// partial pivoting at every factorisation.
+pub struct General<T: Num> {
+    /// The pattern in compressed columns, and where each slot sits in it.
+    structure: SymbolicSparseColMat<usize>,
+    place: Vec<usize>,
+    columns: Vec<T>,
+    symbolic: faer_lu::SymbolicLu<usize>,
+    numeric: faer_lu::NumericLu<usize, T>,
+    work: MemBuffer,
+}
+
+impl<T: Num> General<T> {
+    /// The ordering and the symbolic factorisation of a pattern. With
+    /// `supernodes` the factorisation is by blocks whatever the pattern
+    /// (for the patterns whose fill-in forms dense blocks; it is slow on
+    /// others); without, faer chooses between columns and blocks by its own
+    /// estimate.
+    pub fn new(pattern: &Pattern, supernodes: bool) -> Result<General<T>> {
+        let n = pattern.n;
+        let (structure, place) = pattern.columns();
+        let threshold = if supernodes { faer::sparse::linalg::SupernodalThreshold::FORCE_SUPERNODAL } else { faer::sparse::linalg::SupernodalThreshold::AUTO };
+        let params = faer_lu::LuSymbolicParams { supernodal_flop_ratio_threshold: threshold, ..Default::default() };
+        let symbolic = faer_lu::factorize_symbolic_lu(structure.as_ref(), params).map_err(|e| anyhow!("sparse LU of {n} unknowns: {e:?}"))?;
+        // one thread: the blocks of a circuit matrix are too small to share out
+        let work = symbolic.factorize_numeric_lu_scratch::<T>(Par::Seq, Default::default());
+        let work = MemBuffer::try_new(work).map_err(|e| anyhow!("sparse LU of {n} unknowns: {e:?}"))?;
+        Ok(General { structure, columns: vec![T::default(); place.len()], place, symbolic, numeric: faer_lu::NumericLu::new(), work })
+    }
+
+    /// Factorise new values (one per pattern slot).
+    pub fn factor(&mut self, values: &[T]) -> Result<(), Singular> {
+        for (x, k) in values.iter().zip(&self.place) {
+            self.columns[*k] = *x;
+        }
+        let a = SparseColMatRef::<'_, usize, T>::new(self.structure.as_ref(), &self.columns);
+        if self.symbolic.factorize_numeric_lu(&mut self.numeric, a, Par::Seq, MemStack::new(&mut self.work), Default::default()).is_err() {
+            return Err(Singular);
+        }
+        // A pivot that is zero, or zero to rounding, raises no error in a
+        // factorisation with partial pivoting: it shows in a solution. The
+        // system whose solution is all ones is solved as the check.
+        let n = self.structure.nrows();
+        let mut probe = vec![T::default(); n];
+        for (s, x) in values.iter().enumerate() {
+            probe[self.structure.row_idx()[self.place[s]]] += *x;
+        }
+        self.solve(&mut probe, false);
+        let one = T::from_f64(1.0);
+        if probe.iter().all(|x| (*x - one).mag() < PROBE) { Ok(()) } else { Err(Singular) }
+    }
+
+    /// Solve with the last factorisation (`transposed`: the transposed
+    /// system): `rhs` is overwritten by the solution.
+    pub fn solve(&self, rhs: &mut [T], transposed: bool) {
+        let n = rhs.len();
+        let lu = faer_lu::LuRef::<'_, usize, T>::new_unchecked(&self.symbolic, &self.numeric);
+        let x = MatMut::from_column_major_slice_mut(rhs, n, 1);
+        if transposed {
+            let mut work = MemBuffer::new(self.symbolic.solve_transpose_in_place_scratch::<T>(1, Par::Seq));
+            lu.solve_transpose_in_place_with_conj(Conj::No, x, Par::Seq, MemStack::new(&mut work));
+        } else {
+            let mut work = MemBuffer::new(self.symbolic.solve_in_place_scratch::<T>(1, Par::Seq));
+            lu.solve_in_place_with_conj(Conj::No, x, Par::Seq, MemStack::new(&mut work));
+        }
+    }
+}
+
+/// [`General::factor`] found the matrix singular, or singular to rounding.
+#[derive(Debug, Clone, Copy)]
+pub struct Singular;
+
+/// How far the solution of the check system of [`General::factor`] may be
+/// from one. The error of a solution is the rounding (1e-16) times the
+/// condition of the matrix: beyond this distance no digit of a solution
+/// would be right.
+const PROBE: f64 = 1e4;
+
+/// The error of a singular matrix when the general factorisation finds it:
+/// an unknown that no equation holds, or that appears in no equation, is
+/// named.
+fn singular<T: Num>(pattern: &Pattern, values: &[T], names: &dyn Fn(usize) -> String) -> anyhow::Error {
+    let (mut row, mut col) = (vec![0.0f64; pattern.n], vec![0.0f64; pattern.n]);
+    for (x, &(r, c)) in values.iter().zip(&pattern.entries) {
+        row[r as usize] = row[r as usize].max(x.mag());
+        col[c as usize] = col[c as usize].max(x.mag());
+    }
+    let who = (0..pattern.n).find(|i| col[*i] == 0.0 || !col[*i].is_finite()).or_else(|| (0..pattern.n).find(|i| row[*i] == 0.0 || !row[*i].is_finite()));
+    let who = who.map(names).unwrap_or_else(|| "an unknown".into());
+    anyhow!("singular matrix: {who} cannot be determined (a node without a DC path to ground, a loop of voltage sources or inductors, or a cut-set of current sources)")
+}
+
+/// Which factorisation a [`Solver`] uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Method {
+    /// The recorded program, or faer's supernodal factorisation for a
+    /// pattern whose elimination is long ([`LONG`]).
+    #[default]
+    Auto,
+    /// The recorded program ([`Lu`]).
+    Program,
+    /// faer's sparse LU ([`General`]) as it configures itself: with partial
+    /// pivoting at every factorisation, for a circuit whose recorded pivots
+    /// keep failing.
+    General,
+    /// faer's sparse LU by supernodes: what `Auto` takes for a long pattern.
+    Supernodal,
+}
+
+impl Method {
+    /// One of the two factorisations of faer.
+    pub fn is_general(self) -> bool {
+        matches!(self, Method::General | Method::Supernodal)
+    }
+}
+
 /// A matrix with its factorisation: stamp, factor, solve; the analysis is
 /// redone when a recorded pivot becomes too small.
 pub struct Solver<T: Num> {
     pub pattern: Pattern,
     /// Matrix values (pattern slots, then fill-in).
     pub values: Vec<T>,
+    /// The factorisation to use; [`Method::Auto`] unless a test or a
+    /// measurement asks for one.
+    pub method: Method,
+    /// Do not factorise a matrix equal to the last one factorised. The
+    /// circuit of linear elements sets this: its matrix changes with the
+    /// time step only, and comparing the numbers costs far less than
+    /// factorising them.
+    pub reuse: bool,
     lu: Option<Lu>,
     factored: Vec<T>,
+    /// faer's factorisation, and whether it is by supernodes.
+    general: Option<(General<T>, bool)>,
+    /// The values of the last factorisation, kept for `reuse`.
+    last: Vec<T>,
     names: Vec<String>,
-    /// Number of full analyses done (pivot searches).
+    /// Number of full analyses done (pivot searches, orderings).
     pub analyses: usize,
+    /// Number of factorisations done (those that `reuse` saved are not counted).
+    pub factorisations: usize,
 }
 
 impl<T: Num> Solver<T> {
     pub fn new(pattern: Pattern, names: Vec<String>) -> Solver<T> {
         let len = pattern.len();
-        Solver { pattern, values: vec![T::default(); len], lu: None, factored: vec![], names, analyses: 0 }
+        Solver { pattern, values: vec![T::default(); len], method: Method::Auto, reuse: false, lu: None, factored: vec![], general: None, last: vec![], names, analyses: 0, factorisations: 0 }
     }
     pub fn n(&self) -> usize {
         self.pattern.n
@@ -328,33 +591,93 @@ impl<T: Num> Solver<T> {
     pub fn add(&mut self, slot: usize, x: T) {
         self.values[slot] += x;
     }
-    /// The recorded program of the last analysis.
+    /// The recorded program of the last analysis (none when the general
+    /// factorisation is in use).
     pub fn program(&self) -> Option<&Lu> {
         self.lu.as_ref()
     }
+    /// The factorisation in use: [`Method::Auto`] before the first one.
+    pub fn in_use(&self) -> Method {
+        match (&self.general, &self.lu) {
+            (Some((_, true)), _) => Method::Supernodal,
+            (Some((_, false)), _) => Method::General,
+            (None, Some(_)) => Method::Program,
+            (None, None) => Method::Auto,
+        }
+    }
     /// Factorise the current values.
     pub fn factor(&mut self) -> Result<()> {
-        if let Some(lu) = &self.lu {
-            self.factored.clear();
-            self.factored.extend_from_slice(&self.values);
-            self.factored.resize(lu.nslots, T::default());
-            if lu.factor(&mut self.factored).is_ok() {
-                return Ok(());
+        if self.reuse && self.in_use() != Method::Auto && self.last == self.values {
+            return Ok(());
+        }
+        self.last.clear();
+        self.factor_values()?;
+        self.factorisations += 1;
+        if self.reuse {
+            self.last.extend_from_slice(&self.values);
+        }
+        Ok(())
+    }
+    fn factor_values(&mut self) -> Result<()> {
+        let names = &self.names;
+        let name = |i: usize| names.get(i).cloned().unwrap_or_else(|| format!("unknown {i}"));
+        // which factorisation: as asked, or by the work an elimination of the pattern takes
+        let mut method = self.method;
+        if method == Method::Auto {
+            if self.pattern.long.is_none() {
+                let long = self.pattern.n > SMALL && self.pattern.predicted_updates()? > (LONG * self.pattern.len()) as f64;
+                self.pattern.long = Some(long);
+            }
+            method = if self.pattern.long == Some(true) { Method::Supernodal } else { Method::Program };
+        }
+        if method == Method::Program {
+            self.general = None;
+            if let Some(lu) = &self.lu {
+                self.factored.clear();
+                self.factored.extend_from_slice(&self.values);
+                self.factored.resize(lu.nslots, T::default());
+                if lu.factor(&mut self.factored).is_ok() {
+                    return Ok(());
+                }
+            }
+            // the count was of another ordering: a program several times longer than the limit is given up
+            let budget = if self.method == Method::Program { usize::MAX } else { (4 * LONG).saturating_mul(self.pattern.len()) };
+            self.analyses += 1;
+            match Lu::analyze_within(&self.pattern, &self.values, &name, budget)? {
+                Some((lu, f)) => {
+                    self.lu = Some(lu);
+                    self.factored = f;
+                    return Ok(());
+                }
+                None if self.method == Method::Program => bail!("the elimination of this matrix of {} unknowns takes more than {} updates: too long to record", self.pattern.n, u32::MAX),
+                None => {
+                    self.pattern.long = Some(true);
+                    method = Method::Supernodal;
+                }
             }
         }
-        let names = &self.names;
-        let (lu, f) = Lu::analyze(&self.pattern, &self.values, &|i| names.get(i).cloned().unwrap_or_else(|| format!("unknown {i}")))?;
-        self.analyses += 1;
-        self.lu = Some(lu);
-        self.factored = f;
-        Ok(())
+        self.lu = None;
+        self.factored = vec![];
+        let supernodes = method == Method::Supernodal;
+        if !matches!(&self.general, Some((_, s)) if *s == supernodes) {
+            self.general = Some((General::new(&self.pattern, supernodes)?, supernodes));
+            self.analyses += 1;
+        }
+        let (g, _) = self.general.as_mut().expect("just made");
+        g.factor(&self.values).map_err(|Singular| singular(&self.pattern, &self.values, &name))
     }
     /// Solve with the last factorisation.
     pub fn solve(&self, rhs: &mut [T]) {
-        self.lu.as_ref().expect("factor before solve").solve(&self.factored, rhs);
+        match (&self.general, &self.lu) {
+            (Some((g, _)), _) => g.solve(rhs, false),
+            (None, lu) => lu.as_ref().expect("factor before solve").solve(&self.factored, rhs),
+        }
     }
     pub fn solve_transposed(&self, rhs: &mut [T]) {
-        self.lu.as_ref().expect("factor before solve").solve_transposed(&self.factored, rhs);
+        match (&self.general, &self.lu) {
+            (Some((g, _)), _) => g.solve(rhs, true),
+            (None, lu) => lu.as_ref().expect("factor before solve").solve_transposed(&self.factored, rhs),
+        }
     }
 }
 
@@ -378,6 +701,169 @@ mod tests {
             }
         }
         (p, v, a)
+    }
+
+    /// A mesh of `m x m` nodes (a conductance between neighbours, a leak to
+    /// ground at every node) and a voltage source at the first node, whose
+    /// current is the last unknown: its row and column have a zero diagonal.
+    fn mesh<T: Num>(m: usize, conductance: impl Fn(usize) -> T) -> (Pattern, Vec<T>) {
+        let n = m * m + 1;
+        let mut p = Pattern::new(n);
+        let mut v: Vec<T> = vec![];
+        let mut add = |r: usize, c: usize, x: T| {
+            let s = p.slot(r, c);
+            if s == v.len() {
+                v.push(x);
+            } else {
+                v[s] += x;
+            }
+        };
+        let mut k = 0;
+        for i in 0..m {
+            for j in 0..m {
+                let a = i * m + j;
+                add(a, a, T::from_f64(1e-3));
+                for b in [(i + 1 < m).then_some(a + m), (j + 1 < m).then_some(a + 1)].into_iter().flatten() {
+                    let g = conductance(k);
+                    k += 1;
+                    add(a, a, g);
+                    add(b, b, g);
+                    add(a, b, -g);
+                    add(b, a, -g);
+                }
+            }
+        }
+        add(0, n - 1, T::from_f64(1.0));
+        add(n - 1, 0, T::from_f64(1.0));
+        (p, v)
+    }
+
+    /// Largest entry of `A x - b` (of `A^T x - b` when `transposed`).
+    fn defect<T: Num>(p: &Pattern, v: &[T], x: &[T], b: &[T], transposed: bool) -> f64 {
+        let mut r: Vec<T> = b.iter().map(|y| -*y).collect();
+        for (a, &(row, col)) in v.iter().zip(&p.entries) {
+            let (row, col) = if transposed { (col as usize, row as usize) } else { (row as usize, col as usize) };
+            r[row] += *a * x[col];
+        }
+        r.iter().fold(0.0, |m, y| m.max(y.mag()))
+    }
+
+    fn solver<T: Num>(p: &Pattern, v: &[T], method: Method) -> Solver<T> {
+        let mut s = Solver::<T>::new(p.clone(), (0..p.n).map(|i| format!("x{i}")).collect());
+        s.method = method;
+        s.values.copy_from_slice(v);
+        s
+    }
+
+    fn both_agree<T: Num>(p: &Pattern, v: &[T], rhs: &[T], general: Method) {
+        let (mut a, mut b) = (solver(p, v, Method::Program), solver(p, v, general));
+        a.factor().unwrap();
+        b.factor().unwrap();
+        assert_eq!((a.in_use(), b.in_use()), (Method::Program, general));
+        for transposed in [false, true] {
+            let (mut x, mut y) = (rhs.to_vec(), rhs.to_vec());
+            if transposed {
+                a.solve_transposed(&mut x);
+                b.solve_transposed(&mut y);
+            } else {
+                a.solve(&mut x);
+                b.solve(&mut y);
+            }
+            let scale = x.iter().fold(0.0f64, |m, z| m.max(z.mag()));
+            assert!(defect(p, v, &y, rhs, transposed) < 1e-9 * scale, "defect of the general factorisation");
+            assert!(x.iter().zip(&y).all(|(p, q)| (*p - *q).mag() < 1e-9 * scale), "the two factorisations differ");
+        }
+        // new numbers in the same pattern: both refactorise
+        let v2: Vec<T> = v.iter().enumerate().map(|(i, x)| *x * T::from_f64(1.0 + 0.02 * (i % 7) as f64)).collect();
+        for s in [&mut a, &mut b] {
+            s.values.copy_from_slice(&v2);
+            s.factor().unwrap();
+            assert_eq!(s.analyses, 1);
+        }
+        let (mut x, mut y) = (rhs.to_vec(), rhs.to_vec());
+        a.solve(&mut x);
+        b.solve(&mut y);
+        let scale = x.iter().fold(0.0f64, |m, z| m.max(z.mag()));
+        assert!(defect(p, &v2, &y, rhs, false) < 1e-9 * scale);
+        assert!(x.iter().zip(&y).all(|(p, q)| (*p - *q).mag() < 1e-9 * scale));
+    }
+
+    #[test]
+    fn the_general_factorisation_solves_the_same_systems() {
+        let (p, v) = mesh(24, |k| 1.0 + 0.1 * (k % 7) as f64);
+        let rhs: Vec<f64> = (0..p.n).map(|i| ((i * 37 % 101) as f64 - 50.0) * 1e-2).collect();
+        both_agree(&p, &v, &rhs, Method::General);
+        both_agree(&p, &v, &rhs, Method::Supernodal);
+        // complex numbers: admittances at one frequency
+        let (p, v) = mesh(17, |k| Complex64::new(1.0 + 0.1 * (k % 7) as f64, 0.3 * (k % 5) as f64 - 0.4));
+        let rhs: Vec<Complex64> = (0..p.n).map(|i| Complex64::new((i % 13) as f64 - 6.0, (i % 5) as f64)).collect();
+        both_agree(&p, &v, &rhs, Method::General);
+        both_agree(&p, &v, &rhs, Method::Supernodal);
+    }
+
+    #[test]
+    fn a_long_elimination_goes_to_the_supernodal_factorisation() {
+        // a mesh of 110 x 110 nodes: the fill-in of its elimination forms dense blocks
+        let (p, v) = mesh(110, |k| 1.0 + 0.1 * (k % 7) as f64);
+        assert!(p.predicted_updates().unwrap() > (LONG * p.len()) as f64);
+        let mut s = solver(&p, &v, Method::Auto);
+        s.factor().unwrap();
+        assert_eq!((s.in_use(), s.analyses, s.pattern.long), (Method::Supernodal, 1, Some(true)));
+        assert!(s.program().is_none());
+        let rhs: Vec<f64> = (0..p.n).map(|i| ((i * 37 % 101) as f64 - 50.0) * 1e-2).collect();
+        let mut x = rhs.clone();
+        s.solve(&mut x);
+        let scale = x.iter().fold(0.0f64, |m, z| m.max(z.abs()));
+        assert!(defect(&p, &v, &x, &rhs, false) < 1e-9 * scale);
+        // the count is of the pattern: about that of the program which is recorded when asked for
+        let (p, v) = mesh(40, |k| 1.0 + 0.1 * (k % 7) as f64);
+        let mut s = solver(&p, &v, Method::Auto);
+        s.factor().unwrap();
+        assert_eq!((s.in_use(), s.pattern.long), (Method::Program, Some(false)));
+        let (counted, recorded) = (p.predicted_updates().unwrap(), s.program().unwrap().tslot.len() as f64);
+        assert!(counted > 0.5 * recorded && counted < 2.0 * recorded, "{counted} against {recorded}");
+        // a long chain stays with the program
+        let n = 50_000;
+        let mut p = Pattern::new(n);
+        let mut v = vec![];
+        for i in 0..n {
+            for (c, x) in [(i.wrapping_sub(1), -1.0), (i, 2.5), (i + 1, -1.0)] {
+                if c < n {
+                    assert_eq!(p.slot(i, c), v.len());
+                    v.push(x);
+                }
+            }
+        }
+        let mut s = solver(&p, &v, Method::Auto);
+        s.factor().unwrap();
+        assert_eq!(s.in_use(), Method::Program);
+        assert!(s.program().unwrap().tslot.len() < n);
+    }
+
+    #[test]
+    fn the_general_factorisation_reports_a_singular_matrix() {
+        // an unknown that appears in no equation: its column is empty of numbers
+        let (p, mut v) = mesh(6, |_| 1.0);
+        for (x, &(_, c)) in v.iter_mut().zip(&p.entries) {
+            if c == 7 {
+                *x = 0.0;
+            }
+        }
+        for method in [Method::Program, Method::General, Method::Supernodal] {
+            let e = solver(&p, &v, method).factor().unwrap_err().to_string();
+            assert!(e.contains("singular matrix") && e.contains("x7 cannot be determined"), "{method:?}: {e}");
+        }
+        // two equal equations and no empty line: the equation of node 1 is replaced by that of the source (v0 = ...)
+        let (p, mut v) = mesh(6, |_| 1.0);
+        for (x, &(r, c)) in v.iter_mut().zip(&p.entries) {
+            if r == 1 {
+                *x = if c == 0 { 1.0 } else { 0.0 };
+            }
+        }
+        for method in [Method::Program, Method::General, Method::Supernodal] {
+            let e = solver(&p, &v, method).factor().unwrap_err().to_string();
+            assert!(e.contains("singular matrix") && e.contains("cannot be determined"), "{method:?}: {e}");
+        }
     }
 
     fn residual(a: &[f64], n: usize, x: &[f64], b: &[f64], transposed: bool) -> f64 {

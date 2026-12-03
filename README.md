@@ -53,7 +53,10 @@ Monte Carlo batches is on the [roadmap](docs/features.md).
 - **Monte Carlo:** `gauss`, `agauss`, `unif`, `aunif` in parameters; batches
   run in parallel and come back as arrays over runs.
 - **Solver:** sparse LU with Markowitz ordering that records its pivoting
-  once and replays it for every Newton iteration and time step.
+  once and replays it for every Newton iteration and time step; a mesh (a
+  power grid, extracted interconnect) goes to the supernodal LU of
+  [faer](https://crates.io/crates/faer) instead, and a linear circuit keeps
+  its factorisation between time steps.
 - **Operating-point report:** bias, transconductances and capacitances of
   every transistor.
 
@@ -111,7 +114,8 @@ The same netlist as a file runs from the command line:
 - [Device models](docs/reference/models.md)
 - [Validation against ngspice](docs/validation.md)
 - [Examples](docs/guide/examples.md): an inverter, mismatch of a current
-  mirror, a MEMS resonator, reflections on a board trace, and a MEMS
+  mirror, a MEMS resonator, reflections on a board trace, the supply mesh of
+  a chip (static drop, impedance and droop on 14 400 nodes), and a MEMS
   gyroscope from atomsim with its read-out on a board
 - [Features and roadmap](docs/features.md)
 - [atomsim](https://developer.su3labs.com/atomsim/), the MEMS solver whose

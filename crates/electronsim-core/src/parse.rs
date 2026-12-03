@@ -1220,6 +1220,15 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                     "itl1" => o.itl1 = x as usize,
                     "itl4" => o.itl4 = x as usize,
                     "method" => o.method = v.clone(),
+                    "solver" => {
+                        o.solver = match v.as_str() {
+                            "auto" => crate::sparse::Method::Auto,
+                            "program" => crate::sparse::Method::Program,
+                            "general" => crate::sparse::Method::General,
+                            "supernodal" => crate::sparse::Method::Supernodal,
+                            _ => bail!("{line}: solver is auto, program, general or supernodal"),
+                        }
+                    }
                     _ => ctx.circuit.warnings.push(format!("option {k} is not used")),
                 }
             }

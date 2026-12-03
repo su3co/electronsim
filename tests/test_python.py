@@ -92,6 +92,42 @@ def test_board_examples():
     assert by["noise floor, 10 cm traces"] > 2 * by["noise floor, 2 cm traces"]
 
 
+def test_power_grid_example():
+    import power_grid
+
+    # the supply mesh of a chip: 14 400 nodes, solved by the sparse LU for meshes
+    _, rows = power_grid.run()
+    by = {name.split(" (")[0].split(",")[0]: (value, ref) for name, value, ref, _ in rows}
+    # 40 x 40 against numpy
+    assert next(v for n, v, r, _ in rows if "numpy" in n) == pytest.approx(next(r for n, v, r, _ in rows if "numpy" in n), rel=1e-9)
+    assert by["largest difference of the two solutions over the mesh"][0] < 1e-3      # nV
+    assert by["unknowns of the mesh of 120 x 120"][0] == 14455
+    assert by["current through the bumps together"][0] == pytest.approx(2.0, rel=1e-9)
+    fine, coarse = (v for n, v, _, _ in rows if n.startswith("worst static drop, at") or n.startswith("the same on the mesh"))
+    assert 3.0 < fine < 5.0 and coarse == pytest.approx(fine, rel=0.05)
+    assert by["most loaded bump"][0] > 150
+    for name, tol in (("impedance at 1 MHz", 0.01), ("frequency of the peak", 0.01), ("first droop at the hot spot", 0.08), ("ringing after the wake-up", 0.01)):
+        value, ref = by[name]
+        assert value == pytest.approx(ref, rel=tol), name
+    assert by["peak of the impedance"][0] > 500
+
+
+def test_many_signals_at_once():
+    ckt = es.Circuit("V1 a 0 3\nR1 a b 1k\nR2 b c 1k\nR3 c 0 1k\n")
+    op = ckt.op()
+    assert np.allclose(op.signals(["v(a)", "V(B)", "v(c)"]), [3, 2, 1])
+    tr = ckt.tran(1e-6, 1e-5)
+    assert tr.signals(["v(a)", "v(c)"]).shape == (2, len(tr.time))
+    assert "v(b)" in tr and "v(x)" not in tr
+    with pytest.raises(KeyError, match="no signal 'v\\(x\\)'"):
+        op["v(x)"]
+    # the factorisation can be asked for; the answer is the same
+    general = es.Circuit("V1 a 0 3\nR1 a b 1k\nR2 b c 1k\nR3 c 0 1k\n.options solver=general\n").op()
+    assert np.allclose(general.signals(["v(a)", "v(b)", "v(c)"]), [3, 2, 1])
+    with pytest.raises(RuntimeError, match="solver is auto, program, general or supernodal"):
+        es.Circuit(".options solver=best\nR1 a 0 1\n")
+
+
 @pytest.mark.skipif(shutil.which("ngspice") is None, reason="ngspice is not installed")
 def test_agreement_with_ngspice():
     r = subprocess.run([sys.executable, str(ROOT / "scripts" / "compare_ngspice.py")], capture_output=True, text=True)

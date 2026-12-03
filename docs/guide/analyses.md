@@ -13,6 +13,10 @@ After `op()`, `res.devices` holds, for every transistor and diode, its bias,
 currents, transconductances and capacitances: for a MOSFET `vgs vds vbs id
 vth vdsat gm gds gmbs region cgs cgd cgb`.
 
+A circuit with many nodes gives its signals at once:
+`res.signals(names)` is an array with a row per name (the voltages of a
+mesh, say, reshaped to a map), after any analysis.
+
 ## DC sweep
 
 `.dc source start stop step [source2 start stop step]`,

@@ -36,7 +36,14 @@ def style(t):
         "axes.edgecolor": t["ink2"], "axes.labelcolor": t["ink"], "xtick.color": t["ink"], "ytick.color": t["ink"], "text.color": t["ink"],
         "axes.grid": True, "grid.color": t["grid"], "grid.linewidth": 0.7, "xtick.direction": "in", "ytick.direction": "in", "xtick.top": True, "ytick.right": True,
         "lines.linewidth": 1.8, "legend.frameon": False, "svg.fonttype": "path",
+        # the same file for the same curves: no random identifiers (and no date, see `save`)
+        "svg.hashsalt": "electronsim",
     })
+
+
+def save(fig, name):
+    fig.savefig(OUT / name, bbox_inches="tight", metadata={"Date": None})
+    plt.close(fig)
 
 
 def compute():
@@ -61,6 +68,9 @@ def compute():
 
     d["lines"], _ = pcb_termination.run()
     d["gyro"], _ = gyroscope_readout.run()
+    import power_grid
+
+    d["grid"], _ = power_grid.run()
     return d
 
 
@@ -80,15 +90,13 @@ def draw(d, theme):
     b.set_xlabel("time (ns)")
     b.legend(loc="center right")
     fig.tight_layout()
-    fig.savefig(OUT / f"inverter{suffix}.svg", bbox_inches="tight")
-    plt.close(fig)
+    save(fig, f"inverter{suffix}.svg")
 
     fig, ax = plt.subplots(figsize=(4.6, 3.0))
     ax.hist(d["mc"] * 1e6, bins=50, color=t["accent"])
     ax.set_xlabel(r"mirror output current ($\mu$A)")
     ax.set_ylabel("runs")
-    fig.savefig(OUT / f"mismatch{suffix}.svg", bbox_inches="tight")
-    plt.close(fig)
+    save(fig, f"mismatch{suffix}.svg")
 
     fig, (a, b) = plt.subplots(1, 2, figsize=(8.4, 3.0))
     x, y, xs, ys = d["ac"]
@@ -103,8 +111,7 @@ def draw(d, theme):
     b.set_xlabel("time (ns)")
     b.set_ylabel("output (V)")
     fig.tight_layout()
-    fig.savefig(OUT / f"ngspice{suffix}.svg", bbox_inches="tight")
-    plt.close(fig)
+    save(fig, f"ngspice{suffix}.svg")
 
     # a board trace with three ways to end it
     fig, ax = plt.subplots(figsize=(6.4, 3.2))
@@ -114,8 +121,7 @@ def draw(d, theme):
     ax.set_ylabel("voltage at the receiver (V)")
     ax.set_xlim(0, 12)
     ax.legend(fontsize=9)
-    fig.savefig(OUT / f"termination{suffix}.svg", bbox_inches="tight")
-    plt.close(fig)
+    save(fig, f"termination{suffix}.svg")
 
     # the demodulated output of the gyroscope read-out when the chip starts to turn
     g = d["gyro"]
@@ -127,8 +133,33 @@ def draw(d, theme):
     ax.set_xlabel("time (ms)")
     ax.set_ylabel(r"demodulated output ($\mu$V)")
     ax.set_xlim(20, 60)
-    fig.savefig(OUT / f"gyroscope_readout{suffix}.svg", bbox_inches="tight")
-    plt.close(fig)
+    save(fig, f"gyroscope_readout{suffix}.svg")
+
+    # the supply mesh of a chip: where the supply is lowest, its impedance, and the droop at wake-up
+    g = d["grid"]
+    fig, (a, b, c) = plt.subplots(1, 3, figsize=(11.4, 3.3), gridspec_kw={"width_ratios": [1.0, 1.05, 1.05]})
+    a.grid(False)
+    im = a.imshow(g["drop"].T * 1e3, origin="lower", extent=(0, 2, 0, 2), cmap="magma" if theme == "dark" else "magma_r", interpolation="bilinear")
+    bx, by = np.meshgrid(g["bumps"] * 1e3, g["bumps"] * 1e3)
+    a.plot(bx.ravel(), by.ravel(), "o", ms=3.2, mfc="none", mew=0.9, color=t["ink"])
+    a.set_xlabel("x (mm)")
+    a.set_ylabel("y (mm)")
+    a.set_xticks([0, 1, 2])
+    a.set_yticks([0, 1, 2])
+    cb = fig.colorbar(im, ax=a, fraction=0.046, pad=0.04)
+    cb.set_label("static drop (mV)")
+    cb.outline.set_edgecolor(t["ink2"])
+    b.loglog(g["frequency"], g["impedance"] * 1e3, color=t["accent"])
+    b.set_xlabel("frequency (Hz)")
+    b.set_ylabel(r"impedance at the hot spot (m$\Omega$)")
+    c.plot(g["time"] * 1e9, g["v"], color=t["accent"], label="hot spot")
+    c.plot(g["time"] * 1e9, g["lowest"], color=t["accent2"], lw=1.1, label="lowest on the mesh")
+    c.set_xlabel("time (ns)")
+    c.set_ylabel("supply (V)")
+    c.set_ylim(top=1.08)
+    c.legend(fontsize=9, loc="upper center", ncol=2)
+    fig.tight_layout()
+    save(fig, f"power_grid{suffix}.svg")
 
 
 if __name__ == "__main__":

@@ -121,7 +121,7 @@ impl Engine {
     /// sources are off.
     pub fn sp_terminated(&mut self, ports: &[(Node, Node, f64)], freqs: &[f64]) -> Result<SpResult> {
         let op = self.op()?;
-        let mut solver: Solver<Complex64> = Solver::new(self.solver.pattern.clone(), self.names.clone());
+        let mut solver = self.complex_solver();
         let np = ports.len();
         let zero = Complex64::new(0.0, 0.0);
         let mut out = SpResult { freqs: freqs.to_vec(), s: Vec::with_capacity(freqs.len()), n: np, z0: ports[0].2, z0s: ports.iter().map(|p| p.2).collect() };
@@ -187,6 +187,8 @@ impl Engine {
     fn newton(&mut self, x: &mut Vec<f64>, ld: Load, maxit: usize) -> Result<usize> {
         let o = self.ckt.options.clone();
         let mut ld = ld;
+        // linear equations are solved by their first solution: no second one to confirm it
+        let exact = self.linear && !ld.uic;
         for it in 0..maxit {
             self.load(x, &ld);
             if let Some(f) = self.fault.take() {
@@ -199,8 +201,8 @@ impl Engine {
             if xn.iter().any(|v| !v.is_finite()) {
                 bail!("the iteration diverged (non-finite solution)");
             }
-            let mut conv = !self.noncon && it > 0;
-            if conv {
+            let mut conv = !self.noncon && (it > 0 || exact);
+            if conv && !exact {
                 for i in 0..self.n {
                     let tol = o.reltol * xn[i].abs().max(x[i].abs()) + if self.is_voltage[i] { o.vntol } else { o.abstol };
                     if (xn[i] - x[i]).abs() > tol {
@@ -217,6 +219,15 @@ impl Engine {
             }
         }
         bail!("no convergence in {maxit} iterations")
+    }
+
+    /// A solver of the small-signal equations: the pattern of the circuit
+    /// with complex numbers, and the factorisation the circuit's solver uses
+    /// (a pattern found long at the operating point stays with the general one).
+    fn complex_solver(&self) -> Solver<Complex64> {
+        let mut solver: Solver<Complex64> = Solver::new(self.solver.pattern.clone(), self.names.clone());
+        solver.method = self.solver.method;
+        solver
     }
 
     /// The DC operating point.
@@ -345,7 +356,7 @@ impl Engine {
     pub fn ac(&mut self, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<AcResult> {
         let op = self.op()?;
         let freqs = sweep_points(kind, points, fstart, fstop)?;
-        let mut solver: Solver<Complex64> = Solver::new(self.solver.pattern.clone(), self.names.clone());
+        let mut solver = self.complex_solver();
         let mut out = AcResult { freqs: freqs.clone(), x: Vec::with_capacity(freqs.len()) };
         for f in &freqs {
             let mut rhs = self.load_ac(&op.x, 2.0 * std::f64::consts::PI * f, &mut solver);
@@ -423,9 +434,13 @@ impl Engine {
                         }
                     }
                     let ratio = err / o.trtol;
+                    // A linear circuit whose factorisation takes much longer than a solve (a mesh, with one
+                    // of faer's factorisations) keeps its matrix: the step only halves or doubles, with room
+                    // between the two, and steps of equal length share one factorisation.
+                    let keep = self.linear && self.solver.in_use().is_general();
                     if ratio > 4.0 && h > 16.0 * hmin && !at_bp_forced(h, hmin) {
                         res.rejected += 1;
-                        h *= (0.9 / ratio.sqrt()).clamp(0.2, 0.7);
+                        h *= if keep { if ratio > 64.0 { 0.25 } else { 0.5 } } else { (0.9 / ratio.sqrt()).clamp(0.2, 0.7) };
                         continue;
                     }
                     self.accept(&xn);
@@ -446,8 +461,16 @@ impl Engine {
                         res.x.push(xn.clone());
                     }
                     xprev = Some((std::mem::replace(&mut x, xn), h));
-                    let grow = if ratio > 0.0 { (0.9 / ratio.sqrt()).clamp(0.3, 2.0) } else { 2.0 };
-                    h *= grow;
+                    let grow = if ratio > 0.0 { 0.9 / ratio.sqrt() } else { 2.0 };
+                    h *= if !keep {
+                        grow.clamp(0.3, 2.0)
+                    } else if grow >= 3.0 {
+                        2.0
+                    } else if grow >= 1.0 {
+                        1.0
+                    } else {
+                        0.5
+                    };
                     if at_bp {
                         // a corner of a source: restart with a short backward-Euler step
                         trap = false;
@@ -477,7 +500,7 @@ impl Engine {
             Kind::Isource { p, n, .. } => [(*p, -1.0), (*n, 1.0)].into_iter().filter(|(node, _)| *node > 0).map(|(node, s)| (node - 1, s)).collect(),
             _ => bail!("noise: {input} is not an independent source"),
         };
-        let mut solver: Solver<Complex64> = Solver::new(self.solver.pattern.clone(), self.names.clone());
+        let mut solver = self.complex_solver();
         let mut r = NoiseResult { freqs: freqs.clone(), output: vec![], input: vec![], gain2: vec![], contributions: sources.iter().map(|s| (s.device.clone(), s.kind.clone(), vec![])).collect(), total_output: 0.0, total_input: 0.0 };
         let zero = Complex64::new(0.0, 0.0);
         for f in &freqs {
@@ -539,7 +562,7 @@ impl Engine {
         let op = self.op()?;
         let di = self.ckt.find_device(input).ok_or_else(|| anyhow!("pz: no source named {input:?}"))?;
         let n = self.n;
-        let mut solver: Solver<Complex64> = Solver::new(self.solver.pattern.clone(), self.names.clone());
+        let mut solver = self.complex_solver();
         // G is the matrix at zero frequency, C the imaginary part at one radian per second
         let _ = self.load_ac(&op.x, 0.0, &mut solver);
         let g: Vec<f64> = solver.values.iter().map(|v| v.re).collect();
@@ -700,7 +723,7 @@ impl Engine {
     pub fn tf(&mut self, out: usize, reference: usize, input: &str) -> Result<TfResult> {
         let op = self.op()?;
         let di = self.ckt.find_device(input).ok_or_else(|| anyhow!("tf: no source named {input:?}"))?;
-        let mut solver: Solver<Complex64> = Solver::new(self.solver.pattern.clone(), self.names.clone());
+        let mut solver = self.complex_solver();
         let _ = self.load_ac(&op.x, 0.0, &mut solver);
         solver.factor()?;
         let zero = Complex64::new(0.0, 0.0);
@@ -780,12 +803,103 @@ mod tests {
     use super::*;
     use crate::circuit::K_OVER_Q;
     use crate::parse::parse;
+    use crate::sparse::Method;
 
     fn engine(netlist: &str) -> Engine {
         Engine::new(parse(netlist).unwrap()).unwrap()
     }
     fn v(e: &Engine, x: &[f64], name: &str) -> f64 {
         x[e.unknown(name).unwrap_or_else(|| panic!("{name} missing in {:?}", e.names))]
+    }
+
+    #[test]
+    fn a_linear_circuit_keeps_its_factorisation() {
+        // a ladder of resistors, capacitors and inductors: every element is linear
+        let mut net = String::from("ladder\nV1 n0 0 pulse(0 1 1n 0.1n 0.1n 5n 20n)\n");
+        for k in 0..40 {
+            net += &format!("R{k} n{k} m{k} 2\nL{k} m{k} n{} 1n\nC{k} n{} 0 1p\n", k + 1, k + 1);
+        }
+        net += "Rl n40 0 50\n";
+        let run = |reuse: bool, method: Method| {
+            let mut e = engine(&net);
+            assert!(e.linear && e.solver.reuse);
+            e.solver.reuse = reuse;
+            e.solver.method = method;
+            let r = e.tran(10e-12, 6e-9, 0.0, Some(10e-12), false).unwrap();
+            let out = e.unknown("v(n40)").unwrap();
+            let v: Vec<f64> = r.x.iter().map(|x| x[out]).collect();
+            (r, v, e.solver.factorisations)
+        };
+        let (kept, v_kept, few) = run(true, Method::Program);
+        let (always, _, many) = run(false, Method::Program);
+        // one solution per step (the equations are linear), and the same numbers to the last bit from fewer factorisations
+        assert_eq!(kept.iterations, kept.accepted + kept.rejected);
+        assert_eq!((&kept.time, &kept.x), (&always.time, &always.x));
+        assert!(kept.time.len() > 500 && many > kept.time.len() && few < many, "{} steps, {few} against {many} factorisations", kept.time.len());
+        // with the general factorisation the step only halves or doubles: a few matrices serve the whole run
+        let (general, v_general, fewer) = run(true, Method::General);
+        assert!(general.time.len() > 500 && fewer < 60, "{} steps, {fewer} factorisations", general.time.len());
+        let at = |t: f64, r: &TranResult, v: &[f64]| {
+            let i = r.time.partition_point(|x| *x < t).clamp(1, r.time.len() - 1);
+            v[i - 1] + (v[i] - v[i - 1]) * (t - r.time[i - 1]) / (r.time[i] - r.time[i - 1])
+        };
+        for k in 1..60 {
+            let t = k as f64 * 0.1e-9;
+            assert!((at(t, &kept, &v_kept) - at(t, &general, &v_general)).abs() < 2e-3, "t = {t}: {} {}", at(t, &kept, &v_kept), at(t, &general, &v_general));
+        }
+        // one nonlinear element and the matrix is new at every iteration
+        let e = engine(&format!("{net}D1 n40 0 dm\n.model dm D (is=1e-14)\n"));
+        assert!(!e.linear && !e.solver.reuse);
+        // the netlist may ask for a factorisation
+        let mut e = engine(&format!("{net}.options solver=general\n"));
+        e.op().unwrap();
+        assert_eq!(e.solver.in_use(), Method::General);
+        assert!(parse(&format!("{net}.options solver=fast\n")).unwrap_err().to_string().contains("solver is auto, program, general or supernodal"));
+    }
+
+    #[test]
+    fn both_factorisations_give_the_same_analyses() {
+        // a mesh of resistors and capacitors fed through a source resistance, with a diode and a transistor on it
+        let m = 9;
+        let mut net = String::from("mesh\nV1 in 0 dc 1.2 ac 1 pulse(1.2 0.2 1n 0.2n 0.2n 3n 8n)\nRs in n0_0 5\n.model dm D (is=1e-14 cjo=1p rs=2)\n.model nch nmos (vto=0.5 kp=200u lambda=0.05 cgso=0.3n cgdo=0.3n)\n");
+        for i in 0..m {
+            for j in 0..m {
+                if i + 1 < m {
+                    net += &format!("Rx{i}_{j} n{i}_{j} n{}_{j} {}\n", i + 1, 10.0 + ((i * 7 + j * 3) % 11) as f64);
+                }
+                if j + 1 < m {
+                    net += &format!("Ry{i}_{j} n{i}_{j} n{i}_{} {}\n", j + 1, 10.0 + ((i * 5 + j * 13) % 7) as f64);
+                }
+                net += &format!("C{i}_{j} n{i}_{j} 0 {}p\n", 1 + (i + j) % 3);
+            }
+        }
+        net += &format!("D1 n{0}_{0} 0 dm\nM1 n4_4 n2_6 0 0 nch w=4u l=0.5u\nRl n{0}_0 0 200\n", m - 1);
+        let run = |method: Method| {
+            let mut e = engine(&net);
+            e.solver.method = method;
+            let op = e.op().unwrap();
+            assert_eq!(e.solver.in_use(), method);
+            let ac = e.ac(SweepKind::Dec, 3, 1e6, 1e10).unwrap();
+            let out = e.unknown(&format!("v(n{0}_{0})", m - 1)).unwrap();
+            let noise = e.noise(out, 0, "v1", SweepKind::Dec, 2, 1e6, 1e9).unwrap();
+            let tran = e.tran(50e-12, 8e-9, 0.0, None, false).unwrap();
+            (op.x, ac.x, noise.output, tran.time, tran.x, out)
+        };
+        let (op_p, ac_p, noise_p, time_p, tran_p, out) = run(Method::Program);
+        let (op_g, ac_g, noise_g, time_g, tran_g, _) = run(Method::General);
+        let close = |a: f64, b: f64, tol: f64| (a - b).abs() <= tol * (1e-9 + a.abs().max(b.abs()));
+        assert!(op_p.iter().zip(&op_g).all(|(a, b)| close(*a, *b, 1e-9)), "operating point");
+        for (xp, xg) in ac_p.iter().zip(&ac_g) {
+            assert!(xp.iter().zip(xg).all(|(a, b)| (a - b).norm() <= 1e-9 * (1e-9 + a.norm())), "frequency response");
+        }
+        assert!(noise_p.iter().zip(&noise_g).all(|(a, b)| close(*a, *b, 1e-9)), "noise: {noise_p:?} {noise_g:?}");
+        // the same time steps (the step control sees the same numbers), the same waveform
+        assert_eq!(time_p.len(), time_g.len());
+        assert!(time_p.iter().zip(&time_g).all(|(a, b)| close(*a, *b, 1e-12)));
+        assert!(tran_p.iter().zip(&tran_g).all(|(a, b)| close(a[out], b[out], 1e-6)), "transient");
+        // the pulse arrives at the far corner: the waveform is not flat
+        let (lo, hi) = tran_p.iter().fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x[out]), hi.max(x[out])));
+        assert!(hi - lo > 0.1, "{lo} {hi}");
     }
 
     #[test]

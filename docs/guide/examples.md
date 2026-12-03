@@ -69,6 +69,42 @@ The resistor at the receiver matches the trace but not the driver, so the
 reflection of the input capacitance comes back once more from the driver;
 it also divides the level, and it draws 47 mA from the output.
 
+## The supply network of a chip
+
+`power_grid.py`: a block of 2 mm x 2 mm draws 2 A from a 1 V supply through
+the package (8 pH, 0.5 milliohm), 25 bumps (10 milliohm and 60 pH each,
+landing on pads of 80 um) and the supply mesh of the top metals, a sheet of
+25 milliohm per square: 120 x 120 nodes, each with its share of the current
+(a hot spot takes 40 % of it on 9 % of the area) and of the 8 nF of the
+block. With the bumps and the package that is 14 455 unknowns, and the
+matrix goes to the factorisation for meshes. The ground net is taken as
+ideal.
+
+| Quantity | Value | Reference |
+|---|---|---|
+| Worst static drop on a mesh of 40 x 40 | 3.799 mV | 3.799 mV (the same equations assembled and solved by numpy; the two differ by 1e-5 nV at most) |
+| Current through the 25 bumps together | 2 A | 2 A (the load) |
+| Worst static drop, in the hot spot | 3.90 mV | 3.99 mV on the mesh of 60 x 60 |
+| Most loaded bump | 188 mA | the average is 80 mA |
+| Impedance of the supply as the load sees it at the hot spot, 1 MHz | 1.382 milliohm | 1.380 milliohm (the static drop there per ampere) |
+| Peak of that impedance | 1.16 ohm at 551.1 MHz | 551.8 MHz (resonance of the 8 nF with the 10.4 pH of package and bumps) |
+| First droop when the block wakes up (0.4 A to 2 A in 100 ps) | 59.9 mV | 57.7 mV (the current step times sqrt(L/C)) |
+| Lowest supply on the mesh | 61.3 mV below 1 V, 508 ps after the wake-up | |
+| Ringing after the wake-up | 551.1 MHz | 551.8 MHz |
+
+![The supply mesh of a chip: static drop with the bumps as circles, the impedance at the hot spot, and the supply when the block wakes up](../img/power_grid.svg)
+
+The static drop is small; the trouble of this supply is its resonance. The
+package and the block form a tank with little loss, the impedance at 551 MHz
+is eight hundred times the static one, and a current step makes the whole
+block ring by 60 mV: the supply at the hot spot and the lowest supply on
+the mesh move together. A design would add loss here (decoupling cells with
+series resistance) before more metal.
+
+The three static solutions, the two frequency sweeps and the transient take
+a few seconds together. `scripts/bench_power_grid.py` times the mesh of
+100 x 100 against ngspice ([features](../features.md)).
+
 ## A MEMS gyroscope and its read-out on a board
 
 `gyroscope_readout.py`: the gyroscope is `examples/data/gyroscope.cir`, the

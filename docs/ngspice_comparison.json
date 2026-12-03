@@ -45,7 +45,7 @@
   {
    "case": "rlc step response",
    "signal": "v(out)",
-   "deviation": 1.214018893485064e-06
+   "deviation": 1.2140188935011176e-06
   },
   {
    "case": "diode rectifier with a filter",
@@ -101,6 +101,151 @@
    "case": "polynomial sources (E and F with POLY)",
    "signal": "v(f)",
    "deviation": 0.0002279635258361449
+  },
+  {
+   "case": "S-parameters: LC network between a 50 and a 75 ohm port",
+   "signal": "s11",
+   "deviation": 8.455957259323798e-09
+  },
+  {
+   "case": "S-parameters: LC network between a 50 and a 75 ohm port",
+   "signal": "s21",
+   "deviation": 8.823922203531066e-10
+  },
+  {
+   "case": "S-parameters: LC network between a 50 and a 75 ohm port",
+   "signal": "s12",
+   "deviation": 8.823924691218497e-10
+  },
+  {
+   "case": "S-parameters: LC network between a 50 and a 75 ohm port",
+   "signal": "s22",
+   "deviation": 6.50275225704272e-10
+  },
+  {
+   "case": "S-parameters: common-source amplifier",
+   "signal": "s11",
+   "deviation": 0.0002887967905685147
+  },
+  {
+   "case": "S-parameters: common-source amplifier",
+   "signal": "s21",
+   "deviation": 3.212172819072351e-07
+  },
+  {
+   "case": "S-parameters: common-source amplifier",
+   "signal": "s12",
+   "deviation": 3.111512920489292e-07
+  },
+  {
+   "case": "S-parameters: common-source amplifier",
+   "signal": "s22",
+   "deviation": 8.063769990920677e-09
+  },
+  {
+   "case": "OSDI 0.3 diode: dc sweep",
+   "signal": "v(a)",
+   "deviation": 2.1312008025031837e-07
+  },
+  {
+   "case": "OSDI 0.4 diode: dc sweep",
+   "signal": "v(a)",
+   "deviation": 2.1312008025031837e-07
+  },
+  {
+   "case": "OSDI 0.3 diode: frequency response",
+   "signal": "v(a)",
+   "deviation": 2.2572335327072334e-09
+  },
+  {
+   "case": "OSDI 0.4 diode: frequency response",
+   "signal": "v(a)",
+   "deviation": 2.2572335327072334e-09
+  },
+  {
+   "case": "OSDI 0.3 diode: turn-off with stored charge",
+   "signal": "v(a)",
+   "deviation": 0.00039749048626731577
+  },
+  {
+   "case": "OSDI 0.4 diode: turn-off with stored charge",
+   "signal": "v(a)",
+   "deviation": 0.00039749048626731577
+  },
+  {
+   "case": "OSDI 0.3 diode: noise",
+   "signal": "onoise",
+   "deviation": 1.3041220630287821e-09
+  },
+  {
+   "case": "OSDI 0.4 diode: noise",
+   "signal": "onoise",
+   "deviation": 1.3041220630287821e-09
+  },
+  {
+   "case": "OSDI 0.3 inverter: transfer curve",
+   "signal": "v(out)",
+   "deviation": 7.4940175831495e-07
+  },
+  {
+   "case": "OSDI 0.4 inverter: transfer curve",
+   "signal": "v(out)",
+   "deviation": 7.4940175831495e-07
+  },
+  {
+   "case": "OSDI 0.3 inverter: frequency response",
+   "signal": "v(out)",
+   "deviation": 8.908797266373059e-10
+  },
+  {
+   "case": "OSDI 0.4 inverter: frequency response",
+   "signal": "v(out)",
+   "deviation": 8.908797266373059e-10
+  },
+  {
+   "case": "OSDI 0.3 inverter: switching",
+   "signal": "v(out)",
+   "deviation": 0.0005113463232521477
+  },
+  {
+   "case": "OSDI 0.4 inverter: switching",
+   "signal": "v(out)",
+   "deviation": 0.0005113463232521477
+  },
+  {
+   "case": "power grid, 100 x 100: static voltages",
+   "signal": "v(n30_70)",
+   "deviation": 3.403103813698295e-10
+  },
+  {
+   "case": "power grid, 100 x 100: static voltages",
+   "signal": "v(n0_0)",
+   "deviation": 4.3765512029931726e-11
+  },
+  {
+   "case": "power grid, 100 x 100: static voltages",
+   "signal": "v(n50_50)",
+   "deviation": 4.1109234651211943e-10
+  },
+  {
+   "case": "power grid, 100 x 100: impedance",
+   "signal": "v(n30_70)",
+   "deviation": 1.8254279103897218e-09
+  },
+  {
+   "case": "power grid, 100 x 100: impedance",
+   "signal": "v(n0_0)",
+   "deviation": 2.1528200731530658e-09
+  },
+  {
+   "case": "power grid, 40 x 40: wake-up",
+   "signal": "v(n12_28)",
+   "deviation": 9.741646173447839e-05
+  },
+  {
+   "case": "power grid, 40 x 40: wake-up",
+   "signal": "v(n0_0)",
+   "deviation": 4.108714167596481e-05
   },
   {
    "case": "formula source in a feedback loop (transient)",

@@ -28,8 +28,9 @@ anyhow = "1"
 thiserror = "2"
 num-complex = { version = "0.4", features = ["serde"] }
 log = "0.4"
-# dense least squares and eigenvalues (the fit of tabulated S-parameters, pole-zero analysis)
-faer = { version = "0.24", default-features = false, features = ["std", "rayon"] }
+# dense least squares and eigenvalues (the fit of tabulated S-parameters, pole-zero analysis),
+# and the sparse LU of mesh-like matrices
+faer = { version = "0.24", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
 # compact models compiled from Verilog-A are shared libraries (OSDI)
 libloading = "0.8"
 cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "8046b9e9d696d5ea8e7c068d73061bf8b9b64f64" }

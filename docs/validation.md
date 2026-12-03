@@ -2,7 +2,7 @@
 
 ## Against ngspice
 
-`scripts/compare_ngspice.py` runs 24 circuits through electronsim and
+`scripts/compare_ngspice.py` runs 27 circuits through electronsim and
 through ngspice and compares every signal. The deviation is the largest
 difference over the sweep, relative to the range of the signal. Transient
 signals are compared at ngspice's time points.
@@ -53,6 +53,13 @@ Output of the script (electronsim 0.1.0 against ngspice 45.2):
 | OSDI 0.4 inverter: frequency response | `v(out)` | 0.0000 % |
 | OSDI 0.3 inverter: switching | `v(out)` | 0.0511 % |
 | OSDI 0.4 inverter: switching | `v(out)` | 0.0511 % |
+| Power grid, 100 x 100: static voltages | `v(n30_70)` | 0.0000 % |
+| Power grid, 100 x 100: static voltages | `v(n0_0)` | 0.0000 % |
+| Power grid, 100 x 100: static voltages | `v(n50_50)` | 0.0000 % |
+| Power grid, 100 x 100: impedance | `v(n30_70)` | 0.0000 % |
+| Power grid, 100 x 100: impedance | `v(n0_0)` | 0.0000 % |
+| Power grid, 40 x 40: wake-up | `v(n12_28)` | 0.0097 % |
+| Power grid, 40 x 40: wake-up | `v(n0_0)` | 0.0041 % |
 | Formula source in a feedback loop (transient) | `v(x)` | 0.0011 % |
 | Formula source in a feedback loop (transient) | `v(z)` | 0.0014 % |
 
@@ -69,6 +76,16 @@ step that reflects at both ends, and a frequency response with a reactive
 load), the sources given by formulas and polynomials, and the S-parameter
 analysis: a passive network between ports of 50 and 75 ohm, and a transistor
 amplifier.
+
+The three power grid circuits are the supply mesh of
+`examples/power_grid.py`: 10 055 unknowns at 100 x 100 nodes, whose matrix
+electronsim gives to the supernodal factorisation, in the operating point
+and in the small-signal analysis; and the wake-up transient on the mesh of
+40 x 40 with `.options solver=general`, which exercises the same path in
+time (the step that only halves or doubles, the factorisation that is
+kept). The transient of the large mesh is left out of this comparison
+because ngspice takes 20 s for it with KLU; `scripts/bench_power_grid.py`
+runs it in both programs ([features](features.md)).
 
 The seven OSDI circuits load one library file into both programs: the two
 compact models that `crates/osdi-testmodels` writes by hand against the OSDI
@@ -91,11 +108,14 @@ ngspice takes `|x| ** y`. `pwr(x, y)` is `|x| ** y` in both.
 
 ## Against closed forms
 
-`cargo test -p electronsim-core` runs 46 tests. They include:
+`cargo test -p electronsim-core` runs 52 tests. They include:
 
 | Subject | Check |
 |---|---|
 | Sparse solver | solution, transposed solution and refactorisation of a matrix with zero diagonals; a new pivot search when a recorded pivot vanishes; a singular matrix names the unknown |
+| The factorisations | the recorded program and faer's two factorisations solve the same real and complex systems, transposed ones included, to 1e-9; a mesh of 110 x 110 nodes goes to the supernodal one and a chain of 50 000 stays with the program; the count of updates from the pattern is within a factor two of the recorded program; a singular matrix is reported by all three |
+| The factorisations in a circuit | a mesh with a diode and a transistor: operating point, frequency response, noise and transient agree between the program and faer to 1e-9 (1e-6 in time) |
+| Linear circuits | a ladder of resistors, inductors and capacitors: one solution per time step, and the same numbers to the last bit whether a factorisation is kept or redone |
 | Device physics | every derivative of the diode, bipolar and MOSFET equations against finite differences, in every region; the symmetry of the MOSFET under exchange of drain and source |
 | Divider, controlled sources | exact voltages and currents; gain and resistances of `.tf` |
 | Inverter | switching threshold where both transistors saturate, within 20 mV |

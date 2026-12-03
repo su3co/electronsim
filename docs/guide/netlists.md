@@ -119,7 +119,7 @@ instance are named `x1.m1`, its internal nodes `x1.node`.
 | `.if (expression)`, `.elseif (expression)`, `.else`, `.endif` | lines kept or left out by the value of parameters, also inside a subcircuit (where the parameters of the instance decide) |
 | `.osdi file` | load a library of compact models compiled from Verilog-A ([compact models](compact-models.md)) |
 | `.global node ...` | nodes shared by all subcircuits |
-| `.temp celsius`, `.options key=value ...` | temperature; `gmin reltol abstol vntol trtol itl1 itl4 tnom` |
+| `.temp celsius`, `.options key=value ...` | temperature; `gmin reltol abstol vntol trtol itl1 itl4 tnom`, and `solver` |
 | `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient; first guess of the operating point |
 | `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf`, `.pz`, `.sp` | [analyses](analyses.md) |
 | `.print`, `.plot`, `.save`, `.probe` | accepted; every signal is kept |
@@ -128,6 +128,14 @@ instance are named `x1.m1`, its internal nodes `x1.node`.
 Lines that electronsim does not act on (`.measure`, `.four`, `.step`,
 `.control` blocks besides their `pre_osdi` lines) are skipped with a
 warning: `ckt.warnings` lists them.
+
+`.options solver=` names the factorisation of the circuit matrix: `auto`
+(the default) records the pivoting once and replays it, and gives a matrix
+whose elimination is long (a mesh: a power grid, extracted interconnect) to
+faer's supernodal LU; `program` and `supernodal` ask for one of the two;
+`general` is faer's LU with pivoting at every factorisation, for a circuit
+whose recorded pivots keep failing. The results agree to rounding
+([the linear solver](../features.md)).
 
 ## Errors
 

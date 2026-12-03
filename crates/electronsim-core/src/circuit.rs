@@ -507,11 +507,16 @@ pub struct Options {
     pub itl4: usize,
     /// `trap` (default) or `gear` (second order backward differences).
     pub method: String,
+    /// The factorisation of the circuit matrix: `auto` (default: the
+    /// recorded program, or faer's supernodal LU for a mesh), `program`,
+    /// `general` or `supernodal`.
+    #[serde(default)]
+    pub solver: crate::sparse::Method,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { temp: 27.0, tnom: 27.0, gmin: 1e-12, reltol: 1e-3, abstol: 1e-12, vntol: 1e-6, chgtol: 1e-14, trtol: 7.0, itl1: 100, itl4: 10, method: "trap".into() }
+        Options { temp: 27.0, tnom: 27.0, gmin: 1e-12, reltol: 1e-3, abstol: 1e-12, vntol: 1e-6, chgtol: 1e-14, trtol: 7.0, itl1: 100, itl4: 10, method: "trap".into(), solver: Default::default() }
     }
 }
 
@@ -531,6 +536,12 @@ pub struct Circuit {
     pub outputs: Vec<String>,
     /// RF ports (voltage sources with `portnum`), for `.sp`.
     pub ports: Vec<Port>,
+    /// `nodes` and `devices` by name (a netlist of a hundred thousand nodes
+    /// names each of them several times).
+    #[serde(skip)]
+    node_names: Names,
+    #[serde(skip)]
+    device_names: Names,
     /// What the parser could not honour.
     pub warnings: Vec<String>,
 }
@@ -545,10 +556,12 @@ impl Circuit {
         if n == "0" || n == "gnd" || n == "gnd!" {
             return 0;
         }
-        if let Some(i) = self.nodes.iter().position(|x| *x == n) {
-            return i;
+        self.node_names.follow(&self.nodes, |x| x);
+        if let Some(i) = self.node_names.at.get(&n) {
+            return *i;
         }
         self.nodes.push(n);
+        self.node_names.follow(&self.nodes, |x| x);
         self.nodes.len() - 1
     }
     pub fn find_node(&self, name: &str) -> Option<Node> {
@@ -556,21 +569,71 @@ impl Circuit {
         if n == "0" || n == "gnd" || n == "gnd!" {
             return Some(0);
         }
-        self.nodes.iter().position(|x| *x == n)
+        self.node_names.find(&self.nodes, |x| x, &n)
     }
     pub fn find_device(&self, name: &str) -> Option<usize> {
-        let n = name.to_ascii_lowercase();
-        self.devices.iter().position(|d| d.name == n)
+        self.device_names.find(&self.devices, |d| &d.name, &name.to_ascii_lowercase())
     }
     pub fn add(&mut self, name: &str, kind: Kind) -> usize {
         self.devices.push(Device { name: name.to_ascii_lowercase(), kind });
+        self.device_names.follow(&self.devices, |d| &d.name);
         self.devices.len() - 1
+    }
+}
+
+/// The names of a list that only grows, by position. Of two entries with the
+/// same name the first one is found, as a walk through the list would.
+#[derive(Clone, Debug, Default)]
+struct Names {
+    at: HashMap<String, usize>,
+    /// How many entries of the list are in `at`.
+    seen: usize,
+}
+
+impl Names {
+    /// Takes in what the list has gained since the last call.
+    fn follow<T>(&mut self, list: &[T], name: impl Fn(&T) -> &String) {
+        if self.seen > list.len() {
+            *self = Names::default();
+        }
+        for (i, x) in list.iter().enumerate().skip(self.seen) {
+            self.at.entry(name(x).clone()).or_insert(i);
+        }
+        self.seen = list.len();
+    }
+    /// The position of a name; a list this index has not followed to its end
+    /// (one that was read from a file, or changed from outside) is walked.
+    fn find<T>(&self, list: &[T], name: impl Fn(&T) -> &String, wanted: &str) -> Option<usize> {
+        if self.seen == list.len() {
+            return self.at.get(wanted).copied();
+        }
+        list.iter().position(|x| name(x) == wanted)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_found_as_a_walk_would_find_them() {
+        let mut c = Circuit::new("names");
+        assert_eq!((c.node("A"), c.node("b"), c.node("a"), c.node("GND"), c.node("0")), (1, 2, 1, 0, 0));
+        assert_eq!((c.find_node("B"), c.find_node("c"), c.find_node("gnd!")), (Some(2), None, Some(0)));
+        let r = |c: &mut Circuit, name: &str| c.add(name, Kind::Resistor { a: 1, b: 0, r: 1.0, tc1: 0.0, tc2: 0.0 });
+        assert_eq!((r(&mut c, "R1"), r(&mut c, "r2"), r(&mut c, "r1")), (0, 1, 2));
+        // the first of two elements with one name, in upper or lower case
+        assert_eq!((c.find_device("r1"), c.find_device("R2"), c.find_device("r3")), (Some(0), Some(1), None));
+        // a list that was changed from outside is walked, and followed again at the next addition
+        c.nodes.push("late".into());
+        c.devices.swap(0, 1);
+        c.devices.truncate(2);
+        assert_eq!((c.find_node("late"), c.find_device("r2"), c.find_device("r1")), (Some(3), Some(0), Some(1)));
+        assert_eq!((c.node("late"), c.node("new")), (3, 4));
+        // a copy that went through a file has no index: it answers the same
+        let d: Circuit = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!((d.find_node("new"), d.find_device("r1"), d.find_node("none")), (Some(4), Some(1), None));
+    }
 
     #[test]
     fn waveforms() {

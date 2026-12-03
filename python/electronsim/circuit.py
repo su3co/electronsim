@@ -29,17 +29,34 @@ class Result:
             data = data + 1j * np.asarray(table["imag"])
         self.data = data
         self.meta = json.loads(table["meta"]) if isinstance(table["meta"], str) else table["meta"]
+        self._rows = None
+
+    def _row(self, name):
+        if self._rows is None:
+            self._rows = {}
+            for i, n in enumerate(self.names):
+                self._rows.setdefault(n, i)
+        try:
+            return self._rows[name.lower()]
+        except KeyError:
+            shown = self.names if len(self.names) <= 40 else [*self.names[:40], f"... ({len(self.names)} in all)"]
+            raise KeyError(f"no signal {name!r}; the signals are {shown}") from None
 
     def __getitem__(self, name):
-        try:
-            i = self.names.index(name.lower())
-        except ValueError:
-            raise KeyError(f"no signal {name!r}; the signals are {self.names}") from None
-        v = self.data[i]
+        v = self.data[self._row(name)]
         return v[0] if self.kind in ("op", "tf") else v
 
+    def signals(self, names):
+        """Several signals as one array with a row per name: the voltages of
+        the nodes of a mesh, say, as `res.signals(names).reshape(n, n, -1)`.
+        After `op` the array has one value per name."""
+        v = self.data[[self._row(n) for n in names]]
+        return v[:, 0] if self.kind in ("op", "tf") else v
+
     def __contains__(self, name):
-        return name.lower() in self.names
+        if self._rows is None:
+            return name.lower() in self.names
+        return name.lower() in self._rows
 
     def __repr__(self):
         return f"Result({self.kind}, {len(self.sweep)} points, signals={self.names})"

@@ -299,6 +299,9 @@ pub struct Engine {
     /// Unknowns that are voltages (nodes and internal nodes).
     pub is_voltage: Vec<bool>,
     elems: Vec<Elem>,
+    /// Every element is linear: one solution of the equations is the
+    /// solution, and the matrix changes with the time step only.
+    pub linear: bool,
     pub solver: Solver<f64>,
     pub rhs: Vec<f64>,
     /// Charge (or flux) of each storage branch: this iteration, previous step.
@@ -579,7 +582,12 @@ impl Engine {
         // diagonal of every voltage unknown (gmin stepping needs it in the pattern)
         let diag: Vec<usize> = (0..n).map(|i| if is_voltage[i] { pat.slot(i, i) } else { NONE }).collect();
         let solver = Solver::new(pat, names.clone());
-        Ok(Engine { ckt, names, n, is_voltage, elems, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, bp_req: vec![], fault: None })
+        // the matrix of linear elements changes with the time step only: the solver may keep a factorisation
+        let linear = elems.iter().all(|e| matches!(e, Elem::Res { .. } | Elem::Cap { .. } | Elem::Ind { .. } | Elem::Vsrc { .. } | Elem::Isrc { .. } | Elem::Vcvs { .. } | Elem::Vccs { .. } | Elem::Cccs { .. } | Elem::Ccvs { .. } | Elem::Tline { .. } | Elem::Nport(_)));
+        let mut solver = solver;
+        solver.reuse = linear;
+        solver.method = ckt.options.solver;
+        Ok(Engine { ckt, names, n, is_voltage, elems, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, bp_req: vec![], fault: None })
     }
 
     #[inline]
