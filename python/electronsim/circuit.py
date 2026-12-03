@@ -86,6 +86,73 @@ class Batch:
         return f"Batch({self.kind}, runs={self.data.shape[1]}, points={len(self.sweep)}, signals={self.names})"
 
 
+class SParameters:
+    """Scattering parameters of an N-port over frequency.
+
+    `s[k, i, j]` is the wave leaving port `i + 1` for a unit wave entering
+    port `j + 1` at `frequency[k]` (Hz), every port with the reference
+    resistance `z0`. `sp["s21"]` is one entry over frequency. They come from
+    `Circuit.sparameters`, from a Touchstone file (`SParameters.read`), or
+    from a field solver's arrays (`SParameters(frequency, s)`).
+    """
+
+    def __init__(self, frequency, s, z0=50.0):
+        self.frequency = np.asarray(frequency, dtype=float)
+        self.s = np.asarray(s, dtype=complex)
+        if self.s.ndim == 1:
+            self.s = self.s[:, None, None]
+        if self.s.ndim != 3 or self.s.shape[1] != self.s.shape[2] or self.s.shape[0] != len(self.frequency):
+            raise ValueError(f"S-parameters need the shape (frequencies, n, n); got {self.s.shape} for {len(self.frequency)} frequencies")
+        self.z0 = float(z0)
+
+    @property
+    def ports(self):
+        return self.s.shape[1]
+
+    def __getitem__(self, name):
+        n = name.lower()
+        if n.startswith("s(") and n.endswith(")"):
+            i, j = (int(x) for x in n[2:-1].split(","))
+        elif len(n) == 3 and n[0] == "s" and n[1:].isdigit():
+            i, j = int(n[1]), int(n[2])
+        else:
+            raise KeyError(f"{name!r}: an entry is written 's21' (or 's(10,2)' beyond nine ports)")
+        return self.s[:, i - 1, j - 1]
+
+    def __repr__(self):
+        return f"SParameters({self.ports} ports, {len(self.frequency)} frequencies, z0={self.z0:g})"
+
+    @classmethod
+    def read(cls, path):
+        """Read a Touchstone file (`.s1p`, `.s2p`, ...; version 1)."""
+        f, s, _, z0 = _core.read_touchstone(str(path))
+        return cls(f, s, z0)
+
+    def to_touchstone(self, comment=""):
+        """The text of a Touchstone file (hertz, real and imaginary parts)."""
+        return _core.touchstone_text([float(x) for x in self.frequency], np.ascontiguousarray(self.s), self.z0, comment)
+
+    def write(self, path, comment=""):
+        """Write a Touchstone file; its extension must name the ports (`.s2p`)."""
+        path = Path(path)
+        if path.suffix.lower() != f".s{self.ports}p":
+            raise ValueError(f"a {self.ports}-port is written to a .s{self.ports}p file, not {path.suffix!r}")
+        path.write_text(self.to_touchstone(comment))
+        return path
+
+    def block(self, name, nodes, path):
+        """Write the file and return the netlist line that puts the network
+        in a circuit: `nodes` are the two nodes of every port, in order.
+
+            line = sp.block("filter", ["in", "0", "out", "0"], "filter.s2p")
+        """
+        nodes = [str(n) for n in nodes]
+        if len(nodes) != 2 * self.ports:
+            raise ValueError(f"a {self.ports}-port takes {2 * self.ports} nodes, {len(nodes)} given")
+        path = self.write(path)
+        return f'YLIN{name} {" ".join(nodes)} file="{path.resolve()}"'
+
+
 class Circuit:
     """A circuit from SPICE netlist text.
 
@@ -148,6 +215,20 @@ class Circuit:
         `onoise` and `inoise` (V^2/Hz), `gain2`, and `onoise(device:kind)`
         per noise source."""
         return self._run({"type": "noise", "output": output, "reference": reference, "input": source, "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop})
+
+    def sparameters(self, ports, sweep, points, fstart, fstop, z0=50.0):
+        """S-parameters seen from `ports` at the operating point: each port
+        is a node name (against ground) or a pair of node names, and all have
+        the reference resistance `z0`. The other analyses' sources play no
+        part. Returns `SParameters`.
+
+            sp = ckt.sparameters(["in", "out"], "lin", 201, 1e8, 5e9)
+            abs(sp["s21"])
+        """
+        pairs = [(p, "0") if isinstance(p, str) else (str(p[0]), str(p[1])) for p in ports]
+        res = self._run({"type": "sp", "ports": pairs, "z0": float(z0), "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop})
+        n = len(pairs)
+        return SParameters(res.sweep, res.data.reshape(n, n, -1).transpose(2, 0, 1), z0)
 
     def tf(self, output, source, reference=None):
         """DC small-signal gain, input resistance and output resistance."""

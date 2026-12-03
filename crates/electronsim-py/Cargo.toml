@@ -15,5 +15,6 @@ crate-type = ["cdylib"]
 electronsim-core = { path = "../electronsim-core" }
 anyhow.workspace = true
 serde_json.workspace = true
+num-complex.workspace = true
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"] }
 numpy = "0.30"

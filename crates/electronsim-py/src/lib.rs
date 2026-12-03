@@ -80,11 +80,38 @@ fn inspect(netlist: &str, params: HashMap<String, f64>, base_dir: Option<String>
     Ok((c.nodes, c.devices.iter().map(|d| d.name.clone()).collect(), c.warnings))
 }
 
+/// Read a Touchstone file: the frequencies (Hz), the matrices as a flat
+/// complex array of shape (frequencies, n, n), the number of ports and the
+/// reference resistance.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn read_touchstone<'py>(py: Python<'py>, path: &str) -> PyResult<(Bound<'py, numpy::PyArray1<f64>>, Bound<'py, numpy::PyArray3<num_complex::Complex64>>, usize, f64)> {
+    let net = electronsim_core::touchstone::Network::read(std::path::Path::new(path)).map_err(err)?;
+    let (nf, n) = (net.freqs.len(), net.n);
+    let flat: Vec<num_complex::Complex64> = net.s.into_iter().flatten().collect();
+    Ok((net.freqs.into_pyarray(py), flat.into_pyarray(py).reshape([nf, n, n])?, n, net.z0))
+}
+
+/// The text of a Touchstone file for the matrices `s[frequency, i, j]`.
+#[pyfunction]
+#[pyo3(signature = (freqs, s, z0=50.0, comment=""))]
+fn touchstone_text(freqs: Vec<f64>, s: numpy::PyReadonlyArray3<num_complex::Complex64>, z0: f64, comment: &str) -> PyResult<String> {
+    let a = s.as_array();
+    let (nf, n, n2) = a.dim();
+    if n != n2 || nf != freqs.len() {
+        return Err(PyValueError::new_err(format!("the S-parameters have the shape ({nf}, {n}, {n2}); they need one square matrix per frequency ({} frequencies)", freqs.len())));
+    }
+    let mats = (0..nf).map(|k| (0..n * n).map(|e| a[[k, e / n, e % n]]).collect()).collect();
+    Ok(electronsim_core::touchstone::Network { n, z0, freqs, s: mats }.to_text(comment))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(simulate, m)?)?;
     m.add_function(wrap_pyfunction!(monte_carlo, m)?)?;
     m.add_function(wrap_pyfunction!(inspect, m)?)?;
+    m.add_function(wrap_pyfunction!(read_touchstone, m)?)?;
+    m.add_function(wrap_pyfunction!(touchstone_text, m)?)?;
     Ok(())
 }

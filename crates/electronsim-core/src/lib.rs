@@ -10,8 +10,10 @@ pub mod engine;
 pub mod expr;
 pub mod models;
 pub mod parse;
+pub mod rational;
 pub mod run;
 pub mod sparse;
+pub mod touchstone;
 
 /// Version of the crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

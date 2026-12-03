@@ -8,12 +8,14 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 
 | Capability | electronsim |
 |---|---|
-| SPICE elements `R C L K V I E G F H D Q M S X` | yes |
+| SPICE elements `R C L K V I E G F H B T D Q M S X` | yes |
 | `.model`, nested `.subckt` with parameters, `.param`, expressions | yes |
 | `.include`, `.lib` sections, `.global`, `.temp`, `.options` | yes |
 | `.ic`, `.nodeset`, `uic` | yes |
-| Behavioural sources (`B`), `.func` | no |
-| Transmission lines (`T`, `O`, `U`), JFETs, MESFETs | no |
+| Behavioural sources (`B`), `value = {...}` on `E` and `G`, `POLY`, `TABLE`, `.func` | yes, with exact derivatives; no `ddt`/`idt` inside a formula (a charge is written `Q = ...`) |
+| Ideal transmission line (`T`) | yes |
+| S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted rational model in the operating point and transient analyses; no noise of the block |
+| Lossy and coupled lines (`O`, `U`, `P`, W-element), JFETs, MESFETs | no |
 | `.measure`, `.four`, `.step`, `.control` scripts | no (the Python API takes their place) |
 | Spectre and HSPICE dialects | no |
 
@@ -43,6 +45,7 @@ BSIM-CMG (FinFET): running a kit is what the first roadmap item unlocks.
 | Gear integration | no |
 | Noise with per-device contributions | yes |
 | Transfer function | yes |
+| S-parameters of a circuit, written as a Touchstone file | yes |
 | Sensitivity, pole-zero, distortion | no |
 | Periodic steady state, harmonic balance, envelope | no |
 | Monte Carlo | yes, in parallel on CPU cores |

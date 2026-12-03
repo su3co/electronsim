@@ -2,7 +2,7 @@
 //! tables of named signals, and Monte Carlo batches of a netlist with
 //! statistical parameters.
 
-use crate::analysis::{Outcome, TranResult};
+use crate::analysis::{Outcome, SpResult, TranResult, sparams};
 use crate::circuit::{Analysis, DcSweep, SweepKind};
 use crate::engine::Engine;
 use crate::parse::{ParseOptions, parse_with};
@@ -46,6 +46,30 @@ pub enum Request {
     Tran { tstep: f64, tstop: f64, #[serde(default)] tstart: f64, #[serde(default)] tmax: Option<f64>, #[serde(default)] uic: bool },
     Noise { output: String, #[serde(default)] reference: Option<String>, input: String, sweep: String, points: usize, fstart: f64, fstop: f64 },
     Tf { output: String, #[serde(default)] reference: Option<String>, input: String },
+    /// S-parameters seen from `ports` (pairs of node names, the second one
+    /// often `0`), every port with the reference resistance `z0`.
+    Sp { ports: Vec<(String, String)>, #[serde(default = "fifty")] z0: f64, sweep: String, points: usize, fstart: f64, fstop: f64 },
+}
+
+fn fifty() -> f64 {
+    50.0
+}
+
+/// The table of an S-parameter analysis: signals `s11`, `s21`, ...
+/// (`s(i,j)` beyond nine ports), and the Touchstone text under `meta`.
+pub fn sp_table(r: &SpResult) -> Table {
+    let n = r.n;
+    let name = |i: usize, j: usize| if n <= 9 { format!("s{}{}", i + 1, j + 1) } else { format!("s({},{})", i + 1, j + 1) };
+    let (mut names, mut re, mut im) = (vec![], vec![], vec![]);
+    for i in 0..n {
+        for j in 0..n {
+            names.push(name(i, j));
+            re.push(r.s.iter().map(|m| m[i * n + j].re).collect());
+            im.push(r.s.iter().map(|m| m[i * n + j].im).collect());
+        }
+    }
+    let net = crate::touchstone::Network { n, z0: r.z0, freqs: r.freqs.clone(), s: r.s.clone() };
+    Table { kind: "sp".into(), sweep_name: "frequency".into(), sweep: r.freqs.clone(), names, data: re, imag: Some(im), meta: json!({"ports": n, "z0": r.z0, "touchstone": net.to_text("written by electronsim")}) }
 }
 
 fn kind_of(s: &str) -> Result<SweepKind> {
@@ -83,6 +107,7 @@ impl Request {
                 Some(r) => node_of(e, r)?,
                 None => 0,
             }, input: input.to_ascii_lowercase() },
+            Request::Sp { .. } => bail!("an S-parameter analysis is run on its own, not with the analyses of the netlist"),
         })
     }
 }
@@ -151,6 +176,19 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
 pub fn simulate(netlist: &str, requests: &[Request], opts: &ParseOptions) -> Result<(Vec<Table>, Vec<String>)> {
     let ckt = parse_with(netlist, opts)?;
     let warnings = ckt.warnings.clone();
+    // S-parameters are measured on the circuit with its ports terminated: a circuit of their own
+    if requests.iter().any(|r| matches!(r, Request::Sp { .. })) {
+        let mut tables = vec![];
+        for r in requests {
+            let Request::Sp { ports, z0, sweep, points, fstart, fstop } = r else {
+                bail!("an S-parameter analysis cannot be combined with other analyses in one call");
+            };
+            let node = |name: &String| ckt.find_node(name.trim()).ok_or_else(|| anyhow!("node {name:?} does not exist"));
+            let pn = ports.iter().map(|(p, n)| Ok((node(p)?, node(n)?))).collect::<Result<Vec<_>>>()?;
+            tables.push(sp_table(&sparams(&ckt, &pn, *z0, kind_of(sweep)?, *points, *fstart, *fstop)?));
+        }
+        return Ok((tables, warnings));
+    }
     let mut e = Engine::new(ckt)?;
     if !requests.is_empty() {
         e.ckt.analyses = requests.iter().map(|r| r.to_analysis(&e)).collect::<Result<_>>()?;
@@ -289,5 +327,69 @@ mod tests {
         let b = monte_carlo(net, &Request::Tran { tstep: 0.1e-6, tstop: 3e-6, tstart: 0.0, tmax: None, uic: false }, 16, 5, &["v(out)".into()], &ParseOptions::default()).unwrap();
         assert_eq!(b.sweep.len(), 31);
         assert!(b.data[0].iter().all(|r| r.len() == 31 && r[30] > 0.85));
+    }
+
+    /// A lumped filter, its S-parameters written to a Touchstone file, and
+    /// the file used as a block in place of the filter: the same small-signal
+    /// response, operating point and step response.
+    #[test]
+    fn s_parameters_round_trip_through_a_touchstone_file() {
+        // third-order Butterworth low-pass, 1 GHz, 50 ohm
+        let filter = "C1 a 0 3.1831p\nL1 a b 15.9155n\nC2 b 0 3.1831p\n";
+        let sp = Request::Sp { ports: vec![("a".into(), "0".into()), ("b".into(), "0".into())], z0: 50.0, sweep: "lin".into(), points: 400, fstart: 10e6, fstop: 6e9 };
+        let (t, _) = simulate(&format!("filter\n{filter}"), &[sp], &ParseOptions::default()).unwrap();
+        let t = &t[0];
+        assert_eq!(t.names, vec!["s11", "s12", "s21", "s22"]);
+        let mag = |name: &str, k: usize| -> f64 {
+            let i = t.names.iter().position(|n| n == name).unwrap();
+            t.data[i][k].hypot(t.imag.as_ref().unwrap()[i][k])
+        };
+        // -3 dB at the cut-off, and no loss anywhere
+        let k1 = t.sweep.iter().position(|f| (*f - 1e9).abs() < 8e6).unwrap();
+        let f = t.sweep[k1] / 1e9;
+        assert!((mag("s21", k1) - 1.0 / (1.0 + f.powi(6)).sqrt()).abs() < 2e-4, "{} at {f} GHz", mag("s21", k1));
+        for k in [0, 50, 200, 399] {
+            assert!((mag("s11", k).powi(2) + mag("s21", k).powi(2) - 1.0).abs() < 1e-9);
+            assert!((mag("s21", k) - mag("s12", k)).abs() < 1e-12);
+        }
+        let dir = std::env::temp_dir().join(format!("electronsim-sp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Filter.s2p");
+        std::fs::write(&file, t.meta["touchstone"].as_str().unwrap()).unwrap();
+
+        let around = |body: &str| format!("bench\nV1 in 0 dc 1 ac 1 pulse(0 1 0.2n 0.2n 0.2n 1 2)\nRs in a 50\n{body}Rl b 0 50\n");
+        let lumped = around(filter);
+        let block = around(&format!("YLIN1 a 0 b 0 file=\"{}\"\n", file.display()));
+        let ac = Request::Ac { sweep: "lin".into(), points: 60, fstart: 50e6, fstop: 5e9 };
+        let (ta, _) = simulate(&lumped, &[ac.clone()], &ParseOptions::default()).unwrap();
+        let (tb, warn) = simulate(&block, &[ac], &ParseOptions::default()).unwrap();
+        assert!(warn.is_empty(), "{warn:?}");
+        let col = |t: &Table, name: &str| -> (Vec<f64>, Vec<f64>) {
+            let i = t.names.iter().position(|n| n == name).unwrap();
+            (t.data[i].clone(), t.imag.as_ref().map(|m| m[i].clone()).unwrap_or_default())
+        };
+        let ((ar, ai), (br, bi)) = (col(&ta[0], "v(b)"), col(&tb[0], "v(b)"));
+        for k in 0..ar.len() {
+            assert!((ar[k] - br[k]).hypot(ai[k] - bi[k]) < 2e-4, "AC at {} Hz: {} {} against {} {}", ta[0].sweep[k], br[k], bi[k], ar[k], ai[k]);
+        }
+        // the operating point comes from the fitted model, below the first frequency of the file
+        let (oa, _) = simulate(&lumped, &[Request::Op], &ParseOptions::default()).unwrap();
+        let (ob, _) = simulate(&block, &[Request::Op], &ParseOptions::default()).unwrap();
+        assert!((oa[0].signal("v(b)").unwrap()[0] - 0.5).abs() < 1e-12);
+        assert!((ob[0].signal("v(b)").unwrap()[0] - 0.5).abs() < 1e-3, "{}", ob[0].signal("v(b)").unwrap()[0]);
+        // and so does the step response
+        let tr = Request::Tran { tstep: 10e-12, tstop: 5e-9, tstart: 0.0, tmax: Some(10e-12), uic: false };
+        let (xa, _) = simulate(&lumped, &[tr.clone()], &ParseOptions::default()).unwrap();
+        let (xb, _) = simulate(&block, &[tr], &ParseOptions::default()).unwrap();
+        let ya = xa[0].signal("v(b)").unwrap();
+        let yb = xb[0].signal("v(b)").unwrap();
+        let mut worst = 0.0f64;
+        for (k, t) in xa[0].sweep.iter().enumerate() {
+            let j = xb[0].sweep.partition_point(|x| x < t).clamp(1, xb[0].sweep.len() - 1);
+            let f = (t - xb[0].sweep[j - 1]) / (xb[0].sweep[j] - xb[0].sweep[j - 1]);
+            worst = worst.max((ya[k] - (yb[j - 1] + f * (yb[j] - yb[j - 1]))).abs());
+        }
+        assert!(worst < 5e-3, "step responses differ by {worst}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

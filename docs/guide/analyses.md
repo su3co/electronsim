@@ -57,6 +57,39 @@ integrated over the band.
 `.tf v(out[,ref]) source`, `ckt.tf(output, source)`: the DC small-signal
 gain, the resistance seen by the source and the resistance at the output.
 
+## S-parameters
+
+`ckt.sparameters(ports, sweep, points, fstart, fstop, z0=50)` gives the
+scattering parameters of the circuit seen from its ports at the operating
+point: each port is a node (against ground) or a pair of nodes, and every
+port has the reference resistance `z0`. Each port is terminated in `z0` and
+driven in turn; the result is `SParameters`, with `sp.s[k, i, j]`, entries
+by name and a Touchstone writer:
+
+```python
+import electronsim as es
+
+# third-order Butterworth low-pass, 1 GHz, 50 ohm
+ckt = es.Circuit("""
+C1 a 0 3.1831p
+L1 a b 15.9155n
+C2 b 0 3.1831p
+""")
+sp = ckt.sparameters(["a", "b"], "lin", 40, 0.1e9, 4e9)
+k = abs(sp.frequency - 1e9).argmin()
+print(round(float(abs(sp["s21"][k]) ** 2), 3))    # half the power at the cut-off
+```
+
+```text
+0.5
+```
+
+`sp.write("filter.s2p")` writes the file, `es.SParameters.read(path)` reads
+one, and `sp.block(name, nodes, path)` writes it and returns the `YLIN` line
+that puts the network in another circuit ([netlists](netlists.md#transmission-lines-and-s-parameter-blocks)).
+`es.SParameters(frequency, s, z0)` takes arrays from elsewhere, for example
+the S-parameters a field solver computed.
+
 ## Tolerances
 
 `reltol` (0.001), `vntol` (1 uV) and `abstol` (1 pA) bound the Newton

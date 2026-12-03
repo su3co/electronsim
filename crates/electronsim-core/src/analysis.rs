@@ -1,7 +1,7 @@
 //! The analyses: operating point, DC sweep, AC, transient, noise and
 //! transfer function.
 
-use crate::circuit::{Analysis, DcSweep, Kind, SweepKind};
+use crate::circuit::{Analysis, Circuit, DcSweep, Kind, Node, SweepKind};
 use crate::engine::{Engine, Load};
 use crate::sparse::Solver;
 use anyhow::{Result, anyhow, bail};
@@ -67,6 +67,63 @@ pub struct TfResult {
     pub gain: f64,
     pub input_resistance: f64,
     pub output_resistance: f64,
+}
+
+/// The S-parameters of a circuit over frequency.
+#[derive(Clone, Debug)]
+pub struct SpResult {
+    pub freqs: Vec<f64>,
+    /// One row-major `n x n` matrix per frequency.
+    pub s: Vec<Vec<Complex64>>,
+    pub n: usize,
+    pub z0: f64,
+}
+
+/// S-parameters of `ckt` seen from `ports` (pairs of nodes), every port
+/// with the reference resistance `z0`: the small-signal response at the
+/// operating point with each port terminated in `z0` and driven in turn.
+/// The AC values of the circuit's own sources play no part.
+#[allow(clippy::too_many_arguments)]
+pub fn sparams(ckt: &Circuit, ports: &[(Node, Node)], z0: f64, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<SpResult> {
+    if ports.is_empty() || !(z0 > 0.0) {
+        bail!("an S-parameter analysis needs at least one port and a positive reference resistance");
+    }
+    let mut c = ckt.clone();
+    for (k, (p, n)) in ports.iter().enumerate() {
+        if p == n {
+            bail!("port {} is between a node and itself", k + 1);
+        }
+        c.add(&format!("r#port{}", k + 1), Kind::Resistor { a: *p, b: *n, r: z0, tc1: 0.0, tc2: 0.0 });
+    }
+    let mut e = Engine::new(c)?;
+    let op = e.op()?;
+    let freqs = sweep_points(kind, points, fstart, fstop)?;
+    let mut solver: Solver<Complex64> = Solver::new(e.solver.pattern.clone(), e.names.clone());
+    let np = ports.len();
+    let zero = Complex64::new(0.0, 0.0);
+    let mut out = SpResult { freqs: freqs.clone(), s: Vec::with_capacity(freqs.len()), n: np, z0 };
+    for f in &freqs {
+        e.load_ac(&op.x, 2.0 * std::f64::consts::PI * f, &mut solver);
+        solver.factor()?;
+        let mut m = vec![zero; np * np];
+        for j in 0..np {
+            // one ampere into port j, every port loaded with z0
+            let mut x = vec![zero; e.n];
+            if ports[j].0 > 0 {
+                x[ports[j].0 - 1] += 1.0;
+            }
+            if ports[j].1 > 0 {
+                x[ports[j].1 - 1] -= 1.0;
+            }
+            solver.solve(&mut x);
+            let v = |node: Node| if node > 0 { x[node - 1] } else { zero };
+            for i in 0..np {
+                m[i * np + j] = (v(ports[i].0) - v(ports[i].1)) * (2.0 / z0) - if i == j { 1.0 } else { 0.0 };
+            }
+        }
+        out.s.push(m);
+    }
+    Ok(out)
 }
 
 /// Frequencies of a sweep.

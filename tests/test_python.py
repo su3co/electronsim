@@ -67,3 +67,49 @@ def test_examples():
 def test_agreement_with_ngspice():
     r = subprocess.run([sys.executable, str(ROOT / "scripts" / "compare_ngspice.py")], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_formula_sources_and_transmission_line():
+    # a multiplier, a table, and a current named in a formula
+    ckt = es.Circuit("""
+    Va a 0 2
+    Vb b 0 3
+    Vs a s 0
+    R1 s 0 1k
+    B1 m 0 V = v(a)*v(b) + 1k*i(vs)
+    E1 t 0 table {v(a)} = (0,0) (1,10) (5,50)
+    """)
+    op = ckt.op()
+    assert op["v(m)"] == pytest.approx(8.0)
+    assert op["v(t)"] == pytest.approx(20.0)
+    # a step into an open line doubles at the far end after one delay
+    line = es.Circuit("V1 in 0 pulse(0 1 0 10p 10p 1 2)\nRs in a 50\nT1 a 0 b 0 z0=50 td=1n\nRl b 0 1g\n")
+    tr = line.tran(20e-12, 4e-9)
+    assert np.interp(0.5e-9, tr.time, tr["v(b)"]) == pytest.approx(0.0, abs=1e-6)
+    assert np.interp(1.5e-9, tr.time, tr["v(b)"]) == pytest.approx(1.0, abs=1e-4)
+    assert np.interp(1.5e-9, tr.time, tr["v(a)"]) == pytest.approx(0.5, abs=1e-4)
+    assert np.interp(3.0e-9, tr.time, tr["v(a)"]) == pytest.approx(1.0, abs=1e-4)
+
+
+def test_s_parameters_and_touchstone(tmp_path):
+    # a 10 dB pi attenuator in 50 ohm: S21 = 10^(-10/20), matched
+    att = es.Circuit("R1 a 0 96.25\nR2 a b 71.15\nR3 b 0 96.25\n")
+    sp = att.sparameters(["a", "b"], "lin", 5, 1e6, 1e9)
+    assert sp.ports == 2 and sp.s.shape == (5, 2, 2)
+    assert np.allclose(abs(sp["s21"]), 10 ** (-10 / 20), atol=2e-4)
+    assert np.allclose(abs(sp["s11"]), 0.0, atol=2e-4)
+    # to a file and back, with a capital letter in its name
+    path = sp.write(tmp_path / "Pad.s2p", comment="10 dB pad")
+    back = es.SParameters.read(path)
+    assert np.allclose(back.s, sp.s) and back.z0 == 50.0 and np.allclose(back.frequency, sp.frequency)
+    with pytest.raises(ValueError, match=".s2p"):
+        sp.write(tmp_path / "pad.s3p")
+    # the file as a block between a source and a load: 1 V becomes 0.5 V * 0.316
+    line = sp.block("pad", ["x", "0", "y", "0"], tmp_path / "pad.s2p")
+    bench = es.Circuit(f"V1 in 0 dc 1 ac 1\nRs in x 50\n{line}\nRl y 0 50\n")
+    assert bench.warnings == []
+    assert abs(bench.ac("lin", 3, 1e7, 5e8)["v(y)"]) == pytest.approx(0.5 * 10 ** (-0.5), abs=2e-4)
+    assert bench.op()["v(y)"] == pytest.approx(0.5 * 10 ** (-0.5), abs=2e-4)
+    # arrays from elsewhere (a field solver): a one-port given as a vector
+    one = es.SParameters([1e9, 2e9], [0.5, 0.25j])
+    assert one.ports == 1 and one["s11"][1] == 0.25j

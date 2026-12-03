@@ -11,7 +11,9 @@
 use crate::behav::{BVar, Program};
 use crate::circuit::*;
 use crate::models::*;
+use crate::rational::Rational;
 use crate::sparse::{Pattern, Solver};
+use crate::touchstone::Network;
 use anyhow::{Result, bail};
 use num_complex::Complex64;
 
@@ -87,6 +89,103 @@ enum Elem {
     /// unknowns. `hist` holds, at the accepted time points, the time and the
     /// waves `v + z0 i` that left each port; `w` the waves of the last load.
     Tline { ports: [i32; 4], b1: usize, b2: usize, s: [usize; 16], z0: f64, td: f64, hist: Vec<[f64; 3]>, w: [f64; 2] },
+    /// A linear N-port given by S-parameters. The currents into its ports
+    /// are unknowns; the equation of port `i` is
+    /// `v_i - z0 i_i = sum_j S_ij (v_j + z0 i_j)`. In the small-signal
+    /// analyses `S` is the table; elsewhere it is the fitted rational
+    /// function, whose poles are states (`NState`) driven by the incident
+    /// wave of each port.
+    Nport(Box<NportElem>),
+}
+
+#[derive(Clone, Debug)]
+struct NportElem {
+    z0: f64,
+    ports: Vec<(i32, i32)>,
+    /// slots `(p_i, b_i)`, `(n_i, b_i)`
+    kcl: Vec<[usize; 2]>,
+    /// row of port `i`, columns of port `j`: `(b_i, p_j)`, `(b_i, n_j)`, `(b_i, b_j)`
+    row: Vec<[usize; 3]>,
+    states: Vec<NState>,
+    /// slots `(b_i, state)` and the coefficient of the state in the row of port `i`
+    out: Vec<(usize, f64)>,
+    /// constant term of the model
+    d: Vec<f64>,
+    net: Network,
+}
+
+/// One state of an N-port's rational model, scaled to volts: a node with a
+/// capacitor `1 / |p|` and a conductance `-Re p / |p|` to ground, coupled to
+/// the other state of a complex pair, and driven by `k (v_j + z0 i_j)`.
+#[derive(Clone, Debug)]
+struct NState {
+    node: usize,
+    cap: Branch,
+    c: f64,
+    g: f64,
+    sd: usize,
+    pair: Option<(usize, f64)>,
+    inj: Option<([usize; 3], f64)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nstate(pat: &mut Pattern, st: usize, node: i32, wp: f64, re: f64, pair: Option<(i32, f64)>, port: (i32, i32), br: i32, k: f64) -> NState {
+    NState {
+        node: node as usize,
+        cap: Branch { p: node, n: -1, ctrl: vec![Ctrl { cp: node, cn: -1, s: quad(pat, node, -1, node, -1) }], charge: Some(st) },
+        c: 1.0 / wp,
+        g: -re / wp,
+        sd: slot(pat, node, node),
+        pair: pair.map(|(o, v)| (slot(pat, node, o), v)),
+        inj: if k != 0.0 { Some(([slot(pat, node, port.0), slot(pat, node, port.1), slot(pat, node, br)], k)) } else { None },
+    }
+}
+
+fn nport(pat: &mut Pattern, state: &mut dyn FnMut() -> usize, ports: &[(Node, Node)], extra: &[i32], net: &Network, model: &Rational) -> NportElem {
+    let n = ports.len();
+    let pn: Vec<(i32, i32)> = ports.iter().map(|(a, b)| (idx(*a), idx(*b))).collect();
+    let br = &extra[..n];
+    let order = model.order();
+    let kcl = (0..n).map(|i| [slot(pat, pn[i].0, br[i]), slot(pat, pn[i].1, br[i])]).collect();
+    let mut row = vec![];
+    for i in 0..n {
+        for j in 0..n {
+            row.push([slot(pat, br[i], pn[j].0), slot(pat, br[i], pn[j].1), slot(pat, br[i], br[j])]);
+        }
+    }
+    let mut states = vec![];
+    for j in 0..n {
+        let nodes = &extra[n + j * order..n + (j + 1) * order];
+        let mut k = 0;
+        for p in &model.poles {
+            let wp = p.re.hypot(p.im);
+            if p.im == 0.0 {
+                states.push(nstate(pat, state(), nodes[k], wp, p.re, None, pn[j], br[j], 1.0));
+                k += 1;
+            } else {
+                states.push(nstate(pat, state(), nodes[k], wp, p.re, Some((nodes[k + 1], -p.im / wp)), pn[j], br[j], 2.0));
+                states.push(nstate(pat, state(), nodes[k + 1], wp, p.re, Some((nodes[k], p.im / wp)), pn[j], br[j], 0.0));
+                k += 2;
+            }
+        }
+    }
+    let mut out = vec![];
+    for i in 0..n {
+        let mut k = 0;
+        for j in 0..n {
+            for (m, p) in model.poles.iter().enumerate() {
+                let wp = p.re.hypot(p.im);
+                let r = model.residues[m][i * n + j];
+                out.push((slot(pat, br[i], states[k].node as i32), r.re / wp));
+                k += 1;
+                if p.im != 0.0 {
+                    out.push((slot(pat, br[i], states[k].node as i32), r.im / wp));
+                    k += 1;
+                }
+            }
+        }
+    }
+    NportElem { z0: net.z0, ports: pn, kcl, row, states, out, d: model.d.clone(), net: net.clone() }
 }
 
 /// The waves that left the two ports of a line at time `t`, from its
@@ -200,6 +299,16 @@ impl Engine {
                 Kind::Tline { .. } => {
                     extra[di].push(add(format!("i({}#1)", d.name), false));
                     extra[di].push(add(format!("i({}#2)", d.name), false));
+                }
+                Kind::Nport { ports, model, .. } => {
+                    for k in 0..ports.len() {
+                        extra[di].push(add(format!("i({}#{})", d.name, k + 1), false));
+                    }
+                    for j in 0..ports.len() {
+                        for st in 0..model.order() {
+                            extra[di].push(add(format!("v({}#x{}_{})", d.name, j + 1, st + 1), true));
+                        }
+                    }
                 }
                 Kind::Diode { model, .. } if model.rs > 0.0 => extra[di].push(add(format!("v({}#anode)", d.name), true)),
                 Kind::Bjt { model, .. } => {
@@ -378,6 +487,7 @@ impl Engine {
                     ];
                     Elem::Tline { ports: [p1, n1, p2, n2], b1: b1 as usize, b2: b2 as usize, s, z0: *z0, td: *td, hist: vec![], w: [0.0; 2] }
                 }
+                Kind::Nport { ports, net, model } => Elem::Nport(Box::new(nport(&mut pat, &mut state, ports, &extra[di], net, model))),
             };
             elems.push(e);
         }
@@ -730,6 +840,37 @@ impl Engine {
                     self.rhs[*b1] += e1;
                     self.rhs[*b2] += e2;
                 }
+                Elem::Nport(np) => {
+                    let n = np.ports.len();
+                    for i in 0..n {
+                        self.add(np.kcl[i][0], 1.0);
+                        self.add(np.kcl[i][1], -1.0);
+                        for j in 0..n {
+                            // v_i - z0 i_i - sum_j d_ij (v_j + z0 i_j) - (states) = 0
+                            let (s, dij) = (np.row[i * n + j], np.d[i * n + j]);
+                            let own = if i == j { 1.0 } else { 0.0 };
+                            self.add(s[0], own - dij);
+                            self.add(s[1], dij - own);
+                            self.add(s[2], -(own + dij) * np.z0);
+                        }
+                    }
+                    for (s, c) in &np.out {
+                        self.add(*s, -*c);
+                    }
+                    for st in &np.states {
+                        let y = x[st.node];
+                        self.stamp(&st.cap, st.c * y, &[st.c], &[y], ld);
+                        self.add(st.sd, st.g);
+                        if let Some((s, v)) = st.pair {
+                            self.add(s, v);
+                        }
+                        if let Some((s, k)) = st.inj {
+                            self.add(s[0], -k);
+                            self.add(s[1], k);
+                            self.add(s[2], -k * np.z0);
+                        }
+                    }
+                }
             }
         }
         self.elems = elems;
@@ -1038,6 +1179,49 @@ impl Engine {
                         add(solver, s[r + 3], -ph);
                         add(solver, s[r + 4], ph);
                         add(solver, s[r + 5], -ph * *z0);
+                    }
+                }
+                Elem::Nport(np) => {
+                    let n = np.ports.len();
+                    let f = omega / (2.0 * std::f64::consts::PI);
+                    let (lo, hi) = (np.net.freqs[0], np.net.freqs[np.net.freqs.len() - 1]);
+                    // inside the band of the table: the table itself; outside: the fitted model
+                    let table = if f >= lo * (1.0 - 1e-9) && f <= hi * (1.0 + 1e-9) { Some(np.net.at(f)) } else { None };
+                    for i in 0..n {
+                        add(solver, np.kcl[i][0], one);
+                        add(solver, np.kcl[i][1], -one);
+                        for j in 0..n {
+                            let s = np.row[i * n + j];
+                            let sij = match &table {
+                                Some(t) => t[i * n + j],
+                                None => one * np.d[i * n + j],
+                            };
+                            let own = if i == j { one } else { Complex64::new(0.0, 0.0) };
+                            add(solver, s[0], own - sij);
+                            add(solver, s[1], sij - own);
+                            add(solver, s[2], -(own + sij) * np.z0);
+                        }
+                    }
+                    for st in &np.states {
+                        if table.is_some() {
+                            // the states are not used: each is its own equation
+                            add(solver, st.sd, one);
+                            continue;
+                        }
+                        add(solver, st.sd, one * st.g + j * st.c);
+                        if let Some((s, v)) = st.pair {
+                            add(solver, s, one * v);
+                        }
+                        if let Some((s, k)) = st.inj {
+                            add(solver, s[0], -one * k);
+                            add(solver, s[1], one * k);
+                            add(solver, s[2], -one * (k * np.z0));
+                        }
+                    }
+                    if table.is_none() {
+                        for (s, c) in &np.out {
+                            add(solver, *s, -one * *c);
+                        }
                     }
                 }
             }

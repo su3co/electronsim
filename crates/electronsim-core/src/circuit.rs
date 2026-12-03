@@ -2,6 +2,8 @@
 //! requested analyses.
 
 use crate::behav::Program;
+use crate::rational::Rational;
+use crate::touchstone::Network;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -428,6 +430,11 @@ pub enum Kind {
     /// An ideal (lossless) transmission line between two ports: its
     /// characteristic impedance and its delay.
     Tline { p1: Node, n1: Node, p2: Node, n2: Node, z0: f64, td: f64 },
+    /// A linear N-port given by its S-parameters over frequency (a
+    /// Touchstone file). The small-signal analyses use the table itself;
+    /// the operating point and the transient analysis use `model`, the
+    /// rational function fitted to it.
+    Nport { ports: Vec<(Node, Node)>, net: Network, model: Rational },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

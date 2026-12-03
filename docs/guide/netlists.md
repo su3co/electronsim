@@ -36,10 +36,60 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Bipolar transistor | `Qname c b e [s] model [area]` |
 | MOSFET | `Mname d g s b model [w=..] [l=..] [ad= as= pd= ps=] [m=..]` |
 | Switch | `Sname n+ n- nc+ nc- model` |
+| Source by formula | `Bname n+ n- V = expr`, `I = expr`, or `Q = expr` (a nonlinear charge) |
+| Controlled source by formula | `Ename n+ n- value = {expr}` (also `vol =`), `Gname n+ n- value = {expr}` (also `cur =`) |
+| Polynomial source | `Ename n+ n- poly(n) nc1+ nc1- ... p0 p1 ...`, the same for `G`; `Fname n+ n- poly(n) V1 ... p0 p1 ...`, the same for `H` |
+| Tabulated source | `Ename n+ n- table {expr} = (x1, y1) (x2, y2) ...`, the same for `G` |
+| Transmission line | `Tname p1+ p1- p2+ p2- z0=.. td=..` (or `f=.. nl=..`: `nl` wavelengths at `f`) |
+| S-parameter block | `YLINname p1+ p1- p2+ p2- ... file="network.s2p"` (or a model: `.model name lin tstonefile="..."`) |
 | Subcircuit instance | `Xname n1 n2 ... subckt [param=value ...]` |
 
 Waveforms: `pulse(v1 v2 td tr tf pw per)`, `sin(vo va freq td theta phase)`,
 `pwl(t1 v1 t2 v2 ...)`, `exp(v1 v2 td1 tau1 td2 tau2)`.
+
+### Formulas
+
+A formula may use node voltages `v(a)` and `v(a, b)`, the currents of
+voltage sources and inductors `i(vname)`, `time`, `temper`, the parameters
+of `.param` and the functions of `.func`:
+
+```text
+.func sq(x) = x*x
+B1 out 0 V = 2*v(in) + sq(v(ctl)) + 1k*i(vsense)
+B2 a b I = 1m*tanh(3*v(a, b))
+B3 n 0 Q = 1p*v(n) + 0.2p*v(n)**3
+```
+
+Operators: `+ - * / %`, `**` or `^`, comparisons, `&&`, `||`, `!` and
+`c ? a : b`. Functions: `abs sqrt exp ln log log10 sin cos tan asin acos atan
+atan2 sinh cosh tanh floor ceil int sgn u uramp db pow pwr pwrs min max limit
+if table`. `ln` and `log` are the natural logarithm. `x ** y` with an integer
+`y` is the power of the signed `x`; `pwr(x, y)` is `|x| ** y` and `pwrs`
+keeps the sign of `x`. The derivatives Newton needs are exact (each formula
+is differentiated when it is read), and `exp` continues linearly above an
+argument of 100 so that a poor iterate cannot overflow.
+
+`Q = ...` gives the charge of a nonlinear capacitor; the simulator takes its
+time derivative. Time derivatives and integrals inside a formula (`ddt`,
+`idt`) are not supported.
+
+### Transmission lines and S-parameter blocks
+
+`T` is an ideal (lossless) line: a delay and a characteristic impedance. A
+corner of a wave that enters one end gets a time point where it arrives at
+the other, so edges stay sharp over many reflections; a time step much
+longer than the delay turns the line into a wire.
+
+`YLIN` puts a network given by a Touchstone file (`.s1p`, `.s2p`, ...) in a
+circuit: for example the S-parameters of a connector, a filter or a
+photonic or MEMS device from a field solver. The AC, noise-free
+small-signal and S-parameter analyses use the file itself, with linear
+interpolation between its frequencies. The operating point and the transient
+analysis use a rational function fitted to the file (vector fitting, stable
+poles); `tol=` (default 1e-3) is the deviation the fit aims for and
+`order=` (default 40) the largest number of states per port. A warning says
+when the fit is worse than `tol`, and when the file is not passive. A block
+adds no noise of its own.
 
 ## Models and subcircuits
 
@@ -62,6 +112,7 @@ instance are named `x1.m1`, its internal nodes `x1.node`.
 | Directive | Meaning |
 |---|---|
 | `.param name=value ...` | parameters, in any order |
+| `.func name(a, b) = expression` | a function for formulas |
 | `.include file`, `.lib file section` | another file, or one section of a library |
 | `.global node ...` | nodes shared by all subcircuits |
 | `.temp celsius`, `.options key=value ...` | temperature; `gmin reltol abstol vntol trtol itl1 itl4 tnom` |
@@ -70,7 +121,7 @@ instance are named `x1.m1`, its internal nodes `x1.node`.
 | `.print`, `.plot`, `.save`, `.probe` | accepted; every signal is kept |
 | `.end` | end of the netlist |
 
-Lines that electronsim does not act on (`.measure`, `.four`, `.func`,
+Lines that electronsim does not act on (`.measure`, `.four`, `.step`,
 `.control` blocks) are skipped with a warning: `ckt.warnings` lists them.
 
 ## Errors

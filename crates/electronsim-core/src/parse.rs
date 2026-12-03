@@ -57,6 +57,21 @@ struct Ctx {
     funcs: Funcs,
     /// currents named in formulas: (name under the instance's prefix, name as written)
     pending_cur: Vec<(String, String)>,
+    /// folder that file names are relative to
+    base: PathBuf,
+}
+
+/// Lower case, except inside double quotes (file names keep their case).
+fn lower_outside_quotes(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut quoted = false;
+    for c in line.chars() {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        out.push(if quoted { c } else { c.to_ascii_lowercase() });
+    }
+    out
 }
 
 /// What follows the first `n` fields of a line.
@@ -146,6 +161,18 @@ fn tokens(line: &str) -> Vec<String> {
                     if d == '\'' {
                         break;
                     }
+                }
+                out.push(g);
+            }
+            '"' => {
+                // a quoted string (a file name): one token, without the quotes
+                flush(&mut cur, &mut out);
+                let mut g = String::new();
+                for d in chars.by_ref() {
+                    if d == '"' {
+                        break;
+                    }
+                    g.push(d);
                 }
                 out.push(g);
             }
@@ -274,8 +301,8 @@ pub fn parse(text: &str) -> Result<Circuit> {
 pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     let (title, lines) = logical_lines(text, true);
     let base = opts.base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
-    let lines: Vec<String> = expand_includes(lines, &base, 0)?.into_iter().map(|l| l.to_ascii_lowercase()).collect();
-    let mut ctx = Ctx { circuit: Circuit::new(&title), subckts: HashMap::new(), models: HashMap::new(), globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), funcs: Funcs::new(), pending_cur: vec![] };
+    let lines: Vec<String> = expand_includes(lines, &base, 0)?.into_iter().map(|l| lower_outside_quotes(&l)).collect();
+    let mut ctx = Ctx { circuit: Circuit::new(&title), subckts: HashMap::new(), models: HashMap::new(), globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), funcs: Funcs::new(), pending_cur: vec![], base: base.clone() };
     // subcircuit definitions (nested ones are kept inside their parent's lines)
     let mut top = vec![];
     let mut i = 0;
@@ -659,6 +686,60 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 }
                 ctx.circuit.add(&name, Kind::Tline { p1: n[0], n1: n[1], p2: n[2], n2: n[3], z0, td });
             }
+            'y' => {
+                // YLIN name p1 n1 p2 n2 ... model      with  .model model LIN TSTONEFILE="file.s2p"
+                // YLIN name p1 n1 p2 n2 ... file="file.s2p"
+                if !head.starts_with("ylin") {
+                    bail!("{line}: of the Y elements, YLIN (a linear N-port given by a Touchstone file) is supported");
+                }
+                let mut nodes = pos[1..].to_vec();
+                let (mut file, mut tol, mut order) = (pair("file").or_else(|| pair("tstonefile")), 1e-3, 40.0);
+                if file.is_none() {
+                    let mname = nodes.pop().ok_or_else(|| anyhow!("{line}: YLIN takes the port nodes, then a model name or file = \"...\""))?;
+                    let m = ctx.models.get(&mname).cloned().ok_or_else(|| anyhow!("{line}: model {mname:?} is not defined"))?;
+                    if m.kind != "lin" {
+                        bail!("{line}: model {mname:?} is not a LIN model");
+                    }
+                    for (k, v) in &m.params {
+                        match k.as_str() {
+                            "tstonefile" | "file" => file = Some(v.clone()),
+                            "tol" => tol = value(v, scope)?,
+                            "order" => order = value(v, scope)?,
+                            other => ctx.circuit.warnings.push(format!("model {mname}: parameter {other} is not used")),
+                        }
+                    }
+                }
+                if let Some(v) = pair("tol") {
+                    tol = value(&v, scope)?;
+                }
+                if let Some(v) = pair("order") {
+                    order = value(&v, scope)?;
+                }
+                let file = file.ok_or_else(|| anyhow!("{line}: no Touchstone file is given (file = \"...\", or TSTONEFILE in the model)"))?;
+                if nodes.is_empty() || nodes.len() % 2 != 0 {
+                    bail!("{line}: YLIN takes two nodes per port");
+                }
+                let ports: Vec<(Node, Node)> = nodes.chunks(2).map(|c| (node(ctx, &c[0], prefix, map), node(ctx, &c[1], prefix, map))).collect();
+                let path = ctx.base.join(file.trim_matches('"'));
+                let net = crate::touchstone::Network::read(&path).with_context(|| line.to_string())?;
+                if net.n != ports.len() {
+                    bail!("{line}: {} holds a {}-port, {} ports are connected", path.display(), net.n, ports.len());
+                }
+                if net.freqs.len() < 4 {
+                    bail!("{line}: {} has {} frequencies; at least four are needed to model the network between and beyond them", path.display(), net.freqs.len());
+                }
+                // the rational model of the operating point and of the transient analysis
+                let entries: Vec<Vec<num_complex::Complex64>> = (0..net.n * net.n).map(|e| net.s.iter().map(|m| m[e]).collect()).collect();
+                let model = crate::rational::fit(&net.freqs, &entries, tol, order as usize).with_context(|| line.to_string())?;
+                if model.max_error > tol {
+                    ctx.circuit.warnings.push(format!("{name}: the rational model of {} (order {}) deviates from the file by up to {:.2e}; the operating point and transient analyses use the model, the small-signal analyses the file", path.display(), model.order(), model.max_error));
+                }
+                let excess = net.passivity_excess();
+                if excess > 1e-3 {
+                    ctx.circuit.warnings.push(format!("{name}: the S-parameters of {} are not passive (largest singular value {:.4}): a transient analysis may be unstable", path.display(), 1.0 + excess));
+                }
+                ctx.circuit.add(&name, Kind::Nport { ports, net, model });
+            }
             'e' | 'g' => {
                 need(3)?;
                 let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
@@ -850,7 +931,7 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 instantiate(&body, &mut inner, &format!("{name}."), &inner_map, ctx, depth + 1)?;
                 scope.rng = inner.rng.take();
             }
-            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T D Q M S X)"),
+            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q M S X)"),
         }
     }
     Ok(())

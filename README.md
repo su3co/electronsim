@@ -13,16 +13,24 @@ solver, analyses), a command-line program and a Python package.
 ## Status
 
 Version 0.1.0 is a private preview. Its results agree with ngspice 45 to
-within 0.07 % of the signal range on ten circuits that cover every device
-model and analysis ([validation](docs/validation.md)). The MOSFET model is
+within 0.09 % of the signal range on fifteen circuits that cover every device
+model, the formula sources, the transmission line and every analysis
+([validation](docs/validation.md)). The MOSFET model is
 level 1; the models that foundry kits use (BSIM) are the first item of the
 [roadmap](docs/features.md), as is the GPU engine for Monte Carlo batches.
 
 ## Features
 
-- **Netlists:** elements `R C L K V I E G F H D Q M S X`, `.model`,
-  nested `.subckt` with parameters, `.param` with expressions, `.include`,
-  `.lib`, `.ic`, `.nodeset`, `.options`, `.temp`.
+- **Netlists:** elements `R C L K V I E G F H B T D Q M S X`, `.model`,
+  nested `.subckt` with parameters, `.param` with expressions, `.func`,
+  `.include`, `.lib`, `.ic`, `.nodeset`, `.options`, `.temp`.
+- **Sources by formula:** `B` sources (a voltage, a current or a nonlinear
+  charge), `value = {...}`, `POLY` and `TABLE` on controlled sources, with
+  exact derivatives.
+- **Lines and networks:** the ideal transmission line, and blocks given by
+  Touchstone files (`YLIN`): S-parameters from a field solver or an
+  instrument, used as they are in small-signal analyses and through a fitted
+  rational model in time.
 - **Devices:** junction diode (series resistance, breakdown, charge storage),
   bipolar transistor (Gummel-Poon with Early effect, high-level injection,
   leakage, transit times and junction capacitances), MOSFET level 1 (body
@@ -31,7 +39,8 @@ level 1; the models that foundry kits use (BSIM) are the first item of the
   controlled sources.
 - **Analyses:** `.op` (with gmin and source stepping), `.dc` (one or two
   sources), `.ac`, `.tran` (trapezoidal, adaptive step, breakpoints), `.noise`
-  (per-device contributions), `.tf`.
+  (per-device contributions), `.tf`, and the S-parameters of a circuit,
+  written as a Touchstone file.
 - **Monte Carlo:** `gauss`, `agauss`, `unif`, `aunif` in parameters; batches
   run in parallel and come back as arrays over runs.
 - **Solver:** sparse LU with Markowitz ordering that records its pivoting
