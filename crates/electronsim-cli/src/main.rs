@@ -1,14 +1,15 @@
 //! `electronsim` command-line interface.
 //!
 //! ```text
-//! electronsim NETLIST.cir [--out DIR] [--param NAME=VALUE ...] [--seed N]
+//! electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N]
 //! electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR]
 //! electronsim info
 //! ```
 //!
 //! The first form runs the analyses of the netlist (`.op` when it has
 //! none), prints the operating point and writes one CSV file per analysis
-//! into `--out`. `mc` runs the first analysis of the netlist for `N` samples
+//! into `--out`; `--json` writes every table (signal names, sweep, values,
+//! scalars) and the warnings as one JSON document, for programs. `mc` runs the first analysis of the netlist for `N` samples
 //! of its statistical parameters and writes the batch as CSV.
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -100,6 +101,11 @@ fn run(args: &[String]) -> Result<()> {
             println!("  wrote {}", p.display());
         }
     }
+    if let Some(file) = opt(args, "--json") {
+        let doc = serde_json::json!({"format": "electronsim/1", "version": electronsim_core::VERSION, "netlist": path.display().to_string(), "seconds": t0.elapsed().as_secs_f64(), "warnings": warnings, "tables": tables});
+        std::fs::write(file, serde_json::to_string(&doc)?).with_context(|| format!("writing {file}"))?;
+        println!("wrote {file}");
+    }
     eprintln!("{:.3} s", t0.elapsed().as_secs_f64());
     Ok(())
 }
@@ -160,7 +166,7 @@ fn main() {
         Some("mc") => mc(&args[1..]),
         Some(p) if !p.starts_with('-') => run(&args),
         _ => {
-            eprintln!("electronsim {}: SPICE circuit simulator\n\nusage:\n  electronsim NETLIST.cir [--out DIR] [--param NAME=VALUE ...] [--seed N]\n  electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR]\n  electronsim info", electronsim_core::VERSION);
+            eprintln!("electronsim {}: SPICE circuit simulator\n\nusage:\n  electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N]\n  electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR]\n  electronsim info", electronsim_core::VERSION);
             std::process::exit(2);
         }
     };
