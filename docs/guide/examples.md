@@ -1,0 +1,116 @@
+# Examples
+
+The scripts in `examples/` are complete runs. Each prints its results, and
+where a closed form exists it prints that beside them.
+`python examples/<name>.py` runs one; `tests/test_python.py` runs all of them.
+
+## CMOS inverter
+
+`cmos_inverter.py`: a 3.3 V inverter with level-1 transistors, its transfer
+curve and its switching into a second inverter.
+
+| Quantity | Value |
+|---|---|
+| Switching threshold | 1.558 V |
+| Peak voltage gain | 56.3 |
+| Delay, high to low and low to high | 52.5 ps, 55.2 ps |
+
+![An inverter: transfer curve and switching](../img/inverter.svg)
+
+## Mismatch of a current mirror
+
+`bandgap_monte_carlo.py`: a 50 uA current mirror whose transistors have
+random threshold and gain mismatch (`agauss` in the parameters), 2000 runs
+in parallel.
+
+| Quantity | Monte Carlo | First-order estimate |
+|---|---|---|
+| Mean output current | 50.37 uA | 50.37 uA (nominal) |
+| Standard deviation | 1.417 uA | 1.418 uA |
+
+![Spread of the output current of a current mirror](../img/mismatch.svg)
+
+## A MEMS resonator as a circuit element
+
+`crystal_oscillator.py`: the Butterworth-Van Dyke circuit of a thin-film
+bulk acoustic resonator, as [atomsim](https://developer.su3labs.com/atomsim/)
+writes it from a field simulation.
+
+| Quantity | Circuit | Closed form |
+|---|---|---|
+| Series resonance | 3.49251 GHz | 3.49254 GHz |
+| Parallel resonance | 3.61050 GHz | 3.61052 GHz |
+| Impedance at resonance, at anti-resonance | 0.523 ohm, 5214 ohm | |
+
+## A board trace and its termination
+
+`pcb_termination.py`: a 3.3 V logic output of 20 ohm drives 15 cm of 50 ohm
+trace (1 ns) into a receiver input of 5 pF, with a 300 ps edge. Without the
+input capacitance the receiver voltage follows the bounce diagram, which is
+the check:
+
+| Plateau at the receiver | Circuit | Bounce diagram |
+|---|---|---|
+| after the first arrival | 4.714 V | 4.714 V |
+| after the second | 2.694 V | 2.694 V |
+| after the third | 3.560 V | 3.560 V |
+
+With the capacitance, three ways to end the trace:
+
+| Board | Final level | Overshoot | Within 5 % after |
+|---|---|---|---|
+| No termination | 3.3 V | 51 % | 8.7 ns |
+| 30 ohm in series at the driver | 3.3 V | none | 2.1 ns |
+| 50 ohm to ground at the receiver | 2.36 V | 13 % | 3.8 ns |
+
+![The voltage at the receiver for the three boards](../img/termination.svg)
+
+The resistor at the receiver matches the trace but not the driver, so the
+reflection of the input capacitance comes back once more from the driver;
+it also divides the level, and it draws 47 mA from the output.
+
+## A MEMS gyroscope and its read-out on a board
+
+`gyroscope_readout.py`: the gyroscope is `examples/data/gyroscope.cir`, the
+reduced-order model that atomsim wrote from the field simulation of the
+structure (`examples/gyroscope.py` there): two modes, six conductors, the
+rotation rate as an input. Its formulas are `B` sources. Around it the
+board: the bias of the proof mass through a filter, a differential drive at
+the resonance, the traces to the package, two charge amplifiers (an
+operational-amplifier model with 10 MHz of bandwidth, 3 pF at the input and
+10 nV/rtHz), a synchronous demodulator and a 200 Hz low-pass filter.
+
+| Quantity | Value | Reference |
+|---|---|---|
+| Drive resonance (10 V bias) | 24 764 Hz | |
+| Scale factor at the demodulated output | 11.42 uV per rad/s | |
+| The same at Q = 250, from a transient run in which the chip starts to turn | 2.833 uV per rad/s | 2.853 uV per rad/s (small-signal analysis) |
+| Zero-rate offset from 5 fF of coupling between a drive trace and a sense trace | 3131 deg/s | 3135 deg/s (the coupling over the feedback capacitor, times the drive) |
+| Zero-rate offset without that coupling | below 1e-6 deg/s | |
+
+![The demodulated output when the chip starts to turn](../img/gyroscope_readout.svg)
+
+The offset is the result a board designer needs: the two drive traces carry
+opposite signals, so equal coupling to a sense trace cancels, and 5 fF of
+imbalance is worth three thousand degrees per second in phase with the rate
+signal.
+
+The noise analysis splits the noise floor by origin. The resistor in the
+loop of a mode is its Brownian force, so the mechanical noise is part of the
+same analysis.
+
+| Board | Noise floor | Structure | Feedback resistors | Amplifiers |
+|---|---|---|---|---|
+| 2 cm traces, 1 gigaohm feedback | 1.60 deg/s/rtHz | 0.051 | 0.66 | 1.46 |
+| 10 cm traces | 4.12 deg/s/rtHz | 0.051 | 0.66 | 4.07 |
+| 2 cm traces, 10 gigaohm feedback | 1.48 deg/s/rtHz | 0.051 | 0.21 | 1.46 |
+
+The structure could resolve 0.05 deg/s/rtHz. The board sets thirty times
+that: the voltage noise of the amplifiers is multiplied by the capacitance
+of the traces over the 0.2 pF feedback capacitor, so the amplifier belongs
+next to the sensor.
+
+A resonance of quality factor Q is 1/Q wide, and the trapezoidal rule
+shifts a frequency by `(2 pi / N)^2 / 12` at N steps per period. The
+transient run therefore takes 200 steps per period and a quality factor of
+250 (the quality factors are parameters of the model, `q0` and `q1`).

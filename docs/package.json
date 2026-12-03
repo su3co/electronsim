@@ -12,7 +12,8 @@
     {"id": "guide", "title": "Guide", "pages": [
       {"file": "docs/guide/netlists.md", "title": "Netlists", "summary": "Elements, formulas, lines and S-parameter blocks, models, subcircuits, directives."},
       {"file": "docs/guide/analyses.md", "title": "Analyses", "summary": "Operating point, DC, AC, transient, noise, transfer function, S-parameters."},
-      {"file": "docs/guide/monte-carlo.md", "title": "Monte Carlo", "summary": "Statistical parameters and batches."}
+      {"file": "docs/guide/monte-carlo.md", "title": "Monte Carlo", "summary": "Statistical parameters and batches."},
+      {"file": "docs/guide/examples.md", "title": "Examples", "summary": "An inverter, a current mirror, a resonator, a board trace, and a MEMS gyroscope with its read-out."}
     ]},
     {"id": "evidence", "title": "Evidence", "pages": [
       {"file": "docs/validation.md", "title": "Validation", "summary": "Fifteen circuits against ngspice, and the closed-form checks."},

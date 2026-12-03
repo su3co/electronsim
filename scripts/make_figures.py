@@ -56,6 +56,11 @@ def compute():
             kind, kw = case["es"]
             res = getattr(es.Circuit(case["body"] + cn.MODELS), kind)(**kw)
             d[key] = (x, y[0], res.sweep, res[case["signals"][0]])
+    import gyroscope_readout
+    import pcb_termination
+
+    d["lines"], _ = pcb_termination.run()
+    d["gyro"], _ = gyroscope_readout.run()
     return d
 
 
@@ -99,6 +104,30 @@ def draw(d, theme):
     b.set_ylabel("output (V)")
     fig.tight_layout()
     fig.savefig(OUT / f"ngspice{suffix}.svg", bbox_inches="tight")
+    plt.close(fig)
+
+    # a board trace with three ways to end it
+    fig, ax = plt.subplots(figsize=(6.4, 3.2))
+    for (label, (x, y)), c in zip(d["lines"].items(), (t["ink2"], t["accent"], t["accent2"])):
+        ax.plot(x * 1e9, y, color=c, label=label, lw=1.5)
+    ax.set_xlabel("time (ns)")
+    ax.set_ylabel("voltage at the receiver (V)")
+    ax.set_xlim(0, 12)
+    ax.legend(fontsize=9)
+    fig.savefig(OUT / f"termination{suffix}.svg", bbox_inches="tight")
+    plt.close(fig)
+
+    # the demodulated output of the gyroscope read-out when the chip starts to turn
+    g = d["gyro"]
+    rest = g["output"][(g["time"] > 0.025) & (g["time"] < 0.03)].mean()
+    fig, ax = plt.subplots(figsize=(6.4, 3.0))
+    ax.plot(g["time"] * 1e3, (g["output"] - rest) * 1e6, color=t["accent"])
+    ax.axvline(30, color=t["ink2"], lw=1.0, ls="--")
+    ax.text(30.6, 1.0, "the chip starts to turn\nat 2 rad/s", fontsize=9, color=t["ink2"], va="bottom")
+    ax.set_xlabel("time (ms)")
+    ax.set_ylabel(r"demodulated output ($\mu$V)")
+    ax.set_xlim(20, 60)
+    fig.savefig(OUT / f"gyroscope_readout{suffix}.svg", bbox_inches="tight")
     plt.close(fig)
 
 

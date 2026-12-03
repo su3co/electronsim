@@ -96,6 +96,9 @@ The same netlist as a file runs from the command line:
   [Monte Carlo](docs/guide/monte-carlo.md)
 - [Device models](docs/reference/models.md)
 - [Validation against ngspice](docs/validation.md)
+- [Examples](docs/guide/examples.md): an inverter, mismatch of a current
+  mirror, a MEMS resonator, reflections on a board trace, and a MEMS
+  gyroscope from atomsim with its read-out on a board
 - [Features and roadmap](docs/features.md)
 - [atomsim](https://developer.su3labs.com/atomsim/), the MEMS solver whose
   equivalent circuits electronsim simulates

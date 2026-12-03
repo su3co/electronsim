@@ -63,6 +63,35 @@ def test_examples():
     assert r["fs"] == pytest.approx(r["fs_exact"], rel=1e-4) and r["fp"] == pytest.approx(r["fp_exact"], rel=1e-4)
 
 
+def test_board_examples():
+    import gyroscope_readout
+    import pcb_termination
+
+    # reflections on a trace: the bounce diagram, and what each termination does
+    _, rows = pcb_termination.run()
+    by = {name: value for name, value, _, _ in rows}
+    for name, value, ref, _ in rows:
+        if ref is not None:
+            assert value == pytest.approx(ref, rel=1e-4), name
+    assert by["no termination: overshoot"] > 30
+    assert by["series 30 ohm at the driver: overshoot"] < 0.1
+    assert by["50 ohm to ground at the receiver: final level"] == pytest.approx(3.3 * 50 / 70, rel=1e-3)
+
+    # the gyroscope model from atomsim with its read-out: time domain against small signal,
+    # the offset from trace coupling against its formula, and the split of the noise
+    _, rows = gyroscope_readout.run()
+    by = {name: value for name, value, _, _ in rows}
+    checked = 0
+    for name, value, ref, _ in rows:
+        if ref is not None:
+            assert value == pytest.approx(ref, rel=0.02), name
+            checked += 1
+    assert checked == 2
+    assert by["scale factor at the demodulated output (small-signal analysis)"] == pytest.approx(1.142e-5, rel=0.01)
+    assert by["zero-rate offset without the coupling"] < 1e-3
+    assert by["noise floor, 10 cm traces"] > 2 * by["noise floor, 2 cm traces"]
+
+
 @pytest.mark.skipif(shutil.which("ngspice") is None, reason="ngspice is not installed")
 def test_agreement_with_ngspice():
     r = subprocess.run([sys.executable, str(ROOT / "scripts" / "compare_ngspice.py")], capture_output=True, text=True)
