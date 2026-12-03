@@ -76,7 +76,11 @@ pub struct SpResult {
     /// One row-major `n x n` matrix per frequency.
     pub s: Vec<Vec<Complex64>>,
     pub n: usize,
+    /// Reference resistance of the first port.
     pub z0: f64,
+    /// Reference resistance of every port (they may differ: the waves are
+    /// then power waves, `a = (v + z0 i) / (2 sqrt(z0))`).
+    pub z0s: Vec<f64>,
 }
 
 /// S-parameters of `ckt` seen from `ports` (pairs of nodes), every port
@@ -96,34 +100,62 @@ pub fn sparams(ckt: &Circuit, ports: &[(Node, Node)], z0: f64, kind: SweepKind, 
         c.add(&format!("r#port{}", k + 1), Kind::Resistor { a: *p, b: *n, r: z0, tc1: 0.0, tc2: 0.0 });
     }
     let mut e = Engine::new(c)?;
-    let op = e.op()?;
-    let freqs = sweep_points(kind, points, fstart, fstop)?;
-    let mut solver: Solver<Complex64> = Solver::new(e.solver.pattern.clone(), e.names.clone());
-    let np = ports.len();
-    let zero = Complex64::new(0.0, 0.0);
-    let mut out = SpResult { freqs: freqs.clone(), s: Vec::with_capacity(freqs.len()), n: np, z0 };
-    for f in &freqs {
-        e.load_ac(&op.x, 2.0 * std::f64::consts::PI * f, &mut solver);
-        solver.factor()?;
-        let mut m = vec![zero; np * np];
-        for j in 0..np {
-            // one ampere into port j, every port loaded with z0
-            let mut x = vec![zero; e.n];
-            if ports[j].0 > 0 {
-                x[ports[j].0 - 1] += 1.0;
+    let ports: Vec<(Node, Node, f64)> = ports.iter().map(|(p, n)| (*p, *n, z0)).collect();
+    e.sp_terminated(&ports, &sweep_points(kind, points, fstart, fstop)?)
+}
+
+impl Engine {
+    /// S-parameters between ports `(p, n, z0)` that the circuit already
+    /// terminates in their reference resistances: one ampere is driven into
+    /// each port in turn at the operating point, and
+    /// `S_ij = 2 v_i / sqrt(z0_i z0_j) - delta_ij`. The circuit's own
+    /// sources are off.
+    pub fn sp_terminated(&mut self, ports: &[(Node, Node, f64)], freqs: &[f64]) -> Result<SpResult> {
+        let op = self.op()?;
+        let mut solver: Solver<Complex64> = Solver::new(self.solver.pattern.clone(), self.names.clone());
+        let np = ports.len();
+        let zero = Complex64::new(0.0, 0.0);
+        let mut out = SpResult { freqs: freqs.to_vec(), s: Vec::with_capacity(freqs.len()), n: np, z0: ports[0].2, z0s: ports.iter().map(|p| p.2).collect() };
+        for f in freqs {
+            self.load_ac(&op.x, 2.0 * std::f64::consts::PI * f, &mut solver);
+            solver.factor()?;
+            let mut m = vec![zero; np * np];
+            for j in 0..np {
+                // one ampere into port j, every port loaded with its reference resistance
+                let mut x = vec![zero; self.n];
+                if ports[j].0 > 0 {
+                    x[ports[j].0 - 1] += 1.0;
+                }
+                if ports[j].1 > 0 {
+                    x[ports[j].1 - 1] -= 1.0;
+                }
+                solver.solve(&mut x);
+                let v = |node: Node| if node > 0 { x[node - 1] } else { zero };
+                for i in 0..np {
+                    m[i * np + j] = (v(ports[i].0) - v(ports[i].1)) * (2.0 / (ports[i].2 * ports[j].2).sqrt()) - if i == j { 1.0 } else { 0.0 };
+                }
             }
-            if ports[j].1 > 0 {
-                x[ports[j].1 - 1] -= 1.0;
-            }
-            solver.solve(&mut x);
-            let v = |node: Node| if node > 0 { x[node - 1] } else { zero };
-            for i in 0..np {
-                m[i * np + j] = (v(ports[i].0) - v(ports[i].1)) * (2.0 / z0) - if i == j { 1.0 } else { 0.0 };
+            out.s.push(m);
+        }
+        Ok(out)
+    }
+
+    /// The `.sp` analysis: S-parameters between the RF ports of the circuit
+    /// (voltage sources with `portnum`), each referred to its own `z0`.
+    pub fn sp(&mut self, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<SpResult> {
+        let mut ports = self.ckt.ports.clone();
+        if ports.is_empty() {
+            bail!(".sp needs RF ports: give a voltage source `portnum 1`, another `portnum 2`, ... (and `z0` when the reference is not 50 ohm)");
+        }
+        ports.sort_by_key(|p| p.num);
+        for (k, p) in ports.iter().enumerate() {
+            if p.num != k + 1 {
+                bail!("the ports are numbered {:?}: number them 1, 2, ... without a gap", ports.iter().map(|p| p.num).collect::<Vec<_>>());
             }
         }
-        out.s.push(m);
+        let pn: Vec<(Node, Node, f64)> = ports.iter().map(|p| (p.p, p.n, p.z0)).collect();
+        self.sp_terminated(&pn, &sweep_points(kind, points, fstart, fstop)?)
     }
-    Ok(out)
 }
 
 /// Frequencies of a sweep.
@@ -524,6 +556,7 @@ impl Engine {
                 Analysis::Tran { tstep, tstop, tstart, tmax, uic } => Outcome::Tran(self.tran(tstep, tstop, tstart, tmax, uic)?),
                 Analysis::Noise { out: o, reference, input, kind, points, fstart, fstop } => Outcome::Noise(self.noise(o, reference, &input, kind, points, fstart, fstop)?),
                 Analysis::Tf { out: o, reference, input } => Outcome::Tf(self.tf(o, reference, &input)?),
+                Analysis::Sp { kind, points, fstart, fstop } => Outcome::Sp(self.sp(kind, points, fstart, fstop)?),
             });
         }
         Ok(out)
@@ -544,6 +577,7 @@ pub enum Outcome {
     Tran(TranResult),
     Noise(NoiseResult),
     Tf(TfResult),
+    Sp(SpResult),
 }
 
 #[cfg(test)]
@@ -801,6 +835,33 @@ R2 b 0 1k
         let op = e.op().unwrap();
         // 2 * 1.5 + 1k * 1.5 mA
         assert!((v(&e, &op.x, "v(b)") - 4.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn s_parameters_between_rf_ports() {
+        // a series resistor between ports of 50 and 75 ohm: closed forms with power waves
+        let (r, z1, z2) = (30.0, 50.0, 75.0);
+        let ckt = parse(&format!("ports\nV1 a 0 dc 2 ac 1 portnum 1\nR1 a b {r}\nV2 b 0 dc 0 portnum 2 z0 {z2}\n.sp lin 2 1k 2k\n")).unwrap();
+        assert_eq!(ckt.ports.len(), 2);
+        assert_eq!((ckt.ports[0].z0, ckt.ports[1].z0), (z1, z2));
+        let mut e = Engine::new(ckt).unwrap();
+        // a port is a source behind its reference resistance in every analysis
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(a)") - 2.0 * (r + z2) / (z1 + r + z2)).abs() < 1e-9);
+        let Outcome::Sp(sp) = &e.run_all().unwrap()[0] else { panic!("not an S-parameter result") };
+        let s = &sp.s[0];
+        let sum = z1 + r + z2;
+        assert!((s[0].re - (r + z2 - z1) / sum).abs() < 1e-9 && s[0].im.abs() < 1e-12, "{:?}", s[0]);
+        assert!((s[3].re - (r + z1 - z2) / sum).abs() < 1e-9, "{:?}", s[3]);
+        assert!((s[1].re - 2.0 * (z1 * z2).sqrt() / sum).abs() < 1e-9 && (s[1] - s[2]).norm() < 1e-12, "{:?}", s[1]);
+        assert_eq!(sp.z0s, vec![z1, z2]);
+        // what the netlist cannot mean is refused
+        assert!(parse("p\nI1 a 0 dc 1 portnum 1\nR1 a 0 1\n").unwrap_err().to_string().contains("voltage source"));
+        assert!(parse("p\nV1 a 0 portnum 1\nV2 a 0 portnum 1\n").unwrap_err().to_string().contains("twice"));
+        let mut gap = Engine::new(parse("p\nV1 a 0 portnum 1\nV2 a 0 portnum 3\nR1 a 0 1\n.sp lin 1 1 1\n").unwrap()).unwrap();
+        assert!(gap.run_all().unwrap_err().to_string().contains("without a gap"));
+        let mut none = Engine::new(parse("p\nV1 a 0 1\nR1 a 0 1\n.sp lin 1 1 1\n").unwrap()).unwrap();
+        assert!(none.run_all().unwrap_err().to_string().contains("portnum"));
     }
 
     #[test]

@@ -84,6 +84,24 @@ print(round(float(abs(sp["s21"][k]) ** 2), 3))    # half the power at the cut-of
 0.5
 ```
 
+A netlist names its ports itself: a voltage source written with
+`portnum N [z0 R]` is an RF port, a source behind its reference resistance
+(50 ohm unless `z0` says otherwise) in every analysis, and `.sp` gives the
+S-parameters between the ports, each referred to its own `z0`:
+
+```spice
+amplifier between two 50 ohm ports
+V1 in 0 dc 1 portnum 1
+V2 out 0 dc 0 portnum 2
+...
+.sp dec 20 10meg 10g
+```
+
+`ckt.sparameters(None, sweep, points, fstart, fstop)` runs the same analysis
+from Python. The table of the analysis has the signals `s11`, `s21`, ...;
+with `--out` the command line also writes a Touchstone file when the ports
+share one reference resistance.
+
 `sp.write("filter.s2p")` writes the file, `es.SParameters.read(path)` reads
 one, and `sp.block(name, nodes, path)` writes it and returns the `YLIN` line
 that puts the network in another circuit ([netlists](netlists.md#transmission-lines-and-s-parameter-blocks)).

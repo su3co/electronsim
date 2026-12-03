@@ -13,7 +13,7 @@ solver, analyses), a command-line program and a Python package.
 ## Status
 
 Version 0.1.0 is a private preview. Its results agree with ngspice 45 to
-within 0.09 % of the signal range on fifteen circuits that cover every device
+within 0.09 % of the signal range on seventeen circuits that cover every device
 model, the formula sources, the transmission line and every analysis
 ([validation](docs/validation.md)). The MOSFET model is
 level 1; the models that foundry kits use (BSIM) are the first item of the
@@ -39,8 +39,8 @@ level 1; the models that foundry kits use (BSIM) are the first item of the
   controlled sources.
 - **Analyses:** `.op` (with gmin and source stepping), `.dc` (one or two
   sources), `.ac`, `.tran` (trapezoidal, adaptive step, breakpoints), `.noise`
-  (per-device contributions), `.tf`, and the S-parameters of a circuit,
-  written as a Touchstone file.
+  (per-device contributions), `.tf`, and `.sp`: the S-parameters between the
+  RF ports of a circuit, written as a Touchstone file.
 - **Monte Carlo:** `gauss`, `agauss`, `unif`, `aunif` in parameters; batches
   run in parallel and come back as arrays over runs.
 - **Solver:** sparse LU with Markowitz ordering that records its pivoting

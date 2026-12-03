@@ -646,8 +646,44 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 need(3)?;
                 let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
                 // sources keep their token order: re-tokenise without pairing
-                let src = read_source(&toks[3..].iter().filter(|t| *t != "=").cloned().collect::<Vec<_>>(), scope, line)?;
-                ctx.circuit.add(&name, if kind == 'v' { Kind::Vsource { p, n, src } } else { Kind::Isource { p, n, src } });
+                let mut words: Vec<String> = toks[3..].iter().filter(|t| *t != "=").cloned().collect();
+                // an RF port: `portnum N [z0 R]` (the reference resistance is 50 ohm when not given)
+                let mut port = None;
+                if let Some(at) = words.iter().position(|w| w == "portnum") {
+                    if kind != 'v' {
+                        bail!("{line}: only a voltage source can be an RF port");
+                    }
+                    let num = value(words.get(at + 1).ok_or_else(|| anyhow!("{line}: portnum needs a number"))?, scope).with_context(|| line.to_string())?;
+                    if num < 1.0 || num.fract() != 0.0 {
+                        bail!("{line}: the number of a port is a whole number from 1");
+                    }
+                    words.drain(at..at + 2);
+                    let mut z0 = 50.0;
+                    if let Some(z) = words.iter().position(|w| w == "z0") {
+                        z0 = value(words.get(z + 1).ok_or_else(|| anyhow!("{line}: z0 needs a value"))?, scope).with_context(|| line.to_string())?;
+                        words.drain(z..z + 2);
+                    }
+                    if !(z0 > 0.0) {
+                        bail!("{line}: the reference resistance of a port must be positive");
+                    }
+                    port = Some((num as usize, z0));
+                }
+                let src = read_source(&words, scope, line)?;
+                match port {
+                    Some((num, z0)) => {
+                        // the source behind its reference resistance
+                        if ctx.circuit.ports.iter().any(|q| q.num == num) {
+                            bail!("{line}: port {num} is defined twice");
+                        }
+                        let inner = ctx.circuit.node(&format!("{name}#port"));
+                        ctx.circuit.add(&format!("{name}#z0"), Kind::Resistor { a: p, b: inner, r: z0, tc1: 0.0, tc2: 0.0 });
+                        ctx.circuit.add(&name, Kind::Vsource { p: inner, n, src });
+                        ctx.circuit.ports.push(Port { num, p, n, z0, source: name.clone() });
+                    }
+                    None => {
+                        ctx.circuit.add(&name, if kind == 'v' { Kind::Vsource { p, n, src } } else { Kind::Isource { p, n, src } });
+                    }
+                }
             }
             'b' => {
                 need(3)?;
@@ -968,6 +1004,12 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                 bail!("{line}: .tran takes tstep tstop [tstart [tmax]] [uic]");
             }
             ctx.circuit.analyses.push(Analysis::Tran { tstep: nums[0], tstop: nums[1], tstart: nums.get(2).copied().unwrap_or(0.0), tmax: nums.get(3).copied(), uic });
+        }
+        ".sp" => {
+            if toks.len() < 5 {
+                bail!("{line}: .sp takes dec|oct|lin points fstart fstop");
+            }
+            ctx.circuit.analyses.push(Analysis::Sp { kind: sweep_kind(&toks[1])?, points: num(2, scope)? as usize, fstart: num(3, scope)?, fstop: num(4, scope)? });
         }
         ".noise" => {
             let refs = voltage_refs(line);

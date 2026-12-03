@@ -468,6 +468,21 @@ pub enum Analysis {
     Tran { tstep: f64, tstop: f64, tstart: f64, tmax: Option<f64>, uic: bool },
     Noise { out: Node, reference: Node, input: String, kind: SweepKind, points: usize, fstart: f64, fstop: f64 },
     Tf { out: Node, reference: Node, input: String },
+    /// S-parameters between the RF ports of the circuit (`.sp`).
+    Sp { kind: SweepKind, points: usize, fstart: f64, fstop: f64 },
+}
+
+/// An RF port: a voltage source written with `portnum`. It stands for a
+/// source behind its reference resistance `z0`, in every analysis.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Port {
+    /// Number of the port, from 1.
+    pub num: usize,
+    pub p: Node,
+    pub n: Node,
+    pub z0: f64,
+    /// Name of the voltage source.
+    pub source: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -510,6 +525,8 @@ pub struct Circuit {
     pub nodesets: Vec<(Node, f64)>,
     /// Outputs asked for by `.print`, `.plot`, `.save`, `.probe`.
     pub outputs: Vec<String>,
+    /// RF ports (voltage sources with `portnum`), for `.sp`.
+    pub ports: Vec<Port>,
     /// What the parser could not honour.
     pub warnings: Vec<String>,
 }

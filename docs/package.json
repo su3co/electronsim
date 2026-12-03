@@ -16,7 +16,7 @@
       {"file": "docs/guide/examples.md", "title": "Examples", "summary": "An inverter, a current mirror, a resonator, a board trace, and a MEMS gyroscope with its read-out."}
     ]},
     {"id": "evidence", "title": "Evidence", "pages": [
-      {"file": "docs/validation.md", "title": "Validation", "summary": "Fifteen circuits against ngspice, and the closed-form checks."},
+      {"file": "docs/validation.md", "title": "Validation", "summary": "Seventeen circuits against ngspice, and the closed-form checks."},
       {"file": "docs/features.md", "title": "Features and roadmap", "summary": "Coverage against the SPICE engines of integrated-circuit design."}
     ]},
     {"id": "reference", "title": "Reference", "pages": [

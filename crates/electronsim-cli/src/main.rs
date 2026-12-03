@@ -99,6 +99,13 @@ fn run(args: &[String]) -> Result<()> {
             let p = dir.join(format!("{}{}.csv", t.kind, if tables.iter().filter(|x| x.kind == t.kind).count() > 1 { format!("{i}") } else { String::new() }));
             write_csv(&p, t)?;
             println!("  wrote {}", p.display());
+            // the S-parameters as a Touchstone file too, when the ports share a reference resistance
+            if let (true, Some(text)) = (t.kind == "sp", t.meta["touchstone"].as_str()) {
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("sp");
+                let ts = dir.join(format!("{stem}.s{}p", t.meta["ports"].as_u64().unwrap_or(1)));
+                std::fs::write(&ts, text).with_context(|| format!("writing {}", ts.display()))?;
+                println!("  wrote {}", ts.display());
+            }
         }
     }
     if let Some(file) = opt(args, "--json") {

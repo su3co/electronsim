@@ -142,3 +142,26 @@ def test_s_parameters_and_touchstone(tmp_path):
     # arrays from elsewhere (a field solver): a one-port given as a vector
     one = es.SParameters([1e9, 2e9], [0.5, 0.25j])
     assert one.ports == 1 and one["s11"][1] == 0.25j
+
+
+def test_s_parameters_between_the_ports_of_a_netlist():
+    # a 6 dB attenuator between a 50 ohm port and a 50 ohm port: matched, half the voltage
+    ckt = es.Circuit("V1 a 0 dc 0 portnum 1\nR1 a m 16.667\nR2 m 0 66.667\nR3 m b 16.667\nV2 b 0 dc 0 portnum 2\n")
+    sp = ckt.sparameters(None, "lin", 3, 1e6, 3e6)
+    assert sp.ports == 2 and sp.z0 == 50.0
+    assert abs(sp["s11"]).max() < 1e-4
+    np.testing.assert_allclose(sp["s21"], 0.5, atol=1e-4)
+    assert "# Hz S RI R 50" in sp.to_touchstone().replace("HZ", "Hz")
+    # ports of different reference resistances: power waves, and no single-reference file
+    ckt = es.Circuit("V1 a 0 dc 0 portnum 1\nR1 a b 30\nV2 b 0 dc 0 portnum 2 z0 75\n")
+    sp = ckt.sparameters(None, "lin", 1, 1e6, 1e6)
+    np.testing.assert_allclose(sp.z0, [50.0, 75.0])
+    np.testing.assert_allclose(sp["s21"], 2 * np.sqrt(50 * 75) / 155, rtol=1e-9)
+    np.testing.assert_allclose(sp["s11"], (30 + 75 - 50) / 155, rtol=1e-9)
+    with pytest.raises(ValueError, match="one reference resistance"):
+        sp.to_touchstone()
+    # the directive in a netlist gives the same table
+    res = es.simulate("ports\nV1 a 0 dc 0 portnum 1\nR1 a b 30\nV2 b 0 dc 0 portnum 2 z0 75\n.sp lin 1 1meg 1meg\n")
+    table = res[0] if isinstance(res, (list, tuple)) else res
+    np.testing.assert_allclose(table["s21"], sp["s21"])
+

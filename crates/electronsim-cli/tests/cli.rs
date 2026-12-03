@@ -40,3 +40,29 @@ fn a_wrong_netlist_fails_with_a_message() {
     assert!(String::from_utf8_lossy(&st.stderr).contains("error"), "{}", String::from_utf8_lossy(&st.stderr));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn s_parameters_of_a_netlist_with_ports() {
+    let dir = std::env::temp_dir().join(format!("electronsim-cli-sp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("pad.cir");
+    // a 6 dB attenuator between two 50 ohm ports
+    std::fs::write(&p, "attenuator\nV1 a 0 dc 0 portnum 1\nR1 a m 16.667\nR2 m 0 66.667\nR3 m b 16.667\nV2 b 0 dc 0 portnum 2\n.sp lin 2 1meg 2meg\n.end\n").unwrap();
+    let out = dir.join("out.json");
+    let st = Command::new(env!("CARGO_BIN_EXE_electronsim")).arg(&p).arg("--json").arg(&out).arg("--out").arg(&dir).output().unwrap();
+    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let t = &doc["tables"][0];
+    assert_eq!(t["kind"], "sp");
+    let at = |name: &str| {
+        let i = t["names"].as_array().unwrap().iter().position(|n| n == name).unwrap();
+        t["data"][i][0].as_f64().unwrap()
+    };
+    assert!(at("s11").abs() < 1e-4, "{}", at("s11"));
+    assert!((at("s21") - 0.5).abs() < 1e-4, "{}", at("s21"));
+    // the Touchstone file beside the CSV
+    let ts = std::fs::read_to_string(dir.join("pad.s2p")).unwrap();
+    assert!(ts.lines().any(|l| l.trim_start().starts_with('#') && l.to_ascii_lowercase().contains(" s ")), "{ts}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+

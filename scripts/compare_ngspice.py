@@ -42,13 +42,19 @@ CASES = [
     dict(name="transmission line: frequency response with a reactive load", body="V1 in 0 dc 0 ac 1\nRs in a 50\nT1 a 0 b 0 z0=75 td=0.5n\nRl b 0 30\nC1 b 0 1p\n", ng="ac dec 50 10meg 10g", es=("ac", dict(sweep="dec", points=50, fstart=10e6, fstop=10e9)), signals=["v(a)", "v(b)"]),
     dict(name="formula sources: product, cubic and limiter", body="V1 a 0 1\nV2 b 0 0.7\nB1 m 0 V = v(a)*v(b) + 0.1*v(a)*v(a)*v(a)\nR1 m 0 1k\nB2 0 l I = 1m*tanh(3*v(a))\nR2 l 0 1k\n", ng="dc V1 -2 2 0.05", es=("dc", dict(source="v1", start=-2, stop=2, step=0.05)), signals=["v(m)", "v(l)"]),
     dict(name="polynomial sources (E and F with POLY)", body="V1 a 0 1\nV2 b 0 2\nE1 o 0 poly(2) a 0 b 0 0.5 1 2 0.1 0.2 0.3\nR1 o 0 1k\nVs a s 0\nRs s 0 1k\nF1 0 f poly(1) Vs 1m 2 300\nRf f 0 1k\n", ng="dc V1 -1 1 0.05", es=("dc", dict(source="v1", start=-1, stop=1, step=0.05)), signals=["v(o)", "v(f)"]),
+    dict(name="S-parameters: LC network between a 50 and a 75 ohm port", body="V1 in 0 dc 0 ac 1 portnum 1 z0 50\nR1 in mid 25\nC1 mid 0 10p\nL1 mid out 20n\nV2 out 0 dc 0 portnum 2 z0 75\n", ng="sp dec 20 10meg 3g",
+         es=("sp", dict(sweep="dec", points=20, fstart=10e6, fstop=3e9)), signals=["s11", "s21", "s12", "s22"]),
+    dict(name="S-parameters: common-source amplifier", body="Vdd vdd 0 3.3\nV1 in 0 dc 1.0 portnum 1\nCg in g 1n\nRb g bias 100k\nVb bias 0 1.0\nM1 d g 0 0 nch w=40u l=0.5u ad=40p as=40p pd=42u ps=42u\nLd vdd d 20n\nRd vdd d 300\nCo d out 1n\nV2 out 0 dc 0 portnum 2\n", ng="sp dec 20 10meg 10g",
+         es=("sp", dict(sweep="dec", points=20, fstart=10e6, fstop=10e9)), signals=["s11", "s21", "s12", "s22"]),
     dict(name="formula source in a feedback loop (transient)", body="V1 in 0 sin(0 1 1meg)\nR1 in x 1k\nC1 x 0 100p\nB1 y 0 V = 2*v(x) - 0.5*v(x)*v(x)*v(x)\nR2 y z 2k\nC2 z 0 50p\nG1 x 0 cur = '0.1m*v(z)'\n", ng="tran 2n 4u", es=("tran", dict(tstep=2e-9, tstop=4e-6)), signals=["v(x)", "v(z)"]),
 ]
 
 
 def run_ngspice(case, tmp):
     out = tmp / "out.txt"
-    net = f"* {case['name']}\n{case['body']}{MODELS}\n.control\nset wr_singlescale\n{case['ng']}\nwrdata {out} {' '.join(case['signals'])}\n.endc\n.end\n"
+    # ngspice names an S-parameter S_2_1
+    names = [f"S_{s[1]}_{s[2]}" if case["es"][0] == "sp" else s for s in case["signals"]]
+    net = f"* {case['name']}\n{case['body']}{MODELS}\n.control\nset wr_singlescale\n{case['ng']}\nwrdata {out} {' '.join(names)}\n.endc\n.end\n"
     path = tmp / "case.cir"
     path.write_text(net)
     r = subprocess.run(["ngspice", "-b", str(path)], capture_output=True, text=True, timeout=300)
@@ -57,7 +63,7 @@ def run_ngspice(case, tmp):
     d = np.loadtxt(out, ndmin=2)
     out.unlink()
     kind = case["es"][0]
-    if kind == "ac":   # scale, then (re, im) per signal
+    if kind in ("ac", "sp"):   # scale, then (re, im) per signal
         return d[:, 0], [d[:, 1 + 2 * i] + 1j * d[:, 2 + 2 * i] for i in range(len(case["signals"]))]
     return d[:, 0], [d[:, 1 + i] for i in range(len(case["signals"]))]
 
@@ -66,7 +72,7 @@ def compare(case, tmp):
     x_ng, y_ng = run_ngspice(case, tmp)
     kind, kw = case["es"]
     ckt = es.Circuit(case["body"] + MODELS)
-    res = getattr(ckt, kind)(**kw)
+    res = ckt.sparameters(None, **kw) if kind == "sp" else getattr(ckt, kind)(**kw)
     rows = []
     for name, ref in zip(case["signals"], y_ng):
         got = res[name]
@@ -79,7 +85,8 @@ def compare(case, tmp):
             err, scale = np.max(np.abs(g - ref)), max(np.ptp(ref), 1e-12)
         else:
             n = min(len(got), len(ref))
-            assert np.allclose(res.sweep[:n], x_ng[:n], rtol=1e-6, atol=1e-12), "the sweeps differ"
+            sweep = res.frequency if kind == "sp" else res.sweep
+            assert np.allclose(sweep[:n], x_ng[:n], rtol=1e-6, atol=1e-12), "the sweeps differ"
             err, scale = np.max(np.abs(got[:n] - ref[:n])), max(np.ptp(np.abs(ref)), np.max(np.abs(ref)) * 1e-3, 1e-12)
         rows.append((name, float(err / scale)))
     return rows

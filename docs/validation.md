@@ -2,7 +2,7 @@
 
 ## Against ngspice
 
-`scripts/compare_ngspice.py` runs 15 circuits through electronsim and
+`scripts/compare_ngspice.py` runs 17 circuits through electronsim and
 through ngspice and compares every signal. The deviation is the largest
 difference over the sweep, relative to the range of the signal. Transient
 signals are compared at ngspice's time points.
@@ -31,6 +31,14 @@ Output of the script (electronsim 0.1.0 against ngspice 45.2):
 | Formula sources: product, cubic and limiter | `v(l)` | 0.0871 % |
 | Polynomial sources (E and F with POLY) | `v(o)` | 0.0089 % |
 | Polynomial sources (E and F with POLY) | `v(f)` | 0.0228 % |
+| S-parameters: LC network between a 50 and a 75 ohm port | `s11` | 0.0000 % |
+| S-parameters: LC network between a 50 and a 75 ohm port | `s21` | 0.0000 % |
+| S-parameters: LC network between a 50 and a 75 ohm port | `s12` | 0.0000 % |
+| S-parameters: LC network between a 50 and a 75 ohm port | `s22` | 0.0000 % |
+| S-parameters: common-source amplifier | `s11` | 0.0289 % |
+| S-parameters: common-source amplifier | `s21` | 0.0000 % |
+| S-parameters: common-source amplifier | `s12` | 0.0000 % |
+| S-parameters: common-source amplifier | `s22` | 0.0000 % |
 | Formula source in a feedback loop (transient) | `v(x)` | 0.0011 % |
 | Formula source in a feedback loop (transient) | `v(z)` | 0.0014 % |
 
@@ -42,9 +50,11 @@ resistance, breakdown, junction capacitance and transit time; a bipolar
 transistor with Early effect, high-level injection, leakage, the three series
 resistances, both junction capacitances and both transit times; MOSFETs with
 body effect, channel-length modulation, Meyer gate capacitances, overlap and
-junction capacitances. The last five circuits are the transmission line (a
+junction capacitances. The last seven circuits are the transmission line (a
 step that reflects at both ends, and a frequency response with a reactive
-load) and the sources given by formulas and polynomials.
+load), the sources given by formulas and polynomials, and the S-parameter
+analysis: a passive network between ports of 50 and 75 ohm, and a transistor
+amplifier.
 
 One difference from ngspice is deliberate and is avoided in these circuits:
 `x ** y` with an integer `y` is the power of the signed `x` here, where
@@ -54,7 +64,7 @@ ngspice takes `|x| ** y`. `pwr(x, y)` is `|x| ** y` in both.
 
 ## Against closed forms
 
-`cargo test -p electronsim-core` runs 44 tests. They include:
+`cargo test -p electronsim-core` runs 45 tests. They include:
 
 | Subject | Check |
 |---|---|

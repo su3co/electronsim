@@ -91,7 +91,8 @@ class SParameters:
 
     `s[k, i, j]` is the wave leaving port `i + 1` for a unit wave entering
     port `j + 1` at `frequency[k]` (Hz), every port with the reference
-    resistance `z0`. `sp["s21"]` is one entry over frequency. They come from
+    resistance `z0` (one number, or one per port). `sp["s21"]` is one entry
+    over frequency. They come from
     `Circuit.sparameters`, from a Touchstone file (`SParameters.read`), or
     from a field solver's arrays (`SParameters(frequency, s)`).
     """
@@ -103,7 +104,10 @@ class SParameters:
             self.s = self.s[:, None, None]
         if self.s.ndim != 3 or self.s.shape[1] != self.s.shape[2] or self.s.shape[0] != len(self.frequency):
             raise ValueError(f"S-parameters need the shape (frequencies, n, n); got {self.s.shape} for {len(self.frequency)} frequencies")
-        self.z0 = float(z0)
+        # one reference resistance, or one per port (then the waves are power waves)
+        self.z0 = float(z0) if np.ndim(z0) == 0 else np.asarray(z0, dtype=float)
+        if np.ndim(self.z0) and len(self.z0) != self.s.shape[1]:
+            raise ValueError(f"{len(self.z0)} reference resistances for {self.s.shape[1]} ports")
 
     @property
     def ports(self):
@@ -120,7 +124,8 @@ class SParameters:
         return self.s[:, i - 1, j - 1]
 
     def __repr__(self):
-        return f"SParameters({self.ports} ports, {len(self.frequency)} frequencies, z0={self.z0:g})"
+        z0 = f"{self.z0:g}" if np.ndim(self.z0) == 0 else "[" + ", ".join(f"{z:g}" for z in self.z0) + "]"
+        return f"SParameters({self.ports} ports, {len(self.frequency)} frequencies, z0={z0})"
 
     @classmethod
     def read(cls, path):
@@ -130,6 +135,8 @@ class SParameters:
 
     def to_touchstone(self, comment=""):
         """The text of a Touchstone file (hertz, real and imaginary parts)."""
+        if np.ndim(self.z0):
+            raise ValueError("a Touchstone file has one reference resistance; these ports have different ones")
         return _core.touchstone_text([float(x) for x in self.frequency], np.ascontiguousarray(self.s), self.z0, comment)
 
     def write(self, path, comment=""):
@@ -224,11 +231,17 @@ class Circuit:
 
             sp = ckt.sparameters(["in", "out"], "lin", 201, 1e8, 5e9)
             abs(sp["s21"])
+
+        With `ports=None` the ports are the RF ports of the netlist (voltage
+        sources written with `portnum N [z0 R]`), each referred to its own
+        `z0`, as the `.sp` analysis of a netlist takes them.
         """
-        pairs = [(p, "0") if isinstance(p, str) else (str(p[0]), str(p[1])) for p in ports]
+        pairs = [] if ports is None else [(p, "0") if isinstance(p, str) else (str(p[0]), str(p[1])) for p in ports]
         res = self._run({"type": "sp", "ports": pairs, "z0": float(z0), "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop})
-        n = len(pairs)
-        return SParameters(res.sweep, res.data.reshape(n, n, -1).transpose(2, 0, 1), z0)
+        n = int(res.meta["ports"])
+        z0s = res.meta.get("z0s") or [z0] * n
+        same = all(z == z0s[0] for z in z0s)
+        return SParameters(res.sweep, res.data.reshape(n, n, -1).transpose(2, 0, 1), z0s[0] if same else z0s)
 
     def tf(self, output, source, reference=None):
         """DC small-signal gain, input resistance and output resistance."""

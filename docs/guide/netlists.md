@@ -26,7 +26,7 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Capacitor | `Cname n1 n2 value [ic=..]` |
 | Inductor | `Lname n1 n2 value [ic=..]` |
 | Coupling | `Kname L1 L2 k` |
-| Voltage source | `Vname n+ n- [dc] value [ac mag [phase]] [waveform]` |
+| Voltage source | `Vname n+ n- [dc] value [ac mag [phase]] [waveform] [portnum N [z0 R]]` (with `portnum`: an RF port, the source behind `z0`) |
 | Current source | `Iname n+ n- ...` (current flows from n+ through the source to n-) |
 | Voltage-controlled voltage source | `Ename n+ n- nc+ nc- gain` |
 | Voltage-controlled current source | `Gname n+ n- nc+ nc- gm` |

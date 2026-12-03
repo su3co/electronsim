@@ -68,8 +68,10 @@ pub fn sp_table(r: &SpResult) -> Table {
             im.push(r.s.iter().map(|m| m[i * n + j].im).collect());
         }
     }
-    let net = crate::touchstone::Network { n, z0: r.z0, freqs: r.freqs.clone(), s: r.s.clone() };
-    Table { kind: "sp".into(), sweep_name: "frequency".into(), sweep: r.freqs.clone(), names, data: re, imag: Some(im), meta: json!({"ports": n, "z0": r.z0, "touchstone": net.to_text("written by electronsim")}) }
+    // a Touchstone file has one reference resistance: written when the ports share theirs
+    let same = r.z0s.iter().all(|z| *z == r.z0);
+    let touchstone = same.then(|| crate::touchstone::Network { n, z0: r.z0, freqs: r.freqs.clone(), s: r.s.clone() }.to_text("written by electronsim"));
+    Table { kind: "sp".into(), sweep_name: "frequency".into(), sweep: r.freqs.clone(), names, data: re, imag: Some(im), meta: json!({"ports": n, "z0": r.z0, "z0s": r.z0s, "touchstone": touchstone}) }
 }
 
 fn kind_of(s: &str) -> Result<SweepKind> {
@@ -167,6 +169,7 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
             }
             Table { kind: "noise".into(), sweep_name: "frequency".into(), sweep: r.freqs.clone(), names, data, imag: None, meta: json!({"total_output": r.total_output, "total_input": r.total_input}) }
         }
+        Outcome::Sp(r) => sp_table(r),
         Outcome::Tf(r) => Table { kind: "tf".into(), sweep_name: String::new(), sweep: vec![0.0], names: vec!["gain".into(), "input_resistance".into(), "output_resistance".into()], data: vec![vec![r.gain], vec![r.input_resistance], vec![r.output_resistance]], imag: None, meta: json!({}) },
     }
 }
@@ -183,6 +186,12 @@ pub fn simulate(netlist: &str, requests: &[Request], opts: &ParseOptions) -> Res
             let Request::Sp { ports, z0, sweep, points, fstart, fstop } = r else {
                 bail!("an S-parameter analysis cannot be combined with other analyses in one call");
             };
+            if ports.is_empty() {
+                // the RF ports of the netlist (voltage sources with `portnum`), each with its own reference
+                let mut e = Engine::new(ckt.clone())?;
+                tables.push(sp_table(&e.sp(kind_of(sweep)?, *points, *fstart, *fstop)?));
+                continue;
+            }
             let node = |name: &String| ckt.find_node(name.trim()).ok_or_else(|| anyhow!("node {name:?} does not exist"));
             let pn = ports.iter().map(|(p, n)| Ok((node(p)?, node(n)?))).collect::<Result<Vec<_>>>()?;
             tables.push(sp_table(&sparams(&ckt, &pn, *z0, kind_of(sweep)?, *points, *fstart, *fstop)?));
