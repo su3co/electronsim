@@ -6,11 +6,16 @@ same), and builds by itself from the source (`cargo build --release -p
 electronsim-cli`).
 
 ```text
-electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...]
-electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR]
+electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...] [--device vulkan:N]
+electronsim mc NETLIST.cir --runs N [--seed N] [--param NAME=VALUE ...] [--signal NAME ...] [--osdi LIBRARY.osdi ...] [--out DIR] [--device vulkan:N]
 electronsim models LIBRARY.osdi [--json]
 electronsim info
+electronsim --help | --version
 ```
+
+The exit status is 0, 1 when a command fails (the error is on standard
+error) and 2 for a wrong use: an option the command does not have, an
+option without its value, a second netlist. Nothing is read or run then.
 
 `electronsim NETLIST.cir` runs the analyses written in the netlist (`.op`
 when it has none). It prints the operating point with the bias of every

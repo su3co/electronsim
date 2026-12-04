@@ -3,10 +3,11 @@
 //! package call [`run_command`].
 //!
 //! ```text
-//! electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...]
-//! electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR]
+//! electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...] [--device vulkan:N]
+//! electronsim mc NETLIST.cir --runs N [--seed N] [--param NAME=VALUE ...] [--signal NAME ...] [--osdi LIBRARY.osdi ...] [--out DIR] [--device vulkan:N]
 //! electronsim models LIBRARY.osdi [--json]
 //! electronsim info
+//! electronsim --help | --version
 //! ```
 //!
 //! The first form runs the analyses of the netlist (`.op` when it has
@@ -20,6 +21,54 @@ use electronsim_core::parse::{ParseOptions, parse_file};
 use electronsim_core::run::{Request, Table};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+const USAGE: &str = "usage:
+  electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...] [--device vulkan:N]
+  electronsim mc NETLIST.cir --runs N [--seed N] [--param NAME=VALUE ...] [--signal NAME ...] [--osdi LIBRARY.osdi ...] [--out DIR] [--device vulkan:N]
+  electronsim models LIBRARY.osdi [--json]
+  electronsim info
+  electronsim --help | --version";
+
+/// What a command takes after its name (a netlist is its own command): how
+/// many words, its options with a value, and its options without one.
+fn takes(command: &str) -> (usize, &'static [&'static str], &'static [&'static str]) {
+    match command {
+        "info" => (0, &[], &[]),
+        "models" => (1, &[], &["--json"]),
+        "mc" => (1, &["--runs", "--seed", "--param", "--signal", "--osdi", "--out", "--device"], &[]),
+        _ => (1, &["--out", "--json", "--param", "--seed", "--osdi", "--device"], &[]),
+    }
+}
+
+/// What is wrong with the arguments of a command, if anything: an option it
+/// does not have, an option without its value, a word too many. (Passed
+/// over, a misspelt `--param` ran the netlist with the value it has, and
+/// `-o` for `--out` wrote no file.)
+fn wrong_use(command: &str, args: &[String]) -> Option<String> {
+    let (words, valued, flags) = takes(command);
+    let what = if matches!(command, "info" | "models" | "mc") { format!("electronsim {command}") } else { "electronsim".to_string() };
+    let (mut seen, mut i) = (0, 0);
+    while i < args.len() {
+        let a = args[i].as_str();
+        if valued.contains(&a) {
+            if i + 1 == args.len() {
+                return Some(format!("{a} needs a value"));
+            }
+            i += 2;
+        } else if flags.contains(&a) {
+            i += 1;
+        } else if a.len() > 1 && a.starts_with('-') {
+            return Some(format!("{what} has no option {a}"));
+        } else {
+            seen += 1;
+            if seen > words {
+                return Some(format!("{what} does not take {a:?}"));
+            }
+            i += 1;
+        }
+    }
+    None
+}
 
 fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
@@ -250,6 +299,20 @@ pub fn run_command(args: &[String]) -> i32 {
 }
 
 fn command_status(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("electronsim {}: SPICE circuit simulator\n\n{USAGE}", electronsim_core::VERSION);
+        return 0;
+    }
+    let wrong = match args.first().map(|s| s.as_str()) {
+        Some(c @ ("info" | "models" | "mc")) => wrong_use(c, &args[1..]),
+        Some(p) if !p.starts_with('-') => wrong_use("", args),
+        _ => None,
+    };
+    if let Some(what) = wrong {
+        // (the reason last: a program that runs electronsim shows the last line of what it said)
+        eprintln!("{USAGE}\n\nerror: {what}");
+        return 2;
+    }
     let r = match args.first().map(|s| s.as_str()) {
         Some("--version") | Some("-V") => {
             println!("electronsim {}", electronsim_core::VERSION);
@@ -270,7 +333,7 @@ fn command_status(args: &[String]) -> i32 {
         Some("models") => models(&args[1..]),
         Some(p) if !p.starts_with('-') => run(&args),
         _ => {
-            eprintln!("electronsim {}: SPICE circuit simulator\n\nusage:\n  electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...] [--device vulkan:N]\n  electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR] [--device vulkan:N]\n  electronsim models LIBRARY.osdi [--json]\n  electronsim info", electronsim_core::VERSION);
+            eprintln!("electronsim {}: SPICE circuit simulator\n\n{USAGE}", electronsim_core::VERSION);
             return 2;
         }
     };
@@ -279,4 +342,51 @@ fn command_status(args: &[String]) -> i32 {
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &str) -> Vec<String> {
+        line.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn arguments_a_command_does_not_take_are_a_wrong_use() {
+        // what the commands take
+        for (command, line) in [
+            ("", "amp.cir"),
+            ("", "amp.cir --out results --json results.json --param rl=2k --param vdd=-1.2 --seed 7 --osdi lib.osdi --device vulkan:0"),
+            ("mc", "amp.cir --runs 100 --seed 3 --signal v(out) --signal i(v1) --param rl=2k --out mc --device cpu"),
+            ("models", "lib.osdi --json"),
+            ("info", ""),
+        ] {
+            assert_eq!(wrong_use(command, &args(line)), None, "{command} {line}");
+        }
+        // and what they do not: each ends with status 2 before anything is read
+        for (line, what) in [
+            ("amp.cir -o results", "no option -o"),
+            ("amp.cir --parm rl=2k", "no option --parm"),
+            ("amp.cir --param", "--param needs a value"),
+            ("amp.cir other.cir", "does not take \"other.cir\""),
+            ("amp.cir --runs 10", "no option --runs"),
+            ("mc amp.cir --runs 10 --json out.json", "electronsim mc has no option --json"),
+            ("models lib.osdi --out x", "no option --out"),
+            ("info --device cpu", "no option --device"),
+        ] {
+            assert_eq!(command_status(&args(line)), 2, "{line}");
+            let a = args(line);
+            let found = match a[0].as_str() {
+                c @ ("info" | "models" | "mc") => wrong_use(c, &a[1..]),
+                _ => wrong_use("", &a),
+            };
+            assert!(found.as_deref().is_some_and(|f| f.contains(what)), "{line}: {found:?}");
+        }
+        // help is no error, wherever it stands; an option in the place of the netlist is one
+        assert_eq!(command_status(&args("--help")), 0);
+        assert_eq!(command_status(&args("mc --help")), 0);
+        assert_eq!(command_status(&args("--out results amp.cir")), 2);
+        assert_eq!(command_status(&[]), 2);
+    }
 }

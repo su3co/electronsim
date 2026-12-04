@@ -9,6 +9,10 @@
   `vulkan:0` then named the next device, the software one: the results
   stayed right and the sweeps became slow. Runs on the CPU, the default,
   were not affected.
+- The command refuses an option it does not have, an option without its
+  value and a second netlist (exit status 2, nothing runs). 0.1.0 passed
+  over them: a misspelt `--param` ran the netlist with the value it has.
+  `electronsim --help` prints the usage.
 
 ## 0.1.0
 
