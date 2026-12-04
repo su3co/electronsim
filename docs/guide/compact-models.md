@@ -63,8 +63,13 @@ For the IHP SG13G2 open kit, whose MOSFETs are PSP 103 models:
 XM1 d g 0 0 sg13_lv_nmos w=1u l=0.13u ng=1 m=1
 ```
 
-electronsim reads this kit's files down to the device line, where the
-compiled module is needed.
+The kit's standard cells run from its own netlist the same way
+(`.include sg13g2_stdcell.spice`, then `X1 q qn clk d rb vdd 0
+sg13g2_dfrbp_1`): [the counter example](examples.md) wires 182 of the kit's
+transistors this way.
+
+A whole number given as a real (`level = 103.6` in the kit's model cards) is
+rounded to the nearest, as Verilog-A converts it.
 
 ## Compiling a model
 
@@ -74,26 +79,46 @@ compiled module is needed.
 openvaf psp103.va          # writes psp103.osdi
 ```
 
+Both the original OpenVAF (version 0.3 of the interface) and
+OpenVAF-Reloaded (version 0.4) write libraries that electronsim loads. A kit
+usually has a script for its own models (the IHP kit:
+`libs.tech/verilog-a/openvaf-compile-va.sh`).
+
+## Speed
+
+The evaluation of the models is most of the work of a circuit of compiled
+devices. From 48 devices on, the evaluations of one Newton iteration run on
+up to eight threads (`ELECTRONSIM_THREADS` sets their number; 1 keeps to
+one). On the counter of 182 transistors, with 128 hardware threads
+available, `scripts/bench_ihp_counter.py` measures 4.3 s on one thread,
+2.5 s on four, 1.8 s on eight and 2.2 s on sixteen (ngspice, which also
+uses several: 2.9 s). The results do not depend on the number of threads:
+every device computes from its own voltages into its own memory, and the
+circuit's equations are assembled in one order.
+
 ## What has been checked
 
-The interface was checked with two models written by hand against it (a
-diode with series resistance, charge storage, limiting and noise; a MOSFET
-of both polarities), which this repository builds as an OSDI library
-(`crates/osdi-testmodels`):
+- **A foundry kit.** Circuits of the IHP SG13G2 open kit agree with ngspice,
+  which loads the same libraries, within 0.03 % of the range of every
+  signal: the transistors of both voltages in DC, with body bias, several
+  fingers and at 85 C; inverters and a differential amplifier in DC,
+  small-signal, transient and noise analyses; a ring of the kit's inverter
+  cells (the period within 0.001 %) and its flip-flop (the delays within
+  0.01 %); the RF transistor with the non-quasi-static model; the
+  polysilicon resistors and the MOS varactor. The models are PSP 103.6,
+  r3_cmc and MOSVAR, compiled by OpenVAF 23.5.0 and by OpenVAF-Reloaded,
+  with the same results ([validation](../validation.md), `scripts/compare_ihp.py`).
+- **The interface itself**, with two models written by hand against it (a
+  diode with series resistance, charge storage, limiting and noise; a MOSFET
+  of both polarities), which this repository builds as an OSDI library
+  (`crates/osdi-testmodels`): each agrees with the built-in device of the
+  same equations in the operating point, DC sweeps, small-signal and
+  transient analyses and noise, and with ngspice on the same library file,
+  for both versions of the interface.
 
-- in electronsim, each of them agrees with the built-in device of the same
-  equations in the operating point, DC sweeps, small-signal and transient
-  analyses and noise, and a ring oscillator of five inverters has the same
-  period within 0.2 % (`cargo test -p osdi-testmodels`);
-- the same library file is loaded by ngspice, and the two programs agree on
-  it, for a library of version 0.3 of the interface and for one of version
-  0.4 (the OSDI rows of the [validation](../validation.md) table).
-
-Models compiled by OpenVAF have not been run in this release: the netlist
-side of a foundry kit is read (above), but no result of a PSP or BSIM model
-has been compared yet. Until that is done, treat results of compiled
-foundry models as unverified and compare a few against ngspice, which loads
-the same library file.
+Other model families (BSIM-BULK, BSIM-CMG, HICUM, ...) go through the same
+interface and have not been run here: compare a few results against ngspice
+before relying on one.
 
 Not supported: array parameters, `.dc` sweeps of the temperature for these
 devices (the temperature is that of `.temp` or `.options temp`), and

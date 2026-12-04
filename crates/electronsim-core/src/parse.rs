@@ -285,6 +285,90 @@ fn tokens(line: &str) -> Vec<String> {
     out
 }
 
+/// A line of assignments (`.param`, the header of a subcircuit, `.model`)
+/// with every value that is an expression in parentheses, without quotes or
+/// braces, put in braces: `a=(b>0)*max(c,d)` becomes `a={(b>0)*max(c,d)}`.
+/// Such a value runs to the next blank or comma outside its parentheses (the
+/// resistor models of the IHP kit are written this way). [`tokens`], which
+/// takes parentheses for separators, then keeps it whole.
+fn whole_values(line: &str) -> String {
+    let c: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            // groups pass as they are
+            '{' => {
+                let mut depth = 0;
+                while i < c.len() {
+                    out.push(c[i]);
+                    i += 1;
+                    match c[i - 1] {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            q @ ('\'' | '"') => {
+                out.push(q);
+                i += 1;
+                while i < c.len() {
+                    out.push(c[i]);
+                    i += 1;
+                    if c[i - 1] == q {
+                        break;
+                    }
+                }
+            }
+            '=' => {
+                out.push('=');
+                i += 1;
+                let mut j = i;
+                while j < c.len() && c[j].is_whitespace() {
+                    j += 1;
+                }
+                if j >= c.len() || matches!(c[j], '{' | '\'' | '"') {
+                    continue;
+                }
+                // the value: to a blank or comma outside parentheses, or to a parenthesis that closes one opened before it
+                let (mut k, mut depth, mut paren) = (j, 0i32, false);
+                while k < c.len() {
+                    match c[k] {
+                        '(' => {
+                            depth += 1;
+                            paren = true;
+                        }
+                        ')' if depth == 0 => break,
+                        ')' => depth -= 1,
+                        x if depth == 0 && (x.is_whitespace() || x == ',') => break,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                let v: String = c[j..k].iter().collect();
+                out.extend(c[i..j].iter());
+                if paren && depth == 0 {
+                    out.push('{');
+                    out.push_str(&v);
+                    out.push('}');
+                } else {
+                    out.push_str(&v);
+                }
+                i = k;
+            }
+            x => {
+                out.push(x);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Positional tokens and `key = value` pairs of a token list.
 fn split_pairs(toks: &[String]) -> (Vec<String>, Vec<(String, String)>) {
     let mut pos = vec![];
@@ -352,7 +436,7 @@ fn expand_includes(lines: Vec<String>, base: &Path, depth: usize) -> Result<Vec<
             let parts: Vec<&str> = line.split_whitespace().collect();
             let file = parts.get(1).ok_or_else(|| anyhow!("{line}: a file name is missing"))?.trim_matches(|c| c == '"' || c == '\'');
             let path = if Path::new(file).is_absolute() { PathBuf::from(file) } else { base.join(file) };
-            let text = std::fs::read_to_string(&path).with_context(|| format!("reading {} (from {line:?})", path.display()))?;
+            let text = read_text(&path).with_context(|| format!("reading {} (from {line:?})", path.display()))?;
             let (_, mut inner) = logical_lines(&text, false);
             if low.starts_with(".lib") {
                 // the section between `.lib name` and `.endl`
@@ -380,9 +464,20 @@ fn expand_includes(lines: Vec<String>, base: &Path, depth: usize) -> Result<Vec<
     Ok(out)
 }
 
+/// The text of a netlist file. Model files of process kits are not always
+/// UTF-8 (a micro sign or a degree sign of Latin-1 in a comment): bytes that
+/// are not UTF-8 are read as Latin-1.
+pub fn read_text(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => e.into_bytes().iter().map(|b| *b as char).collect(),
+    })
+}
+
 /// Read a netlist from a file.
 pub fn parse_file(path: &Path, opts: &ParseOptions) -> Result<Circuit> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let text = read_text(path).with_context(|| format!("reading {}", path.display()))?;
     let mut o = opts.clone();
     if o.base_dir.is_none() {
         o.base_dir = path.parent().map(|p| p.to_path_buf());
@@ -511,7 +606,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
 }
 
 fn read_subckt(lines: &[String], start: usize) -> Result<(String, Subckt, usize)> {
-    let toks = tokens(&lines[start]);
+    let toks = tokens(&whole_values(&lines[start]));
     let (pos, pairs) = split_pairs(&toks);
     if pos.len() < 2 {
         bail!("{}: a subcircuit needs a name", lines[start]);
@@ -542,7 +637,7 @@ fn resolve_params(lines: &[String], scope: &mut Scope, overrides: &HashMap<Strin
     let mut todo: Vec<(String, String)> = vec![];
     for l in lines {
         if l.starts_with(".param") {
-            let (_, pairs) = split_pairs(&tokens(l));
+            let (_, pairs) = split_pairs(&tokens(&whole_values(l)));
             todo.extend(pairs);
         }
     }
@@ -574,7 +669,7 @@ fn resolve_params(lines: &[String], scope: &mut Scope, overrides: &HashMap<Strin
 }
 
 fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
-    let toks = tokens(line);
+    let toks = tokens(&whole_values(line));
     let (pos, pairs) = split_pairs(&toks);
     if pos.len() < 3 {
         bail!("{line}: .model needs a name and a type");
@@ -723,7 +818,48 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 need(3)?;
                 let (a, b) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
                 let key = kind.to_string();
+                // a capacitor given by its geometry and a model of its dielectric (`C1 a b cmim l=7u w=7u`):
+                // the area times `cj` and the perimeter times `cjsw`
+                if let Some(cm) = pos.get(3).filter(|_| kind == 'c').and_then(|n| ctx.models.get(n)).filter(|m| m.kind == "c").cloned() {
+                    let p = model_params(&cm, scope, CAPACITOR_KEYS, &[], &pos[3], &mut ctx.circuit.warnings)?;
+                    let of = |k: &str, default: f64| p.get(k).copied().unwrap_or(default);
+                    let mut num = |k: &str| -> Result<Option<f64>> {
+                        match pair(k) {
+                            Some(x) => Ok(Some(value(&x, scope).with_context(|| line.to_string())?)),
+                            None => Ok(None),
+                        }
+                    };
+                    let (w, l) = (num("w")?.unwrap_or(of("defw", 10e-6)) - of("narrow", 0.0), num("l")?.unwrap_or(of("defl", 0.0)) - of("short", 0.0));
+                    let c = match p.get("cap") {
+                        Some(c) => *c,
+                        None => of("cj", 0.0) * w * l + 2.0 * of("cjsw", 0.0) * (w + l),
+                    };
+                    let c = c * num("scale")?.unwrap_or(1.0) * num("m")?.unwrap_or(1.0);
+                    if !(c > 0.0) {
+                        bail!("{line}: the model {} gives this capacitor {c} F (a length l = and a width w = are needed)", pos[3]);
+                    }
+                    let ic = num("ic")?;
+                    ctx.circuit.add(&name, Kind::Capacitor { a, b, c, ic, tc1: of("tc1", 0.0), tc2: of("tc2", 0.0) });
+                    continue;
+                }
                 let raw = pos.get(3).cloned().or_else(|| pair(&key)).or_else(|| pair("value")).ok_or_else(|| anyhow!("{line}: value missing"))?;
+                // a resistance that is a formula of voltages or currents of the circuit (`r = '1k * (1 + v(a, b))'`):
+                // the current v / r of a behavioural source
+                let inner = raw.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).or_else(|| raw.strip_prefix('{').and_then(|t| t.strip_suffix('}'))).unwrap_or(&raw);
+                let probes = |t: &str| {
+                    let t = t.replace(' ', "");
+                    ["v(", "i("].iter().any(|f| t.match_indices(f).any(|(at, _)| at == 0 || !t.as_bytes()[at - 1].is_ascii_alphanumeric() && t.as_bytes()[at - 1] != b'_'))
+                };
+                if kind == 'r' && probes(inner) {
+                    let m = match pair("m") {
+                        Some(x) => value(&x, scope).with_context(|| line.to_string())?,
+                        None => 1.0,
+                    };
+                    let text = format!("({m:e})*v({},{})/({inner})", pos[1], pos[2]);
+                    let prog = formula(&text, scope, prefix, map, ctx, line)?;
+                    ctx.circuit.add(&name, Kind::Behav { p: a, n: b, mode: BMode::Current, prog });
+                    continue;
+                }
                 let v = value(&raw, scope).with_context(|| line.to_string())?;
                 let opt = |k: &str, scope: &mut Scope| -> Result<Option<f64>> {
                     match pair(k) {
@@ -740,7 +876,7 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                         ctx.circuit.add(&name, Kind::Resistor { a, b, r: v / m, tc1: opt("tc1", scope)?.unwrap_or(0.0), tc2: opt("tc2", scope)?.unwrap_or(0.0) });
                     }
                     'c' => {
-                        ctx.circuit.add(&name, Kind::Capacitor { a, b, c: v * m, ic: opt("ic", scope)? });
+                        ctx.circuit.add(&name, Kind::Capacitor { a, b, c: v * m, ic: opt("ic", scope)?, tc1: opt("tc1", scope)?.unwrap_or(0.0), tc2: opt("tc2", scope)?.unwrap_or(0.0) });
                     }
                     _ => {
                         ctx.circuit.add(&name, Kind::Inductor { a, b, l: v / m, ic: opt("ic", scope)? });
@@ -971,7 +1107,8 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                     bail!("{line}: model {:?} is not a diode model", pos[3]);
                 }
                 let p = model_params(&m, scope, DIODE_KEYS, &[], &pos[3], &mut ctx.circuit.warnings)?;
-                let area = match pos.get(4).cloned().or_else(|| pair("area")) {
+                // (`off` only says where the search for the operating point starts)
+                let area = match pos.get(4).filter(|x| x.as_str() != "off").cloned().or_else(|| pair("area")) {
                     Some(x) => value(&x, scope)?,
                     None => 1.0,
                 };
@@ -979,15 +1116,36 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                     Some(x) => value(&x, scope)?,
                     None => 1.0,
                 };
-                ctx.circuit.add(&name, Kind::Diode { a, k, model: DiodeModel::from_params(&p), area: area * mult });
+                let mut model = DiodeModel::from_params(&p);
+                if let Some(x) = pair("pj") {
+                    model.pj = value(&x, scope)? * mult;
+                }
+                model.off = pos.iter().skip(4).any(|x| x == "off");
+                model.mult = mult;
+                ctx.circuit.add(&name, Kind::Diode { a, k, model, area: area * mult });
             }
             'q' => {
                 need(5)?;
-                // q c b e [s] model [area]
-                let (model_at, has_sub) = if pos.len() > 5 && ctx.models.contains_key(&pos[5]) { (5, true) } else { (4, false) };
-                let m = ctx.models.get(&pos[model_at]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[model_at]))?;
+                // q c b e [s [t]] model [area]: the model is the first name after the three nodes that a .model line defines
+                let model_at = (4..pos.len().min(7)).find(|i| ctx.models.contains_key(&pos[*i])).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[4]))?;
+                let has_sub = model_at >= 5;
+                let m = ctx.models[&pos[model_at]].clone();
                 if m.kind != "npn" && m.kind != "pnp" {
                     bail!("{line}: model {:?} is not a bipolar transistor model", pos[model_at]);
+                }
+                // the built-in transistor is the Gummel-Poon model: a model card of another level would be read as one
+                let level = match m.params.iter().find(|(k, _)| k == "level") {
+                    Some((_, v)) => value(v, scope).unwrap_or(1.0),
+                    None => 1.0,
+                };
+                if level != 1.0 || model_at > 5 {
+                    let which = match level as i64 {
+                        4 | 9 => " (VBIC)",
+                        8 => " (HICUM)",
+                        6 => " (MEXTRAM)",
+                        _ => "",
+                    };
+                    bail!("{line}: model {} is a bipolar transistor model of level {level}{which}, which is not built in: the built-in transistor is the Gummel-Poon model (level 1). A model that is published as Verilog-A can be compiled to OSDI and used as an N device", pos[model_at]);
                 }
                 let (c, b, e) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map), node(ctx, &pos[3], prefix, map));
                 let s = if has_sub { node(ctx, &pos[4], prefix, map) } else { 0 };
@@ -1078,7 +1236,9 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                         i += 1;
                     }
                 }
-                let body = active_lines(&body, &mut inner, &HashMap::new())?;
+                // (a value given on the instance line also stands over a `.param` of that name inside the
+                // subcircuit: kits declare the parameters of a device there instead of on the `.subckt` line)
+                let body = active_lines(&body, &mut inner, &given)?;
                 // the models of the block may be used above their definition
                 for l in &body {
                     if l.starts_with(".model") {
@@ -1397,5 +1557,22 @@ R5 g 0 1k
         assert!(r(&s1) != 1e3 && r(&s1) != r(&s2) && (r(&s1) - 1e3).abs() < 300.0);
         let o = parse_with(text, &ParseOptions { overrides: [("r0".to_string(), 2e3)].into_iter().collect(), ..Default::default() }).unwrap();
         assert_eq!(r(&o), 2e3);
+    }
+
+    #[test]
+    fn expressions_in_parentheses_without_quotes() {
+        // the parameter block of a resistor of the IHP kit: values are expressions with parentheses,
+        // comparisons and function calls, written without quotes or braces, one per continuation line
+        let text = "resistor\n.subckt rsil 1 2 w=0.5e-6 l=(2*0.25e-6)\n.param postsim=0 rzspec=4.5e-6\n+rqrc=4.5e-6\n+weff=max(w,0.4e-6)+0.01e-6\n+a0=0.5*(l+0.86e-6)*w-(postsim>0)*w*1e-6\n+a=(a0>0)*a0\n+rz=rzspec/w-(postsim>0)*rqrc/w\nR1 1 2 {7*l/weff+2*rz}\n.ends\nX1 a 0 rsil w=1e-6\nX2 a 0 rsil postsim=1\nV1 a 0 1\n.model dm d (is=1e-14 n=(1+0.1))\nD1 a 0 dm\n";
+        let c = parse(text).unwrap();
+        let r = |k: usize| if let Kind::Resistor { r, .. } = c.devices[k].kind { r } else { f64::NAN };
+        // X1: w = 1 um, l = 0.5 um: weff = 1.01 um, rz = 4.5
+        assert!((r(0) - (7.0 * 0.5e-6 / 1.01e-6 + 9.0)).abs() < 1e-9, "{}", r(0));
+        // X2: w = 0.5 um, after layout: rz = 4.5e-6 / w - 4.5e-6 / w = 0
+        assert!((r(1) - 7.0 * 0.5e-6 / 0.51e-6).abs() < 1e-9, "{}", r(1));
+        // (X2 above gave `postsim`, a parameter the subcircuit declares in a `.param` line of its body)
+        assert_eq!(whole_values(".param a=(b>0)*max(c,d) e = 'x(1)' f={g(2)} h=3"), ".param a={(b>0)*max(c,d)} e = 'x(1)' f={g(2)} h=3");
+        // a parenthesis that closes a list is not part of a value
+        assert_eq!(whole_values(".model m d (is=1e-14 n=1)"), ".model m d (is=1e-14 n=1)");
     }
 }

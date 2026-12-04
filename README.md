@@ -13,13 +13,16 @@ solver, analyses), a command-line program and a Python package.
 ## Status
 
 Version 0.1.0 is a private preview. Its results agree with ngspice 45 to
-within 0.09 % of the signal range on twenty-four circuits that cover every
+within 0.1 % of the signal range on twenty-seven circuits that cover every
 device model, the formula sources, the transmission line, compiled models
 and every analysis ([validation](docs/validation.md)). The built-in MOSFET
 model is level 1. The models that foundry kits use come as OSDI libraries
-compiled from Verilog-A, which electronsim loads; that interface agrees with
-ngspice on a hand-written library, and no compiled foundry model has been
-run yet ([compact models](docs/guide/compact-models.md)). Frequency sweeps,
+compiled from Verilog-A, which electronsim loads: circuits of the IHP SG13G2
+open kit (PSP 103 transistors compiled by OpenVAF, the kit's own model files
+and standard cells) agree with ngspice within 0.03 %, and a counter of 182
+of its transistors runs in 2 s where ngspice takes 2.9 s
+([compact models](docs/guide/compact-models.md)). The kit's bipolar
+transistors (VBIC) are not covered. Frequency sweeps,
 and Monte Carlo batches of them, can run on a GPU with double precision
 (Vulkan: NVIDIA, AMD); on the two machines measured the CPU is the faster
 of the two, and it stays the default ([features](docs/features.md)).

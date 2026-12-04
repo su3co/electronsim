@@ -143,7 +143,14 @@ pub fn depletion(v: f64, cj0: f64, vj: f64, m: f64, fc: f64) -> (f64, f64) {
     }
 }
 
-/// A diode prepared for a temperature and an area.
+/// A diode prepared for a temperature and an area: the equations of the
+/// level-1 diode of SPICE as ngspice has them. The bottom of the junction and
+/// its side wall each have an exponential (the side wall its own emission
+/// coefficient when the model gives one); recombination in the depletion
+/// region adds a current with the factor of the depletion width; high
+/// injection bends the current at the knee currents; and the breakdown is
+/// placed so that the current at the breakdown voltage is the one the model
+/// names.
 #[derive(Clone, Debug)]
 pub struct DiodeOp {
     pub is: f64,
@@ -154,11 +161,37 @@ pub struct DiodeOp {
     pub m: f64,
     pub fc: f64,
     pub tt: f64,
+    /// Breakdown voltage as the model gives it (0: none).
     pub bv: f64,
     /// Series conductance (0: none).
     pub gs: f64,
     pub kf: f64,
     pub af: f64,
+    /// The side wall of the junction (0: none): saturation current and its
+    /// `n kT/q`, zero-bias capacitance, potential, grading, `fcs`.
+    pub isw: f64,
+    pub vtesw: f64,
+    pub cjsw: f64,
+    pub php: f64,
+    pub mjsw: f64,
+    pub fcs: f64,
+    /// `n kT/q` of the steeper of the two exponentials: the limit of a
+    /// voltage step follows it.
+    pub vlim: f64,
+    /// The junction voltage the search for the operating point starts from.
+    pub v0: f64,
+    /// Recombination: saturation current (0: none), `nr kT/q`, and the
+    /// current it keeps below `-3 n kT/q`.
+    pub isr: f64,
+    pub vter: f64,
+    pub rec_tail: f64,
+    /// Knee currents, scaled (0: none).
+    pub ik: f64,
+    pub ikr: f64,
+    /// The voltage the breakdown exponential starts from (matched to the
+    /// breakdown current) and its `nbv kT/q`.
+    pub bvt: f64,
+    pub vtebrk: f64,
 }
 
 impl DiodeOp {
@@ -167,25 +200,142 @@ impl DiodeOp {
         let vt = thermal_voltage(temp);
         let is = is_at(m.is, temp, tn, m.eg, m.xti, m.n) * area;
         let vte = m.n * vt;
-        DiodeOp { is, vte, vcrit: vcrit(is, vte), cjo: m.cjo * area, vj: m.vj, m: m.m, fc: m.fc, tt: m.tt, bv: m.bv, gs: if m.rs > 0.0 { area / m.rs } else { 0.0 }, kf: m.kf, af: m.af }
+        let ns = if m.ns.is_nan() { m.n } else { m.ns };
+        let (isw, vtesw) = (is_at(m.jsw, temp, tn, m.eg, m.xti, ns) * m.pj, ns * vt);
+        let (isr, vter) = (is_at(m.isr, temp, tn, m.eg, m.xti, m.nr) * area, m.nr * vt);
+        // the voltage where the current takes off, and the slope a step is limited by: those of the
+        // exponential that gets there first (a side wall with a smaller emission coefficient than the bottom)
+        let (mut vc, mut vlim) = (f64::INFINITY, vte);
+        if is > 0.0 {
+            vc = vcrit(is, vte);
+        }
+        if isw > 0.0 && vcrit(isw, vtesw) < vc {
+            (vc, vlim) = (vcrit(isw, vtesw), vtesw);
+        }
+        if !vc.is_finite() {
+            vc = 0.0;
+        }
+        // breakdown: the voltage from which the exponential runs, such that the current at the
+        // breakdown voltage is the breakdown current (ngspice's fixed-point iteration)
+        let vtebrk = if m.nbv.is_nan() { vte } else { m.nbv * vt };
+        let total = is + isw;
+        let mut bvt = m.bv;
+        if m.bv > 0.0 && total > 0.0 {
+            let cbv = m.mult * m.ibv;
+            if cbv >= total * m.bv / vt {
+                let mut x = m.bv - vtebrk * (1.0 + cbv / total).ln();
+                for _ in 0..25 {
+                    x = m.bv - vtebrk * (cbv / total + 1.0 - x / vt).ln();
+                    let got = total * (((m.bv - x) / vtebrk).exp() - 1.0 + x / vt);
+                    if (got - cbv).abs() <= 1e-3 * cbv {
+                        break;
+                    }
+                }
+                bvt = x;
+            }
+        }
+        let mut op = DiodeOp {
+            is,
+            vte,
+            vcrit: vc,
+            cjo: m.cjo * area,
+            vj: m.vj,
+            m: m.m,
+            fc: m.fc,
+            tt: m.tt,
+            bv: m.bv,
+            gs: if m.rs > 0.0 { area / m.rs } else { 0.0 },
+            kf: m.kf,
+            af: m.af,
+            isw,
+            vtesw,
+            cjsw: m.cjsw * m.pj,
+            php: m.php,
+            mjsw: m.mjsw,
+            fcs: m.fcs,
+            vlim,
+            v0: if m.off { 0.0 } else { vc },
+            isr,
+            vter,
+            rec_tail: 0.0,
+            ik: m.ik * area,
+            ikr: m.ikr * area,
+            bvt,
+            vtebrk,
+        };
+        if isr > 0.0 {
+            op.rec_tail = op.recombination(-3.0 * vte).0;
+        }
+        op
+    }
+    /// Recombination current and its conductance at `v`: the exponential
+    /// with `nr`, times `((1 - v / vj)^2 + 0.005)^(m / 2)` for the width of
+    /// the depletion region.
+    #[inline]
+    fn recombination(&self, v: f64) -> (f64, f64) {
+        let e = (v / self.vter).min(MAX_EXP).exp();
+        let (r, gr) = (self.isr * (e - 1.0), self.isr * e / self.vter);
+        let u = 1.0 - v / self.vj;
+        let t1 = u * u + 0.005;
+        let f = t1.powf(self.m / 2.0);
+        let df = -self.m * u / self.vj * t1.powf(self.m / 2.0 - 1.0);
+        (r * f, gr * f + r * df)
     }
     /// Current and conductance at the junction voltage `v`, gmin included.
     #[inline]
     pub fn current(&self, v: f64, gmin: f64) -> (f64, f64) {
-        let (mut i, mut g) = if self.bv > 0.0 && v < -self.bv {
-            let e = (-(self.bv + v) / self.vte).min(MAX_EXP).exp();
-            (-self.is * e, self.is * e / self.vte)
+        let breaks = self.bv > 0.0 && v < -self.bvt;
+        // the bottom of the junction
+        let (mut i, mut g);
+        if v >= -3.0 * self.vte {
+            (i, g) = junction(v, self.is, self.vte);
+            if self.isr > 0.0 {
+                let (r, gr) = self.recombination(v);
+                i += r;
+                g += gr;
+            }
+            if self.ik > 0.0 && i > 1e-18 {
+                // high injection: the current bends over at the knee current
+                let s = (i / self.ik).sqrt();
+                g = ((1.0 + s) * g - i * g / (2.0 * s * self.ik)) / (1.0 + 2.0 * s + i / self.ik);
+                i /= 1.0 + s;
+            }
         } else {
-            junction(v, self.is, self.vte)
-        };
-        i += gmin * v;
-        g += gmin;
-        (i, g)
+            if breaks {
+                let e = (-(self.bvt + v) / self.vtebrk).min(MAX_EXP).exp();
+                (i, g) = (-self.is * e, self.is * e / self.vtebrk);
+            } else {
+                (i, g) = junction(v, self.is, self.vte);
+            }
+            i += self.rec_tail;
+            if self.ikr > 0.0 && i < -1e-18 {
+                let s = (i / -self.ikr).sqrt();
+                g = ((1.0 + s) * g + i * g / (2.0 * s * self.ikr)) / (1.0 + 2.0 * s - i / self.ikr);
+                i /= 1.0 + s;
+            }
+        }
+        // its side wall
+        if self.isw > 0.0 {
+            let (isw, gsw) = if breaks && v < -3.0 * self.vtesw {
+                let e = (-(self.bvt + v) / self.vtebrk).min(MAX_EXP).exp();
+                (-self.isw * e, self.isw * e / self.vtebrk)
+            } else {
+                junction(v, self.isw, self.vtesw)
+            };
+            i += isw;
+            g += gsw;
+        }
+        (i + gmin * v, g + gmin)
     }
     /// Charge and capacitance at `v` given the junction current and conductance.
     #[inline]
     pub fn charge(&self, v: f64, i: f64, g: f64) -> (f64, f64) {
-        let (qd, cd) = depletion(v, self.cjo, self.vj, self.m, self.fc);
+        let (mut qd, mut cd) = depletion(v, self.cjo, self.vj, self.m, self.fc);
+        if self.cjsw > 0.0 {
+            let (qs, cs) = depletion(v, self.cjsw, self.php, self.mjsw, self.fcs);
+            qd += qs;
+            cd += cs;
+        }
         (qd + self.tt * i, cd + self.tt * g)
     }
 }

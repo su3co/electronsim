@@ -165,6 +165,9 @@ const THRESHOLD: f64 = 1e-3;
 const SEARCH: usize = 4;
 /// A pivot this far below its row is a failed refactorisation.
 const REFACTOR_TOL: f64 = 1e-11;
+/// An entry smaller than this fraction of the largest term that went into
+/// it has cancelled to rounding.
+const CANCELLED: f64 = 1e-13;
 /// Updates per matrix entry (as [`Pattern::predicted_updates`] counts them)
 /// above which the recorded program gives way to faer's supernodal
 /// factorisation. Measured with `examples/lu_bench.rs` on resistor meshes:
@@ -204,13 +207,18 @@ impl Lu {
         let mut lu = Lu { n, nslots: 0, prow: vec![], pcol: vec![], pslot: vec![], lstart: vec![0], lslot: vec![], lrow: vec![], ustart: vec![0], uslot: vec![], ucol: vec![], tstart: vec![0], tslot: vec![] };
         let mut row_done = vec![false; n];
         let mut col_done = vec![false; n];
-        // a column whose remaining entries have all cancelled to rounding is singular
-        let mut colscale = vec![0.0f64; n];
+        // An entry that has cancelled to rounding offers no pivot, and a column with only such entries
+        // left is singular. What an entry may have cancelled from is the largest term that went into it
+        // (its own value, and every update): the entries of one column can differ by more than 13 orders
+        // of magnitude without any cancellation (a compiled model's internal equations beside a
+        // capacitance at a low frequency), so the scale is kept per entry and not per column.
+        let mut scale: Vec<f64> = v.iter().map(|x| x.mag()).collect();
+        let carries = |m: f64, scale: f64| m > CANCELLED * scale;
+        // the largest remaining entry of each column that carries a value, kept up to date: the pivot search asks for it per candidate
+        let mut colmax = vec![0.0f64; n];
         for (s, &(_, c)) in pattern.entries.iter().enumerate() {
-            colscale[c as usize] = colscale[c as usize].max(v[s].mag());
+            colmax[c as usize] = colmax[c as usize].max(v[s].mag());
         }
-        // the largest remaining entry of each column, kept up to date: the pivot search asks for it per candidate
-        let mut colmax = colscale.clone();
         // Active columns and rows ordered by their number of entries. The
         // pivot of a step is searched in the few columns and the few rows
         // with the fewest entries (a limited Markowitz search): an entry of a
@@ -227,7 +235,7 @@ impl Lu {
             let mut best: (Option<(usize, usize, u32)>, usize, bool, f64) = (None, usize::MAX, false, 0.0);
             let consider = |best: &mut (Option<(usize, usize, u32)>, usize, bool, f64), r: usize, c: usize, s: u32, cmax: f64, v: &[T]| {
                 let m = v[s as usize].mag();
-                if m < THRESHOLD * cmax {
+                if m < THRESHOLD * cmax || !carries(m, scale[s as usize]) {
                     return;
                 }
                 let cost = (rows[r].len() - 1) * (cols[c].len() - 1);
@@ -244,7 +252,7 @@ impl Lu {
                     let c = c as usize;
                     let cmax = colmax[c];
                     // a column whose entries have cancelled to rounding offers no pivot
-                    if !(cmax > 1e-13 * colscale[c]) {
+                    if !(cmax > 0.0) {
                         continue;
                     }
                     for (&r, &s) in &cols[c] {
@@ -259,7 +267,7 @@ impl Lu {
                 for &(_, r) in row_order.iter() {
                     for (&c, &s) in &rows[r as usize] {
                         let cmax = colmax[c as usize];
-                        if cmax > 1e-13 * colscale[c as usize] {
+                        if cmax > 0.0 {
                             consider(&mut best, r as usize, c as usize, s, cmax, &v);
                         }
                     }
@@ -319,6 +327,7 @@ impl Lu {
                         None => {
                             let t = v.len() as u32;
                             v.push(T::default());
+                            scale.push(0.0);
                             rows[*rr as usize].insert(*cc, t);
                             cols[*cc as usize].insert(*rr, t);
                             t
@@ -326,12 +335,13 @@ impl Lu {
                     };
                     let upd = m * v[*us as usize];
                     v[t as usize] -= upd;
+                    scale[t as usize] = scale[t as usize].max(upd.mag());
                     lu.tslot.push(t);
                 }
             }
             for (cc, _) in &prow {
                 col_order.insert((cols[*cc as usize].len() as u32, *cc));
-                colmax[*cc as usize] = cols[*cc as usize].values().map(|s| v[*s as usize].mag()).fold(0.0f64, f64::max);
+                colmax[*cc as usize] = cols[*cc as usize].values().map(|s| (v[*s as usize].mag(), scale[*s as usize])).filter(|(m, sc)| carries(*m, *sc)).map(|(m, _)| m).fold(0.0f64, f64::max);
             }
             for (rr, _) in &pcol {
                 row_order.insert((rows[*rr as usize].len() as u32, *rr));
@@ -838,6 +848,32 @@ mod tests {
         s.factor().unwrap();
         assert_eq!(s.in_use(), Method::Program);
         assert!(s.program().unwrap().tslot.len() < n);
+    }
+
+    #[test]
+    fn entries_far_apart_in_size_are_not_cancellations() {
+        // Two unknowns of different kinds: the equation of the first holds a coefficient of 1e6 for the
+        // second, whose own equation has 1e-9 (the internal equations of a compiled model beside a
+        // capacitance at a low frequency). Nothing cancels: the matrix is triangular. A test of the
+        // remaining entry against the largest of its column called it singular.
+        let pattern = |entries: &[(usize, usize)]| {
+            let mut p = Pattern::new(2);
+            for &(r, c) in entries {
+                p.slot(r, c);
+            }
+            p
+        };
+        let p = pattern(&[(0, 0), (0, 1), (1, 1)]);
+        let v = [1.0, 1e6, 1e-9];
+        let mut s = solver(&p, &v, Method::Program);
+        s.factor().unwrap();
+        let mut x = vec![3.0, 2e-9];
+        s.solve(&mut x);
+        assert!((x[1] - 2.0).abs() < 1e-12 && (x[0] - (3.0 - 2e6)).abs() < 1e-6, "{x:?}");
+        // a difference that has cancelled is still one: (1 + 1e6 * 1e-6) - 2 leaves nothing in the last equation
+        let p = pattern(&[(0, 0), (0, 1), (1, 0), (1, 1)]);
+        let e = solver(&p, &[1.0, 1e6, 1e-6, 1.0], Method::Program).factor().unwrap_err().to_string();
+        assert!(e.contains("singular matrix"), "{e}");
     }
 
     #[test]

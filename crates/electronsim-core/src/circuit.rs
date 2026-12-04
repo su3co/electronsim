@@ -166,9 +166,69 @@ pub struct DiodeModel {
     pub ibv: f64,
     /// Nominal temperature (Celsius); NaN: the circuit's.
     pub tnom: f64,
+    /// The side wall of the junction, per metre of its perimeter:
+    /// saturation current, emission coefficient, zero-bias capacitance, its
+    /// potential and grading, and where the forward-bias formula takes over.
+    #[serde(default)]
+    pub jsw: f64,
+    /// Emission coefficient of the side wall (NaN: that of the bottom).
+    #[serde(default = "nan")]
+    pub ns: f64,
+    #[serde(default)]
+    pub cjsw: f64,
+    #[serde(default = "one")]
+    pub php: f64,
+    #[serde(default = "third")]
+    pub mjsw: f64,
+    #[serde(default = "half")]
+    pub fcs: f64,
+    /// Perimeter of the device's junction (m; the `pj` of its line, times
+    /// its multiplier): the side-wall terms scale with it as the others do
+    /// with the area.
+    #[serde(default)]
+    pub pj: f64,
+    /// The device's line says `off`: the search for the operating point
+    /// starts with no voltage across the junction.
+    #[serde(default)]
+    pub off: bool,
+    /// Recombination in the depletion region: saturation current (0: none)
+    /// and emission coefficient.
+    #[serde(default)]
+    pub isr: f64,
+    #[serde(default = "two")]
+    pub nr: f64,
+    /// Knee currents of high injection, forward and reverse (0: none).
+    #[serde(default)]
+    pub ik: f64,
+    #[serde(default)]
+    pub ikr: f64,
+    /// Emission coefficient of the breakdown (NaN: that of the bottom).
+    #[serde(default = "nan")]
+    pub nbv: f64,
+    /// The multiplier `m` of the device's line (the area holds it too; the
+    /// breakdown current scales with it alone).
+    #[serde(default = "one")]
+    pub mult: f64,
 }
 
-pub const DIODE_KEYS: &[&str] = &["is", "js", "rs", "n", "tt", "cjo", "cj0", "cj", "vj", "pb", "m", "mj", "eg", "xti", "kf", "af", "fc", "bv", "ibv", "tnom", "level"];
+fn nan() -> f64 {
+    f64::NAN
+}
+fn two() -> f64 {
+    2.0
+}
+
+fn one() -> f64 {
+    1.0
+}
+fn third() -> f64 {
+    0.33
+}
+fn half() -> f64 {
+    0.5
+}
+
+pub const DIODE_KEYS: &[&str] = &["is", "js", "rs", "n", "tt", "cjo", "cj0", "cj", "vj", "pb", "m", "mj", "eg", "xti", "kf", "af", "fc", "bv", "ibv", "tnom", "level", "jsw", "ns", "cjp", "cjsw", "php", "mjsw", "fcs", "isr", "nr", "ik", "ikf", "ikr", "nbv"];
 
 impl DiodeModel {
     pub fn from_params(p: &HashMap<String, f64>) -> DiodeModel {
@@ -188,6 +248,20 @@ impl DiodeModel {
             bv: get(p, "bv", 0.0),
             ibv: get(p, "ibv", 1e-3),
             tnom: get(p, "tnom", f64::NAN),
+            jsw: get(p, "jsw", 0.0),
+            ns: get(p, "ns", f64::NAN),
+            cjsw: get(p, "cjp", get(p, "cjsw", 0.0)),
+            php: get(p, "php", 1.0),
+            mjsw: get(p, "mjsw", 0.33),
+            fcs: get(p, "fcs", 0.5),
+            pj: 0.0,
+            off: false,
+            isr: get(p, "isr", 0.0),
+            nr: get(p, "nr", 2.0),
+            ik: get(p, "ik", get(p, "ikf", 0.0)),
+            ikr: get(p, "ikr", 0.0),
+            nbv: get(p, "nbv", f64::NAN),
+            mult: 1.0,
         }
     }
 }
@@ -387,6 +461,9 @@ pub struct SwitchModel {
 }
 
 pub const SWITCH_KEYS: &[&str] = &["ron", "roff", "vt", "vh"];
+/// A capacitor model: capacitance per area and per perimeter, default and
+/// lost dimensions, or the capacitance itself; temperature coefficients.
+pub const CAPACITOR_KEYS: &[&str] = &["cj", "cjsw", "defw", "defl", "narrow", "short", "cap", "tc1", "tc2", "tnom"];
 
 impl SwitchModel {
     pub fn from_params(p: &HashMap<String, f64>) -> SwitchModel {
@@ -411,7 +488,17 @@ pub enum Kind {
     /// A compact model from an OSDI library (compiled from Verilog-A).
     Osdi(crate::osdi::Device),
     Resistor { a: Node, b: Node, r: f64, tc1: f64, tc2: f64 },
-    Capacitor { a: Node, b: Node, c: f64, ic: Option<f64> },
+    Capacitor {
+        a: Node,
+        b: Node,
+        c: f64,
+        ic: Option<f64>,
+        /// Temperature coefficients, first and second order.
+        #[serde(default)]
+        tc1: f64,
+        #[serde(default)]
+        tc2: f64,
+    },
     Inductor { a: Node, b: Node, l: f64, ic: Option<f64> },
     /// Coupling of two inductors (device indices) with coefficient `k`.
     Mutual { l1: usize, l2: usize, k: f64 },

@@ -202,19 +202,27 @@ impl Engine {
                 bail!("the iteration diverged (non-finite solution)");
             }
             let mut conv = !self.noncon && (it > 0 || exact);
+            // (`settled`: the last change is a tenth of what convergence asks, or less)
+            let mut settled = !exact;
             if conv && !exact {
                 for i in 0..self.n {
                     let tol = o.reltol * xn[i].abs().max(x[i].abs()) + if self.is_voltage[i] { o.vntol } else { o.abstol };
-                    if (xn[i] - x[i]).abs() > tol {
+                    let d = (xn[i] - x[i]).abs();
+                    if d > tol {
                         conv = false;
                         break;
                     }
+                    settled &= d <= 0.1 * tol;
                 }
             }
             *x = xn;
             if conv {
-                // make the stored charges those of the solution
-                self.load(x, &ld);
+                // Make the stored charges those of the solution. Where the last iteration moved the
+                // solution by a tenth of the tolerance or less, the charges of the iterate before it are
+                // that close too, and the devices are not evaluated once more for them.
+                if !settled {
+                    self.load(x, &ld);
+                }
                 return Ok(it + 1);
             }
         }
@@ -415,7 +423,13 @@ impl Engine {
         let mut h = (hmax / 10.0).min(tstep / 10.0).max(hmin * 10.0);
         let mut trap = false;
         let use_trap = o.method != "gear" && o.method != "euler";
+        let delayed = self.has_delays();
+        // the two points before the current one, each with the step that led away from it
         let mut xprev: Option<(Vec<f64>, f64)> = None;
+        let mut older: Option<(Vec<f64>, f64)> = None;
+        // the largest magnitude each voltage has had, and the largest of all
+        let mut vmax: Vec<f64> = (0..self.n).map(|i| if self.is_voltage[i] { x[i].abs() } else { 0.0 }).collect();
+        let mut vglob = vmax.iter().copied().fold(0.0f64, f64::max);
         while t < tstop * (1.0 - 1e-12) {
             while next_bp < bps.len() && bps[next_bp] <= t * (1.0 + 1e-12) + 1e-300 {
                 next_bp += 1;
@@ -443,29 +457,64 @@ impl Engine {
                 }
                 Ok(it) => {
                     res.iterations += it;
-                    // local error from the distance to the predictor
+                    // The local error of the step, relative to the size of each signal: the largest it has
+                    // had so far, and at least a hundredth of the largest voltage of the circuit. (Relative
+                    // to its value at this instant, a node that rests near 0 V between its swings, or an
+                    // internal node of a transistor model with microvolts on it, would ask for steps that
+                    // resolve microvolts: seven times the steps on a logic circuit.)
+                    //
+                    // The trapezoidal rule leaves h^3 x''' / 12 per step. With three points behind this one
+                    // the third derivative is taken from the divided differences of the four; until then
+                    // (the first steps after a corner of a source, and backward-Euler steps, whose error is
+                    // h^2 x'' / 2) the distance to the linear predictor stands for it. A circuit with a
+                    // transmission line keeps the predictor's measure throughout: the line reads its past
+                    // on straight lines between time points, an error of h^2 x'' / 8 that the third
+                    // derivative does not see.
                     let mut err = 0.0f64;
-                    if let Some(xp) = &xp {
+                    let floor = 0.01 * vglob;
+                    let third = trap && !delayed && older.is_some() && xprev.is_some();
+                    if third {
+                        let ((x1, h1), (x2, h2)) = (xprev.as_ref().unwrap(), older.as_ref().unwrap());
+                        let scale = h * h * h / (2.0 * (h + h1 + h2));
                         for i in 0..self.n {
                             if self.is_voltage[i] {
-                                let tol = o.reltol * xn[i].abs().max(xp[i].abs()) + o.vntol;
+                                let (d1a, d1b, d1c) = ((xn[i] - x[i]) / h, (x[i] - x1[i]) / h1, (x1[i] - x2[i]) / h2);
+                                let (d2a, d2b) = ((d1a - d1b) / (h + h1), (d1b - d1c) / (h1 + h2));
+                                let tol = o.reltol * xn[i].abs().max(vmax[i]).max(floor) + o.vntol;
+                                err = err.max(scale * (d2a - d2b).abs() / tol);
+                            }
+                        }
+                    } else if let Some(xp) = &xp {
+                        for i in 0..self.n {
+                            if self.is_voltage[i] {
+                                let tol = o.reltol * xn[i].abs().max(xp[i].abs()).max(vmax[i]).max(floor) + o.vntol;
                                 err = err.max((xn[i] - xp[i]).abs() / tol);
                             }
                         }
                     }
+                    // the step that would have met the tolerance, as a factor of this one
                     let ratio = err / o.trtol;
+                    let fit = if ratio > 0.0 { 0.9 / if third { ratio.cbrt() } else { ratio.sqrt() } } else { 2.0 };
                     // A linear circuit whose factorisation takes much longer than a solve (a mesh, with one
                     // of faer's factorisations) keeps its matrix: the step only halves or doubles, with room
                     // between the two, and steps of equal length share one factorisation.
                     let keep = self.linear && self.solver.in_use().is_general();
-                    if ratio > 4.0 && h > 16.0 * hmin && !at_bp_forced(h, hmin) {
+                    // (a step is taken again when it should have been markedly shorter: with the third
+                    // derivative known, 0.6 of it, which is three times the error asked for)
+                    if fit < if third { 0.6 } else { 0.45 } && h > 16.0 * hmin && !at_bp_forced(h, hmin) {
                         res.rejected += 1;
-                        h *= if keep { if ratio > 64.0 { 0.25 } else { 0.5 } } else { (0.9 / ratio.sqrt()).clamp(0.2, 0.7) };
+                        h *= if keep { if fit < 0.1125 { 0.25 } else { 0.5 } } else { fit.clamp(0.2, 0.7) };
                         continue;
                     }
                     self.accept(&xn);
                     res.accepted += 1;
                     t += h;
+                    for i in 0..self.n {
+                        if self.is_voltage[i] && xn[i].abs() > vmax[i] {
+                            vmax[i] = xn[i].abs();
+                            vglob = vglob.max(vmax[i]);
+                        }
+                    }
                     // time points asked for by elements (wave corners arriving at the end of a line)
                     for tb in self.take_breakpoints() {
                         if tb > t + 10.0 * hmin && tb < tstop {
@@ -480,8 +529,9 @@ impl Engine {
                         res.time.push(t);
                         res.x.push(xn.clone());
                     }
+                    older = xprev.take();
                     xprev = Some((std::mem::replace(&mut x, xn), h));
-                    let grow = if ratio > 0.0 { 0.9 / ratio.sqrt() } else { 2.0 };
+                    let grow = fit;
                     h *= if !keep {
                         grow.clamp(0.3, 2.0)
                     } else if grow >= 3.0 {
@@ -492,11 +542,14 @@ impl Engine {
                         0.5
                     };
                     if at_bp {
-                        // a corner of a source: restart with a short backward-Euler step
+                        // a corner of a source: restart with a short backward-Euler step (no smooth history
+                        // crosses the corner: the following steps are judged by the predictor until three
+                        // points lie behind them again)
                         trap = false;
                         let gap = bps.get(next_bp + 1).copied().unwrap_or(tstop) - t;
                         h = h.min(0.05 * gap.max(hmin * 100.0)).min(hmax / 10.0).max(hmin * 10.0);
                         xprev = None;
+                        older = None;
                     } else {
                         trap = use_trap;
                     }
@@ -863,9 +916,10 @@ mod tests {
             let i = r.time.partition_point(|x| *x < t).clamp(1, r.time.len() - 1);
             v[i - 1] + (v[i] - v[i - 1]) * (t - r.time[i - 1]) / (r.time[i] - r.time[i - 1])
         };
+        // (the two runs take different steps, each within the tolerance of a step: 7e-3 of the signal)
         for k in 1..60 {
             let t = k as f64 * 0.1e-9;
-            assert!((at(t, &kept, &v_kept) - at(t, &general, &v_general)).abs() < 2e-3, "t = {t}: {} {}", at(t, &kept, &v_kept), at(t, &general, &v_general));
+            assert!((at(t, &kept, &v_kept) - at(t, &general, &v_general)).abs() < 5e-3, "t = {t}: {} {}", at(t, &kept, &v_kept), at(t, &general, &v_general));
         }
         // one nonlinear element and the matrix is new at every iteration
         let e = engine(&format!("{net}D1 n40 0 dm\n.model dm D (is=1e-14)\n"));

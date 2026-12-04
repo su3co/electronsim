@@ -79,7 +79,7 @@ fn print_op(t: &Table) {
 
 fn run(args: &[String]) -> Result<()> {
     let path = PathBuf::from(&args[0]);
-    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let text = electronsim_core::parse::read_text(&path).with_context(|| format!("reading {}", path.display()))?;
     let o = parse_options(&path, args)?;
     let t0 = std::time::Instant::now();
     let device = batch_device(opt(args, "--device"))?;
@@ -131,7 +131,7 @@ fn run(args: &[String]) -> Result<()> {
 
 fn mc(args: &[String]) -> Result<()> {
     let path = PathBuf::from(args.first().ok_or_else(|| anyhow!("usage: electronsim mc NETLIST --runs N"))?);
-    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let text = electronsim_core::parse::read_text(&path).with_context(|| format!("reading {}", path.display()))?;
     let o = parse_options(&path, args)?;
     let runs: usize = opt(args, "--runs").ok_or_else(|| anyhow!("--runs N is needed"))?.parse()?;
     let seed = o.seed.unwrap_or(1);

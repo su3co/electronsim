@@ -15,13 +15,21 @@ parameters are ignored with a warning (`ckt.warnings`).
 | `m` | grading coefficient | 0.5 |
 | `tt` | transit time (s) | 0 |
 | `fc` | forward-bias depletion coefficient | 0.5 |
-| `bv`, `ibv` | breakdown voltage (V) and current (A) | none, 1e-3 |
+| `bv`, `ibv`, `nbv` | breakdown voltage (V), the current there (A; times the multiplier `m` of the device), and the emission coefficient of the breakdown | none, 1e-3, `n` |
+| `ik` (or `ikf`), `ikr` | knee currents of high injection, forward and reverse (A, times the area) | none |
+| `isr`, `nr` | recombination in the depletion region: saturation current (A, times the area) and emission coefficient; the current carries the factor `((1 - v/vj)^2 + 0.005)^(m/2)` | 0, 2 |
+| `jsw`, `ns` | side wall: saturation current per metre of the perimeter `pj` of the device, and its emission coefficient | 0, `n` |
+| `cjp` (or `cjsw`), `php`, `mjsw`, `fcs` | side wall: zero-bias capacitance per metre of perimeter, its potential, grading and forward-bias coefficient | 0, 1, 0.33, 0.5 |
 | `eg`, `xti` | energy gap (eV), temperature exponent of `is` | 1.11, 3 |
 | `kf`, `af` | flicker noise | 0, 1 |
 
-Current: `i = is (exp(v / (n vt)) - 1)`; below `-bv` the reverse exponential
-of breakdown. Charge: the depletion charge of the junction, linearised beyond
-`fc vj`, plus `tt` times the current.
+Current: the level-1 equations of ngspice. Bottom of the junction: `is
+(exp(v / (n vt)) - 1)`, plus the recombination current, bent at the knee
+currents (`i / (1 + sqrt(i / ik))`); the side wall with its own exponential.
+In reverse the breakdown is an exponential with `nbv vt` that starts from
+the voltage at which the current at `-bv` is `ibv`. Charge: the depletion
+charges of bottom and side wall, each linearised beyond `fc vj`, plus `tt`
+times the current.
 
 ## Bipolar transistor: `.model name npn|pnp (...)`
 
@@ -78,6 +86,21 @@ and the device is symmetric in drain and source. Gate capacitances follow
 Meyer's model, integrated with the mean of two time points, as in SPICE.
 
 Other levels are rejected with a message rather than approximated.
+
+## Capacitor: `.model name c (...)`
+
+For `Cname n1 n2 model l=.. w=..`: the capacitance is `cj (w - narrow) (l -
+short) + 2 cjsw (w - narrow + l - short)`, times the `scale` and the
+multiplier `m` of the device.
+
+| Parameter | Meaning | Default |
+|---|---|---|
+| `cj` | capacitance per area (F/m^2) | 0 |
+| `cjsw` | capacitance per length of the perimeter (F/m) | 0 |
+| `defw`, `defl` | width and length of a device that gives none (m) | 10 um, 0 |
+| `narrow`, `short` | what etching takes from the width and the length (m) | 0 |
+| `cap` | the capacitance itself, instead of the geometry (F) | none |
+| `tc1`, `tc2` | temperature coefficients (1/K, 1/K^2) | 0 |
 
 ## Switch: `.model name sw (...)`
 

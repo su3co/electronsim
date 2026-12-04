@@ -22,8 +22,8 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 
 | Element | Form |
 |---|---|
-| Resistor | `Rname n1 n2 value [tc1=..] [tc2=..]` |
-| Capacitor | `Cname n1 n2 value [ic=..]` |
+| Resistor | `Rname n1 n2 value [tc1=..] [tc2=..]`; the value may be a formula of voltages and currents of the circuit (`r = '1k * (1 + 0.1 * v(a, b))'`) |
+| Capacitor | `Cname n1 n2 value [ic=..] [tc1=..] [tc2=..]`, or from its geometry and a model: `Cname n1 n2 model l=.. w=.. [m=..]` with `.model name c (cj=.. cjsw=..)` (area times `cj`, perimeter times `cjsw`) |
 | Inductor | `Lname n1 n2 value [ic=..]` |
 | Coupling | `Kname L1 L2 k` |
 | Voltage source | `Vname n+ n- [dc] value [ac mag [phase]] [waveform] [portnum N [z0 R]]` (with `portnum`: an RF port, the source behind `z0`) |
@@ -32,7 +32,7 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Voltage-controlled current source | `Gname n+ n- nc+ nc- gm` |
 | Current-controlled current source | `Fname n+ n- Vname gain` |
 | Current-controlled voltage source | `Hname n+ n- Vname r` |
-| Diode | `Dname anode cathode model [area]` |
+| Diode | `Dname anode cathode model [area] [pj=..] [m=..] [off]` (`pj`: the perimeter of the junction, for the side-wall terms; `off`: the search for the operating point starts with no voltage across it) |
 | Bipolar transistor | `Qname c b e [s] model [area]` |
 | MOSFET | `Mname d g s b model [w=..] [l=..] [ad= as= pd= ps=] [m=..]` |
 | Switch | `Sname n+ n- nc+ nc- model` |
@@ -103,11 +103,18 @@ M2 out in vdd vdd pch w={wp} l=0.5u
 X1 a b vdd inverter wp=8u
 ```
 
-Model types: `d`, `npn`, `pnp`, `nmos`, `pmos`, `sw`
+Model types: `d`, `npn`, `pnp`, `nmos`, `pmos`, `sw`, `c`
 ([parameters](../reference/models.md)), and the modules of loaded OSDI
 libraries ([compact models](compact-models.md)). Subcircuits nest, take parameters
-with defaults, and may hold their own `.param` lines. The devices of an
+with defaults, and may hold their own `.param` lines; a value given on the
+instance line stands over a `.param` of that name in the body, which is how
+process kits declare the parameters of their devices. The devices of an
 instance are named `x1.m1`, its internal nodes `x1.node`.
+
+In `.param`, `.subckt` and `.model` lines a value may be an expression
+without quotes or braces as long as it has no blank outside parentheses:
+`.param a=(b>0)*max(c,d) rz=rzspec/w-(postsim>0)*rqrc/w`. Files that are
+not UTF-8 are read as Latin-1.
 
 ## Directives
 

@@ -400,6 +400,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_a_foundry_kit_writes() {
+        let o = ParseOptions::default();
+        let op = |net: &str| simulate(net, &[Request::Op], &o).unwrap().0.remove(0);
+        // a resistor whose value follows a voltage of the circuit: 1k (1 + 0.5) above 1k, and in a
+        // subcircuit 500 (1 + 2 * 0.5) twice in parallel
+        let t = op("divider\nV1 a 0 2\nVc c 0 0.5\nR1 a b r = '1k*(1+v(c))'\nR2 b 0 1k\n.subckt cell p n ctl\nrdummy ctl 2 0.0001\nrx p n r='500*(1+2*v(2,n))' m=2\n.ends\nX1 a 0 c cell\n");
+        assert!((t.signal("v(b)").unwrap()[0] - 0.8).abs() < 1e-9);
+        assert!((t.signal("i(v1)").unwrap()[0] + 4.8e-3).abs() < 1e-11);
+        // a junction with a side wall: the current of both exponentials, each with its emission coefficient
+        let model = ".model dw d is=2e-17 n=4 jsw=6e-10 ns=1.03 cjo=1.4e-3 vj=0.6 m=0.4 cjp=1.1e-9 php=0.46 mjsw=0.26\n";
+        let (area, pj, v) = (2e-11, 1.7e-5, 0.45);
+        let vt = crate::models::thermal_voltage(27.0);
+        let t = op(&format!("diode\nV1 a 0 {v}\nD1 a 0 dw area={area} pj={pj}\n{model}"));
+        // (and the conductance gmin every junction has beside it)
+        let want = 2e-17 * area * ((v / (4.0 * vt)).exp() - 1.0) + 6e-10 * pj * ((v / (1.03 * vt)).exp() - 1.0) + 1e-12 * v;
+        assert!((-t.signal("i(v1)").unwrap()[0] / want - 1.0).abs() < 1e-9, "{} against {want}", -t.signal("i(v1)").unwrap()[0]);
+        // its capacitance in reverse: bottom and side wall, each with its potential and grading
+        let ac = Request::Ac { sweep: "lin".into(), points: 1, fstart: 1e6, fstop: 1e6 };
+        let (t, _) = simulate(&format!("diode\nV1 a 0 dc -1.5 ac 1\nD1 a 0 dw area={area} pj={pj}\n{model}"), std::slice::from_ref(&ac), &o).unwrap();
+        let k = t[0].names.iter().position(|n| n == "i(v1)").unwrap();
+        let c = -t[0].imag.as_ref().unwrap()[k][0] / (2.0 * std::f64::consts::PI * 1e6);
+        let want = 1.4e-3 * area / (1.0f64 + 1.5 / 0.6).powf(0.4) + 1.1e-9 * pj / (1.0f64 + 1.5 / 0.46).powf(0.26);
+        assert!((c / want - 1.0).abs() < 1e-6, "{c} against {want}");
+        // breakdown: the current at the breakdown voltage is the breakdown current, with the slope nbv gives
+        let zener = |nbv: &str| op(&format!("zener\nV1 a 0 -5.1\nD1 a 0 dz\n.model dz d (is=1e-14 n=1 bv=5.1 ibv=5m{nbv})\n")).signal("i(v1)").unwrap()[0];
+        assert!((zener("") / 5e-3 - 1.0).abs() < 2e-3, "{}", zener(""));
+        assert!((zener(" nbv=3") / 5e-3 - 1.0).abs() < 2e-3, "{}", zener(" nbv=3"));
+        let slope = |nbv: f64| {
+            let i = |v: f64| op(&format!("zener\nV1 a 0 {v}\nD1 a 0 dz\n.model dz d (is=1e-14 n=1 bv=5.1 ibv=5m nbv={nbv})\n")).signal("i(v1)").unwrap()[0];
+            (i(-5.15) / i(-5.1)).ln() / 0.05
+        };
+        assert!((slope(1.0) * vt - 1.0).abs() < 1e-3 && (slope(3.0) * 3.0 * vt - 1.0).abs() < 1e-3, "{} {}", slope(1.0), slope(3.0));
+        // high injection: i / (1 + sqrt(i / ik)), the knee current scaled with the area and the multiplier
+        let i0 = 1e-14 * 6.0 * ((0.8 / vt).exp() - 1.0);
+        let t = op("knee\nV1 a 0 0.8\nD1 a 0 dk area=3 m=2\n.model dk d (is=1e-14 n=1 ik=1m)\n");
+        assert!((-t.signal("i(v1)").unwrap()[0] / (i0 / (1.0 + (i0 / 6e-3).sqrt())) - 1.0).abs() < 1e-6);
+        // recombination in the depletion region: its exponential times the factor of the depletion width
+        let (v, isr, vj, m) = (0.3, 1e-11, 0.7, 0.4f64);
+        let t = op(&format!("rec\nV1 a 0 {v}\nD1 a 0 dr\n.model dr d (is=1e-15 n=1 isr={isr} nr=2 vj={vj} m={m})\n"));
+        let want = 1e-15 * ((v / vt).exp() - 1.0) + isr * ((v / (2.0 * vt)).exp() - 1.0) * ((1.0 - v / vj).powi(2) + 0.005).powf(m / 2.0) + 1e-12 * v;
+        assert!((-t.signal("i(v1)").unwrap()[0] / want - 1.0).abs() < 1e-9, "{} against {want}", -t.signal("i(v1)").unwrap()[0]);
+        // a capacitor from its geometry and a model: area times cj, perimeter times cjsw
+        let (t, _) = simulate("mim\nV1 a 0 dc 0 ac 1\nC1 a 0 cm l=7u w=5u m=2\n.model cm c (cj=1.5e-3 cjsw=40e-18)\n", std::slice::from_ref(&ac), &o).unwrap();
+        let k = t[0].names.iter().position(|n| n == "i(v1)").unwrap();
+        let c = -t[0].imag.as_ref().unwrap()[k][0] / (2.0 * std::f64::consts::PI * 1e6);
+        assert!((c / (2.0 * (1.5e-3 * 35e-12 + 2.0 * 40e-18 * 12e-6)) - 1.0).abs() < 1e-9, "{c}");
+        // a bipolar model of another level is not read as a Gummel-Poon transistor
+        let e = format!("{:#}", simulate("hbt\nV1 c 0 1\nQ1 c b 0 0 t qv\nR1 c b 1k\n.model qv npn level=9 is=1e-16\n", &[Request::Op], &o).unwrap_err());
+        assert!(e.contains("level 9 (VBIC)") && e.contains("not built in"), "{e}");
+        // a model file in Latin-1 (a micro sign in a comment) is read
+        let dir = std::env::temp_dir().join(format!("electronsim-latin1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kit.lib"), b"* resistance per \xb5m\n.param rsh=7\n").unwrap();
+        let net = format!("latin\n.include \"{}\"\nV1 a 0 1\nR1 a 0 {{rsh}}\n", dir.join("kit.lib").display());
+        assert!((op(&net).signal("i(v1)").unwrap()[0] + 1.0 / 7.0).abs() < 1e-12);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // a well diode behind a resistor, its bottom current next to nothing: the side wall sets where the
+        // search starts and how far a step goes (it started at 6 V, where the side wall's exponential overflows)
+        for off in ["", "off "] {
+            let t = op(&format!("well\nV2 w 0 0.2\nD1 w1 w dw {off}area={area} pj={pj}\nR1 w1 0 173\n{model}"));
+            let v1 = t.signal("v(w1)").unwrap()[0];
+            assert!(v1 > 0.0 && v1 < 1e-9, "{off:?}: {v1}");
+        }
+    }
+
+    #[test]
     fn sweeps_through_a_batch_device_equal_the_sweeps() {
         // an amplifier whose load resistor and transistor gain are spread
         let net = "amp\n.param rc={agauss(4.7k, 300, 3)}\n.param bf={aunif(150, 30)}\nVcc vcc 0 12\nVin in 0 dc 0 ac 1\nCin in b 10u\nR1 vcc b 100k\nR2 b 0 22k\nRc vcc c {rc}\nRe e 0 1k\nCe e 0 100u\nQ1 c b e qn\nCl c 0 20p\n.model qn npn (is=2e-15 bf={bf} vaf=80 rb=120 cje=2p cjc=1p tf=0.4n)\n";

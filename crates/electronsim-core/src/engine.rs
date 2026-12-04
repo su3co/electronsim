@@ -17,6 +17,7 @@ use crate::sparse::{Pattern, Solver};
 use crate::touchstone::Network;
 use anyhow::{Result, bail};
 use num_complex::Complex64;
+use rayon::prelude::*;
 
 /// Slot marker of an entry in a ground row or column.
 const NONE: usize = usize::MAX;
@@ -120,9 +121,71 @@ struct OsdiState {
     /// The local iterate at which the small-signal Jacobians, the noise and
     /// the operating-point variables in `inst` were evaluated.
     small_at: Option<Vec<f64>>,
+    /// What the model's evaluation returned (limiting, a stop it asks for).
+    ret: u32,
+}
+
+/// From this many compiled models on, their evaluations of one load run on
+/// several threads: an evaluation takes microseconds, and a few of them do
+/// not pay for the hand-over.
+const PARALLEL_MODELS: usize = 48;
+/// Threads of the model evaluations, and the devices each should have at
+/// least. Measured on a counter of 182 PSP transistors with 128 hardware
+/// threads (`scripts/bench_ihp_counter.py`): 4.3 s on one thread, 2.5 s on
+/// four, 1.8 s on eight, 2.2 s on sixteen; on all of them the threads mostly
+/// wait for one another.
+const MODEL_THREADS: usize = 8;
+const MODELS_PER_THREAD: usize = 24;
+
+/// The threads that evaluate compiled models: a pool of their own, so that
+/// their number does not follow the machine's. `ELECTRONSIM_THREADS` sets
+/// it (1: no threads).
+fn model_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let asked = std::env::var("ELECTRONSIM_THREADS").ok().and_then(|v| v.parse::<usize>().ok());
+        let n = asked.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(MODEL_THREADS));
+        if n < 2 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("electronsim-models-{i}")).build().ok()
+    })
+    .as_ref()
 }
 
 impl OsdiElem {
+    /// Evaluate the model at the iterate `x` and load its own Jacobian and
+    /// right-hand side: everything of a load that one device computes from
+    /// its voltages alone, so that the devices can do it side by side.
+    fn evaluate(&mut self, x: &[f64], ld: &Load) {
+        use osdi::abi::*;
+        let st = self.state.get_mut();
+        st.small_at = None;
+        for (l, g) in self.glob.iter().enumerate() {
+            st.inst.x[l] = if *g < 0 { 0.0 } else { x[*g as usize] };
+        }
+        let mut flags = CALC_RESIST_RESIDUAL | CALC_RESIST_JACOBIAN | CALC_RESIST_LIM_RHS | ENABLE_LIM;
+        if ld.init {
+            flags |= INIT_LIM;
+        }
+        if ld.dc {
+            // the operating point a transient starts from also gives the charges
+            flags |= if ld.tran_op { ANALYSIS_TRAN | ANALYSIS_IC | ANALYSIS_STATIC | CALC_REACT_RESIDUAL } else { ANALYSIS_DC | ANALYSIS_STATIC };
+        } else {
+            flags |= ANALYSIS_TRAN | CALC_REACT_RESIDUAL | CALC_REACT_JACOBIAN | CALC_REACT_LIM_RHS;
+        }
+        st.ret = st.inst.eval(flags, ld.time, ld.gmin, ld.src_scale);
+        if ld.dc {
+            st.inst.load_dc();
+            if ld.tran_op {
+                st.inst.charges();
+            }
+        } else {
+            // J + a0 dq/dx; the currents of the charges follow from the integration rule, in the engine
+            st.inst.load_tran(ld.a0);
+        }
+    }
+
     /// Evaluate the model for the small-signal analyses at the solution `x`
     /// (once: the frequencies of a sweep share the operating point).
     fn small_signal(&self, st: &mut OsdiState, x: &[f64], gmin: f64) {
@@ -416,7 +479,7 @@ impl Engine {
                     }
                     let slots = inst.entries.iter().map(|(r, c)| slot(&mut pat, glob[*r], glob[*c])).collect();
                     let charge = inst.charged.iter().map(|l| (*l, state())).collect();
-                    Elem::Osdi(Box::new(OsdiElem { name: d.name.clone(), glob, slots, charge, state: std::cell::RefCell::new(OsdiState { inst, small_at: None }) }))
+                    Elem::Osdi(Box::new(OsdiElem { name: d.name.clone(), glob, slots, charge, state: std::cell::RefCell::new(OsdiState { inst, small_at: None, ret: 0 }) }))
                 }
                 Kind::Resistor { a, b, r, tc1, tc2 } => {
                     let dt = temp - tnom;
@@ -424,9 +487,10 @@ impl Engine {
                     let (a, b) = (idx(*a), idx(*b));
                     Elem::Res { a, b, s: quad(&mut pat, a, b, a, b), g: 1.0 / rt }
                 }
-                Kind::Capacitor { a, b, c, ic } => {
+                Kind::Capacitor { a, b, c, ic, tc1, tc2 } => {
+                    let dt = temp - tnom;
                     let (a, b) = (idx(*a), idx(*b));
-                    Elem::Cap { a, b, s: quad(&mut pat, a, b, a, b), c: *c, st: state(), ic: *ic }
+                    Elem::Cap { a, b, s: quad(&mut pat, a, b, a, b), c: *c * (1.0 + tc1 * dt + tc2 * dt * dt), st: state(), ic: *ic }
                 }
                 Kind::Inductor { a, b, l, ic } => {
                     let (a, b) = (idx(*a), idx(*b));
@@ -466,7 +530,7 @@ impl Engine {
                     let mk = |pat: &mut Pattern, charge| Branch { p: ai, n: k, ctrl: vec![Ctrl { cp: ai, cn: k, s: quad(pat, ai, k, ai, k) }], charge };
                     let cur = mk(&mut pat, None);
                     let chg = mk(&mut pat, Some(state()));
-                    Elem::Diode { vold: op.vcrit, op, cur, chg, rs }
+                    Elem::Diode { vold: op.v0, op, cur, chg, rs }
                 }
                 Kind::Bjt { c, b, e, s, model, area } => {
                     let op = BjtOp::new(model, *area, temp, tnom);
@@ -648,6 +712,20 @@ impl Engine {
         self.time = ld.time;
         let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
         let mut elems = std::mem::take(&mut self.elems);
+        // the compiled models first: each evaluates from its own voltages into its own memory
+        {
+            let mut models: Vec<&mut OsdiElem> = elems.iter_mut().filter_map(|e| if let Elem::Osdi(o) = e { Some(&mut **o) } else { None }).collect();
+            // (not from a thread that is itself one of many, as the samples of a Monte Carlo run are)
+            let pool = if models.len() >= PARALLEL_MODELS && rayon::current_thread_index().is_none() { model_pool() } else { None };
+            match pool {
+                Some(pool) => {
+                    let parts = pool.current_num_threads().min((models.len() / MODELS_PER_THREAD).max(2));
+                    let chunk = models.len().div_ceil(parts);
+                    pool.install(|| models.par_chunks_mut(chunk).for_each(|part| part.iter_mut().for_each(|o| o.evaluate(x, ld))));
+                }
+                None => models.iter_mut().for_each(|o| o.evaluate(x, ld)),
+            }
+        }
         for e in elems.iter_mut() {
             match e {
                 Elem::Res { s, g, .. } => {
@@ -726,14 +804,14 @@ impl Engine {
                     }
                     let mut vd = v(cur.p) - v(cur.n);
                     if ld.init {
-                        vd = op.vcrit;
+                        vd = op.v0;
                     } else {
-                        let (lim, limited) = if op.bv > 0.0 && vd < (-op.bv + 10.0 * op.vte).min(0.0) {
+                        let (lim, limited) = if op.bv > 0.0 && vd < (-op.bvt + 10.0 * op.vtebrk).min(0.0) {
                             // reverse breakdown: limit on the mirrored characteristic
-                            let (l, f) = pnjlim(-(vd + op.bv), -(*vold + op.bv), op.vte, op.vcrit);
-                            (-(l + op.bv), f)
+                            let (l, f) = pnjlim(-(vd + op.bvt), -(*vold + op.bvt), op.vtebrk, op.vcrit);
+                            (-(l + op.bvt), f)
                         } else {
-                            pnjlim(vd, *vold, op.vte, op.vcrit)
+                            pnjlim(vd, *vold, op.vlim, op.vcrit)
                         };
                         vd = lim;
                         self.noncon |= limited;
@@ -921,22 +999,9 @@ impl Engine {
                 }
                 Elem::Osdi(o) => {
                     use osdi::abi::*;
+                    // (evaluated above: what is left is what touches the circuit's own arrays)
                     let st = o.state.get_mut();
-                    st.small_at = None;
-                    for (l, g) in o.glob.iter().enumerate() {
-                        st.inst.x[l] = v(*g);
-                    }
-                    let mut flags = CALC_RESIST_RESIDUAL | CALC_RESIST_JACOBIAN | CALC_RESIST_LIM_RHS | ENABLE_LIM;
-                    if ld.init {
-                        flags |= INIT_LIM;
-                    }
-                    if ld.dc {
-                        // the operating point a transient starts from also gives the charges
-                        flags |= if ld.tran_op { ANALYSIS_TRAN | ANALYSIS_IC | ANALYSIS_STATIC | CALC_REACT_RESIDUAL } else { ANALYSIS_DC | ANALYSIS_STATIC };
-                    } else {
-                        flags |= ANALYSIS_TRAN | CALC_REACT_RESIDUAL | CALC_REACT_JACOBIAN | CALC_REACT_LIM_RHS;
-                    }
-                    let ret = st.inst.eval(flags, ld.time, ld.gmin, ld.src_scale);
+                    let ret = st.ret;
                     if ret & EVAL_RET_FLAG_LIM != 0 {
                         self.noncon = true;
                     }
@@ -944,17 +1009,12 @@ impl Engine {
                         self.fault = Some(format!("{}: the model stopped the simulation{}", o.name, if ret & EVAL_RET_FLAG_FATAL != 0 { " with a fatal error" } else { "" }));
                     }
                     if ld.dc {
-                        st.inst.load_dc();
-                        if ld.tran_op {
-                            st.inst.charges();
-                        }
                         for (l, cs) in &o.charge {
                             self.q0[*cs] = st.inst.q[*l];
                             self.i0[*cs] = 0.0;
                         }
                     } else {
-                        // J + a0 dq/dx, and the currents of the charges by the integration rule
-                        st.inst.load_tran(ld.a0);
+                        // the currents of the charges by the integration rule
                         for (l, cs) in &o.charge {
                             let q = st.inst.q[*l];
                             self.q0[*cs] = q;
@@ -1135,6 +1195,12 @@ impl Engine {
     }
 
     /// Times at which a source has a corner, sorted, up to `tstop`.
+    /// Whether an element answers with what it was given a delay ago (an
+    /// ideal transmission line): its past is read between stored time points.
+    pub(crate) fn has_delays(&self) -> bool {
+        self.elems.iter().any(|e| matches!(e, Elem::Tline { .. }))
+    }
+
     pub fn breakpoints(&self, tstop: f64) -> Vec<f64> {
         let mut b = vec![];
         for e in &self.elems {

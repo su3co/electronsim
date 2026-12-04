@@ -15,5 +15,6 @@ crate-type = ["cdylib", "rlib"]
 [dev-dependencies]
 electronsim-core = { path = "../electronsim-core" }
 anyhow.workspace = true
+rayon.workspace = true
 # built beside the tests: the same models as an OSDI 0.4 library
 osdi-testmodels-v04 = { path = "../osdi-testmodels-v04" }

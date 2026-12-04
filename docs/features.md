@@ -25,16 +25,20 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 
 | Capability | electronsim |
 |---|---|
-| Diode with charge storage and breakdown | yes |
+| Diode with charge storage and breakdown | yes, with the level-1 equations of ngspice: the breakdown placed by its current (`bv`, `ibv`, `nbv`), high injection (`ik`, `ikr`), recombination (`isr`, `nr`), a side wall with its own current and capacitance (`jsw`, `ns`, `cjp`, `php`, `mjsw`, the perimeter `pj`) |
+| Bipolar transistor, VBIC, HICUM, MEXTRAM built in | no (a model card of such a level is refused, not read as Gummel-Poon) |
+| Resistor whose value is a formula of voltages; capacitor from its geometry and a model (`cj`, `cjsw`) | yes |
 | Bipolar transistor, Gummel-Poon | yes, without base-resistance modulation and bias-dependent transit time |
 | MOSFET level 1 | yes |
 | MOSFET levels 2, 3; BSIM3, BSIM4 built in | no |
-| Compact models compiled from Verilog-A (OSDI 0.3 and 0.4: PSP, BSIM-BULK, BSIM-CMG, BSIM-SOI, HiSIM, HICUM, ...) | partly: the interface is implemented and agrees with ngspice on a hand-written OSDI library (DC, AC, transient, noise); models compiled by OpenVAF have not been run yet |
+| Compact models compiled from Verilog-A (OSDI 0.3 and 0.4: PSP, BSIM-BULK, BSIM-CMG, BSIM-SOI, HiSIM, HICUM, ...) | yes; checked against ngspice on the IHP SG13G2 open kit, whose transistors, resistors and varactors are PSP 103, r3_cmc and MOSVAR models compiled by OpenVAF (within 0.03 % in DC, small-signal, transient and noise analyses, [validation](validation.md)), and on a hand-written library; other model families go through the same interface and have not been run |
 | Temperature dependence | partly: saturation currents, gain, mobility |
 
 Foundry design kits describe their transistors with PSP or BSIM (bulk
 CMOS) or BSIM-CMG (FinFET), as Verilog-A that OpenVAF compiles to an OSDI
-library: running a kit is the first roadmap item.
+library. One such kit runs: the IHP SG13G2 open kit, from its own model
+files and its own standard cells ([compact models](guide/compact-models.md)),
+except its bipolar transistors, which are VBIC models.
 
 ## Analyses
 
@@ -62,7 +66,8 @@ library: running a kit is the first roadmap item.
 | Sparse LU by supernodes for meshes (power grids, extracted interconnect), from [faer](https://crates.io/crates/faer) | yes; the solver chooses from the pattern of the matrix, `.options solver=` overrides |
 | A circuit of linear elements solves each time step once and keeps its factorisation while the step is unchanged | yes |
 | Parallel batches | yes, one circuit per thread |
-| Parallel device evaluation within one circuit | no |
+| Parallel device evaluation within one circuit | yes for compiled models: from 48 devices on, the evaluations of one Newton iteration run on up to eight threads (`ELECTRONSIM_THREADS`), with the same numbers as on one |
+| Time step from the local error | yes: the third derivative of every node voltage (what the trapezoidal rule leaves behind), relative to the size the signal has had, with SPICE's `reltol` and `trtol` |
 | GPU | frequency sweeps and Monte Carlo batches of them, as batches of systems on a GPU with double precision (Vulkan: NVIDIA, AMD, Intel); verified against the CPU, and slower than the CPU of both machines it was measured on (below); operating points, transients and everything else run on the CPU |
 | Fast-SPICE table models, partitioning | no |
 
@@ -156,13 +161,36 @@ to 48 threads of its CPU and the integrated Radeon that of 6 to 23 threads
 of its own: a machine with fewer cores than that and such a GPU gains from
 `device=`, these two do not. The CPU is the default everywhere.
 
+### A circuit of foundry transistors
+
+`scripts/bench_ihp_counter.py` times the counter of
+`examples/ihp_counter.py`: 182 PSP 103 transistors of the IHP kit in its own
+flip-flops and gates, 19 ns, 4183 time points at the default tolerances. On
+a machine with 128 hardware threads, best of three, from the netlist to the
+end of the transient (reading the kit's files included):
+
+| | Time |
+|---|---|
+| electronsim, as it comes (eight threads for the models) | 1.8 to 2.3 s |
+| electronsim, one thread | 4.3 s |
+| electronsim, two threads | 3.1 s |
+| electronsim, four threads | 2.5 s |
+| electronsim, sixteen threads | 2.2 s |
+| ngspice 45.2 (several threads for the models) | 2.9 s |
+
+The two programs take the same number of time points here (4183 and 4036)
+and agree on the counts and, within 0.03 %, on the delays
+([validation](validation.md)). The evaluation of the models is most of the
+work, which is why it runs on several threads; more than eight wait for one
+another on a circuit of this size.
+
 ## Roadmap
 
 In the order planned:
 
-1. Foundry models compiled by OpenVAF (PSP of the IHP SG13G2 kit, BSIM4,
-   BSIM-CMG) run through the OSDI interface and checked against ngspice, so
-   that open process design kits run.
+1. More of what foundry kits use: a VBIC bipolar transistor (the HBTs of the
+   IHP kit), and the BSIM families through the OSDI interface checked
+   against ngspice as PSP is.
 2. Batches on a GPU beyond frequency sweeps: the device models evaluated
    there, so that operating points and transients of Monte Carlo batches run
    on it. The measurement below sets the bar: a GPU thread per system only

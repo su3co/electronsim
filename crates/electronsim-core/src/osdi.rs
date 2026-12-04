@@ -714,10 +714,12 @@ impl Instance {
         match (p.ty, v) {
             (Type::Real, Value::Real(x)) => unsafe { *(at as *mut f64) = *x },
             (Type::Integer, Value::Real(x)) => {
-                if x.fract() != 0.0 || x.abs() > i32::MAX as f64 {
+                // (a real given to an integer parameter is rounded to the nearest whole number, as Verilog-A converts
+                // it: the model cards of the IHP kit give PSP's integer LEVEL as 103.6)
+                if !x.is_finite() || x.abs() > i32::MAX as f64 {
                     bail!("{}: parameter {} takes a whole number, not {x}", self.handle.to_string_lossy(), p.names[0]);
                 }
-                unsafe { *(at as *mut i32) = *x as i32 }
+                unsafe { *(at as *mut i32) = x.round() as i32 }
             }
             (Type::Text, Value::Text(t)) => {
                 let c = CString::new(t.as_str()).map_err(|_| anyhow!("parameter {}: the text holds a zero byte", p.names[0]))?;

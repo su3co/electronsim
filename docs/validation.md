@@ -3,7 +3,8 @@
 ## Against ngspice
 
 `scripts/compare_ngspice.py` runs 27 circuits through electronsim and
-through ngspice and compares every signal. The deviation is the largest
+through ngspice and compares every signal (a foundry kit has a script and a
+section of its own, below). The deviation is the largest
 difference over the sweep, relative to the range of the signal. Transient
 signals are compared at ngspice's time points.
 
@@ -19,12 +20,12 @@ Output of the script (electronsim 0.1.0 against ngspice 45.2):
 | Nmos output characteristics | `i(vd)` | 0.0000 % |
 | Cmos inverter transfer curve | `v(out)` | 0.0228 % |
 | Common-source amplifier frequency response | `v(out)` | 0.0000 % |
-| Rlc step response | `v(out)` | 0.0001 % |
-| Diode rectifier with a filter | `v(out)` | 0.0204 % |
-| Cmos inverter switching | `v(out)` | 0.0669 % |
-| Bjt switching | `v(c)` | 0.0614 % |
+| Rlc step response | `v(out)` | 0.0002 % |
+| Diode rectifier with a filter | `v(out)` | 0.0328 % |
+| Cmos inverter switching | `v(out)` | 0.0023 % |
+| Bjt switching | `v(c)` | 0.0382 % |
 | Transmission line: step into a mismatched line | `v(a)` | 0.0005 % |
-| Transmission line: step into a mismatched line | `v(b)` | 0.0001 % |
+| Transmission line: step into a mismatched line | `v(b)` | 0.0000 % |
 | Transmission line: frequency response with a reactive load | `v(a)` | 0.0000 % |
 | Transmission line: frequency response with a reactive load | `v(b)` | 0.0000 % |
 | Formula sources: product, cubic and limiter | `v(m)` | 0.0676 % |
@@ -43,16 +44,16 @@ Output of the script (electronsim 0.1.0 against ngspice 45.2):
 | OSDI 0.4 diode: dc sweep | `v(a)` | 0.0000 % |
 | OSDI 0.3 diode: frequency response | `v(a)` | 0.0000 % |
 | OSDI 0.4 diode: frequency response | `v(a)` | 0.0000 % |
-| OSDI 0.3 diode: turn-off with stored charge | `v(a)` | 0.0397 % |
-| OSDI 0.4 diode: turn-off with stored charge | `v(a)` | 0.0397 % |
+| OSDI 0.3 diode: turn-off with stored charge | `v(a)` | 0.0310 % |
+| OSDI 0.4 diode: turn-off with stored charge | `v(a)` | 0.0310 % |
 | OSDI 0.3 diode: noise | `onoise` | 0.0000 % |
 | OSDI 0.4 diode: noise | `onoise` | 0.0000 % |
 | OSDI 0.3 inverter: transfer curve | `v(out)` | 0.0001 % |
 | OSDI 0.4 inverter: transfer curve | `v(out)` | 0.0001 % |
 | OSDI 0.3 inverter: frequency response | `v(out)` | 0.0000 % |
 | OSDI 0.4 inverter: frequency response | `v(out)` | 0.0000 % |
-| OSDI 0.3 inverter: switching | `v(out)` | 0.0511 % |
-| OSDI 0.4 inverter: switching | `v(out)` | 0.0511 % |
+| OSDI 0.3 inverter: switching | `v(out)` | 0.0923 % |
+| OSDI 0.4 inverter: switching | `v(out)` | 0.0923 % |
 | Power grid, 100 x 100: static voltages | `v(n30_70)` | 0.0000 % |
 | Power grid, 100 x 100: static voltages | `v(n0_0)` | 0.0000 % |
 | Power grid, 100 x 100: static voltages | `v(n50_50)` | 0.0000 % |
@@ -60,8 +61,8 @@ Output of the script (electronsim 0.1.0 against ngspice 45.2):
 | Power grid, 100 x 100: impedance | `v(n0_0)` | 0.0000 % |
 | Power grid, 40 x 40: wake-up | `v(n12_28)` | 0.0097 % |
 | Power grid, 40 x 40: wake-up | `v(n0_0)` | 0.0041 % |
-| Formula source in a feedback loop (transient) | `v(x)` | 0.0011 % |
-| Formula source in a feedback loop (transient) | `v(z)` | 0.0014 % |
+| Formula source in a feedback loop (transient) | `v(x)` | 0.0007 % |
+| Formula source in a feedback loop (transient) | `v(z)` | 0.0015 % |
 
 The largest deviation is 0.09 %. On the switching transients the two
 programs choose different time steps; on the swept formula sources both stop
@@ -96,15 +97,101 @@ simulator's side of the interface, with the tolerance of the Newton
 iterations tightened in both programs (ngspice tests only node voltages for
 such devices). One of them, the diode turning off, is compared from ngspice
 45 on: ngspice 42 returns voltages far outside the supply for it, where
-ngspice 45, electronsim and the built-in diode of the same equations agree. They say
-nothing about a model compiled from Verilog-A, none of which has been run
-yet ([compact models](guide/compact-models.md)).
+ngspice 45, electronsim and the built-in diode of the same equations agree.
+Models compiled from Verilog-A are the subject of the next section.
 
 One difference from ngspice is deliberate and is avoided in these circuits:
 `x ** y` with an integer `y` is the power of the signed `x` here, where
 ngspice takes `|x| ** y`. `pwr(x, y)` is `|x| ** y` in both.
 
 ![electronsim and ngspice: an amplifier's frequency response and an inverter's switching](img/ngspice.svg)
+
+## Against ngspice on a foundry kit
+
+`scripts/compare_ihp.py` runs circuits of the IHP SG13G2 open kit (130 nm
+BiCMOS) in both programs. Both load the same library files: the kit's
+Verilog-A models compiled to OSDI by OpenVAF (PSP 103.6 for the 1.2 V and
+3.3 V transistors, its non-quasi-static variant for the RF transistors,
+r3_cmc for the polysilicon resistors, MOSVAR for the varactors), and both
+read the kit's model files as they are. The diodes and capacitors of the kit
+are built-in models. Two circuits use the kit's standard cells from its own
+netlist. The deviation is the largest difference over the sweep, relative to
+the range of the signal; both programs iterate with `reltol = 1e-6`, because
+ngspice tests only the node voltages of OSDI devices and at its default
+tolerance a point of one of its sweeps is 1e-3 off its own operating point.
+
+| Circuit | Signal | Deviation |
+|---|---|---|
+| Nmos 1.2 V: transfer characteristic | `i(vd)` | 0.0000 % |
+| Nmos 1.2 V: output characteristic | `i(vd)` | 0.0000 % |
+| Nmos 1.2 V: body bias, four fingers, 85 C | `i(vd)` | 0.0000 % |
+| Nmos 1.2 V: body bias, four fingers, 85 C | `i(vb)` | 0.0001 % |
+| Pmos 1.2 V: transfer characteristic | `i(vd)` | 0.0000 % |
+| Nmos 3.3 V: transfer characteristic | `i(vd)` | 0.0000 % |
+| Pmos 3.3 V: output characteristic | `i(vd)` | 0.0000 % |
+| Inverter: transfer curve | `v(out)` | 0.0002 % |
+| Inverter: transfer curve | `i(vdd)` | 0.0000 % |
+| Inverter: switching | `v(out)` | 0.0330 % |
+| Inverter: frequency response | `v(out)` | 0.0000 % |
+| Inverter: noise | `onoise` | 0.0000 % |
+| Differential amplifier: operating point | `v(out)` | 0.0000 % |
+| Differential amplifier: operating point | `v(a)` | 0.0000 % |
+| Differential amplifier: operating point | `v(tail)` | 0.0000 % |
+| Differential amplifier: operating point | `v(nb)` | 0.0000 % |
+| Differential amplifier: frequency response | `v(out)` | 0.0000 % |
+| Differential amplifier: noise | `onoise` | 0.0000 % |
+| Ring of five library inverters: period | period: 356.29 ps, ngspice 356.29 ps | 0.0002 % |
+| Library flip-flop: clock to output | delay: 188.16, 168.75 ps, ngspice 188.17, 168.77 ps | 0.0063 % |
+| Rf nmos (non-quasi-static model): frequency response | `v(d)` | 0.0000 % |
+| Rf nmos (non-quasi-static model): frequency response | `i(vg)` | 0.0000 % |
+| Polysilicon resistors: current against voltage | `i(v2)` | 0.0000 % |
+| Polysilicon resistors: current against voltage | `i(v3)` | 0.0000 % |
+| Polysilicon resistors: current against voltage | `i(v4)` | 0.0000 % |
+| Polysilicon resistors: frequency response | `v(b)` | 0.0000 % |
+| MOS varactor: admittance in depletion | `i(v2)` | 0.0000 % |
+| MOS varactor: admittance in accumulation | `i(v2)` | 0.0000 % |
+| MIM capacitor: frequency response | `v(b)` | 0.0000 % |
+| RF MIM capacitor: frequency response | `v(b)` | 0.0000 % |
+| Antenna diodes: current against voltage | `i(v1)` | 0.0000 % |
+| Antenna diodes: current against voltage | `i(v2)` | 0.0007 % |
+| ESD diodes at a pad: current against voltage | `i(v1)` | 0.0007 % |
+| Substrate tap: current against voltage | `i(v1)` | 0.0000 % |
+
+The largest deviation is 0.033 %. The numbers are the same, to eight digits of
+the deviation, with the libraries of OpenVAF 23.5.0 (version 0.3 of the
+interface) and of OpenVAF-Reloaded (version 0.4).
+
+The last circuit of the script is a counter of four bits wired from the
+kit's flip-flops and gates (`examples/ihp_counter.py`: 182 transistors, 643
+unknowns), run for 19 ns at the default tolerances of both programs. The
+counts are the same in both, and the delays from the clock to the last bit
+are 205.49, 181.75 ps here and 205.54, 181.73 ps in ngspice. electronsim takes
+2.3 s and 4183 time points, ngspice 4.2 s and 4036 (both evaluate the
+models on several threads).
+
+What this run found is in the list of what the kit needs of a simulator,
+all of which electronsim now does: a whole number given as a real (`level =
+103.6`); expressions with parentheses and comparisons written without quotes
+in `.param` lines; a value on an instance line that stands over a `.param`
+of the subcircuit's body; a resistor whose value is a formula of a node
+voltage; diodes with a side wall, recombination and knee currents and the
+`off` flag; capacitors given by their geometry and a model; model files in
+Latin-1; and a matrix whose entries differ by twenty orders of magnitude
+without any cancellation (the internal equations of the non-quasi-static
+model beside capacitances at 10 MHz).
+
+Not covered: the kit's bipolar transistors. They are VBIC models (level 9)
+that ngspice has built in; electronsim's bipolar transistor is the
+Gummel-Poon model, and it says so when it meets one of another level.
+
+One number of ngspice is not reproduced on purpose. The small-signal
+conductance of a diode with a recombination current is, here, the derivative
+of its DC current. ngspice's differs from the slope of its own DC curve by
+1.6 % in such a diode, because its derivative of the depletion-width factor
+leaves out a term: `scripts/compare_ngspice.py` prints, for `is = 1e-15, isr
+= 1e-11, nr = 2, vj = 0.7, m = 0.4, ik = 5m` at 0.2 V, a slope of ngspice's
+DC curve of 7.8465e-9 S, ngspice's small-signal conductance of 7.9720e-9 S,
+and electronsim's of 7.8465e-9 S.
 
 ## Against closed forms
 

@@ -1062,6 +1062,7 @@ dependencies = [
  "anyhow",
  "electronsim-core",
  "osdi-testmodels-v04",
+ "rayon",
 ]
 
 [[package]]

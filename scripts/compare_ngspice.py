@@ -207,7 +207,32 @@ def main():
     if a.json:
         Path(a.json).write_text(json.dumps(dict(ngspice=version, electronsim=es.__version__, cases=report), indent=1))
     print(f"largest deviation: {100 * worst:.4f} %")
+    diode_conductance()
     return 0 if worst < 0.02 else 1
+
+
+def diode_conductance():
+    """One number of ngspice that electronsim does not reproduce: the
+    small-signal conductance of a diode with a recombination current, which
+    in ngspice is not the slope of its own DC curve (its derivative of the
+    depletion-width factor leaves out a term). Prints the three numbers."""
+    model = ".model dr d (is=1e-15 n=1 isr=1e-11 nr=2 vj=0.7 m=0.4 cjo=1p ik=5m)\n.options reltol=1e-9 abstol=1e-18 gmin=1e-15\n"
+    bias, h = 0.2, 1e-4
+
+    def ngspice(body, analysis, complex_=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            out, net = Path(tmp) / "out.txt", Path(tmp) / "case.cir"
+            net.write_text(f"* diode\n{body}{model}\n.control\nset wr_singlescale\n{analysis}\nwrdata {out} i(v1)\n.endc\n.end\n")
+            subprocess.run(["ngspice", "-b", str(net)], capture_output=True, text=True, timeout=300)
+            d = np.loadtxt(out, ndmin=2)
+        return d[:, 1] + 1j * d[:, 2] if complex_ else d[:, 1]
+
+    i = ngspice(f"V1 a 0 {bias}\nD1 a 0 dr\n", f"dc v1 {bias - h} {bias + h} {h}")
+    slope = -(i[2] - i[0]) / (2 * h)
+    body = f"V1 a 0 dc {bias} ac 1\nD1 a 0 dr\n"
+    theirs = -ngspice(body, "ac lin 1 1k 1k", complex_=True)[0].real
+    mine = -es.Circuit(body + model).ac("lin", 1, 1e3, 1e3)["i(v1)"][0].real
+    print(f"a diode with a recombination current at {bias} V: the slope of ngspice's DC curve is {slope:.4e} S, its small-signal conductance {theirs:.4e} S; electronsim's small-signal conductance is {mine:.4e} S")
 
 
 if __name__ == "__main__":

@@ -216,6 +216,28 @@ fn ring_oscillator_of_five_inverters() {
 }
 
 #[test]
+fn many_devices_on_several_threads_give_the_numbers_of_one() {
+    // A chain of 60 inverters, 120 compiled devices: their evaluations of one load run on several
+    // threads. A run started from a thread of a pool evaluates them one after the other (as the samples
+    // of a Monte Carlo run do); every device computes from its own voltages into its own memory, so the
+    // two runs must agree to the last bit.
+    let mut net = String::from("chain\nVdd vdd 0 3.3\nVin n0 0 pulse(0 3.3 0.2n 0.1n 0.1n 2n 5n)\n");
+    for k in 0..60 {
+        net += &format!("Nn{k} n{} n{k} 0 0 nmod w=2u l=0.5u\nNp{k} n{} n{k} vdd vdd pmod w=5u l=0.5u\nC{k} n{} 0 5f\n", k + 1, k + 1, k + 1);
+    }
+    net += MOS;
+    net += ".tran 10p 6n\n";
+    let threaded = run(&net);
+    let single = std::thread::scope(|s| s.spawn(|| rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| run(&net))).join().unwrap());
+    assert!(threaded[0].sweep.len() > 200);
+    assert_eq!(threaded[0].sweep, single[0].sweep);
+    assert_eq!(threaded[0].data, single[0].data);
+    // the pulse travels down the chain: its end goes high and comes back
+    let out = signal(&threaded[0], "v(n60)");
+    assert!(out[0] < 0.1 && out.iter().any(|v| *v > 3.2), "{}", out[0]);
+}
+
+#[test]
 fn what_a_netlist_gets_wrong_is_said() {
     let err = |net: &str| format!("{:#}", try_run(net).unwrap_err());
     let e = err("x\nV1 a 0 1\nN1 a 0 dx\n.model dx es_diode n=-1\n.op\n");
@@ -232,8 +254,11 @@ fn what_a_netlist_gets_wrong_is_said() {
     assert!(e.contains("not a module of a loaded OSDI library") && e.contains("es_diode"), "{e}");
     let e = err("x\nV1 a 0 1\nN1 a 0 0 0 mx\n.model mx es_mos type=2\n.op\n");
     assert!(e.contains("parameter type is outside its range"), "{e}");
-    let e = err("x\nV1 a 0 1\nN1 a 0 0 0 mx\n.model mx es_mos type=0.5\n.op\n");
-    assert!(e.contains("takes a whole number"), "{e}");
+    // a real given to a whole-number parameter is rounded to the nearest, as Verilog-A converts it (the
+    // model cards of a kit give PSP's LEVEL as 103.6): 0.6 is an n-channel device, 2.4 is out of range as 2 is
+    assert!(try_run("x\nV1 a 0 1\nN1 a 0 0 0 mx\n.model mx es_mos type=0.6\n.op\n").is_ok());
+    let e = err("x\nV1 a 0 1\nN1 a 0 0 0 mx\n.model mx es_mos type=2.4\n.op\n");
+    assert!(e.contains("parameter type is outside its range"), "{e}");
     // a parameter the module does not have is reported, and the circuit still runs
     let (tables, warnings) = simulate("x\nV1 a 0 1\nR1 a b 1k\nN1 b 0 dx\n.model dx es_diode level=3\n.op\n", &[], &ParseOptions { osdi: vec![library()], ..Default::default() }).unwrap();
     assert!(warnings.iter().any(|w| w.contains("no parameter level")), "{warnings:?}");

@@ -13,7 +13,7 @@ curve and its switching into a second inverter.
 |---|---|
 | Switching threshold | 1.558 V |
 | Peak voltage gain | 56.3 |
-| Delay, high to low and low to high | 52.5 ps, 55.2 ps |
+| Delay, high to low and low to high | 52.6 ps, 55.1 ps |
 
 ![An inverter: transfer curve and switching](../img/inverter.svg)
 
@@ -104,6 +104,29 @@ series resistance) before more metal.
 The three static solutions, the two frequency sweeps and the transient take
 a few seconds together. `scripts/bench_power_grid.py` times the mesh of
 100 x 100 against ngspice ([features](../features.md)).
+
+## A counter of a foundry kit's standard cells
+
+`ihp_counter.py --pdk PDK_ROOT/ihp-sg13g2`: a synchronous counter of four
+bits wired from the standard cells of the IHP SG13G2 open kit (130 nm
+BiCMOS). The kit is not part of electronsim: the example needs it, with its
+Verilog-A models compiled by OpenVAF ([compact models](compact-models.md)).
+The netlist is three lines of the kit (its corner library, its cell library)
+and a dozen of wiring: one flip-flop with reset per bit, bit 0 fed from its
+inverted output, the others from an exclusive-or of their output with the
+AND of the lower bits.
+
+![A 4-bit counter made of the IHP SG13G2 standard cells: clock and outputs](../img/ihp_counter.svg)
+
+| Quantity | Value | ngspice |
+|---|---|---|
+| Transistors (PSP 103.6), unknowns | 182, 643 | |
+| Count in each of 18 clock periods at 1 GHz | 1, 2, ..., 15, 0, 1, 2 | the same |
+| Delay from the clock to the last bit, rising and falling | 205.49 ps, 181.75 ps | 205.54 ps, 181.73 ps |
+| Time for the 19 ns | about 2 s | 2.9 s |
+
+The delays and the time of ngspice are from `scripts/compare_ihp.py` and
+`scripts/bench_ihp_counter.py`, which run the same netlist in both programs.
 
 ## A MEMS gyroscope and its read-out on a board
 

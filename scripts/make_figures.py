@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Draw the figures of the documentation, once per theme.
 
-    python scripts/make_figures.py
+    python scripts/make_figures.py [--pdk PDK_ROOT/ihp-sg13g2 [--osdi DIR]]
 
 Writes `docs/img/<name>.svg` (light page) and `<name>_dark.svg`. Every curve
-is computed here; the comparison figure also runs ngspice.
+is computed here; the comparison figure also runs ngspice. The figure of the
+counter made of a foundry kit's cells (`examples/ihp_counter.py`) is drawn
+only when the kit is named: it is not part of this repository.
 """
 
 import subprocess
@@ -162,9 +164,41 @@ def draw(d, theme):
     save(fig, f"power_grid{suffix}.svg")
 
 
+def counter(pdk, osdi):
+    """The counter of the IHP kit's cells: the clock and the four outputs."""
+    import electronsim as es
+    import ihp_counter
+
+    body, periods = ihp_counter.netlist(pdk, 4)
+    res = es.Circuit(body, osdi=ihp_counter.osdi_libraries(pdk, osdi)).tran(5e-12, (periods + 1) * ihp_counter.PERIOD)
+    assert ihp_counter.counts(res.time, [res[f"v(q{k})"] for k in range(4)], periods) == [(p + 1) % 16 for p in range(periods)]
+    for theme, t in THEMES.items():
+        style(t)
+        fig, ax = plt.subplots(figsize=(8.4, 3.4))
+        ax.grid(False)
+        rows = [("clk", res["v(clk)"], t["ink2"])] + [(f"q{k}", res[f"v(q{k})"], t["accent"] if k % 2 == 0 else t["accent2"]) for k in range(4)]
+        for row, (name, v, color) in enumerate(rows):
+            base = 1.6 * (len(rows) - 1 - row)
+            ax.plot(res.time * 1e9, v + base, color=color, lw=1.1)
+            ax.text(-0.25, base + 0.6, name, ha="right", va="center", fontsize=10)
+        ax.set_xlim(0, res.time[-1] * 1e9)
+        ax.set_xlabel("time (ns)")
+        ax.set_yticks([])
+        fig.tight_layout()
+        save(fig, f"ihp_counter{'_dark' if theme == 'dark' else ''}.svg")
+
+
 if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pdk", help="the folder ihp-sg13g2 of the IHP kit: also draws the counter of its cells")
+    ap.add_argument("--osdi", help="the folder with the kit's compiled models")
+    a = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     d = compute()
     for theme in THEMES:
         draw(d, theme)
+    if a.pdk:
+        counter(a.pdk, a.osdi)
     print("wrote", sorted(p.name for p in OUT.iterdir()))
