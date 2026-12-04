@@ -8,24 +8,24 @@ transient, noise and transfer function, and Monte Carlo batches in parallel.
 It is one self-contained Rust library (netlist parser, device models, sparse
 solver, analyses), a command-line program and a Python package.
 
-![An inverter: transfer curve and switching](docs/img/inverter.svg)
+![An inverter: transfer curve and switching](https://developer.su3labs.com/electronsim/docs/_assets/img/inverter.svg)
 
 ## Status
 
-Version 0.1.0 is a private preview. Its results agree with ngspice 45 to
+Version 0.1.0 is the first release. Its results agree with ngspice 45 to
 within 0.1 % of the signal range on twenty-seven circuits that cover every
 device model, the formula sources, the transmission line, compiled models
-and every analysis ([validation](docs/validation.md)). The built-in MOSFET
+and every analysis ([validation](https://developer.su3labs.com/electronsim/docs/validation/)). The built-in MOSFET
 model is level 1. The models that foundry kits use come as OSDI libraries
 compiled from Verilog-A, which electronsim loads: circuits of the IHP SG13G2
 open kit (PSP 103 transistors compiled by OpenVAF, the kit's own model files
 and standard cells) agree with ngspice within 0.03 %, and a counter of 182
 of its transistors runs in 2 s where ngspice takes 2.9 s
-([compact models](docs/guide/compact-models.md)). The kit's bipolar
+([compact models](https://developer.su3labs.com/electronsim/docs/compact-models/)). The kit's bipolar
 transistors (VBIC) are not covered. Frequency sweeps,
 and Monte Carlo batches of them, can run on a GPU with double precision
 (Vulkan: NVIDIA, AMD); on the two machines measured the CPU is the faster
-of the two, and it stays the default ([features](docs/features.md)).
+of the two, and it stays the default ([features](https://developer.su3labs.com/electronsim/docs/features/)).
 
 ## Features
 
@@ -67,18 +67,22 @@ of the two, and it stays the default ([features](docs/features.md)).
 
 ## Install
 
-electronsim is not on PyPI yet. Build it from source (Rust 1.99.1):
-
 ```bash
-pip install maturin
-maturin develop --release                   # the Python package
-cargo build --release -p electronsim-cli    # the `electronsim` command
+pip install electronsim
 ```
 
-It builds and passes its tests on Linux (x86_64 and aarch64), macOS (Apple
-silicon and Intel) and Windows (x86_64): the `wheels` workflow builds a wheel
-for each, installs it in a clean environment with Python 3.10 and 3.14 and
-runs the tests there. One wheel per platform serves every Python from 3.10.
+Wheels for Linux (x86-64 and arm64), macOS (Apple silicon and Intel) and
+Windows (x86-64), for Python 3.10 and newer. The package also installs the
+`electronsim` command (`electronsim NETLIST.cir`, `electronsim info`).
+
+```bash
+python -c "import electronsim as es; print(es.__version__, es.devices())"
+electronsim info
+```
+
+From source (Rust 1.99.1): `pip install maturin`, then `maturin develop
+--release` in a checkout; `cargo build --release -p electronsim-cli` builds
+the command alone.
 
 ## Example
 
@@ -113,16 +117,16 @@ The same netlist as a file runs from the command line:
 
 ## Links
 
-- [Quick start](docs/guide/quickstart.md)
-- [Netlists](docs/guide/netlists.md), [analyses](docs/guide/analyses.md),
-  [Monte Carlo](docs/guide/monte-carlo.md)
-- [Device models](docs/reference/models.md)
-- [Validation against ngspice](docs/validation.md)
-- [Examples](docs/guide/examples.md): an inverter, mismatch of a current
+- [Quick start](https://developer.su3labs.com/electronsim/docs/quickstart/)
+- [Netlists](https://developer.su3labs.com/electronsim/docs/netlists/), [analyses](https://developer.su3labs.com/electronsim/docs/analyses/),
+  [Monte Carlo](https://developer.su3labs.com/electronsim/docs/monte-carlo/)
+- [Device models](https://developer.su3labs.com/electronsim/docs/models/)
+- [Validation against ngspice](https://developer.su3labs.com/electronsim/docs/validation/)
+- [Examples](https://developer.su3labs.com/electronsim/docs/examples/): an inverter, mismatch of a current
   mirror, a MEMS resonator, reflections on a board trace, the supply mesh of
   a chip (static drop, impedance and droop on 14 400 nodes), and a MEMS
   gyroscope from atomsim with its read-out on a board
-- [Features and roadmap](docs/features.md)
+- [Features and roadmap](https://developer.su3labs.com/electronsim/docs/features/)
 - [atomsim](https://developer.su3labs.com/atomsim/), the MEMS solver whose
   equivalent circuits electronsim simulates
 

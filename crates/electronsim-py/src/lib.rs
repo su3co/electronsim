@@ -155,6 +155,12 @@ fn touchstone_text(freqs: Vec<f64>, s: numpy::PyReadonlyArray3<num_complex::Comp
     Ok(electronsim_core::touchstone::Network { n, z0, freqs, s: mats }.to_text(comment))
 }
 
+/// The `electronsim` command with these arguments; returns its exit status.
+#[pyfunction]
+fn command(py: Python<'_>, args: Vec<String>) -> i32 {
+    py.detach(|| electronsim_cli::run_command(&args))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -165,5 +171,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(inspect, m)?)?;
     m.add_function(wrap_pyfunction!(read_touchstone, m)?)?;
     m.add_function(wrap_pyfunction!(touchstone_text, m)?)?;
+    m.add_function(wrap_pyfunction!(command, m)?)?;
     Ok(())
 }

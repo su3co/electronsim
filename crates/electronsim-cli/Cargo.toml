@@ -7,6 +7,10 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[lib]
+name = "electronsim_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "electronsim"
 path = "src/main.rs"

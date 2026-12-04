@@ -1,5 +1,10 @@
 # Command line
 
+The `electronsim` command comes with the Python package (`pip install
+electronsim` puts it beside the interpreter; `python -m electronsim` is the
+same), and builds by itself from the source (`cargo build --release -p
+electronsim-cli`).
+
 ```text
 electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...]
 electronsim mc NETLIST.cir --runs N [--seed N] [--signal NAME ...] [--out DIR]

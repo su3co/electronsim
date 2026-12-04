@@ -37,4 +37,18 @@ for name in listed[1:]:
     err = abs(on["v(c)"] - sweep["v(c)"]).max() / abs(sweep["v(c)"]).max()
     print(f"  {name}: the sweep differs from the CPU by {err:.1e}")
     assert err < 1e-9, (name, err)
+# the command the package installs: as `python -m electronsim` and as the console script beside the interpreter
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import sysconfig  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+want = f"electronsim {es.__version__}"
+out = subprocess.run([sys.executable, "-m", "electronsim", "--version"], capture_output=True, text=True, check=True).stdout.strip()
+assert out == want, out
+script = Path(sysconfig.get_path("scripts")) / ("electronsim" + (".exe" if sys.platform == "win32" else ""))
+assert script.is_file(), f"no console script {script}"
+out = subprocess.run([str(script), "--version"], capture_output=True, text=True, check=True).stdout.strip()
+assert out == want, out
+print(f"command: {script} says {out!r}")
 print("smoke test passed")

@@ -14,10 +14,12 @@ crate-type = ["cdylib"]
 [features]
 default = []
 # GPUs with double precision through Vulkan (vulkan:N): batches of small-signal systems
-vulkan = ["dep:electronsim-wgpu"]
+vulkan = ["dep:electronsim-wgpu", "electronsim-cli/vulkan"]
 
 [dependencies]
 electronsim-core = { path = "../electronsim-core" }
+# the `electronsim` command, which the package installs as a console script
+electronsim-cli = { path = "../electronsim-cli" }
 electronsim-wgpu = { path = "../electronsim-wgpu", optional = true }
 anyhow.workspace = true
 serde_json.workspace = true

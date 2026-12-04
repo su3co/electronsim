@@ -1,5 +1,13 @@
 # Quick start
 
+```bash
+pip install electronsim
+```
+
+The package holds the Python API used below and the `electronsim` command
+([command line](../reference/cli.md)); there are wheels for Linux, macOS and
+Windows, for Python 3.10 and newer.
+
 ## A circuit
 
 ```python

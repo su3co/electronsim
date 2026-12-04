@@ -39,6 +39,9 @@ dependencies = ["numpy>=1.24"]
 plot = ["matplotlib>=3.7"]
 test = ["pytest>=7"]
 
+[project.scripts]
+electronsim = "electronsim.__main__:main"
+
 [project.urls]
 Homepage = "https://developer.su3labs.com/electronsim/"
 Documentation = "https://developer.su3labs.com/electronsim/docs/"

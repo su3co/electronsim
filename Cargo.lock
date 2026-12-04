@@ -284,6 +284,7 @@ name = "electronsim-py"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "electronsim-cli",
  "electronsim-core",
  "electronsim-wgpu",
  "num-complex",
