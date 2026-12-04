@@ -1,0 +1,20 @@
+# Changelog
+
+## 0.1.1
+
+- A device string (`vulkan:0`) names the same GPU for as long as the program
+  runs: the driver is asked for its devices once. 0.1.0 asked at every call.
+  On an NVIDIA GB10 (arm64 Linux, driver 580) the Vulkan driver stops
+  reporting the GPU after about a dozen such requests in one process, and
+  `vulkan:0` then named the next device, the software one: the results
+  stayed right and the sweeps became slow. Runs on the CPU, the default,
+  were not affected.
+
+## 0.1.0
+
+The first release: netlists with subcircuits, formulas and conditionals;
+operating point, DC, AC, transient, noise, transfer function, poles and
+zeros, S-parameters; Monte Carlo; diodes, bipolar transistors, MOSFETs and
+compact models compiled from Verilog-A (OSDI); transmission lines and
+Touchstone blocks; frequency sweeps on a GPU through Vulkan; the Python
+package with the `electronsim` command.
