@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 - The Windows wheel carries the Vulkan backend for frequency sweeps on a GPU
   with double precision, as the Linux wheels do. It was CPU only.
