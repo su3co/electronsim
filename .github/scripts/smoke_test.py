@@ -30,8 +30,11 @@ print("devices:", listed)
 assert listed[0] == "cpu"
 amp = es.Circuit("Vcc vcc 0 12\nVin in 0 dc 0 ac 1\nCin in b 10u\nR1 vcc b 100k\nR2 b 0 22k\nRc vcc c 4.7k\nRe e 0 1k\nCe e 0 100u\nQ1 c b e qn\nCl c 0 20p\n.model qn npn (is=2e-15 bf=150 vaf=80 rb=120 cje=2p cjc=1p tf=0.4n)\n")
 sweep = amp.ac("dec", 10, 10, 1e9)
+# (a software Vulkan device, Mesa's llvmpipe, is slow and left out, unless SMOKE_SOFTWARE_GPU=1 asks for it:
+# CI runners have no GPU, and there it is what runs the GPU kernels)
+software = __import__("os").environ.get("SMOKE_SOFTWARE_GPU") == "1"
 for name in listed[1:]:
-    if "no double precision" in name or "llvmpipe" in name:
+    if "no double precision" in name or ("llvmpipe" in name and not software):
         continue
     on = amp.ac("dec", 10, 10, 1e9, device=name.split()[0])
     err = abs(on["v(c)"] - sweep["v(c)"]).max() / abs(sweep["v(c)"]).max()

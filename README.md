@@ -72,7 +72,9 @@ pip install electronsim
 ```
 
 Wheels for Linux (x86-64 and arm64), macOS (Apple silicon and Intel) and
-Windows (x86-64), for Python 3.10 and newer. The package also installs the
+Windows (x86-64), for Python 3.10 and newer. The Linux and Windows wheels
+carry the Vulkan backend; the driver is opened at run time, so the same
+wheel runs on a machine without a GPU. The package also installs the
 `electronsim` command (`electronsim NETLIST.cir`, `electronsim info`).
 
 ```bash

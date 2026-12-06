@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- The Windows wheel carries the Vulkan backend for frequency sweeps on a GPU
+  with double precision, as the Linux wheels do. It was CPU only.
+- CI runs the Vulkan kernels: the Linux test runners have Mesa's software
+  Vulkan driver, and the smoke test runs a frequency sweep on it and compares
+  it with the CPU (`SMOKE_SOFTWARE_GPU=1` includes software devices, which it
+  otherwise leaves out).
+- The command ends quietly when the program reading its output stops early
+  (`electronsim --help | head`), instead of with a panic and a Python
+  traceback.
+
 ## 0.1.1
 
 - A device string (`vulkan:0`) names the same GPU for as long as the program

@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -299,3 +300,16 @@ Cc a out 2p
     with pytest.raises(RuntimeError, match="lumped"):
         es.Circuit("V1 in 0 ac 1\nT1 in 0 out 0 z0=50 td=1n\nR1 out 0 50\n").pz("v(out)", "v1")
 
+
+@pytest.mark.skipif(not hasattr(signal, "SIGPIPE"), reason="no SIGPIPE on this platform")
+def test_the_command_stops_quietly_when_its_reader_does():
+    """`electronsim --help | head` used to end with a Rust panic and a Python
+    traceback: Python ignores SIGPIPE, so the write into the closed pipe
+    failed instead of ending the program. The reader here is gone before the
+    command writes anything."""
+    p = subprocess.Popen([sys.executable, "-m", "electronsim", "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdout.close()
+    err = p.stderr.read().decode(errors="replace")
+    p.wait(timeout=120)
+    assert "Traceback" not in err and "panicked" not in err, err
+    assert p.returncode in (0, -signal.SIGPIPE), (p.returncode, err)
