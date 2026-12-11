@@ -1,0 +1,168 @@
+//! The solver against what is known exactly, warm and cold.
+
+use electronsim_device::device::{Layer, Mosfet, Stack};
+use electronsim_device::material::{EPS0, Material, Physics, Q};
+use electronsim_device::solve::{Controls, Simulation};
+use electronsim_device::spec::{Spec, Structure, run_json, simulation};
+use std::f64::consts::LN_10;
+
+fn layer(material: &str, thickness: f64, donors: f64, acceptors: f64) -> Layer {
+    Layer { material: material.into(), thickness, permittivity: None, donors, acceptors, spacing: None, max_spacing: None }
+}
+
+fn stack(layers: Vec<Layer>, top: &str, bottom: &str) -> Stack {
+    Stack { layers, top: top.into(), bottom: bottom.into(), gate_barrier: 0.0, growth: 1.2 }
+}
+
+/// The physics of a textbook: every dopant ionised, Boltzmann's statistics,
+/// a constant mobility, no recombination.
+fn textbook() -> Physics {
+    Physics { statistics: "boltzmann".into(), incomplete_ionization: false, velocity_saturation: false, recombination: false, ..Default::default() }
+}
+
+#[test]
+fn a_resistor_obeys_ohm() {
+    let m = Material::silicon(300.0, &textbook()).unwrap();
+    let d = stack(vec![layer("silicon", 1e-4, 1e17, 0.0)], "a", "b").build().unwrap();
+    let mut sim = Simulation::new(d, m, Controls::default()).unwrap();
+    sim.solve(&[0.01, 0.0]).unwrap();
+    let t = sim.terminals();
+    let expected = Q * 400.0 * 1e17 * 0.01 / 1e-4;
+    assert!((t[0].current / expected - 1.0).abs() < 1e-9, "{} A/cm^2 for {expected}", t[0].current);
+    assert!((t[0].current + t[1].current).abs() < 1e-9 * expected);
+}
+
+#[test]
+fn a_diode_follows_the_ideal_law() {
+    let m = Material::silicon(300.0, &textbook()).unwrap();
+    let (na, nd, w) = (1e17, 1e17, 2e-4);
+    let d = stack(vec![layer("silicon", w, 0.0, na), layer("silicon", w, nd, 0.0)], "p", "n").build().unwrap();
+    let mut sim = Simulation::new(d, m.clone(), Controls::default()).unwrap();
+    // electrons diffuse across the p side, holes across the n side, each to its contact
+    let ni2 = (m.ln_states[0] + m.ln_states[1] - m.gap / m.vt).exp();
+    let depleted = (2.0 * m.eps * 0.8 / (Q * 0.5 * na)).sqrt() / 2.0;
+    let j0 = Q * ni2 * m.vt * (m.mobility[0] / (na * (w - depleted)) + m.mobility[1] / (nd * (w - depleted)));
+    let mut ratios = vec![];
+    for v in [0.1, 0.2, 0.3, 0.4] {
+        sim.solve(&[v, 0.0]).unwrap();
+        ratios.push(sim.terminals()[0].current / (j0 * ((v / m.vt).exp() - 1.0)));
+    }
+    for r in &ratios {
+        assert!((r - 1.0).abs() < 0.05, "current over the ideal law: {ratios:?}");
+    }
+    // in reverse the current is the saturation current, far below the smallest ratio of doubles to the forward one
+    sim.solve(&[-0.5, 0.0]).unwrap();
+    let back = sim.terminals()[0].current;
+    assert!((-back / j0 - 1.0).abs() < 0.1, "{back} for {j0}");
+}
+
+/// Poisson's equation integrated once: the field at the surface of a MOS
+/// capacitor against the integral of the charge over the potential.
+fn first_integral(t: f64, gate: f64) -> (f64, f64) {
+    let physics = Physics::default();
+    let m = Material::silicon(t, &physics).unwrap();
+    let (tox, na) = (2.5e-7, 5e17);
+    let mut silicon = layer("silicon", 300e-7, 0.0, na);
+    (silicon.spacing, silicon.max_spacing) = (Some(1e-9), Some(5e-7));
+    let d = stack(vec![layer("oxide", tox, 0.0, 0.0), silicon], "gate", "body").build().unwrap();
+    let (nx, ny) = (d.nx(), d.ny());
+    let surface = (0..ny).find(|iy| (d.y[*iy] - tox).abs() < 1e-12).unwrap();
+    let mut sim = Simulation::new(d, m.clone(), Controls { carriers: Some("none".into()), ..Default::default() }).unwrap();
+    sim.solve(&[gate, 0.0]).unwrap();
+    let (top, at, deep) = (sim.state.psi[0], sim.state.psi[surface * nx], sim.state.psi[(ny - 2) * nx]);
+    // no charge in the oxide: its displacement is that of the silicon surface
+    let field = 3.9 * EPS0 * (top - at) / (tox * m.eps);
+    let lhs = 0.5 * m.eps * field * field;
+    // Simpson's rule on steps far below kT/q
+    let node = (ny - 2) * nx;
+    let n = 400_000;
+    let h = (at - deep) / n as f64;
+    let mut sum = sim.charge_density(node, deep) + sim.charge_density(node, at);
+    for k in 1..n {
+        sum += sim.charge_density(node, deep + h * k as f64) * if k % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    (lhs, -sum * h / 3.0)
+}
+
+#[test]
+fn a_mos_capacitor_satisfies_the_first_integral_warm_and_cold() {
+    for t in [300.0, 77.0, 4.2, 0.1] {
+        for gate in [-2.0, -0.5, 1.0] {
+            let (field, charge) = first_integral(t, gate);
+            assert!((field / charge - 1.0).abs() < 0.01, "{t} K, gate {gate} V: {field} against {charge}");
+        }
+    }
+}
+
+/// The drain current of the default MOSFET at 50 mV on the drain, as a
+/// logarithm, at each gate voltage.
+fn transfer(t: f64, tail: f64, gates: &[f64]) -> Vec<f64> {
+    let physics = Physics { tail_width: tail, ..Default::default() };
+    let spec = Spec { temperature: t, physics, structure: Structure::Mosfet(Mosfet::default()), controls: Controls::default(), bias: vec![] };
+    let mut sim = simulation(&spec).unwrap();
+    sim.solve(&[0.0, 0.05, 0.0, 0.0]).unwrap();
+    gates
+        .iter()
+        .map(|vg| {
+            sim.solve(&[0.0, 0.05, *vg, 0.0]).unwrap();
+            let t = sim.terminals();
+            // what enters at the drain leaves at the source
+            assert!((t[0].ln_current - t[1].ln_current).abs() < 1e-6 && t[0].sign == -t[1].sign, "{t:?}");
+            t[1].ln_current
+        })
+        .collect()
+}
+
+/// Millivolts of gate per decade of current between two gate voltages.
+fn swing(t: f64, tail: f64, a: f64, b: f64) -> f64 {
+    let i = transfer(t, tail, &[a, b]);
+    1e3 * (b - a) / ((i[1] - i[0]) / LN_10)
+}
+
+#[test]
+fn the_swing_of_a_mosfet_follows_the_temperature() {
+    // the swing is the thermal voltage times ln 10 times the body factor of this device, about 1.15 to 1.2
+    for (t, a, b) in [(300.0, 0.0, 0.1), (77.0, 0.15, 0.25), (4.2, 0.1, 0.2), (1.0, 0.1, 0.2)] {
+        let thermal = 1e3 * 8.617333262e-5 * t * LN_10;
+        let s = swing(t, 0.0, a, b);
+        assert!(s > 1.08 * thermal && s < 1.25 * thermal, "{t} K: {s} mV/decade for a thermal {thermal}");
+    }
+}
+
+#[test]
+fn a_band_tail_stops_the_swing_from_falling() {
+    // below the temperature of the tail (41 K for 3.5 meV) the swing is that of the tail, as measured in every technology
+    let tail = 3.5e-3;
+    let limit = 1e3 * tail * LN_10;
+    for t in [4.2, 1.0] {
+        let s = swing(t, tail, 0.24, 0.28);
+        assert!(s > 1.08 * limit && s < 1.25 * limit, "{t} K: {s} mV/decade for a tail of {limit}");
+    }
+    // far above it the tail changes nothing
+    let (with, without) = (swing(300.0, tail, 0.0, 0.1), swing(300.0, 0.0, 0.0, 0.1));
+    assert!((with / without - 1.0).abs() < 0.02, "{with} and {without} mV/decade");
+}
+
+#[test]
+fn a_cold_mosfet_is_swept_into_strong_inversion() {
+    for t in [4.2, 1.0] {
+        let gates: Vec<f64> = (0..=12).map(|k| 0.1 * k as f64).collect();
+        let i = transfer(t, 0.0, &gates);
+        assert!(i.windows(2).all(|w| w[1] > w[0]), "{t} K: {i:?}");
+        // off by hundreds of decades, on at tens of microamperes per micrometre
+        assert!(i[0] / LN_10 < -300.0 && (i[12] / LN_10 + 4.13).abs() < 0.05, "{t} K: {i:?}");
+    }
+}
+
+#[test]
+fn a_specification_runs_from_json() {
+    let out = run_json(r#"{"temperature": 4.2, "physics": {"tail_width": 0.0035}, "structure": {"mosfet": {"gate_length": 180e-7}},
+        "bias": [{"drain": 0.05}, {"gate": 0.6}, {"gate": 1.2, "drain": 1.2}]}"#)
+        .unwrap();
+    let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let points = out["points"].as_array().unwrap();
+    assert_eq!(points.len(), 3);
+    let drain = |k: usize| points[k]["terminals"][1]["current"].as_f64().unwrap();
+    assert!(drain(0) >= 0.0 && drain(1) > 1e-5 && drain(2) > 5.0 * drain(1), "{} {} {}", drain(0), drain(1), drain(2));
+    assert!(run_json(r#"{"temperature": 4.2, "structure": {"mosfet": {"gate": 1}}, "bias": []}"#).is_err());
+}

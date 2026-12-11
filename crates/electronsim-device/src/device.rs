@@ -1,0 +1,459 @@
+//! The cross-section of a device: a grid of rectangles, each empty, an
+//! insulator or silicon; the doping at the grid points; the contacts.
+//!
+//! Lengths are in cm, densities in cm^-3. `y` points down into the silicon;
+//! a device is uniform along the third direction, and currents are per cm
+//! of it until multiplied by a width.
+
+use crate::material::EPS0;
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+/// What fills a rectangle of the grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cell {
+    Void,
+    /// An insulator of this relative permittivity.
+    Insulator(f64),
+    Silicon,
+}
+
+/// A set of grid points held at one voltage.
+#[derive(Clone, Debug)]
+pub struct Contact {
+    pub name: String,
+    pub nodes: Vec<usize>,
+    /// `None`: an ohmic contact on silicon. `Some(b)`: a gate on an
+    /// insulator whose work function is `b` volts above the electron
+    /// affinity of silicon (0 for n+ polysilicon, the gap for p+).
+    pub barrier: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Device {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    /// One per rectangle: index `ix + (nx - 1) * iy`.
+    pub cells: Vec<Cell>,
+    /// One per grid point: index `ix + nx * iy`.
+    pub donors: Vec<f64>,
+    pub acceptors: Vec<f64>,
+    pub contacts: Vec<Contact>,
+    /// The contact whose voltage is the quasi-Fermi potential of a carrier
+    /// that is not solved (electrons, holes).
+    pub reference: [Option<String>; 2],
+    /// Currents are multiplied by this width (cm).
+    pub width: f64,
+}
+
+/// Two neighbouring grid points and what joins them.
+#[derive(Clone, Copy, Debug)]
+pub struct Edge {
+    pub a: usize,
+    pub b: usize,
+    pub len: f64,
+    /// Permittivity times the cross-section of the edge over its length
+    /// (F/cm per cm of depth).
+    pub c_eps: f64,
+    /// The cross-section in silicon over the length.
+    pub c_semi: f64,
+}
+
+/// What the equations need of the grid.
+#[derive(Clone, Debug)]
+pub struct Geometry {
+    /// Points that touch a filled rectangle.
+    pub exists: Vec<bool>,
+    /// Points that touch silicon.
+    pub semi: Vec<bool>,
+    /// The area of silicon around each point (cm^2).
+    pub area: Vec<f64>,
+    pub edges: Vec<Edge>,
+}
+
+impl Device {
+    pub fn nx(&self) -> usize {
+        self.x.len()
+    }
+    pub fn ny(&self) -> usize {
+        self.y.len()
+    }
+    pub fn nodes(&self) -> usize {
+        self.x.len() * self.y.len()
+    }
+    pub fn node(&self, ix: usize, iy: usize) -> usize {
+        ix + self.x.len() * iy
+    }
+    pub fn contact(&self, name: &str) -> Result<usize> {
+        match self.contacts.iter().position(|c| c.name == name) {
+            Some(k) => Ok(k),
+            None => bail!("no contact named {name:?} (the device has {})", self.contacts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")),
+        }
+    }
+
+    /// The control volumes of the grid points (box method): the silicon
+    /// area around each point and, for each pair of neighbours, the
+    /// cross-section between their boxes.
+    pub fn geometry(&self, eps_silicon: f64) -> Geometry {
+        let (nx, ny) = (self.nx(), self.ny());
+        let cell = |ix: usize, iy: usize| self.cells[ix + (nx - 1) * iy];
+        let eps = |c: Cell| match c {
+            Cell::Void => 0.0,
+            Cell::Insulator(r) => r * EPS0,
+            Cell::Silicon => eps_silicon,
+        };
+        let mut g = Geometry { exists: vec![false; nx * ny], semi: vec![false; nx * ny], area: vec![0.0; nx * ny], edges: vec![] };
+        for iy in 0..ny - 1 {
+            for ix in 0..nx - 1 {
+                let c = cell(ix, iy);
+                if c == Cell::Void {
+                    continue;
+                }
+                let quarter = 0.25 * (self.x[ix + 1] - self.x[ix]) * (self.y[iy + 1] - self.y[iy]);
+                for n in [self.node(ix, iy), self.node(ix + 1, iy), self.node(ix, iy + 1), self.node(ix + 1, iy + 1)] {
+                    g.exists[n] = true;
+                    if c == Cell::Silicon {
+                        g.semi[n] = true;
+                        g.area[n] += quarter;
+                    }
+                }
+            }
+        }
+        let mut edge = |a: usize, b: usize, len: f64, sides: [Option<(Cell, f64)>; 2]| {
+            let (mut c_eps, mut c_semi) = (0.0, 0.0);
+            for (c, half) in sides.into_iter().flatten() {
+                c_eps += eps(c) * half / len;
+                if c == Cell::Silicon {
+                    c_semi += half / len;
+                }
+            }
+            if c_eps > 0.0 {
+                g.edges.push(Edge { a, b, len, c_eps, c_semi });
+            }
+        };
+        for iy in 0..ny {
+            for ix in 0..nx - 1 {
+                let above = (iy > 0).then(|| (cell(ix, iy - 1), 0.5 * (self.y[iy] - self.y[iy - 1])));
+                let below = (iy < ny - 1).then(|| (cell(ix, iy), 0.5 * (self.y[iy + 1] - self.y[iy])));
+                edge(self.node(ix, iy), self.node(ix + 1, iy), self.x[ix + 1] - self.x[ix], [above, below]);
+            }
+        }
+        for iy in 0..ny - 1 {
+            for ix in 0..nx {
+                let left = (ix > 0).then(|| (cell(ix - 1, iy), 0.5 * (self.x[ix] - self.x[ix - 1])));
+                let right = (ix < nx - 1).then(|| (cell(ix, iy), 0.5 * (self.x[ix + 1] - self.x[ix])));
+                edge(self.node(ix, iy), self.node(ix, iy + 1), self.y[iy + 1] - self.y[iy], [left, right]);
+            }
+        }
+        g
+    }
+}
+
+/// Grid lines through every one of `breaks` whose spacing is `h` at each of
+/// the points `fine` (`(x, h)`), grows away from them by `ratio` per line
+/// and stays below `hmax`.
+pub fn graded(breaks: &[f64], fine: &[(f64, f64)], ratio: f64, hmax: f64) -> Vec<f64> {
+    let spacing = |x: f64| fine.iter().map(|(at, h)| h + (ratio - 1.0) * (x - at).abs()).fold(hmax, f64::min);
+    let mut lines = vec![breaks[0]];
+    for w in breaks.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let mut steps: Vec<f64> = vec![];
+        let mut x = a;
+        while x < b {
+            let mut h = spacing(x);
+            h = spacing(x + 0.5 * h);
+            h = spacing(x + 0.5 * h);
+            steps.push(h);
+            x += h;
+        }
+        // the last step overshoots: all of them shrink to end on the break
+        let scale = (b - a) / (x - a);
+        let mut at = a;
+        for (k, h) in steps.iter().enumerate() {
+            at += h * scale;
+            lines.push(if k + 1 == steps.len() { b } else { at });
+        }
+    }
+    lines
+}
+
+/// One layer of a stack: a thickness of one material with uniform doping.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layer {
+    /// `silicon`, `oxide` (relative permittivity 3.9) or `insulator` with
+    /// `permittivity`.
+    pub material: String,
+    pub thickness: f64,
+    #[serde(default)]
+    pub permittivity: Option<f64>,
+    #[serde(default)]
+    pub donors: f64,
+    #[serde(default)]
+    pub acceptors: f64,
+    /// The grid spacing at both faces of the layer and the largest inside
+    /// (by default a fiftieth and a tenth of the thickness, the spacing at
+    /// the faces not above 1 nm).
+    #[serde(default)]
+    pub spacing: Option<f64>,
+    #[serde(default)]
+    pub max_spacing: Option<f64>,
+}
+
+/// A stack of layers between two contacts, uniform across: a capacitor, a
+/// diode, a resistor. Its currents are per cm^2.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stack {
+    pub layers: Vec<Layer>,
+    /// The names of the contacts on the first and under the last layer. A
+    /// contact on an insulator is a gate.
+    #[serde(default = "top_name")]
+    pub top: String,
+    #[serde(default = "bottom_name")]
+    pub bottom: String,
+    /// The work function of a gate above the electron affinity of silicon
+    /// (V): 0 for n+ polysilicon.
+    #[serde(default)]
+    pub gate_barrier: f64,
+    #[serde(default = "growth")]
+    pub growth: f64,
+}
+
+fn top_name() -> String {
+    "top".into()
+}
+fn bottom_name() -> String {
+    "bottom".into()
+}
+fn growth() -> f64 {
+    1.2
+}
+
+impl Stack {
+    pub fn build(&self) -> Result<Device> {
+        if self.layers.is_empty() {
+            bail!("a stack needs at least one layer");
+        }
+        let mut cells_of_layer = vec![];
+        let mut y = vec![0.0];
+        let mut top = 0.0;
+        for l in &self.layers {
+            if !(l.thickness > 0.0) {
+                bail!("a layer of thickness {} cm", l.thickness);
+            }
+            let cell = match l.material.as_str() {
+                "silicon" | "si" => Cell::Silicon,
+                "oxide" | "sio2" => Cell::Insulator(l.permittivity.unwrap_or(3.9)),
+                "insulator" => Cell::Insulator(l.permittivity.ok_or_else(|| anyhow::anyhow!("an insulator layer needs its permittivity"))?),
+                other => bail!("layer material {other:?}: use silicon, oxide or insulator"),
+            };
+            let h = l.spacing.unwrap_or((l.thickness / 50.0).min(1e-7));
+            let hmax = l.max_spacing.unwrap_or(l.thickness / 10.0);
+            let lines = graded(&[top, top + l.thickness], &[(top, h), (top + l.thickness, h)], self.growth, hmax);
+            for line in &lines[1..] {
+                y.push(*line);
+                cells_of_layer.push((cell, l.donors, l.acceptors));
+            }
+            top += l.thickness;
+        }
+        let ny = y.len();
+        let x = vec![0.0, 1.0];
+        let cells: Vec<Cell> = cells_of_layer.iter().map(|c| c.0).collect();
+        // the doping of a grid point is that of the silicon it touches (at a junction: the layer below)
+        let doping = |iy: usize| {
+            let below = (iy < ny - 1).then(|| cells_of_layer[iy]).filter(|c| c.0 == Cell::Silicon);
+            let above = (iy > 0).then(|| cells_of_layer[iy - 1]).filter(|c| c.0 == Cell::Silicon);
+            below.or(above).map_or((0.0, 0.0), |c| (c.1, c.2))
+        };
+        let (mut donors, mut acceptors) = (vec![0.0; 2 * ny], vec![0.0; 2 * ny]);
+        for iy in 0..ny {
+            let (d, a) = doping(iy);
+            for ix in 0..2 {
+                donors[ix + 2 * iy] = d;
+                acceptors[ix + 2 * iy] = a;
+            }
+        }
+        let barrier = |c: Cell| (c != Cell::Silicon).then_some(self.gate_barrier);
+        let contacts = vec![
+            Contact { name: self.top.clone(), nodes: vec![0, 1], barrier: barrier(cells[0]) },
+            Contact { name: self.bottom.clone(), nodes: vec![2 * (ny - 1), 2 * (ny - 1) + 1], barrier: barrier(cells[ny - 2]) },
+        ];
+        Ok(Device { x, y, cells, donors, acceptors, contacts, reference: [None, None], width: 1.0 })
+    }
+}
+
+/// A planar bulk MOSFET: source and drain wells in a doped substrate, a
+/// gate on an oxide over the channel between them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Mosfet {
+    /// `n` or `p`: the carriers of the channel.
+    pub channel: String,
+    /// The distance between the two junctions at the surface.
+    pub gate_length: f64,
+    pub oxide_thickness: f64,
+    pub oxide_permittivity: f64,
+    /// The doping of the substrate (of the kind opposite to the channel).
+    pub substrate_doping: f64,
+    /// The peak doping of the source and drain, and the depth at which it
+    /// has fallen to the substrate's.
+    pub well_doping: f64,
+    pub junction_depth: f64,
+    /// How far each well reaches sideways under the gate, as a part of its
+    /// depth.
+    pub lateral_spread: f64,
+    /// The length of the source and drain regions beside the gate, and the
+    /// gap between the gate and each contact on them.
+    pub well_length: f64,
+    pub spacer: f64,
+    /// The gate reaches this far over each junction.
+    pub overlap: f64,
+    /// The depth of silicon simulated; the substrate contact is under it.
+    pub depth: f64,
+    /// The work function of the gate above the electron affinity of
+    /// silicon (V). By default polysilicon doped like the wells: 0 for an
+    /// n-channel, the gap of silicon for a p-channel.
+    pub gate_barrier: Option<f64>,
+    /// The width of the transistor: currents are for this width.
+    pub width: f64,
+    /// The grid: the spacing at the oxide interface and at the junctions,
+    /// the growth from line to line, and the largest spacing as a part of
+    /// the gate length.
+    pub surface_spacing: f64,
+    pub junction_spacing: f64,
+    pub growth: f64,
+    pub coarsest: f64,
+    pub oxide_lines: usize,
+}
+
+impl Default for Mosfet {
+    fn default() -> Mosfet {
+        Mosfet {
+            channel: "n".into(),
+            gate_length: 250e-7,
+            oxide_thickness: 2.5e-7,
+            oxide_permittivity: 3.9,
+            substrate_doping: 5e17,
+            well_doping: 1e20,
+            junction_depth: 50e-7,
+            lateral_spread: 0.7,
+            well_length: 80e-7,
+            spacer: 15e-7,
+            overlap: 10e-7,
+            depth: 300e-7,
+            gate_barrier: None,
+            width: 1e-4,
+            surface_spacing: 1e-8,
+            junction_spacing: 1e-7,
+            growth: 1.25,
+            coarsest: 0.05,
+            oxide_lines: 4,
+        }
+    }
+}
+
+impl Mosfet {
+    /// The device, and the gap of silicon needed for the default gate of a
+    /// p-channel.
+    pub fn build(&self, gap: f64) -> Result<Device> {
+        let n_channel = match self.channel.as_str() {
+            "n" => true,
+            "p" => false,
+            other => bail!("channel {other:?}: use n or p"),
+        };
+        if self.overlap + self.spacer >= self.well_length {
+            bail!("the wells ({} cm) are shorter than the overlap of the gate plus the spacer", self.well_length);
+        }
+        if self.junction_depth >= self.depth || self.well_doping <= self.substrate_doping {
+            bail!("the wells must be shallower than the silicon and doped above the substrate");
+        }
+        let (lw, lg) = (self.well_length, self.gate_length);
+        let total = 2.0 * lw + lg;
+        let (gate0, gate1) = (lw - self.overlap, lw + lg + self.overlap);
+        let (source_end, drain_start) = (gate0 - self.spacer, gate1 + self.spacer);
+        let hj = self.junction_spacing;
+        let x = graded(&[0.0, source_end, gate0, lw, lw + lg, gate1, drain_start, total], &[(gate0, hj), (lw, hj), (lw + lg, hj), (gate1, hj)], self.growth, self.coarsest * lg);
+        let silicon = graded(&[0.0, self.junction_depth, self.depth], &[(0.0, self.surface_spacing), (self.junction_depth, 2.0 * hj)], self.growth, self.depth / 12.0);
+        let no = self.oxide_lines.max(1);
+        let mut y: Vec<f64> = (0..no).map(|k| -self.oxide_thickness * (no - k) as f64 / no as f64).collect();
+        y.extend(&silicon);
+        let (nx, ny) = (x.len(), y.len());
+        let mut cells = vec![Cell::Silicon; (nx - 1) * (ny - 1)];
+        for iy in 0..no {
+            for ix in 0..nx - 1 {
+                let mid = 0.5 * (x[ix] + x[ix + 1]);
+                cells[ix + (nx - 1) * iy] = if mid > gate0 && mid < gate1 { Cell::Insulator(self.oxide_permittivity) } else { Cell::Void };
+            }
+        }
+        // each well: flat to its edge, then a Gaussian that meets the substrate doping at the junction
+        let sy = self.junction_depth / (self.well_doping / self.substrate_doping).ln().sqrt();
+        let sx = self.lateral_spread * sy;
+        let reach = self.lateral_spread * self.junction_depth;
+        let well = |px: f64, py: f64| {
+            let fall = |d: f64, s: f64| (-(d / s).powi(2)).exp();
+            let source = fall((px - (lw - reach)).max(0.0), sx);
+            let drain = fall(((lw + lg + reach) - px).max(0.0), sx);
+            self.well_doping * source.max(drain) * fall(py.max(0.0), sy)
+        };
+        let (mut wells, mut substrate) = (vec![0.0; nx * ny], vec![0.0; nx * ny]);
+        for iy in no..ny {
+            for ix in 0..nx {
+                wells[ix + nx * iy] = well(x[ix], y[iy]);
+                substrate[ix + nx * iy] = self.substrate_doping;
+            }
+        }
+        let (donors, acceptors) = if n_channel { (wells, substrate) } else { (substrate, wells) };
+        let surface = |from: f64, to: f64| (0..nx).filter(|ix| x[*ix] >= from - 1e-12 && x[*ix] <= to + 1e-12).map(|ix| ix + nx * no).collect::<Vec<_>>();
+        let gate = (0..nx).filter(|ix| x[*ix] >= gate0 - 1e-12 && x[*ix] <= gate1 + 1e-12).collect::<Vec<_>>();
+        let contacts = vec![
+            Contact { name: "source".into(), nodes: surface(0.0, source_end), barrier: None },
+            Contact { name: "drain".into(), nodes: surface(drain_start, total), barrier: None },
+            Contact { name: "gate".into(), nodes: gate, barrier: Some(self.gate_barrier.unwrap_or(if n_channel { 0.0 } else { gap })) },
+            Contact { name: "body".into(), nodes: (0..nx).map(|ix| ix + nx * (ny - 1)).collect(), barrier: None },
+        ];
+        // the carriers of the substrate are not solved: they follow the substrate contact
+        let body = Some("body".to_string());
+        let reference = if n_channel { [None, body] } else { [body, None] };
+        Ok(Device { x, y, cells, donors, acceptors, contacts, reference, width: self.width })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graded_lines_pass_through_their_breaks() {
+        let x = graded(&[0.0, 1.0, 3.0], &[(1.0, 0.01)], 1.3, 0.5);
+        assert!(x.contains(&1.0) && *x.last().unwrap() == 3.0 && x.windows(2).all(|w| w[1] > w[0]));
+        let at = x.iter().position(|v| *v == 1.0).unwrap();
+        assert!((x[at + 1] - 1.0) < 0.02 && x.windows(2).all(|w| w[1] - w[0] <= 0.5 + 1e-12));
+    }
+
+    #[test]
+    fn the_boxes_of_a_stack_fill_it() {
+        let s = Stack { layers: vec![Layer { material: "oxide".into(), thickness: 2e-7, permittivity: None, donors: 0.0, acceptors: 0.0, spacing: None, max_spacing: None }, Layer { material: "silicon".into(), thickness: 1e-5, permittivity: None, donors: 0.0, acceptors: 1e17, spacing: None, max_spacing: None }], top: "gate".into(), bottom: "body".into(), gate_barrier: 0.0, growth: 1.2 };
+        let d = s.build().unwrap();
+        let g = d.geometry(11.7 * EPS0);
+        assert!((g.area.iter().sum::<f64>() - 1e-5).abs() < 1e-17);
+        assert!(d.contacts[0].barrier.is_some() && d.contacts[1].barrier.is_none());
+        // the oxide in series: its capacitance per area
+        let series: f64 = g.edges.iter().filter(|e| e.c_semi == 0.0 && d.y[e.b / 2] <= 2e-7 + 1e-15 && e.b - e.a == 2 && e.a % 2 == 0).map(|e| 1.0 / e.c_eps).sum();
+        assert!((1.0 / series / (3.9 * EPS0 / 2e-7) - 0.5).abs() < 1e-9, "{}", 1.0 / series);
+    }
+
+    #[test]
+    fn a_mosfet_has_its_four_contacts() {
+        let d = Mosfet::default().build(1.12).unwrap();
+        assert_eq!(d.contacts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["source", "drain", "gate", "body"]);
+        assert!(d.contacts.iter().all(|c| !c.nodes.is_empty()));
+        let g = d.geometry(11.7 * EPS0);
+        // the junction at the surface is where the gate length says
+        let (nx, no) = (d.nx(), Mosfet::default().oxide_lines);
+        let row = |ix: usize| ix + nx * no;
+        let first_p = (0..nx).find(|ix| d.donors[row(*ix)] < d.acceptors[row(*ix)]).unwrap();
+        assert!((d.x[first_p] - 80e-7).abs() < 2.5e-7, "{}", d.x[first_p]);
+        assert!(d.nodes() < 12_000 && g.exists.iter().filter(|e| **e).count() > 1000, "{} nodes", d.nodes());
+    }
+}

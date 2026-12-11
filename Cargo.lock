@@ -280,6 +280,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "electronsim-device"
+version = "0.1.2"
+dependencies = [
+ "anyhow",
+ "electronsim-core",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "electronsim-py"
 version = "0.1.2"
 dependencies = [

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/electronsim-core",
+    "crates/electronsim-device",
     "crates/electronsim-cli",
     "crates/electronsim-py",
     "crates/electronsim-wgpu",

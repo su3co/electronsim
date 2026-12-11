@@ -470,8 +470,10 @@ impl<T: Num> General<T> {
         Ok(General { structure, columns: vec![T::default(); place.len()], place, symbolic, numeric: faer_lu::NumericLu::new(), work })
     }
 
-    /// Factorise new values (one per pattern slot).
-    pub fn factor(&mut self, values: &[T]) -> Result<(), Singular> {
+    /// Factorise new values (one per pattern slot) without the check of
+    /// [`General::factor`]: for a caller whose matrices are badly scaled by
+    /// design and who checks the solution itself.
+    pub fn factor_unchecked(&mut self, values: &[T]) -> Result<(), Singular> {
         for (x, k) in values.iter().zip(&self.place) {
             self.columns[*k] = *x;
         }
@@ -479,6 +481,12 @@ impl<T: Num> General<T> {
         if self.symbolic.factorize_numeric_lu(&mut self.numeric, a, Par::Seq, MemStack::new(&mut self.work), Default::default()).is_err() {
             return Err(Singular);
         }
+        Ok(())
+    }
+
+    /// Factorise new values (one per pattern slot).
+    pub fn factor(&mut self, values: &[T]) -> Result<(), Singular> {
+        self.factor_unchecked(values)?;
         // A pivot that is zero, or zero to rounding, raises no error in a
         // factorisation with partial pivoting: it shows in a solution. The
         // system whose solution is all ones is solved as the check.

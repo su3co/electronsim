@@ -1,0 +1,15 @@
+[package]
+name = "electronsim-device"
+description = "electronsim: semiconductor device simulation (Poisson and drift-diffusion) that holds from room temperature down to millikelvin in double precision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+electronsim-core = { path = "../electronsim-core" }
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+anyhow.workspace = true

@@ -1,0 +1,1081 @@
+//! The equations of a device and their solution.
+//!
+//! Unknowns at the grid points: the electrostatic potential `psi` (the
+//! conduction band edge of silicon is at `-q psi`) and the quasi-Fermi
+//! potentials of electrons and holes. Three equations by the box method:
+//! Poisson's, and the continuity of each carrier with the flux of
+//! Scharfetter and Gummel generalised to any statistics (the diffusion
+//! enhancement averaged along the edge, which keeps the flux zero at equal
+//! Fermi levels).
+//!
+//! # Arithmetic that holds at any temperature
+//!
+//! At 4 K the densities of one device span `exp(-3000)` to `exp(5)` times
+//! the density of states, and so do the terms of a continuity equation from
+//! one grid point to the next. Nothing here ever forms such a term:
+//!
+//! - a flux is a logarithm and a factor of order one: `exp(A) * M`, with
+//!   `A` from the logarithmic statistics and the logarithm of the Bernoulli
+//!   function, `M = 1 - exp(-|difference of quasi-Fermi potentials|)`;
+//! - the continuity equation of a point is divided by its own largest
+//!   term: every row of the Jacobian is of order one, wherever the carriers
+//!   of that row are, down to none at all;
+//! - a Newton step of a quasi-Fermi potential is taken as the ratio of
+//!   densities it means, in which a continuity equation is nearly linear;
+//! - a terminal current is summed where the quasi-Fermi potential leaves
+//!   the value of its contact, as a logarithm: `1e-300` A is a result.
+//!
+//! # Method
+//!
+//! At each bias: Poisson's equation at the present quasi-Fermi potentials
+//! (Newton with a line search), then Newton's method on the three equations
+//! together. Where that does not get there (a threshold crossed in one step
+//! of a thousand `kT/q`), a round of Gummel's iteration, whose continuity
+//! step is linear and keeps every density positive, then Newton again.
+
+use crate::device::{Device, Edge, Geometry};
+use crate::dual::Dual;
+use crate::material::{Carrier, Material, Q};
+use crate::stats::occupation;
+use anyhow::{Result, bail};
+use electronsim_core::sparse::{General, Pattern};
+use serde::{Deserialize, Serialize};
+
+const NONE: usize = usize::MAX;
+
+/// How a solution is sought.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Controls {
+    /// The carriers whose transport is solved: `n`, `p`, `np` or `none`
+    /// (electrostatics only). By default those the device says: both, or
+    /// the carriers of the channel of a MOSFET.
+    pub carriers: Option<String>,
+    /// A solution is accepted when a further iteration moves no potential
+    /// by more than this many `kT/q`.
+    pub tolerance: f64,
+    /// The largest change of a contact voltage taken in one step (V).
+    pub max_step: f64,
+    pub max_iterations: usize,
+    /// The iterations Newton's method on the three equations together is
+    /// given before a round of Gummel's iteration.
+    pub newton_iterations: usize,
+}
+
+impl Default for Controls {
+    fn default() -> Controls {
+        Controls { carriers: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
+    }
+}
+
+/// The potentials at every grid point (V).
+#[derive(Clone, Debug)]
+pub struct State {
+    pub psi: Vec<f64>,
+    /// The quasi-Fermi potentials of electrons and of holes.
+    pub phi: [Vec<f64>; 2],
+}
+
+/// A matrix whose entries are stamped in the same order at every assembly:
+/// the first assembly records where each stamp goes.
+struct Stamps {
+    pattern: Pattern,
+    plan: Vec<usize>,
+    values: Vec<f64>,
+    cursor: usize,
+    lu: Option<General<f64>>,
+}
+
+impl Stamps {
+    fn new(n: usize) -> Stamps {
+        Stamps { pattern: Pattern::new(n), plan: vec![], values: vec![], cursor: 0, lu: None }
+    }
+    fn begin(&mut self) {
+        self.cursor = 0;
+        self.values.iter_mut().for_each(|v| *v = 0.0);
+    }
+    fn add(&mut self, r: usize, c: usize, v: f64) {
+        if self.lu.is_none() {
+            let s = self.pattern.slot(r, c);
+            self.plan.push(s);
+            if s == self.values.len() {
+                self.values.push(0.0);
+            }
+            self.values[s] += v;
+        } else {
+            self.values[self.plan[self.cursor]] += v;
+            self.cursor += 1;
+        }
+    }
+    /// Factorise, and solve for the right-hand side in place.
+    fn solve(&mut self, rhs: &mut [f64]) -> Result<()> {
+        if self.lu.is_none() {
+            self.lu = Some(General::new(&self.pattern, false)?);
+        }
+        let lu = self.lu.as_mut().unwrap();
+        // Far from a solution a row can hold a diagonal 1e-15 of its other entries (a point with far too
+        // few carriers for the flux that reaches it): the step such a row asks for is huge and is what
+        // the caller turns into a ratio. Only a step that is not a number is refused.
+        if lu.factor_unchecked(&self.values).is_err() {
+            bail!("the equations of the device are singular");
+        }
+        lu.solve(rhs, false);
+        if rhs.iter().any(|x| !x.is_finite()) {
+            bail!("the equations of the device have no finite solution");
+        }
+        Ok(())
+    }
+}
+
+/// The flux of an edge from `a` to `b` is `exp(scale) * (exp(la) B(-x) -
+/// exp(lb) B(x))`, which is `exp(scale + la) B(-x) (1 - exp(-delta))`.
+struct EdgeTerms {
+    scale: Dual<4>,
+    /// The logarithms of the occupations of the two ends.
+    la: Dual<4>,
+    lb: Dual<4>,
+    /// The steps of the potential and of the quasi-Fermi potential, over
+    /// the diffusion enhancement and `kT/q`.
+    x: Dual<4>,
+    delta: Dual<4>,
+}
+
+/// The logarithm of the Bernoulli function `x / (exp(x) - 1)`, at any `x`.
+fn ln_bernoulli<const N: usize>(x: Dual<N>) -> Dual<N> {
+    let v = x.v;
+    let (f, d) = if v.abs() < 1e-2 {
+        (-v / 2.0 - v * v / 24.0 + v.powi(4) / 2880.0, -0.5 - v / 12.0 + v.powi(3) / 720.0)
+    } else if v > 0.0 {
+        let e = (-v).exp();
+        (v.ln() - v - (-e).ln_1p(), 1.0 / v - 1.0 / (1.0 - e))
+    } else {
+        let e = v.exp();
+        ((-v).ln() - (-e).ln_1p(), 1.0 / v + e / (1.0 - e))
+    };
+    x.chain(f, d)
+}
+
+/// The current into the device at one contact.
+#[derive(Clone, Debug, Serialize)]
+pub struct Terminal {
+    pub contact: String,
+    /// Amperes (for the width of the device; per cm^2 for a stack).
+    pub current: f64,
+    /// The natural logarithm of its size, which exists where the current
+    /// itself is below the smallest double, and its sign.
+    pub ln_current: f64,
+    pub sign: f64,
+}
+
+/// How a bias point was reached.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Effort {
+    /// Rounds of the three equations, and the factorisations in them.
+    pub rounds: usize,
+    pub factorisations: usize,
+    /// Steps taken between the previous bias and this one.
+    pub steps: usize,
+    /// Steps that found no solution and were halved.
+    pub retries: usize,
+}
+
+pub struct Simulation {
+    pub device: Device,
+    pub geometry: Geometry,
+    pub material: Material,
+    pub controls: Controls,
+    /// The carriers solved (electrons, holes).
+    pub solved: [bool; 2],
+    pub state: State,
+    /// The voltage of each contact.
+    pub bias: Vec<f64>,
+    contact_of: Vec<usize>,
+    /// The dopant levels in `kT` (NaN: every dopant ionised), donors and
+    /// acceptors.
+    level: [Vec<f64>; 2],
+    /// The potential of each silicon point when it is neutral at zero
+    /// quasi-Fermi potentials.
+    neutral: Vec<f64>,
+    /// The sum of the couplings of each point (the diagonal of Poisson's
+    /// equation).
+    diagonal: Vec<f64>,
+    /// The points that follow an ohmic contact rigidly: its doped region.
+    region: Vec<Vec<usize>>,
+    psi_index: Vec<usize>,
+    phi_index: Vec<usize>,
+    poisson: Stamps,
+    continuity: [Stamps; 2],
+    /// The three equations together: the potentials first, then the
+    /// quasi-Fermi potentials of each solved carrier from `offset`.
+    coupled: Stamps,
+    offset: [usize; 2],
+    factorisations: usize,
+}
+
+impl Simulation {
+    pub fn new(device: Device, material: Material, controls: Controls) -> Result<Simulation> {
+        let geometry = device.geometry(material.eps);
+        let nn = device.nodes();
+        let mut contact_of = vec![NONE; nn];
+        for (k, c) in device.contacts.iter().enumerate() {
+            for n in &c.nodes {
+                if !geometry.exists[*n] {
+                    bail!("contact {} is on a grid point outside the device", c.name);
+                }
+                if c.barrier.is_none() && !geometry.semi[*n] {
+                    bail!("contact {} is ohmic and not on silicon", c.name);
+                }
+                if contact_of[*n] != NONE {
+                    bail!("contacts {} and {} share a grid point", device.contacts[contact_of[*n]].name, c.name);
+                }
+                contact_of[*n] = k;
+            }
+        }
+        let by_device = [device.reference[0].is_none(), device.reference[1].is_none()];
+        let solved = match controls.carriers.as_deref() {
+            None => by_device,
+            Some("n") => [true, false],
+            Some("p") => [false, true],
+            Some("np") | Some("pn") => [true, true],
+            Some("none") => [false, false],
+            Some(other) => bail!("carriers {other:?}: use n, p, np or none"),
+        };
+        let level = [
+            (0..nn).map(|i| material.level(Carrier::Electron, device.donors[i]).unwrap_or(f64::NAN)).collect::<Vec<_>>(),
+            (0..nn).map(|i| material.level(Carrier::Hole, device.acceptors[i]).unwrap_or(f64::NAN)).collect::<Vec<_>>(),
+        ];
+        let mut diagonal = vec![0.0; nn];
+        for e in &geometry.edges {
+            diagonal[e.a] += e.c_eps;
+            diagonal[e.b] += e.c_eps;
+        }
+        let ohmic = |i: usize| contact_of[i] != NONE && device.contacts[contact_of[i]].barrier.is_none();
+        let (mut psi_index, mut phi_index) = (vec![NONE; nn], vec![NONE; nn]);
+        let (mut np, mut nf) = (0, 0);
+        for i in 0..nn {
+            if geometry.exists[i] && contact_of[i] == NONE {
+                psi_index[i] = np;
+                np += 1;
+            }
+            if geometry.semi[i] && !ohmic(i) {
+                phi_index[i] = nf;
+                nf += 1;
+            }
+        }
+        let mut sim = Simulation {
+            state: State { psi: vec![0.0; nn], phi: [vec![0.0; nn], vec![0.0; nn]] },
+            bias: vec![0.0; device.contacts.len()],
+            neutral: vec![0.0; nn],
+            region: vec![vec![]; device.contacts.len()],
+            poisson: Stamps::new(np),
+            continuity: [Stamps::new(nf), Stamps::new(nf)],
+            coupled: Stamps::new(np + nf * (solved[0] as usize + solved[1] as usize)),
+            offset: [if solved[0] { np } else { NONE }, if solved[1] { np + nf * solved[0] as usize } else { NONE }],
+            factorisations: 0,
+            device,
+            geometry,
+            material,
+            controls,
+            solved,
+            contact_of,
+            level,
+            diagonal,
+            psi_index,
+            phi_index,
+        };
+        for i in 0..nn {
+            if sim.geometry.semi[i] {
+                sim.neutral[i] = sim.neutral_potential(i);
+            }
+        }
+        sim.regions();
+        sim.start();
+        Ok(sim)
+    }
+
+    /// The doped region each ohmic contact sits on: the silicon points
+    /// reached from it through doping of the same kind.
+    fn regions(&mut self) {
+        let nn = self.device.nodes();
+        let kind = |i: usize| self.device.donors[i] >= self.device.acceptors[i];
+        let mut next = vec![vec![]; nn];
+        for e in &self.geometry.edges {
+            if e.c_semi > 0.0 {
+                next[e.a].push(e.b);
+                next[e.b].push(e.a);
+            }
+        }
+        for (k, c) in self.device.contacts.iter().enumerate() {
+            if c.barrier.is_some() {
+                continue;
+            }
+            let mut seen = vec![false; nn];
+            let mut queue: Vec<usize> = c.nodes.clone();
+            for n in &queue {
+                seen[*n] = true;
+            }
+            while let Some(i) = queue.pop() {
+                for j in &next[i] {
+                    if !seen[*j] && kind(*j) == kind(i) && self.contact_of[*j] == NONE {
+                        seen[*j] = true;
+                        queue.push(*j);
+                        self.region[k].push(*j);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The logarithms of the positive and of the negative charge of a
+    /// silicon point (per cm^3) at given potentials.
+    fn ln_charges(&self, i: usize, psi: f64, phin: f64, phip: f64) -> (f64, f64) {
+        let m = &self.material;
+        let eta = [(psi - phin) / m.vt, (phip - psi - m.gap) / m.vt];
+        let free = |c: usize| m.all[c].eval(eta[c]).0 + m.ln_states[c];
+        let ionised = |c: usize, total: f64| {
+            if total <= 0.0 {
+                return f64::NEG_INFINITY;
+            }
+            if self.level[c][i].is_nan() {
+                return total.ln();
+            }
+            // ln of 1 / (1 + exp(z))
+            let z = eta[c] + self.level[c][i] + m.ln_degeneracy(if c == 0 { Carrier::Electron } else { Carrier::Hole });
+            total.ln() - if z > 0.0 { z + (-z).exp().ln_1p() } else { z.exp().ln_1p() }
+        };
+        let sum = |a: f64, b: f64| {
+            let top = a.max(b);
+            if top == f64::NEG_INFINITY { top } else { top + ((a - top).exp() + (b - top).exp()).ln() }
+        };
+        (sum(free(1), ionised(0, self.device.donors[i])), sum(free(0), ionised(1, self.device.acceptors[i])))
+    }
+
+    /// The potential at which a silicon point is neutral with both
+    /// quasi-Fermi potentials at zero, found on the logarithms of its
+    /// charges: at 4 K the charges of a frozen point are far below the
+    /// smallest double.
+    fn neutral_potential(&self, i: usize) -> f64 {
+        let (mut lo, mut hi) = (-self.material.gap - 1.5, 1.5);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            let (plus, minus) = self.ln_charges(i, mid, 0.0, 0.0);
+            if plus > minus { lo = mid } else { hi = mid }
+        }
+        0.5 * (lo + hi)
+    }
+
+    /// Every contact at zero volts and every point neutral: where the
+    /// first solution starts from.
+    fn start(&mut self) {
+        for i in 0..self.device.nodes() {
+            self.state.psi[i] = if self.geometry.semi[i] { self.neutral[i] } else { 0.0 };
+        }
+        self.state.phi = [vec![0.0; self.device.nodes()], vec![0.0; self.device.nodes()]];
+        for b in &mut self.bias {
+            *b = 0.0;
+        }
+        self.hold_contacts();
+    }
+
+    /// The values the contacts impose.
+    fn hold_contacts(&mut self) {
+        for (k, c) in self.device.contacts.iter().enumerate() {
+            let v = self.bias[k];
+            for n in &c.nodes {
+                match c.barrier {
+                    Some(b) => self.state.psi[*n] = v - b,
+                    None => {
+                        self.state.psi[*n] = v + self.neutral[*n];
+                        self.state.phi[0][*n] = v;
+                        self.state.phi[1][*n] = v;
+                    }
+                }
+            }
+        }
+        // a carrier that is not solved follows its reference contact
+        for c in 0..2 {
+            if !self.solved[c] {
+                let v = self.device.reference[c].as_ref().and_then(|name| self.device.contact(name).ok()).map_or(0.0, |k| self.bias[k]);
+                for i in 0..self.device.nodes() {
+                    if self.geometry.semi[i] && self.phi_index[i] != NONE {
+                        self.state.phi[c][i] = v;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Move the contacts to new voltages; the doped region of each ohmic
+    /// contact follows it rigidly, which is nearly where it ends up.
+    fn move_contacts(&mut self, to: &[f64]) {
+        for k in 0..to.len() {
+            let dv = to[k] - self.bias[k];
+            if dv != 0.0 && self.device.contacts[k].barrier.is_none() {
+                for i in &self.region[k] {
+                    self.state.psi[*i] += dv;
+                    let majority = if self.device.donors[*i] >= self.device.acceptors[*i] { 0 } else { 1 };
+                    if self.solved[majority] {
+                        self.state.phi[majority][*i] += dv;
+                    }
+                }
+            }
+            self.bias[k] = to[k];
+        }
+        self.hold_contacts();
+    }
+
+    /// The net charge of a silicon point in elementary charges per cm^3,
+    /// with its derivatives to the potential and the two quasi-Fermi
+    /// potentials.
+    fn charge(&self, i: usize, psi: f64) -> Dual<3> {
+        let m = &self.material;
+        let psi = Dual::<3>::var(psi, 0);
+        let eta = [(psi - Dual::var(self.state.phi[0][i], 1)) / m.vt, (Dual::var(self.state.phi[1][i], 2) - psi - m.gap) / m.vt];
+        let free = |c: usize| (m.all[c].ln(eta[c]) + m.ln_states[c]).exp();
+        let ionised = |c: usize, total: f64| {
+            if total <= 0.0 || self.level[c][i].is_nan() {
+                return Dual::c(total.max(0.0));
+            }
+            let z = eta[c] + (self.level[c][i] + m.ln_degeneracy(if c == 0 { Carrier::Electron } else { Carrier::Hole }));
+            let (f, g) = occupation(z.v);
+            z.chain(total * f, -total * g)
+        };
+        free(1) - free(0) + ionised(0, self.device.donors[i]) - ionised(1, self.device.acceptors[i])
+    }
+
+    /// Poisson's equation at every free point, in volts (each row divided
+    /// by the couplings of its point); with `matrix`, its Jacobian too.
+    /// Returns the residual.
+    fn poisson_equation(&mut self, psi: &[f64], matrix: bool) -> Vec<f64> {
+        let mut r = vec![0.0; self.poisson.pattern.n];
+        if matrix {
+            self.poisson.begin();
+        }
+        for i in 0..psi.len() {
+            let k = self.psi_index[i];
+            if k == NONE {
+                continue;
+            }
+            let rho = if self.geometry.semi[i] { self.charge(i, psi[i]) } else { Dual::c(0.0) };
+            let scale = Q * self.geometry.area[i] / self.diagonal[i];
+            r[k] -= scale * rho.v;
+            if matrix {
+                self.poisson.add(k, k, 1.0 - scale * rho.d[0]);
+            }
+        }
+        for e in 0..self.geometry.edges.len() {
+            let Edge { a, b, c_eps, .. } = self.geometry.edges[e];
+            let (ka, kb) = (self.psi_index[a], self.psi_index[b]);
+            let d = psi[a] - psi[b];
+            if ka != NONE {
+                r[ka] += c_eps * d / self.diagonal[a];
+                if matrix && kb != NONE {
+                    self.poisson.add(ka, kb, -c_eps / self.diagonal[a]);
+                }
+            }
+            if kb != NONE {
+                r[kb] -= c_eps * d / self.diagonal[b];
+                if matrix && ka != NONE {
+                    self.poisson.add(kb, ka, -c_eps / self.diagonal[b]);
+                }
+            }
+        }
+        // each row was stamped as psi_i - sum(c psi_j) / sum(c): a held neighbour is in the residual only
+        r
+    }
+
+    /// Solve Poisson's equation for the potential at the present
+    /// quasi-Fermi potentials. Returns the largest change of the potential.
+    fn solve_poisson(&mut self) -> Result<f64> {
+        let tol = self.controls.tolerance * self.material.vt;
+        let mut psi = self.state.psi.clone();
+        let start = psi.clone();
+        let norm = |r: &[f64]| r.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        for _ in 0..self.controls.max_iterations {
+            let mut r = self.poisson_equation(&psi, true);
+            let before = norm(&r);
+            r.iter_mut().for_each(|x| *x = -*x);
+            self.poisson.solve(&mut r)?;
+            self.factorisations += 1;
+            let step = norm(&r);
+            // no point moves by more than a volt in one iteration
+            let mut t = if step > 1.0 { 1.0 / step } else { 1.0 };
+            let mut trial = psi.clone();
+            loop {
+                for i in 0..psi.len() {
+                    if self.psi_index[i] != NONE {
+                        trial[i] = psi[i] + t * r[self.psi_index[i]];
+                    }
+                }
+                if step < tol {
+                    break;
+                }
+                let after = norm(&self.poisson_equation(&trial, false));
+                // (a residual of 1e-14 V is the rounding of the sums)
+                if after.is_finite() && (after < before || before < 1e-14) {
+                    break;
+                }
+                t *= 0.5;
+                if t < 1e-10 {
+                    bail!("Poisson's equation: no step lowers the residual ({before:.3e} V)");
+                }
+            }
+            psi = trial;
+            if step < tol {
+                let moved = psi.iter().zip(&start).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+                self.state.psi = psi;
+                return Ok(moved);
+            }
+        }
+        bail!("Poisson's equation did not converge in {} iterations", self.controls.max_iterations)
+    }
+
+    /// What the flux of a carrier along an edge is made of, with derivatives
+    /// to the potentials of `a` and `b` and the quasi-Fermi potentials of
+    /// `a` and `b`.
+    fn edge_terms(&self, carrier: usize, e: &Edge) -> EdgeTerms {
+        let m = &self.material;
+        // holes are electrons in potentials of the opposite sign
+        let sign = if carrier == 0 { 1.0 } else { -1.0 };
+        let offset = if carrier == 0 { 0.0 } else { m.gap / m.vt };
+        let (pa, pb) = (Dual::<4>::var(self.state.psi[e.a], 0) * sign, Dual::<4>::var(self.state.psi[e.b], 1) * sign);
+        let (fa, fb) = (Dual::<4>::var(self.state.phi[carrier][e.a], 2) * sign, Dual::<4>::var(self.state.phi[carrier][e.b], 3) * sign);
+        let (eta_a, eta_b) = ((pa - fa) / m.vt - offset, (pb - fb) / m.vt - offset);
+        let st = &m.mobile[carrier];
+        let (la, lb) = (st.ln(eta_a), st.ln(eta_b));
+        // the diffusion enhancement along the edge: the step of eta over the step of the logarithm of the density
+        let de = eta_b - eta_a;
+        let g = if de.v.abs() > 1e-3 { de / (lb - la) } else { st.slope((eta_a + eta_b) * 0.5).recip() };
+        // The mobility falls with the field along the edge so that the drift velocity saturates (Caughey and
+        // Thomas: exponent 2 for electrons, 1 for holes). The field is that of the potential, the component
+        // along the current: the equation stays linear in the density at a given potential.
+        let mut mobility = Dual::<4>::c(m.mobility[carrier]);
+        if m.saturation[carrier] > 0.0 {
+            let r = (pb - pa) * (m.mobility[carrier] / (e.len * m.saturation[carrier]));
+            mobility = if carrier == 0 { mobility / (r * r + 1.0).sqrt() } else { mobility / ((r * r + 1e-30).sqrt() + 1.0) };
+        }
+        EdgeTerms { scale: (mobility * g * (m.vt * e.c_semi)).ln() + m.ln_states[carrier], la, lb, x: (pb - pa) / (g * m.vt), delta: (fb - fa) / (g * m.vt) }
+    }
+
+    /// The flux of a carrier along an edge from `a` to `b`, in carriers per
+    /// second and cm of depth, as `exp(A) * M`.
+    fn flux(&self, carrier: usize, e: &Edge) -> (Dual<4>, Dual<4>) {
+        let t = self.edge_terms(carrier, e);
+        if t.delta.v >= 0.0 {
+            (t.scale + t.la + ln_bernoulli(-t.x), -((-t.delta).exp_m1()))
+        } else {
+            (t.scale + t.lb + ln_bernoulli(t.x), t.delta.exp_m1())
+        }
+    }
+
+    /// The recombination of a point times its area is `exp(a) * (1 -
+    /// exp(-split))`: `a` (the logarithm of the rate of capture) and
+    /// `split` (the distance of the two quasi-Fermi potentials in `kT/q`),
+    /// with derivatives to its potential and its two quasi-Fermi potentials.
+    fn recombination_terms(&self, i: usize) -> (Dual<3>, Dual<3>) {
+        let m = &self.material;
+        let psi = Dual::<3>::var(self.state.psi[i], 0);
+        let (fn_, fp) = (Dual::<3>::var(self.state.phi[0][i], 1), Dual::<3>::var(self.state.phi[1][i], 2));
+        let ln_n = m.mobile[0].ln((psi - fn_) / m.vt) + m.ln_states[0];
+        let ln_p = m.mobile[1].ln((fp - psi - m.gap) / m.vt) + m.ln_states[1];
+        // traps at mid-gap: n1 = p1 = the intrinsic density
+        let ln_ni = 0.5 * (m.ln_states[0] + m.ln_states[1] - m.gap / m.vt);
+        let terms = [ln_n + m.lifetime[1].ln(), ln_p + m.lifetime[0].ln(), Dual::c(ln_ni + m.lifetime[1].ln()), Dual::c(ln_ni + m.lifetime[0].ln())];
+        let top = terms.iter().fold(f64::NEG_INFINITY, |t, x| t.max(x.v));
+        let den = (terms[0] - top).exp() + (terms[1] - top).exp() + (terms[2] - top).exp() + (terms[3] - top).exp();
+        (ln_n + ln_p - (den.ln() + top) + self.geometry.area[i].ln(), (fp - fn_) / m.vt)
+    }
+
+    /// The net recombination of a point times its area, as `exp(A) * M`.
+    fn recombination(&self, i: usize) -> (Dual<3>, Dual<3>) {
+        let (a, split) = self.recombination_terms(i);
+        if split.v >= 0.0 { (a, -((-split).exp_m1())) } else { (a - split, split.exp_m1()) }
+    }
+
+    fn recombines(&self) -> bool {
+        self.solved[0] && self.solved[1] && self.material.physics.recombination
+    }
+
+    /// The three equations together at the present state: Poisson's in
+    /// volts, each continuity equation divided by the largest term of its
+    /// row (by `fixed` when given, so that two states can be compared);
+    /// with `matrix`, their Jacobian too. Returns the residual and the
+    /// logarithms of the row divisors.
+    fn coupled_equations(&mut self, matrix: bool, fixed: Option<&[Vec<f64>; 2]>) -> (Vec<f64>, [Vec<f64>; 2]) {
+        let nn = self.device.nodes();
+        let mut r = vec![0.0; self.coupled.pattern.n];
+        if matrix {
+            self.coupled.begin();
+        }
+        for i in 0..nn {
+            let k = self.psi_index[i];
+            if k == NONE {
+                continue;
+            }
+            let rho = if self.geometry.semi[i] { self.charge(i, self.state.psi[i]) } else { Dual::c(0.0) };
+            let scale = Q * self.geometry.area[i] / self.diagonal[i];
+            r[k] -= scale * rho.v;
+            if matrix {
+                self.coupled.add(k, k, 1.0 - scale * rho.d[0]);
+                for c in 0..2 {
+                    if self.offset[c] != NONE && self.phi_index[i] != NONE {
+                        self.coupled.add(k, self.offset[c] + self.phi_index[i], -scale * rho.d[1 + c]);
+                    }
+                }
+            }
+        }
+        for e in 0..self.geometry.edges.len() {
+            let Edge { a, b, c_eps, .. } = self.geometry.edges[e];
+            let (ka, kb) = (self.psi_index[a], self.psi_index[b]);
+            let d = self.state.psi[a] - self.state.psi[b];
+            if ka != NONE {
+                r[ka] += c_eps * d / self.diagonal[a];
+                if matrix && kb != NONE {
+                    self.coupled.add(ka, kb, -c_eps / self.diagonal[a]);
+                }
+            }
+            if kb != NONE {
+                r[kb] -= c_eps * d / self.diagonal[b];
+                if matrix && ka != NONE {
+                    self.coupled.add(kb, ka, -c_eps / self.diagonal[b]);
+                }
+            }
+        }
+        let both = self.recombines();
+        let edges: Vec<usize> = (0..self.geometry.edges.len()).filter(|e| self.geometry.edges[*e].c_semi > 0.0).collect();
+        let lost: Vec<(Dual<3>, Dual<3>)> = if both { (0..nn).map(|i| if self.phi_index[i] != NONE { self.recombination(i) } else { (Dual::c(0.0), Dual::c(0.0)) }).collect() } else { vec![] };
+        let mut tops = [vec![], vec![]];
+        for carrier in 0..2 {
+            let at = self.offset[carrier];
+            if at == NONE {
+                continue;
+            }
+            let fluxes: Vec<(Dual<4>, Dual<4>)> = edges.iter().map(|e| self.flux(carrier, &self.geometry.edges[*e])).collect();
+            let top = match fixed {
+                Some(f) => f[carrier].clone(),
+                None => {
+                    let mut top = vec![f64::NEG_INFINITY; nn];
+                    for (k, e) in edges.iter().enumerate() {
+                        let Edge { a, b, .. } = self.geometry.edges[*e];
+                        top[a] = top[a].max(fluxes[k].0.v);
+                        top[b] = top[b].max(fluxes[k].0.v);
+                    }
+                    if both {
+                        for i in 0..nn {
+                            if self.phi_index[i] != NONE {
+                                top[i] = top[i].max(lost[i].0.v);
+                            }
+                        }
+                    }
+                    top
+                }
+            };
+            for (k, e) in edges.iter().enumerate() {
+                let Edge { a, b, .. } = self.geometry.edges[*e];
+                let (ln, m) = fluxes[k];
+                // the flux leaves a and enters b
+                for (node, out, own, far) in [(a, 1.0, 2, 3), (b, -1.0, 3, 2)] {
+                    let row = self.phi_index[node];
+                    if row == NONE {
+                        continue;
+                    }
+                    let other = if node == a { b } else { a };
+                    let w = out * (ln.v - top[node]).exp();
+                    r[at + row] += w * m.v;
+                    if matrix {
+                        let d = |k: usize| w * (ln.d[k] * m.v + m.d[k]);
+                        self.coupled.add(at + row, at + row, d(own));
+                        if self.phi_index[other] != NONE {
+                            self.coupled.add(at + row, at + self.phi_index[other], d(far));
+                        }
+                        if self.psi_index[node] != NONE {
+                            self.coupled.add(at + row, self.psi_index[node], d(own - 2));
+                        }
+                        if self.psi_index[other] != NONE {
+                            self.coupled.add(at + row, self.psi_index[other], d(far - 2));
+                        }
+                    }
+                }
+            }
+            if both {
+                for i in 0..nn {
+                    let k = self.phi_index[i];
+                    if k == NONE {
+                        continue;
+                    }
+                    let (ln, m) = lost[i];
+                    let w = (ln.v - top[i]).exp();
+                    r[at + k] += w * m.v;
+                    if matrix {
+                        let d = |k: usize| w * (ln.d[k] * m.v + m.d[k]);
+                        if self.psi_index[i] != NONE {
+                            self.coupled.add(at + k, self.psi_index[i], d(0));
+                        }
+                        self.coupled.add(at + k, self.offset[0] + k, d(1));
+                        self.coupled.add(at + k, self.offset[1] + k, d(2));
+                    }
+                }
+            }
+            tops[carrier] = top;
+        }
+        (r, tops)
+    }
+
+    /// Move the state from `base` by the fraction `t` of a Newton step.
+    /// The potential takes its step as it is. The density of a carrier
+    /// follows the two parts of its step each in the variable its equation
+    /// is nearly linear in: the part from the potential in the potential
+    /// (what Poisson's equation sees), the part from the quasi-Fermi
+    /// potential as the ratio of densities it means (what a continuity
+    /// equation sees: a ratio below 1e-8 cannot be told from zero and is
+    /// taken as that). Where the two parts oppose, what is left of the
+    /// larger. Returns the largest change, in `kT/q`.
+    fn apply(&mut self, base: &State, step: &[f64], t: f64) -> f64 {
+        let m = self.material.clone();
+        let mut moved = 0.0f64;
+        for i in 0..self.device.nodes() {
+            let dpsi = if self.psi_index[i] != NONE { t * step[self.psi_index[i]] } else { 0.0 };
+            self.state.psi[i] = base.psi[i] + dpsi;
+            moved = moved.max(dpsi.abs() / m.vt);
+            for c in 0..2 {
+                if self.offset[c] == NONE || self.phi_index[i] == NONE {
+                    continue;
+                }
+                let sign = if c == 0 { 1.0 } else { -1.0 };
+                let offset = if c == 0 { 0.0 } else { m.gap / m.vt };
+                let st = &m.mobile[c];
+                let eta = sign * (base.psi[i] - base.phi[c][i]) / m.vt - offset;
+                let dphi = t * step[self.offset[c] + self.phi_index[i]];
+                let (a, b) = (sign * dpsi / m.vt, -sign * dphi / m.vt);
+                // what the quasi-Fermi potential's part adds to eta, as a ratio of densities from `at`
+                let ratio = |at: f64, by: f64| st.shift(at, (1.0 + st.eval(at).1 * by).clamp(1e-8, 1e300).ln());
+                let change = if a * b >= 0.0 {
+                    ratio(eta + a, b)
+                } else if a.abs() >= b.abs() {
+                    b
+                } else {
+                    ratio(eta, a + b) - a
+                };
+                // (a step this small is the step itself, to its last digit)
+                let change = if (change - b).abs() <= 1e-9 * b.abs() { dphi } else { -sign * m.vt * change };
+                moved = moved.max(change.abs() / m.vt);
+                self.state.phi[c][i] = base.phi[c][i] + change;
+            }
+        }
+        moved
+    }
+
+    /// Newton's method on the three equations together, from the present
+    /// state. False, and the state as it was, where it does not get there.
+    fn newton(&mut self) -> Result<bool> {
+        let saved = self.state.clone();
+        let vt = self.material.vt;
+        let np = self.poisson.pattern.n;
+        // Poisson's rows in kT/q, the continuity rows as fractions of their largest term
+        let size = |r: &[f64]| r.iter().enumerate().fold(0.0f64, |m, (k, x)| m.max(if k < np { x.abs() / vt } else { x.abs() }));
+        for _ in 0..self.controls.newton_iterations {
+            let (mut r, tops) = self.coupled_equations(true, None);
+            let before = size(&r);
+            r.iter_mut().for_each(|x| *x = -*x);
+            if self.coupled.solve(&mut r).is_err() {
+                break;
+            }
+            self.factorisations += 1;
+            let base = self.state.clone();
+            // no potential moves by more than a volt in one iteration
+            let far = r[..np].iter().fold(0.0f64, |m, x| m.max(x.abs()));
+            let mut t = if far > 1.0 { 1.0 / far } else { 1.0 };
+            let mut longer = f64::INFINITY;
+            loop {
+                let moved = self.apply(&base, &r, t);
+                if t == 1.0 && moved < self.controls.tolerance {
+                    return Ok(true);
+                }
+                let after = size(&self.coupled_equations(false, Some(&tops)).0);
+                // (below 1e-12 the residual is the rounding of its sums)
+                if after.is_finite() && (after < before || before < 1e-12) {
+                    break;
+                }
+                // (a shorter step that moves as far is one of densities falling to nothing: Gummel's ground)
+                t *= 0.5;
+                if t < 1e-3 || moved > 0.7 * longer {
+                    self.state = saved;
+                    return Ok(false);
+                }
+                longer = moved;
+            }
+        }
+        self.state = saved;
+        Ok(false)
+    }
+
+    /// One step of Gummel's iteration for a carrier: its continuity
+    /// equation at the present potential, with the diffusion enhancement of
+    /// every edge as it is now. That equation is linear in the densities,
+    /// and its solution is positive whatever the state it starts from. The
+    /// unknown is the ratio of the new density of each point to its present
+    /// one. Returns the largest change of the quasi-Fermi potential, in
+    /// `kT/q`.
+    fn continuity_step(&mut self, carrier: usize) -> Result<(f64, bool)> {
+        let m = self.material.clone();
+        let nn = self.device.nodes();
+        let sign = if carrier == 0 { 1.0 } else { -1.0 };
+        let offset = if carrier == 0 { 0.0 } else { m.gap / m.vt };
+        let both = self.recombines();
+        let edges: Vec<usize> = (0..self.geometry.edges.len()).filter(|e| self.geometry.edges[*e].c_semi > 0.0).collect();
+        // the flux from a to b is exp(parts.0) of the ratio at a less exp(parts.1) of the ratio at b
+        let parts: Vec<(f64, f64)> = edges
+            .iter()
+            .map(|e| {
+                let t = self.edge_terms(carrier, &self.geometry.edges[*e]);
+                ((t.scale + t.la + ln_bernoulli(-t.x)).v, (t.scale + t.lb + ln_bernoulli(t.x)).v)
+            })
+            .collect();
+        // capture is proportional to the density, release is not
+        let lost: Vec<(f64, f64)> = if both { (0..nn).map(|i| if self.phi_index[i] != NONE { let (a, split) = self.recombination_terms(i); (a.v, a.v - split.v) } else { (0.0, 0.0) }).collect() } else { vec![] };
+        let mut top = vec![f64::NEG_INFINITY; nn];
+        for (k, e) in edges.iter().enumerate() {
+            let Edge { a, b, .. } = self.geometry.edges[*e];
+            top[a] = top[a].max(parts[k].0).max(parts[k].1);
+            top[b] = top[b].max(parts[k].0).max(parts[k].1);
+        }
+        if both {
+            for i in 0..nn {
+                if self.phi_index[i] != NONE {
+                    top[i] = top[i].max(lost[i].0).max(lost[i].1);
+                }
+            }
+        }
+        let stamps = &mut self.continuity[carrier];
+        stamps.begin();
+        let mut r = vec![0.0; stamps.pattern.n];
+        for (k, e) in edges.iter().enumerate() {
+            let Edge { a, b, .. } = self.geometry.edges[*e];
+            let (ka, kb) = (self.phi_index[a], self.phi_index[b]);
+            for (row, other, node, own, far) in [(ka, kb, a, parts[k].0, parts[k].1), (kb, ka, b, parts[k].1, parts[k].0)] {
+                if row == NONE {
+                    continue;
+                }
+                stamps.add(row, row, (own - top[node]).exp());
+                if other != NONE {
+                    stamps.add(row, other, -(far - top[node]).exp());
+                } else {
+                    // a contact keeps its density
+                    r[row] += (far - top[node]).exp();
+                }
+            }
+        }
+        if both {
+            for i in 0..nn {
+                let k = self.phi_index[i];
+                if k != NONE {
+                    stamps.add(k, k, (lost[i].0 - top[i]).exp());
+                    r[k] += (lost[i].1 - top[i]).exp();
+                }
+            }
+        }
+        stamps.solve(&mut r)?;
+        self.factorisations += 1;
+        let (mut moved, mut floored) = (0.0f64, false);
+        for i in 0..nn {
+            let k = self.phi_index[i];
+            if k == NONE {
+                continue;
+            }
+            if r[k].is_nan() {
+                bail!("the continuity equation of the {} has no solution", if carrier == 0 { "electrons" } else { "holes" });
+            }
+            // (next to ratios of order one, a ratio below 1e-8 is known no better than as zero: it is taken as 1e-8)
+            let ratio = r[k].max(1e-8);
+            floored |= r[k] < 1e-8;
+            let st = &m.mobile[carrier];
+            let eta = sign * (self.state.psi[i] - self.state.phi[carrier][i]) / m.vt - offset;
+            // (the logarithm of a ratio next to one, from its distance to one)
+            let change = st.shift(eta, if (ratio - 1.0).abs() < 0.5 { (ratio - 1.0).ln_1p() } else { ratio.ln() });
+            moved = moved.max(change.abs());
+            self.state.phi[carrier][i] -= sign * m.vt * change;
+        }
+        Ok((moved, floored))
+    }
+
+    /// The continuity equation of a carrier at the present potential, solved
+    /// again wherever a density fell by more than one solution can tell.
+    fn solve_continuity(&mut self, carrier: usize) -> Result<f64> {
+        let mut most = 0.0f64;
+        for _ in 0..self.controls.max_iterations {
+            let (moved, floored) = self.continuity_step(carrier)?;
+            most = most.max(moved);
+            if !floored {
+                return Ok(most);
+            }
+        }
+        bail!("the continuity equation of the {} did not settle in {} solutions", if carrier == 0 { "electrons" } else { "holes" }, self.controls.max_iterations)
+    }
+
+    /// The solution at the present contact voltages, from the present
+    /// state: Poisson's equation at the present quasi-Fermi potentials,
+    /// then Newton's method on the three equations together; where that
+    /// does not get there, a round of Gummel's iteration (each continuity
+    /// equation, then Poisson's) and Newton's method again. Returns the
+    /// number of rounds.
+    fn settle(&mut self) -> Result<usize> {
+        self.solve_poisson()?;
+        if !(self.solved[0] || self.solved[1]) {
+            return Ok(1);
+        }
+        for round in 1..=self.controls.max_iterations {
+            if self.newton()? {
+                return Ok(round);
+            }
+            let mut moved = 0.0f64;
+            for c in 0..2 {
+                if self.solved[c] {
+                    moved = moved.max(self.solve_continuity(c)?);
+                }
+            }
+            moved = moved.max(self.solve_poisson()? / self.material.vt);
+            if moved < self.controls.tolerance {
+                return Ok(round);
+            }
+        }
+        bail!("the potential and the carriers did not settle in {} rounds", self.controls.max_iterations)
+    }
+
+    /// The solution with the contacts at these voltages (one per contact,
+    /// in the order of the device), reached from the present solution in
+    /// steps no larger than the controls allow, halved where a step fails.
+    pub fn solve(&mut self, to: &[f64]) -> Result<Effort> {
+        if to.len() != self.bias.len() {
+            bail!("{} voltages for {} contacts", to.len(), self.bias.len());
+        }
+        let from = self.bias.clone();
+        let span = from.iter().zip(to).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+        let pieces = ((span / self.controls.max_step).ceil() as usize).max(1);
+        let mut effort = Effort::default();
+        let before = self.factorisations;
+        let mut at = 0.0;
+        let mut piece = 1.0 / pieces as f64;
+        while at < 1.0 {
+            let next = (at + piece).min(1.0);
+            let target: Vec<f64> = from.iter().zip(to).map(|(a, b)| a + (b - a) * next).collect();
+            let saved = (self.state.clone(), self.bias.clone());
+            self.move_contacts(&target);
+            match self.settle() {
+                Ok(rounds) => {
+                    effort.rounds += rounds;
+                    effort.steps += 1;
+                    at = next;
+                }
+                Err(e) => {
+                    effort.retries += 1;
+                    (self.state, self.bias) = saved;
+                    piece *= 0.5;
+                    if piece * span < 1e-6 {
+                        return Err(e.context(format!("no solution beyond {:?} V on the way to {to:?} V", self.bias)));
+                    }
+                }
+            }
+        }
+        effort.factorisations = self.factorisations - before;
+        Ok(effort)
+    }
+
+    /// The current into the device at every contact (amperes, and its
+    /// logarithm).
+    ///
+    /// What enters at a contact crosses any surface around it, less what
+    /// recombines inside. The surface taken for each carrier is where its
+    /// quasi-Fermi potential leaves the value of the contact: inside, in
+    /// the conducting region the contact sits on, a small current drops
+    /// less than the last digit of the potential; at that surface it is a
+    /// logarithm and a factor of order one, whatever its size.
+    pub fn terminals(&self) -> Vec<Terminal> {
+        let nn = self.device.nodes();
+        let both = self.recombines();
+        let edges: Vec<&Edge> = self.geometry.edges.iter().filter(|e| e.c_semi > 0.0).collect();
+        let mut next = vec![vec![]; nn];
+        for e in &edges {
+            next[e.a].push(e.b);
+            next[e.b].push(e.a);
+        }
+        let unit = Q * self.device.width;
+        let mut out = vec![];
+        for (k, contact) in self.device.contacts.iter().enumerate() {
+            let mut terms: Vec<(f64, f64)> = vec![];
+            if contact.barrier.is_none() {
+                let mut inside = [vec![false; nn], vec![false; nn]];
+                for c in 0..2 {
+                    if !self.solved[c] {
+                        continue;
+                    }
+                    let mut queue = contact.nodes.clone();
+                    for n in &queue {
+                        inside[c][*n] = true;
+                    }
+                    while let Some(i) = queue.pop() {
+                        for j in &next[i] {
+                            if !inside[c][*j] && self.contact_of[*j] == NONE && (self.state.phi[c][*j] - self.bias[k]).abs() <= 1e-3 * self.material.vt {
+                                inside[c][*j] = true;
+                                queue.push(*j);
+                            }
+                        }
+                    }
+                    // electrons that leave a contact carry current out of the device, holes into it
+                    let charge = if c == 0 { -1.0 } else { 1.0 };
+                    for e in &edges {
+                        if inside[c][e.a] != inside[c][e.b] {
+                            let (ln, m) = self.flux(c, e);
+                            terms.push((ln.v, if inside[c][e.a] { charge * m.v } else { -charge * m.v }));
+                        }
+                    }
+                }
+                if both {
+                    // (inside both surfaces an electron and a hole go together)
+                    for i in 0..nn {
+                        if self.phi_index[i] != NONE && inside[0][i] != inside[1][i] {
+                            let (ln, m) = self.recombination(i);
+                            terms.push((ln.v, if inside[1][i] { m.v } else { -m.v }));
+                        }
+                    }
+                }
+            }
+            let top = terms.iter().fold(f64::NEG_INFINITY, |m, x| m.max(x.0));
+            let sum: f64 = terms.iter().map(|(ln, m)| (ln - top).exp() * m).sum();
+            let ln_current = if sum == 0.0 || top == f64::NEG_INFINITY { f64::NEG_INFINITY } else { unit.ln() + top + sum.abs().ln() };
+            out.push(Terminal { contact: contact.name.clone(), current: if ln_current == f64::NEG_INFINITY { 0.0 } else { sum.signum() * ln_current.exp() }, ln_current, sign: sum.signum() });
+        }
+        out
+    }
+
+    /// The natural logarithms of the electron and hole densities (cm^-3) at
+    /// every silicon point (NaN elsewhere).
+    pub fn ln_densities(&self) -> [Vec<f64>; 2] {
+        let m = &self.material;
+        let mut out = [vec![f64::NAN; self.device.nodes()], vec![f64::NAN; self.device.nodes()]];
+        for i in 0..self.device.nodes() {
+            if self.geometry.semi[i] {
+                out[0][i] = m.all[0].eval((self.state.psi[i] - self.state.phi[0][i]) / m.vt).0 + m.ln_states[0];
+                out[1][i] = m.all[1].eval((self.state.phi[1][i] - self.state.psi[i] - m.gap) / m.vt).0 + m.ln_states[1];
+            }
+        }
+        out
+    }
+
+    /// The net charge of the silicon per cm of depth (C/cm): what Gauss's
+    /// law says the contacts hold together, with the opposite sign.
+    pub fn total_charge(&self) -> f64 {
+        (0..self.device.nodes()).filter(|i| self.geometry.semi[*i]).map(|i| Q * self.geometry.area[i] * self.charge(i, self.state.psi[i]).v).sum()
+    }
+
+    /// The charge density (C/cm^3) a silicon point would have at the
+    /// potential `psi` with its present quasi-Fermi potentials.
+    pub fn charge_density(&self, i: usize, psi: f64) -> f64 {
+        Q * self.charge(i, psi).v
+    }
+
+    /// The potential of a neutral silicon point at zero quasi-Fermi
+    /// potentials.
+    pub fn neutral(&self, i: usize) -> f64 {
+        self.neutral[i]
+    }
+}
