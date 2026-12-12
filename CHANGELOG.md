@@ -11,7 +11,9 @@
   transition, exponential band tails (the subthreshold swing stops falling
   near 40 K with them, as in measured transistors), velocity saturation,
   Shockley-Read-Hall recombination and bias-dependent mobility. The
-  default includes bulk impurity, phonon and interface scattering.
+  default includes bulk impurity, phonon and interface scattering. Inversion
+  carriers screen charged impurities. The bulk builder accepts either channel
+  polarity, with measured electron and hole mobility regressions.
   Constant mobility remains selectable. Optional donor and acceptor
   interface states contribute sheet charge, and a normal subband solver
   adds quantum confinement. Results include effective mobility, contact

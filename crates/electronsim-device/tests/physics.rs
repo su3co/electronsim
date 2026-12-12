@@ -479,3 +479,51 @@ fn a_single_reservoir_keeps_a_frozen_capacitor_in_equilibrium_at_each_gate_bias(
         assert!(sim.terminals().iter().all(|terminal| terminal.current == 0.0));
     }
 }
+
+#[test]
+fn hole_inversion_mobility_follows_takagis_measured_curve() {
+    // Takagi et al. (1994), Fig. 2, lower branch, 300 K, (100) silicon.
+    let measured = [(0.1,177.),(0.2,131.),(0.3,110.),(0.4,96.),(0.5,85.),
+        (0.6,76.),(0.7,69.),(0.8,63.),(0.9,58.),(0.95,56.)];
+    let m = Material::silicon(300.0, &Physics::default()).unwrap();
+    let mut si = layer("silicon", 6e-5, 7.8e15, 0.0);
+    si.spacing = Some(5e-9);
+    si.max_spacing = Some(5e-7);
+    let mut mos = stack(vec![layer("oxide",2.5e-7,0.0,0.0),si],"gate","body");
+    mos.gate_barrier = m.gap;
+    let mut sim = Simulation::new(mos.build().unwrap(),m.clone(),Controls::default()).unwrap();
+    let mut curve = vec![];
+    for k in 0..=140 {
+        sim.solve(&[0.1-0.025*k as f64,0.0]).unwrap();
+        let log = sim.ln_densities();
+        let sheet: f64 = log[1].iter().zip(&sim.geometry.area).filter(|(_,a)| **a>0.0).map(|(l,a)| l.exp()*a).sum();
+        let field = 1e-6*(-sim.contact_charges()[0] - (2.0/3.0)*Q*sheet)/m.eps;
+        curve.push((field,sim.effective_mobility().0[1]));
+    }
+    let mut worst: f64 = 0.0;
+    for (field, reference) in measured {
+        let w = curve.windows(2).find(|w| w[0].0 <= field && field <= w[1].0).unwrap();
+        let mu = w[0].1+(w[1].1-w[0].1)*(field-w[0].0)/(w[1].0-w[0].0);
+        println!("Hole {field:.2} MV/cm: {mu:.1} vs {reference}");
+        worst = worst.max((mu/reference-1.0).abs());
+    }
+    assert!(worst < 0.15, "maximum relative error {worst}");
+}
+
+#[test]
+fn complementary_devices_mirror_when_the_carrier_parameters_match() {
+    let physics = Physics { nc: Some(2.5e19), nv: Some(2.5e19), hole_mobility: 400., ..textbook() };
+    let mut curves = vec![];
+    for (channel,sign) in [("n",1.),("p",-1.)] {
+        let spec = Spec {temperature:300., physics:physics.clone(), controls:Controls::default(), bias:vec![],
+            structure:Structure::Mosfet(Mosfet { channel:channel.into(),..Default::default() })};
+        let mut sim = simulation(&spec).unwrap();
+        let mut curve = vec![];
+        for gate in [0.,0.2,0.4,0.6] {
+            sim.solve(&[0.,sign*0.01,sign*gate,0.]).unwrap();
+            curve.push(sign*sim.terminals()[1].current);
+        }
+        curves.push(curve);
+    }
+    for (n,p) in curves[0].iter().zip(&curves[1]) { assert!((p/n-1.0).abs()<1e-5); }
+}

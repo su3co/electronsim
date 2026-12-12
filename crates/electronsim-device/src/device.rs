@@ -342,6 +342,7 @@ impl Stack {
 #[serde(default, deny_unknown_fields)]
 pub struct Mosfet {
     /// `n` or `p`: the carriers of the channel.
+    #[serde(rename = "polarity", alias = "channel")]
     pub channel: String,
     /// The distance between the two junctions at the surface.
     pub gate_length: f64,

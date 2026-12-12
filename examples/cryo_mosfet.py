@@ -19,10 +19,11 @@ GATE = np.linspace(0.0, 1.2, 61)
 CASES = [(300.0, 0.0), (77.0, 0.0), (4.2, 0.0), (300.0, 3.5e-3), (77.0, 3.5e-3), (4.2, 3.5e-3), (1.0, 3.5e-3), (0.1, 3.5e-3)]
 
 
-def curve(temperature, tail_width):
+def curve(temperature, tail_width, polarity="n"):
     """The drain current of the default 250 nm n-channel transistor (1 um
     wide) against its gate voltage, at 50 mV on the drain."""
-    return device.mosfet(temperature, [{"drain": 0.05}] + device.sweep("gate", GATE), physics={"tail_width": tail_width})
+    sign = 1 if polarity == "n" else -1
+    return device.mosfet(temperature, [{"drain": sign * 0.05}] + device.sweep("gate", sign * GATE), polarity=polarity, physics={"tail_width": tail_width})
 
 
 def run():
@@ -38,6 +39,9 @@ if __name__ == "__main__":
     print("    T (K)  tail (meV)  log10 Id(0 V)  swing (mV/dec)  Id(1.2 V) (uA/um)  time (s)  peak electron mobility (cm²/Vs)")
     for row in run():
         print(f"{row['temperature']:9.1f}  {row['tail'] * 1e3:10.1f}  {row['off']:13.1f}  {row['swing']:14.2f}  {row['on'] * 1e6:17.2f}  {row['seconds']:8.2f}  {row['peak_mu']:10.1f}")
+
+    p = curve(4.2, 0.0035, "p")
+    print(f"4.2 K pMOS on-current {p.current('drain')[-1]*1e6:.2f} µA")
 
     # Quasi-static C-V of a frozen-out substrate, including the movement
     # of occupied inversion subbands with gate bias.

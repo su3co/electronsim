@@ -152,7 +152,7 @@ def _spec(temperature: float, structure: dict, bias, physics, controls) -> dict:
 def mosfet(temperature: float, bias, *, physics: dict | None = None, controls: dict | None = None, **structure) -> Result:
     """A planar bulk MOSFET in cross-section, with the contacts `source`,
     `drain`, `gate` and `body`. Without further arguments it is an n-channel
-    transistor 250 nm long; `channel="p"`, `gate_length`, `oxide_thickness`,
+    transistor 250 nm long; `polarity="p"`, `gate_length`, `oxide_thickness`,
     `substrate_doping`, `width` and the others set it (lengths in cm)."""
     return run(_spec(temperature, {"mosfet": structure}, bias, physics, controls))
 

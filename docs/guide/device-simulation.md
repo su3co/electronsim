@@ -14,9 +14,9 @@ cold = device.mosfet(
     physics={"tail_width": 0.0035},
     bias=[{"drain": 0.05}] + device.sweep("gate", np.linspace(0, 1.2, 61)),
 )
-print(cold.swing())                     # 9.2 mV per decade below threshold
+print(cold.swing())                     # 8.8 mV per decade below threshold
 print(cold.log10_current("drain")[1])   # -40.8 at 0 V on the gate
-print(cold.current("drain")[-1])        # 7.53e-5 A at 1.2 V
+print(cold.current("drain")[-1])        # 1.09e-4 A at 1.2 V
 ```
 
 Lengths are in cm, densities in cm^-3, energies in eV, voltages in V and
@@ -44,18 +44,18 @@ drain, 61 bias points on a grid of 3330 points:
 
 ```text
     T (K)  tail (meV)  log10 Id(0 V)  swing (mV/dec)  Id(1.2 V) (µA/µm)
-    300.0         0.0           -8.8           71.36              54.01
-     77.0         0.0          -24.1           17.54              57.35
-      4.2         0.0         -336.2            0.95              75.05
-    300.0         3.5           -8.8           71.38              54.08
-     77.0         3.5          -23.8           17.54              57.50
-      4.2         3.5          -40.8            9.21              75.34
-      1.0         3.5          -40.6            9.22              89.60
-      0.1         3.5          -40.4            9.23             101.45
+    300.0         0.0           -8.8           71.33              58.61
+     77.0         0.0          -24.1           16.64              89.96
+      4.2         0.0         -336.2            0.95             108.67
+    300.0         3.5           -8.8           71.35              58.68
+     77.0         3.5          -23.8           17.19              90.17
+      4.2         3.5          -40.8            8.83             109.17
+      1.0         3.5          -40.6            8.95             110.97
+      0.1         3.5          -40.4            9.09             111.57
 ```
 
 Without band tails, the swing follows the temperature down to 0.95 mV per
-decade at 4.2 K. A 3.5 meV tail holds the swing near 9.2 mV per decade
+decade at 4.2 K. A 3.5 meV tail holds the swing near 9 mV per decade
 from 4.2 K to 0.1 K. The table uses the default surface mobility model.
 To reproduce curves from the constant-mobility solver, set
 `physics={"mobility_model": "constant"}`.
@@ -67,7 +67,7 @@ the contacts `source`, `drain`, `gate` and `body`:
 
 | Name | Meaning | Default |
 |---|---|---|
-| `channel` | `"n"` or `"p"` | `"n"` |
+| `polarity` (alias `channel`) | `"n"` or `"p"` | `"n"` |
 | `gate_length` | distance between the junctions at the surface | 250e-7 |
 | `oxide_thickness`, `oxide_permittivity` | the gate insulator | 2.5e-7, 3.9 |
 | `substrate_doping` | doping of the substrate | 5e17 |
@@ -182,8 +182,9 @@ continuity equations are requested.
 
 - A constant-mobility resistor obeys Ohm's law to 1e-9. A junction diode follows the ideal law within 5%.
 - Classical MOS charge satisfies the first integral of Poisson's equation within 1% from 300 K down to 0.1 K.
-- Room-temperature electron mobility agrees within 13.6% at ten measured fields spanning 0.1–1 MV/cm. The comparison uses sheet charge to determine effective field. [Takagi et al. (1994)](https://doi.org/10.1109/16.337449), [measurements reproduced in Sano, Fig. 4(b)](https://arxiv.org/abs/2604.22155).
-- For the default bulk nMOS at 1 mV drain bias, the largest mobility sampled in inversion is 495 cm²/(V s) at 300 K and 976 at 4.2 K. Inversion starts when the central surface electron density reaches the substrate doping. A published 28 nm bulk-CMOS study reports an approximately twofold increase in its low-field mobility parameter. A paired experimental peak-effective-mobility comparison is still open. [Bulk-CMOS low-field comparison](https://doi.org/10.1109/DCIS67520.2025.11281908).
+- Room-temperature electron mobility agrees within 14.0% at ten measured fields spanning 0.1–1 MV/cm. The comparison uses sheet charge to determine effective field. [Takagi et al. (1994)](https://doi.org/10.1109/16.337449), [measurements reproduced in Sano, Fig. 4(b)](https://arxiv.org/abs/2604.22155).
+- At 1 mV drain bias, the peak effective electron mobility in inversion rises from 517 to 2882 cm²/(V s) between 300 K and 4.2 K. The ratio of 5.58 lies between the measured ratios of about 4.5 and 6.9 for two conventional bulk devices. Inversion starts when the central surface electron density reaches the substrate doping. [Wong et al., Fig. 4, STD](https://in4.iue.tuwien.ac.at/pdfs/sispad2023/SISPAD2023_P-14.pdf) · [Thomas, Fig. 5.19, (100)](https://warwick.ac.uk/fac/sci/physics/research/condensedmatt/silicon/papers/theses/stephen_thomas_phd_thesis.pdf)
+- At 300 K, the hole mobility is within 6% of the measured (100) curve over the plotted 0.10–0.95 MV/cm range, using the hole sheet-charge coefficient 1/3. [Takagi et al., Fig. 2](https://doi.org/10.1109/16.337449)
 - A uniform trap band gives 85.46 mV/decade at 300 K against 83.63 from the depletion-plus-trap capacitance formula. At 4.2 K a 3.5 meV exponential edge band produces a local 9.15 mV/decade. A separate 1 µeV edge-band test gives 42.0, 41.5 and 40.7 mV/decade over 0.340–0.345 V at 4.2, 1 and 0.1 K. Deep-subthreshold slopes depend on the sampled gate interval.
 - A classical 30 nm oxide capacitor reaches 98.77% of oxide capacitance in accumulation and 98.92% in inversion at 300 K. The depletion value agrees with the series formula within 0.03%. A four-contact biased transistor passes the row-sum and independent charge-difference checks.
 - At a sheet density of 1e10 cm⁻², confinement shifts the gate voltage by 80.1 mV at 300 K and 106.3 mV at 4.2 K. Triangular-well estimates are 91.4 and 101.8 mV. Charge peaks at 1.27 nm at both temperatures, compared with 1.36 and 1.29 nm. Quantized transistor transport reaches inversion at 300, 77, 4.2, 1 and 0.1 K.

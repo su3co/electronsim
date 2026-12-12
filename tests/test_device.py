@@ -92,3 +92,10 @@ def test_surface_charge_scatterers_reduce_hole_mobility_in_a_reversed_stack():
     defects = device.stack(4.2, layers, gate, controls=controls, physics={"surface_scatterers": 1e12})
     assert 0 < defects.effective_mobility("hole")[0] < ideal.effective_mobility("hole")[0]
     np.testing.assert_allclose(defects.charge("bottom"), ideal.charge("bottom"), rtol=1e-10)
+
+
+def test_polarity_selects_the_complementary_channel():
+    spec = dict(temperature=77, bias=[{"drain": -0.01}, {"gate": -0.6}])
+    p = device.mosfet(**spec, polarity="p")
+    assert p.current("drain")[-1] < 0
+    np.testing.assert_array_equal(p.current("drain"), device.mosfet(**spec, channel="p").current("drain"))
