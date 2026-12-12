@@ -70,6 +70,8 @@ pub struct Geometry {
     pub area: Vec<f64>,
     pub edges: Vec<Edge>,
     pub interface_length: Vec<f64>,
+    /// Face-weighted permittivity of the insulator along a planar interface.
+    pub interface_eps: Vec<f64>,
     /// Nearest planar interface, the two Si nodes for d(psi)/dy, and signed inverse spacing.
     pub normal: Vec<Option<(usize, usize, usize, f64)>>,
 }
@@ -105,7 +107,7 @@ impl Device {
             Cell::Insulator(r) => r * EPS0,
             Cell::Silicon => eps_silicon,
         };
-        let mut g = Geometry { exists: vec![false; nx * ny], semi: vec![false; nx * ny], area: vec![0.0; nx * ny], edges: vec![], interface_length: vec![0.0; nx * ny], normal: vec![None; nx * ny] };
+        let mut g = Geometry { exists: vec![false; nx * ny], semi: vec![false; nx * ny], area: vec![0.0; nx * ny], edges: vec![], interface_length: vec![0.0; nx * ny], interface_eps: vec![0.0; nx * ny], normal: vec![None; nx * ny] };
         for iy in 0..ny - 1 {
             for ix in 0..nx - 1 {
                 let c = cell(ix, iy);
@@ -124,14 +126,16 @@ impl Device {
         }
         for ix in 0..nx - 1 {
             for iy in 1..ny - 1 {
-                let down = match (cell(ix, iy - 1), cell(ix, iy)) {
-                    (Cell::Insulator(_), Cell::Silicon) => true,
-                    (Cell::Silicon, Cell::Insulator(_)) => false,
+                let (down, oxide) = match (cell(ix, iy - 1), cell(ix, iy)) {
+                    (Cell::Insulator(r), Cell::Silicon) => (true, r),
+                    (Cell::Silicon, Cell::Insulator(r)) => (false, r),
                     _ => continue,
                 };
                 for col in [ix, ix + 1] {
                     let surface = self.node(col, iy);
-                    g.interface_length[surface] += 0.5 * (self.x[ix + 1] - self.x[ix]);
+                    let half = 0.5 * (self.x[ix + 1] - self.x[ix]);
+                    g.interface_length[surface] += half;
+                    g.interface_eps[surface] += half * oxide * EPS0;
                     let mut row = iy;
                     loop {
                         let n = self.node(col, row);
@@ -145,6 +149,20 @@ impl Device {
                         }
                         match next { Some(r) => row = r, None => break }
                     }
+                }
+            }
+        }
+        for i in 0..nx * ny {
+            if g.interface_length[i] > 0.0 { g.interface_eps[i] /= g.interface_length[i]; }
+        }
+        // Vertical Si/oxide faces also carry sheet states, including the
+        // half segments at a corner of a patterned insulator.
+        for iy in 0..ny-1 {
+            for ix in 1..nx-1 {
+                if matches!((cell(ix-1, iy), cell(ix, iy)), (Cell::Silicon, Cell::Insulator(_)) | (Cell::Insulator(_), Cell::Silicon)) {
+                    let half = 0.5 * (self.y[iy+1] - self.y[iy]);
+                    g.interface_length[self.node(ix, iy)] += half;
+                    g.interface_length[self.node(ix, iy+1)] += half;
                 }
             }
         }

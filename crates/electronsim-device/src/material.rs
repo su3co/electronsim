@@ -166,6 +166,10 @@ impl Material {
             bail!("surface_scatterers must be finite and nonnegative");
         }
         if let Some(traps) = physics.interface_traps { traps.validate()?; }
+        if physics.mobility_model == crate::mobility::MobilityModel::Constant
+            && [physics.electron_mobility, physics.hole_mobility].iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            bail!("constant mobilities must be finite and positive");
+        }
         let kt = KB * t;
         let gap = physics.band_gap.unwrap_or_else(|| silicon_gap(t));
         let (nc, nv) = silicon_states(t);

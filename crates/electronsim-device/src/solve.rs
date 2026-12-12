@@ -52,6 +52,8 @@ pub struct Controls {
     /// (electrostatics only). By default those the device says: both, or
     /// the carriers of the channel of a MOSFET.
     pub carriers: Option<String>,
+    /// Report quasi-static differential contact charges at each requested bias.
+    pub capacitance: bool,
     /// A solution is accepted when a further iteration moves no potential
     /// by more than this many `kT/q`.
     pub tolerance: f64,
@@ -65,7 +67,7 @@ pub struct Controls {
 
 impl Default for Controls {
     fn default() -> Controls {
-        Controls { carriers: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
+        Controls { carriers: None, capacitance: false, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
     }
 }
 
@@ -214,6 +216,7 @@ pub struct Simulation {
     // psi, phi_n, phi_p columns, including the imposed contact voltages
     columns: Vec<[usize; 3]>,
     reference: [usize; 2],
+    previous: Option<(Vec<f64>, State)>,
     /// The dopant levels in `kT` (NaN: every dopant ionised), donors and
     /// acceptors.
     level: [Vec<f64>; 2],
@@ -226,6 +229,9 @@ pub struct Simulation {
     quantum_lines: Vec<crate::quantum::Line>,
     shift: Vec<[f64; 2]>,
     bulk_rate: Vec<[f64; 2]>,
+    impurity_tables: Vec<Vec<[f64; 2]>>,
+    ion_slope: Vec<[f64; 3]>,
+    rate_slope: Vec<[f64; 2]>,
     acoustic: Vec<[f64; 2]>,
     lateral_rate: Vec<[f64; 2]>,
     /// The points that follow an ohmic contact rigidly: its doped region.
@@ -323,11 +329,15 @@ impl Simulation {
             contact_of,
             columns,
             reference,
+            previous: None,
             level,
             diagonal,
             quantum_lines,
             shift: vec![[0.0; 2]; nn],
             bulk_rate: vec![[0.0; 2]; nn],
+            impurity_tables: vec![vec![]; nn],
+            ion_slope: vec![[0.0; 3]; nn],
+            rate_slope: vec![[0.0; 2]; nn],
             acoustic: vec![[0.0; 2]; nn],
             lateral_rate: vec![[0.0; 2]; nn],
             psi_index,
@@ -361,12 +371,28 @@ impl Simulation {
                 }
             }
             let majority = (0..2).map(|c| (m.ln_states[c] + m.all[c].eval(eta[c]).0).exp()).fold(0.0, f64::max);
-            for c in 0..2 {
-                self.bulk_rate[i][c] = match m.physics.mobility_model {
-                    MobilityModel::Constant => 1.0 / m.mobility[c],
-                    _ => mobility::bulk_rate(c, m.t, m.eps, ion, neutral, majority),
-                };
-                self.acoustic[i][c] = mobility::acoustic_coefficient(c, dop.iter().sum(), m.t);
+            let total = dop[0] + dop[1];
+            // No diffusive mobility can represent a mean free path longer
+            // than a finite specimen in the zero-temperature, impurity-free
+            // limit. For its lowest box mode p = pi hbar / L, mu = q L / p.
+            // The stack's transverse normalization width is arbitrary; use
+            // the physical section depth for the finite-size ceiling.
+            let length = self.device.y.last().unwrap() - self.device.y[0];
+            let floor = std::f64::consts::PI * mobility::HBAR / (Q * length * length);
+            let rates = |ion, neutral| [0, 1].map(|c| mobility::bulk_rate(c, m.t, m.eps, ion, neutral, majority).max(floor));
+            self.bulk_rate[i] = match m.physics.mobility_model {
+                MobilityModel::Constant => m.mobility.map(|mu| 1.0 / mu),
+                _ => rates(ion, neutral),
+            };
+            for c in 0..2 { self.acoustic[i][c] = mobility::acoustic_coefficient(c, total, m.t); }
+            if m.physics.mobility_model != MobilityModel::Constant && total > 0.0 && (0..2).any(|c| !self.level[c][i].is_nan()) {
+                // Only the ionised fraction varies with bias. Tabulating its
+                // scattering rate avoids powers and Coulomb logarithms on
+                // every edge of every line-search trial.
+                self.impurity_tables[i] = (0..=128).map(|k| {
+                    let f = k as f64 / 128.0;
+                    rates(total * f, total * (1.0 - f))
+                }).collect();
             }
         }
         self.lateral_rate.clone_from(&self.bulk_rate);
@@ -376,17 +402,57 @@ impl Simulation {
     // for every residual, lagging only its derivative in the DC Newton step.
     fn refresh_mobility(&mut self) {
         let m = &self.material;
-        if m.physics.mobility_model != MobilityModel::Surface { return; }
+        if m.physics.mobility_model == MobilityModel::Constant { return; }
         for (i, normal) in self.geometry.normal.iter().enumerate() {
-            let Some((_, a, b, inv)) = *normal else { continue };
+            let table = &self.impurity_tables[i];
+            if !table.is_empty() {
+                let dop = [self.device.donors[i], self.device.acceptors[i]];
+                let total = dop[0] + dop[1];
+                let eta = [(self.state.psi[i] - self.state.phi[0][i]) / m.vt,
+                    (self.state.phi[1][i] - self.state.psi[i] - m.gap) / m.vt];
+                let mut ion = 0.0;
+                let mut df = [0.0; 3];
+                for (c, kind) in [Carrier::Electron, Carrier::Hole].into_iter().enumerate() {
+                    if self.level[c][i].is_nan() {
+                        ion += dop[c];
+                    } else {
+                        let (f, g) = occupation(eta[c] + self.level[c][i] + m.ln_degeneracy(kind));
+                        ion += dop[c] * f;
+                        let deriv = (if c == 0 { -1.0 } else { 1.0 }) * g * (dop[c] / total) / m.vt;
+                        df[0] += deriv;
+                        df[c+1] = -deriv;
+                    }
+                }
+                let steps = table.len()-1;
+                let u = (ion / total).clamp(0.0, 1.0) * steps as f64;
+                let k = (u as usize).min(steps-1);
+                self.ion_slope[i] = df;
+                for c in 0..2 {
+                    let slope = table[k+1][c] - table[k][c];
+                    self.bulk_rate[i][c] = table[k][c] + (u-k as f64) * slope;
+                    self.rate_slope[i][c] = steps as f64 * slope;
+                }
+            }
+            self.lateral_rate[i] = self.bulk_rate[i];
+            if m.physics.mobility_model == MobilityModel::Bulk { continue; }
+            let Some((surface, a, b, inv)) = *normal else { continue };
             let field = (self.state.psi[a] - self.state.psi[b]) * inv;
             for c in 0..2 {
                 let f = if c == 0 { field } else { -field };
-                let sheet = m.eps * f.max(0.0) / Q;
-                self.lateral_rate[i][c] = self.bulk_rate[i][c] + mobility::surface_rate(c, f, self.acoustic[i][c])
-                    + mobility::coulomb_rate(c, f, m.t, m.eps, m.physics.surface_scatterers, sheet);
+                self.lateral_rate[i][c] = self.bulk_rate[i][c] + self.interface_rate(i, surface, c, f);
             }
         }
+    }
+
+    fn interface_rate(&self, i: usize, surface: usize, c: usize, field: f64) -> f64 {
+        let m = &self.material;
+        let acoustic_roughness = mobility::surface_rate(c, field, self.acoustic[i][c]);
+        if m.physics.surface_scatterers == 0.0 { return acoustic_roughness; }
+        let nx = self.device.nx();
+        let depth = (self.device.y[i/nx] - self.device.y[surface/nx]).abs();
+        let eps = 0.5 * (m.eps + self.geometry.interface_eps[surface]);
+        let sheet = m.eps * field.max(0.0) / Q;
+        acoustic_roughness + mobility::coulomb_rate(c, m.t, eps, depth, m.physics.surface_scatterers, sheet)
     }
 
     /// The doped region each ohmic contact sits on: the silicon points
@@ -816,7 +882,7 @@ impl Simulation {
                         // The DC iteration lags transverse mobility derivatives. The
                         // quasi-static tangent needs those off-edge columns as well.
                         if let Some(ac) = signal.as_deref_mut() {
-                            self.stamp_transverse(ac, at + row, &self.geometry.edges[*e], carrier, w * m.v);
+                            self.stamp_mobility(ac, at + row, &self.geometry.edges[*e], carrier, w * m.v);
                         }
                     }
                 }
@@ -841,10 +907,12 @@ impl Simulation {
         (r, tops)
     }
 
-    fn stamp_transverse(&self, ac: &mut SmallSignal, row: usize, edge: &Edge, c: usize, flux: f64) {
+    fn stamp_mobility(&self, ac: &mut SmallSignal, row: usize, edge: &Edge, c: usize, flux: f64) {
         let m = &self.material;
-        if m.physics.mobility_model != MobilityModel::Surface || edge.b != edge.a + 1 || flux == 0.0 { return; }
-        let rates = self.lateral_rate[edge.a][c] + self.lateral_rate[edge.b][c];
+        if m.physics.mobility_model == MobilityModel::Constant || flux == 0.0 { return; }
+        let lateral = edge.b == edge.a + 1;
+        let rate = if lateral { &self.lateral_rate } else { &self.bulk_rate };
+        let rates = rate[edge.a][c] + rate[edge.b][c];
         let mut weight = -flux / rates;
         if m.saturation[c] > 0.0 {
             let r = (self.state.psi[edge.a] - self.state.psi[edge.b]).abs() * 2.0 / (edge.len * m.saturation[c] * rates);
@@ -852,11 +920,15 @@ impl Simulation {
         }
         let sign = if c == 0 { 1.0 } else { -1.0 };
         for i in [edge.a, edge.b] {
-            if let Some((_, a, b, inv)) = self.geometry.normal[i] {
+            for j in 0..3 {
+                let d = self.rate_slope[i][c] * self.ion_slope[i][j];
+                if d != 0.0 { ac.add(row, self.columns[i][j], weight * d); }
+            }
+            if m.physics.mobility_model != MobilityModel::Surface || !lateral { continue; }
+            if let Some((surface, a, b, inv)) = self.geometry.normal[i] {
                 let f = sign * inv * (self.state.psi[a] - self.state.psi[b]);
                 if f <= 0.0 { continue; }
-                let rate = |e| mobility::surface_rate(c, e, self.acoustic[i][c]) + mobility::coulomb_rate(c, e, m.t,
-                    m.eps, m.physics.surface_scatterers, m.eps * e / Q);
+                let rate = |e| self.interface_rate(i, surface, c, e);
                 let h = 1e-5 * f;
                 let deriv = weight * sign * inv * (rate(f + h) - rate(f - h)) / (2.0 * h);
                 ac.add(row, self.columns[a][0], deriv);
@@ -1107,6 +1179,36 @@ impl Simulation {
         bail!("the potential and the carriers did not settle in {} rounds", self.controls.max_iterations)
     }
 
+    // Two settled points on the same bias sweep give a secant predictor.
+    // Keep the previous guess at a turn or a long jump. Limit Fermi
+    // voltages to the contact range to preserve the passive boundaries.
+    fn predict(&mut self, target: &[f64]) -> bool {
+        let Some((older, state)) = &self.previous else { return false };
+        let mut ratio = None;
+        for ((v, u), to) in self.bias.iter().zip(older).zip(target) {
+            let (past, next) = (v-u, to-v);
+            if past.abs() < 1e-14 {
+                if next.abs() > 1e-14 { return false; }
+            } else {
+                let r = next / past;
+                if r <= 0.0 || r > 1.5 || ratio.is_some_and(|prior: f64| (r-prior).abs() > 1e-8) { return false; }
+                ratio = Some(r);
+            }
+        }
+        let Some(r) = ratio else { return false };
+        let ohmic = self.device.contacts.iter().zip(target).filter(|(c, _)| c.barrier.is_none()).map(|(_, &v)| v);
+        let lo = ohmic.clone().fold(f64::INFINITY, f64::min);
+        let hi = ohmic.fold(f64::NEG_INFINITY, f64::max);
+        for i in 0..self.device.nodes() {
+            self.state.psi[i] += r * (self.state.psi[i] - state.psi[i]);
+            for c in 0..2 {
+                let at = self.state.phi[c][i];
+                if lo <= hi { self.state.phi[c][i] = (at + r * (at-state.phi[c][i])).clamp(lo, hi); }
+            }
+        }
+        true
+    }
+
     /// The solution with the contacts at these voltages (one per contact,
     /// in the order of the device), reached from the present solution in
     /// steps no larger than the controls allow, halved where a step fails.
@@ -1126,9 +1228,15 @@ impl Simulation {
             let target: Vec<f64> = from.iter().zip(to).map(|(a, b)| a + (b - a) * next).collect();
             let saved = (self.state.clone(), self.bias.clone());
             let old_shift = self.material.physics.quantum.then(|| self.shift.clone());
-            self.move_contacts(&target);
+            if self.predict(&target) {
+                self.bias.clone_from(&target);
+                self.hold_contacts();
+            } else { self.move_contacts(&target); }
             match self.settle() {
                 Ok(rounds) => {
+                    if target.iter().zip(&saved.1).any(|(a,b)| (a-b).abs() > 1e-14) {
+                        self.previous = Some((saved.1, saved.0));
+                    }
                     effort.rounds += rounds;
                     effort.steps += 1;
                     at = next;
@@ -1139,6 +1247,7 @@ impl Simulation {
                     if let Some(old) = old_shift { self.shift = old; }
                     piece *= 0.5;
                     if piece * span < 1e-6 {
+                        self.refresh_mobility();
                         return Err(e.context(format!("no solution beyond {:?} V on the way to {to:?} V", self.bias)));
                     }
                 }

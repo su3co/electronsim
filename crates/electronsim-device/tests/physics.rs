@@ -372,3 +372,93 @@ fn the_capacitance_includes_the_response_of_the_confined_subbands() {
     println!("4.2 K quantum Cgg {c:e}, charge difference {:e}", (hi-lo)/2e-5);
     assert!((c / ((hi-lo)/2e-5) - 1.0).abs() < 1e-3);
 }
+
+#[test]
+fn room_temperature_inversion_mobility_follows_the_measured_universal_curve() {
+    // Takagi et al. (1994), doi:10.1109/16.337449. Electron data read
+    // from the open circles in Sano (2026), arXiv:2604.22155v2 Fig. 4(b).
+    let measured = [(0.100, 708.), (0.201, 581.), (0.301, 523.), (0.402, 488.), (0.502, 429.),
+        (0.602, 386.), (0.703, 369.), (0.802, 332.), (0.901, 303.), (1.000, 272.)];
+    let m = Material::silicon(300.0, &Physics::default()).unwrap();
+    let mut si = layer("silicon", 6e-5, 0.0, 1e16);
+    si.spacing = Some(5e-9);
+    si.max_spacing = Some(5e-7);
+    let d = stack(vec![layer("oxide", 2.5e-7, 0.0, 0.0), si], "gate", "body").build().unwrap();
+    let mut sim = Simulation::new(d, m.clone(), Controls { carriers: Some("none".into()), ..Default::default() }).unwrap();
+    let mut curve = vec![];
+    for k in 0..=80 {
+        sim.solve(&[0.025 * k as f64 - 0.15, 0.0]).unwrap();
+        let log = sim.ln_densities();
+        let sheet: f64 = log[0].iter().zip(&sim.geometry.area).filter(|(_, a)| **a > 0.0).map(|(l, a)| l.exp() * a).sum();
+        // Sano Eq. (31), Eeff = q(Ndep + Ns/2)/eps, with the total
+        // semiconductor sheet charge obtained independently from gate flux.
+        let field = 1e-6 * (sim.contact_charges()[0] - 0.5 * Q * sheet) / m.eps;
+        curve.push((field, sim.effective_mobility().0[0]));
+    }
+    for (field, reference) in measured {
+        let w = curve.windows(2).find(|w| w[0].0 <= field && w[1].0 >= field).unwrap();
+        let mu = w[0].1 + (w[1].1 - w[0].1) * (field - w[0].0) / (w[1].0 - w[0].0);
+        let error = mu / reference - 1.0;
+        println!("Takagi {field:.3} MV/cm: measured {reference:.0}, calculated {mu:.1}, error {:.1}%", error * 100.0);
+        assert!(error.abs() < 0.15);
+    }
+}
+
+#[test]
+fn a_narrow_edge_band_holds_the_local_swing_as_the_device_cools() {
+    use electronsim_device::traps::{InterfaceTraps, TrapBand};
+    // A fixed sheet population (5e11/cm²), concentrated within 1 micro-eV
+    // of Ec. Through partial trap filling, dQit/dpsi rises as T falls.
+    let trap = TrapBand { edge: 5e17, width: 1e-6, ..Default::default() };
+    let mut swings = vec![];
+    for t in [77.0, 4.2, 1.0, 0.1] {
+        let spec = Spec { temperature: t, physics: Physics { interface_traps: Some(InterfaceTraps { acceptor: trap, ..Default::default() }), ..Default::default() },
+            structure: Structure::Mosfet(Mosfet::default()), controls: Controls::default(), bias: vec![] };
+        let mut sim = simulation(&spec).unwrap();
+        sim.solve(&[0.0, 0.001, 0.340, 0.0]).unwrap();
+        let first = sim.terminals()[1].ln_current;
+        sim.solve(&[0.0, 0.001, 0.345, 0.0]).unwrap();
+        let swing = 5.0 * LN_10 / (sim.terminals()[1].ln_current - first);
+        println!("Narrow edge DOS, 0.340–0.345 V, {t} K: {swing:.3} mV/dec");
+        swings.push(swing);
+    }
+    assert!(swings[0] > 1.5 * swings[1] && swings[1] > 30.0);
+    assert!(swings[2..].iter().all(|s| (s / swings[1] - 1.0).abs() < 0.1));
+}
+
+#[test]
+fn cooling_increases_the_peak_channel_mobility_in_inversion() {
+    let mos = Mosfet::default();
+    let mut peak = vec![];
+    for t in [300.0, 4.2] {
+        let spec = Spec { temperature: t, physics: Physics::default(), structure: Structure::Mosfet(mos.clone()), controls: Controls::default(), bias: vec![] };
+        let mut sim = simulation(&spec).unwrap();
+        let i = sim.device.node(sim.device.nx()/2, mos.oxide_lines);
+        let mut best = (0.0, 0.0);
+        for k in 0..=60 {
+            let vg = 0.02 * k as f64;
+            sim.solve(&[0.0, 0.001, vg, 0.0]).unwrap();
+            if sim.ln_densities()[0][i] >= mos.substrate_doping.ln() {
+                let mu = sim.effective_mobility().0[0];
+                if mu > best.1 { best = (vg, mu); }
+            }
+        }
+        println!("Peak inversion mobility {t} K: {:.1} cm²/Vs at {:.2} V", best.1, best.0);
+        peak.push(best.1);
+    }
+    println!("4.2 K / 300 K peak inversion mobility: {:.4}", peak[1] / peak[0]);
+    assert!(peak[0] > 0.0 && peak[1] > peak[0]);
+}
+
+#[test]
+fn the_clean_finite_device_has_a_bounded_low_temperature_mobility() {
+    let mut values = vec![];
+    for t in [0.1, 0.01] {
+        let m = Material::silicon(t, &Physics::default()).unwrap();
+        let d = stack(vec![layer("silicon", 1e-5, 0.0, 0.0)], "a", "b").build().unwrap();
+        let mut sim = Simulation::new(d, m, Controls { carriers: Some("none".into()), ..Default::default() }).unwrap();
+        sim.solve(&[0.0; 2]).unwrap();
+        values.push(sim.effective_mobility().0[0]);
+    }
+    assert!(values[0].is_finite() && (values[0]/values[1]-1.0).abs() < 1e-9);
+}
