@@ -128,6 +128,26 @@ impl Stamps {
     }
 }
 
+/// Dirichlet columns go directly into one right hand side per contact.
+struct SmallSignal {
+    lift: Vec<usize>,
+    matrix: Stamps,
+    rhs: Vec<Vec<f64>>,
+}
+
+impl SmallSignal {
+    fn add(&mut self, r: usize, c: usize, value: f64) {
+        let n = self.matrix.pattern.n;
+        if c == NONE { return; }
+        if c < n { self.matrix.add(r, c, value); }
+        // Solve for departures from the nearby contact voltage. As each
+        // complete row annihilates a uniform shift, only differences of
+        // the imposed shifts enter the RHS, even deep inside an ohmic well.
+        let (a, b) = (self.lift[r], self.lift[c]);
+        if a != b { self.rhs[a][r] += value; self.rhs[b][r] -= value; }
+    }
+}
+
 /// The flux of an edge from `a` to `b` is `exp(scale) * (exp(la) B(-x) -
 /// exp(lb) B(x))`, which is `exp(scale + la) B(-x) (1 - exp(-delta))`.
 struct EdgeTerms {
@@ -191,6 +211,9 @@ pub struct Simulation {
     /// The voltage of each contact.
     pub bias: Vec<f64>,
     contact_of: Vec<usize>,
+    // psi, phi_n, phi_p columns, including the imposed contact voltages
+    columns: Vec<[usize; 3]>,
+    reference: [usize; 2],
     /// The dopant levels in `kT` (NaN: every dopant ionised), donors and
     /// acceptors.
     level: [Vec<f64>; 2],
@@ -266,6 +289,19 @@ impl Simulation {
                 nf += 1;
             }
         }
+        let n = np + nf * (solved[0] as usize + solved[1] as usize);
+        let reference = [0, 1].map(|c| device.reference[c].as_ref().and_then(|name| device.contact(name).ok())
+            .or_else(|| device.contacts.iter().position(|terminal| terminal.barrier.is_none())).unwrap_or(0));
+        let columns = (0..nn).map(|i| {
+            let held = contact_of[i];
+            let potential = if psi_index[i] != NONE { psi_index[i] } else if held != NONE { n + held } else { NONE };
+            let fermi = |c: usize| {
+                if !geometry.semi[i] { NONE } else if ohmic(i) { n + held } else if solved[c] {
+                    np + (if c == 1 && solved[0] { nf } else { 0 }) + phi_index[i]
+                } else { n + reference[c] }
+            };
+            [potential, fermi(0), fermi(1)]
+        }).collect();
         let mut sim = Simulation {
             state: State { psi: vec![0.0; nn], phi: [vec![0.0; nn], vec![0.0; nn]] },
             bias: vec![0.0; device.contacts.len()],
@@ -282,6 +318,8 @@ impl Simulation {
             controls,
             solved,
             contact_of,
+            columns,
+            reference,
             level,
             diagonal,
             bulk_rate: vec![[0.0; 2]; nn],
@@ -448,7 +486,7 @@ impl Simulation {
         // a carrier that is not solved follows its reference contact
         for c in 0..2 {
             if !self.solved[c] {
-                let v = self.device.reference[c].as_ref().and_then(|name| self.device.contact(name).ok()).map_or(0.0, |k| self.bias[k]);
+                let v = self.bias.get(self.reference[c]).copied().unwrap_or(0.0);
                 for i in 0..self.device.nodes() {
                     if self.geometry.semi[i] && self.phi_index[i] != NONE {
                         self.state.phi[c][i] = v;
@@ -671,10 +709,22 @@ impl Simulation {
     /// with `matrix`, their Jacobian too. Returns the residual and the
     /// logarithms of the row divisors.
     fn coupled_equations(&mut self, matrix: bool, fixed: Option<&[Vec<f64>; 2]>) -> (Vec<f64>, [Vec<f64>; 2]) {
+        self.assemble(matrix, fixed, None)
+    }
+
+    fn assemble(&mut self, matrix: bool, fixed: Option<&[Vec<f64>; 2]>, mut signal: Option<&mut SmallSignal>) -> (Vec<f64>, [Vec<f64>; 2]) {
         self.refresh_mobility();
+        let n = self.coupled.pattern.n;
+        macro_rules! stamp {
+            ($row:expr, $col:expr, $value:expr) => {{
+                let col = $col;
+                if let Some(ac) = signal.as_deref_mut() { ac.add($row, col, $value); }
+                else if col < n { self.coupled.add($row, col, $value); }
+            }}
+        }
         let nn = self.device.nodes();
         let mut r = vec![0.0; self.coupled.pattern.n];
-        if matrix {
+        if matrix && signal.is_none() {
             self.coupled.begin();
         }
         for i in 0..nn {
@@ -686,11 +736,9 @@ impl Simulation {
             let scale = Q / self.diagonal[i];
             r[k] -= scale * rho.v;
             if matrix {
-                self.coupled.add(k, k, 1.0 - scale * rho.d[0]);
+                stamp!(k, k, 1.0 - scale * rho.d[0]);
                 for c in 0..2 {
-                    if self.offset[c] != NONE && self.phi_index[i] != NONE {
-                        self.coupled.add(k, self.offset[c] + self.phi_index[i], -scale * rho.d[1 + c]);
-                    }
+                    stamp!(k, self.columns[i][1 + c], -scale * rho.d[1 + c]);
                 }
             }
         }
@@ -700,14 +748,14 @@ impl Simulation {
             let d = self.state.psi[a] - self.state.psi[b];
             if ka != NONE {
                 r[ka] += c_eps * d / self.diagonal[a];
-                if matrix && kb != NONE {
-                    self.coupled.add(ka, kb, -c_eps / self.diagonal[a]);
+                if matrix {
+                    stamp!(ka, self.columns[b][0], -c_eps / self.diagonal[a]);
                 }
             }
             if kb != NONE {
                 r[kb] -= c_eps * d / self.diagonal[b];
-                if matrix && ka != NONE {
-                    self.coupled.add(kb, ka, -c_eps / self.diagonal[b]);
+                if matrix {
+                    stamp!(kb, self.columns[a][0], -c_eps / self.diagonal[b]);
                 }
             }
         }
@@ -754,15 +802,14 @@ impl Simulation {
                     r[at + row] += w * m.v;
                     if matrix {
                         let d = |k: usize| w * (ln.d[k] * m.v + m.d[k]);
-                        self.coupled.add(at + row, at + row, d(own));
-                        if self.phi_index[other] != NONE {
-                            self.coupled.add(at + row, at + self.phi_index[other], d(far));
-                        }
-                        if self.psi_index[node] != NONE {
-                            self.coupled.add(at + row, self.psi_index[node], d(own - 2));
-                        }
-                        if self.psi_index[other] != NONE {
-                            self.coupled.add(at + row, self.psi_index[other], d(far - 2));
+                        stamp!(at + row, self.columns[node][carrier + 1], d(own));
+                        stamp!(at + row, self.columns[other][carrier + 1], d(far));
+                        stamp!(at + row, self.columns[node][0], d(own - 2));
+                        stamp!(at + row, self.columns[other][0], d(far - 2));
+                        // The DC iteration lags transverse mobility derivatives. The
+                        // quasi-static tangent needs those off-edge columns as well.
+                        if let Some(ac) = signal.as_deref_mut() {
+                            self.stamp_transverse(ac, at + row, &self.geometry.edges[*e], carrier, w * m.v);
                         }
                     }
                 }
@@ -778,17 +825,37 @@ impl Simulation {
                     r[at + k] += w * m.v;
                     if matrix {
                         let d = |k: usize| w * (ln.d[k] * m.v + m.d[k]);
-                        if self.psi_index[i] != NONE {
-                            self.coupled.add(at + k, self.psi_index[i], d(0));
-                        }
-                        self.coupled.add(at + k, self.offset[0] + k, d(1));
-                        self.coupled.add(at + k, self.offset[1] + k, d(2));
+                        for j in 0..3 { stamp!(at + k, self.columns[i][j], d(j)); }
                     }
                 }
             }
             tops[carrier] = top;
         }
         (r, tops)
+    }
+
+    fn stamp_transverse(&self, ac: &mut SmallSignal, row: usize, edge: &Edge, c: usize, flux: f64) {
+        let m = &self.material;
+        if m.physics.mobility_model != MobilityModel::Surface || edge.b != edge.a + 1 || flux == 0.0 { return; }
+        let rates = self.lateral_rate[edge.a][c] + self.lateral_rate[edge.b][c];
+        let mut weight = -flux / rates;
+        if m.saturation[c] > 0.0 {
+            let r = (self.state.psi[edge.a] - self.state.psi[edge.b]).abs() * 2.0 / (edge.len * m.saturation[c] * rates);
+            weight /= if c == 0 { 1.0 + r * r } else { 1.0 + r };
+        }
+        let sign = if c == 0 { 1.0 } else { -1.0 };
+        for i in [edge.a, edge.b] {
+            if let Some((_, a, b, inv)) = self.geometry.normal[i] {
+                let f = sign * inv * (self.state.psi[a] - self.state.psi[b]);
+                if f <= 0.0 { continue; }
+                let rate = |e| mobility::surface_rate(c, e, self.acoustic[i][c]) + mobility::coulomb_rate(c, e, m.t,
+                    m.eps, m.physics.surface_scatterers, m.eps * e / Q);
+                let h = 1e-5 * f;
+                let deriv = weight * sign * inv * (rate(f + h) - rate(f - h)) / (2.0 * h);
+                ac.add(row, self.columns[a][0], deriv);
+                ac.add(row, self.columns[b][0], -deriv);
+            }
+        }
     }
 
     /// Move the state from `base` by the fraction `t` of a Newton step.
@@ -1117,6 +1184,72 @@ impl Simulation {
             out.push(Terminal { contact: contact.name.clone(), current: if ln_current == f64::NEG_INFINITY { 0.0 } else { sum.signum() * ln_current.exp() }, ln_current, sign: sum.signum() });
         }
         out
+    }
+
+    // Gauss flux out of each metal box less the silicon and sheet charge
+    // inside it. Compensated sums retain small faces beside large ones.
+    fn gauss_charges(&self, tangent: Option<(&[f64], &[usize], usize)>) -> Vec<f64> {
+        let mut sum = vec![0.0; self.bias.len()];
+        let mut err = sum.clone();
+        let mut add = |k: usize, x: f64| {
+            let next = sum[k] + x;
+            err[k] += if sum[k].abs() >= x.abs() { (sum[k] - next) + x } else { (x - next) + sum[k] };
+            sum[k] = next;
+        };
+        let difference = |a: usize, b: usize| {
+            let (x, lift, drive) = tangent.unwrap();
+            let base = (lift[a] == drive) as i8 - (lift[b] == drive) as i8;
+            f64::from(base) + (x.get(a).unwrap_or(&0.0) - x.get(b).unwrap_or(&0.0))
+        };
+        for e in &self.geometry.edges {
+            let (a, b) = (self.contact_of[e.a], self.contact_of[e.b]);
+            if a == b { continue; }
+            let drop = if tangent.is_some() { difference(self.columns[e.a][0], self.columns[e.b][0]) }
+                else { self.state.psi[e.a] - self.state.psi[e.b] };
+            if a != NONE { add(a, e.c_eps * drop); }
+            if b != NONE { add(b, -e.c_eps * drop); }
+        }
+        for (k, contact) in self.device.contacts.iter().enumerate() {
+            for &i in &contact.nodes {
+                if !self.geometry.semi[i] { continue; }
+                let charge = self.box_charge(i, self.state.psi[i]);
+                let rho = if tangent.is_some() { (1..3).map(|j| charge.d[j] * difference(self.columns[i][j], self.columns[i][0])).sum() } else { charge.v };
+                add(k, -Q * rho);
+            }
+        }
+        sum.iter().zip(err).map(|(s, e)| (s + e) * self.device.width).collect()
+    }
+
+    /// Charge in C (C/cm² for a stack), in contact order.
+    pub fn contact_charges(&self) -> Vec<f64> { self.gauss_charges(None) }
+
+    /// Quasi-static dQ_i/dV_j, including the signs of the mutual entries.
+    /// One coupled factorization and one back-substitution per contact.
+    pub fn capacitance(&mut self) -> Result<Vec<Vec<f64>>> {
+        let n = self.coupled.pattern.n;
+        let count = self.bias.len();
+        let mut lift = vec![0; n];
+        for (k, region) in self.region.iter().enumerate() {
+            for &i in region {
+                for &col in &self.columns[i] { if col < n { lift[col] = k; } }
+            }
+        }
+        lift.extend(0..count);
+        let mut ac = SmallSignal { lift, matrix: Stamps::new(n), rhs: vec![vec![0.0; n]; count] };
+        self.assemble(true, None, Some(&mut ac));
+        let mut matrix = vec![vec![0.0; count]; count];
+        if n > 0 {
+            let mut lu = General::new(&ac.matrix.pattern, false)?;
+            lu.factor_unchecked(&ac.matrix.values).map_err(|_| anyhow::anyhow!("singular small-signal Jacobian"))?;
+            for rhs in &mut ac.rhs {
+                lu.solve(rhs, false);
+                if rhs.iter().any(|v| !v.is_finite()) { bail!("nonfinite small-signal response"); }
+            }
+        }
+        for (j, rhs) in ac.rhs.iter().enumerate() {
+            for (i, value) in self.gauss_charges(Some((rhs, &ac.lift, j))).into_iter().enumerate() { matrix[i][j] = value; }
+        }
+        Ok(matrix)
     }
 
     /// Mobile-charge weighted lateral low-field mobility and transverse

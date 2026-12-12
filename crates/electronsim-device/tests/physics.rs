@@ -244,3 +244,62 @@ fn a_cold_band_edge_trap_band_stretches_the_transfer_curve_near_threshold() {
     }
     assert!(swings.iter().any(|s| *s > 5.0 && *s < 15.0));
 }
+
+#[test]
+fn the_gate_capacitance_reaches_cox_and_resolves_depletion_and_freezeout() {
+    let tox = 30e-7;
+    let cox = EPS0 * 3.9 / tox;
+    let na = 1e16;
+    for temp in [300.0, 4.2] {
+        let m = Material::silicon(temp, &Physics::default()).unwrap();
+        let mut silicon = layer("silicon", 8e-5, 0.0, na);
+        silicon.spacing = Some(2e-9);
+        silicon.max_spacing = Some(5e-7);
+        let d = stack(vec![layer("oxide", tox, 0.0, 0.0), silicon], "gate", "body").build().unwrap();
+        let surface = (0..d.ny()).find(|&j| d.y[j] == tox).unwrap() * d.nx();
+        let mut sim = Simulation::new(d, m.clone(), Controls { carriers: Some("none".into()), ..Default::default() }).unwrap();
+        for vg in [-6.0, -0.5, 6.0] {
+            sim.solve(&[vg, 0.0]).unwrap();
+            let c = sim.capacitance().unwrap();
+            let cg = c[0][0];
+            println!("MOS C-V {temp} K, Vg {vg}: Cgg/Cox {:.6}, row sum/Cox {:.3e}", cg / cox, (cg + c[0][1]) / cox);
+            for row in c { assert!(row.iter().sum::<f64>().abs() < 5e-8 * cox); }
+            if vg != -0.5 {
+                assert!((cg / cox - 1.0).abs() < 0.02);
+            } else if temp == 300.0 {
+                let bending = sim.state.psi[surface] - sim.neutral(surface);
+                let cd = (Q * m.eps * na / (2.0 * (bending - m.vt))).sqrt();
+                let series = 1.0 / (1.0 / cox + 1.0 / cd);
+                println!("Depletion: Jacobian {cg:e}, series {series:e} F/cm²");
+                assert!((cg / series - 1.0).abs() < 0.025);
+            }
+            let q = sim.contact_charges();
+            assert!((q.iter().sum::<f64>() + sim.total_charge()).abs() < cox * 1e-7);
+        }
+    }
+}
+
+#[test]
+fn the_biased_transistor_capacitance_is_the_derivative_of_contact_charge() {
+    let spec = Spec { temperature: 300.0, physics: Physics::default(), structure: Structure::Mosfet(Mosfet::default()), controls: Controls::default(), bias: vec![] };
+    let mut sim = simulation(&spec).unwrap();
+    let bias = [0.0, 0.05, 0.65, 0.0];
+    sim.solve(&bias).unwrap();
+    let c = sim.capacitance().unwrap();
+    for row in &c {
+        let largest = row.iter().copied().map(f64::abs).fold(0.0, f64::max);
+        println!("C row {row:?}"); assert!(row.iter().sum::<f64>().abs() < 1e-7 * largest);
+    }
+    for drive in 0..bias.len() {
+        let mut v = bias;
+        let h = 1e-4;
+        v[drive] += h;
+        sim.solve(&v).unwrap();
+        let plus = sim.contact_charges();
+        v[drive] -= 2.0 * h;
+        sim.solve(&v).unwrap();
+        let minus = sim.contact_charges();
+        let diff = (plus[2] - minus[2]) / (2.0 * h);
+        assert!((diff - c[2][drive]).abs() < 2e-6 * c[2][2], "drive {drive}: {diff:e} vs {:e}", c[2][drive]);
+    }
+}
