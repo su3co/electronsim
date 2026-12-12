@@ -223,6 +223,8 @@ pub struct Simulation {
     /// The sum of the couplings of each point (the diagonal of Poisson's
     /// equation).
     diagonal: Vec<f64>,
+    quantum_lines: Vec<crate::quantum::Line>,
+    shift: Vec<[f64; 2]>,
     bulk_rate: Vec<[f64; 2]>,
     acoustic: Vec<[f64; 2]>,
     lateral_rate: Vec<[f64; 2]>,
@@ -302,6 +304,7 @@ impl Simulation {
             };
             [potential, fermi(0), fermi(1)]
         }).collect();
+        let quantum_lines = if material.physics.quantum { crate::quantum::Line::build(&device, &geometry) } else { vec![] };
         let mut sim = Simulation {
             state: State { psi: vec![0.0; nn], phi: [vec![0.0; nn], vec![0.0; nn]] },
             bias: vec![0.0; device.contacts.len()],
@@ -322,6 +325,8 @@ impl Simulation {
             reference,
             level,
             diagonal,
+            quantum_lines,
+            shift: vec![[0.0; 2]; nn],
             bulk_rate: vec![[0.0; 2]; nn],
             acoustic: vec![[0.0; 2]; nn],
             lateral_rate: vec![[0.0; 2]; nn],
@@ -522,7 +527,7 @@ impl Simulation {
         let m = &self.material;
         let psi = Dual::<3>::var(psi, 0);
         let eta = [(psi - Dual::var(self.state.phi[0][i], 1)) / m.vt, (Dual::var(self.state.phi[1][i], 2) - psi - m.gap) / m.vt];
-        let free = |c: usize| (m.all[c].ln(eta[c]) + m.ln_states[c]).exp();
+        let free = |c: usize| (m.all[c].ln(eta[c] - self.shift[i][c] / m.vt) + m.ln_states[c]).exp();
         let ionised = |c: usize, total: f64| {
             if total <= 0.0 || self.level[c][i].is_nan() {
                 return Dual::c(total.max(0.0));
@@ -645,6 +650,8 @@ impl Simulation {
         let offset = if carrier == 0 { 0.0 } else { m.gap / m.vt };
         let (pa, pb) = (Dual::<4>::var(self.state.psi[e.a], 0) * sign, Dual::<4>::var(self.state.psi[e.b], 1) * sign);
         let (fa, fb) = (Dual::<4>::var(self.state.phi[carrier][e.a], 2) * sign, Dual::<4>::var(self.state.phi[carrier][e.b], 3) * sign);
+        let longitudinal = pb - pa;
+        let (pa, pb) = (pa - self.shift[e.a][carrier], pb - self.shift[e.b][carrier]);
         let (eta_a, eta_b) = ((pa - fa) / m.vt - offset, (pb - fb) / m.vt - offset);
         let st = &m.mobile[carrier];
         let (la, lb) = (st.ln(eta_a), st.ln(eta_b));
@@ -658,7 +665,7 @@ impl Simulation {
         let low = 2.0 / (rate[e.a][carrier] + rate[e.b][carrier]);
         let mut mobility = Dual::<4>::c(low);
         if m.saturation[carrier] > 0.0 {
-            let r = (pb - pa) * (low / (e.len * m.saturation[carrier]));
+            let r = longitudinal * (low / (e.len * m.saturation[carrier]));
             mobility = if carrier == 0 { mobility / (r * r + 1.0).sqrt() } else { mobility / ((r * r + 1e-30).sqrt() + 1.0) };
         }
         EdgeTerms { scale: (mobility * g * (m.vt * e.c_semi)).ln() + m.ln_states[carrier], la, lb, x: (pb - pa) / (g * m.vt), delta: (fb - fa) / (g * m.vt) }
@@ -683,8 +690,8 @@ impl Simulation {
         let m = &self.material;
         let psi = Dual::<3>::var(self.state.psi[i], 0);
         let (fn_, fp) = (Dual::<3>::var(self.state.phi[0][i], 1), Dual::<3>::var(self.state.phi[1][i], 2));
-        let ln_n = m.mobile[0].ln((psi - fn_) / m.vt) + m.ln_states[0];
-        let ln_p = m.mobile[1].ln((fp - psi - m.gap) / m.vt) + m.ln_states[1];
+        let ln_n = m.mobile[0].ln((psi - fn_ - self.shift[i][0]) / m.vt) + m.ln_states[0];
+        let ln_p = m.mobile[1].ln((fp - psi - m.gap - self.shift[i][1]) / m.vt) + m.ln_states[1];
         // traps at mid-gap: n1 = p1 = the intrinsic density
         let ln_ni = 0.5 * (m.ln_states[0] + m.ln_states[1] - m.gap / m.vt);
         let terms = [ln_n + m.lifetime[1].ln(), ln_p + m.lifetime[0].ln(), Dual::c(ln_ni + m.lifetime[1].ln()), Dual::c(ln_ni + m.lifetime[0].ln())];
@@ -881,7 +888,7 @@ impl Simulation {
                 let sign = if c == 0 { 1.0 } else { -1.0 };
                 let offset = if c == 0 { 0.0 } else { m.gap / m.vt };
                 let st = &m.mobile[c];
-                let eta = sign * (base.psi[i] - base.phi[c][i]) / m.vt - offset;
+                let eta = (sign * (base.psi[i] - base.phi[c][i]) - self.shift[i][c]) / m.vt - offset;
                 let dphi = t * step[self.offset[c] + self.phi_index[i]];
                 let (a, b) = (sign * dpsi / m.vt, -sign * dphi / m.vt);
                 // what the quasi-Fermi potential's part adds to eta, as a ratio of densities from `at`
@@ -1027,7 +1034,7 @@ impl Simulation {
             let ratio = r[k].max(1e-8);
             floored |= r[k] < 1e-8;
             let st = &m.mobile[carrier];
-            let eta = sign * (self.state.psi[i] - self.state.phi[carrier][i]) / m.vt - offset;
+            let eta = (sign * (self.state.psi[i] - self.state.phi[carrier][i]) - self.shift[i][carrier]) / m.vt - offset;
             // (the logarithm of a ratio next to one, from its distance to one)
             let change = st.shift(eta, if (ratio - 1.0).abs() < 0.5 { (ratio - 1.0).ln_1p() } else { ratio.ln() });
             moved = moved.max(change.abs());
@@ -1057,6 +1064,27 @@ impl Simulation {
     /// equation, then Poisson's) and Newton's method again. Returns the
     /// number of rounds.
     fn settle(&mut self) -> Result<usize> {
+        if self.quantum_lines.is_empty() { return self.settle_transport(); }
+        let mut rounds = 0;
+        for _ in 0..self.controls.max_iterations {
+            rounds += self.settle_transport()?;
+            let next = crate::quantum::correction(&self.quantum_lines, &self.material, &self.state)?;
+            let mut error: f64 = 0.0;
+            for (old, new) in self.shift.iter_mut().zip(next) {
+                for c in 0..2 {
+                    let diff = new[c] - old[c];
+                    error = error.max(diff.abs());
+                    old[c] += 0.5 * diff;
+                }
+            }
+            if error < self.material.vt * self.controls.tolerance {
+                return Ok(rounds);
+            }
+        }
+        bail!("the normal subbands did not settle with the electrostatic potential")
+    }
+
+    fn settle_transport(&mut self) -> Result<usize> {
         self.solve_poisson()?;
         if !(self.solved[0] || self.solved[1]) {
             return Ok(1);
@@ -1097,6 +1125,7 @@ impl Simulation {
             let next = (at + piece).min(1.0);
             let target: Vec<f64> = from.iter().zip(to).map(|(a, b)| a + (b - a) * next).collect();
             let saved = (self.state.clone(), self.bias.clone());
+            let old_shift = self.material.physics.quantum.then(|| self.shift.clone());
             self.move_contacts(&target);
             match self.settle() {
                 Ok(rounds) => {
@@ -1107,6 +1136,7 @@ impl Simulation {
                 Err(e) => {
                     effort.retries += 1;
                     (self.state, self.bias) = saved;
+                    if let Some(old) = old_shift { self.shift = old; }
                     piece *= 0.5;
                     if piece * span < 1e-6 {
                         return Err(e.context(format!("no solution beyond {:?} V on the way to {to:?} V", self.bias)));
@@ -1223,6 +1253,44 @@ impl Simulation {
     /// Charge in C (C/cm² for a stack), in contact order.
     pub fn contact_charges(&self) -> Vec<f64> { self.gauss_charges(None) }
 
+    // Chain the local derivatives of the charge and flux residuals to the
+    // normal Schrödinger problem. Five colors separate a node and its four
+    // neighbors, so each residual difference identifies one shift column.
+    fn stamp_subbands(&mut self, ac: &mut SmallSignal, tops: &[Vec<f64>; 2]) -> Result<()> {
+        if self.quantum_lines.is_empty() { return Ok(()); }
+        let gradients = crate::quantum::gradients(&self.quantum_lines, &self.material, &self.state, &self.columns)?;
+        let nx = self.device.nx();
+        let h = (0.002 * self.material.vt).min(2e-6);
+        let saved = self.shift.clone();
+        for c in 0..2 {
+            for color in 0..5 {
+                let group: Vec<_> = gradients.iter().filter(|g| g.carrier == c && ((g.node % nx) + 2 * (g.node / nx)) % 5 == color).collect();
+                if group.is_empty() { continue; }
+                for g in &group { self.shift[g.node][c] = saved[g.node][c] + h; }
+                let plus = self.coupled_equations(false, Some(tops)).0;
+                for g in &group { self.shift[g.node][c] = saved[g.node][c] - h; }
+                let minus = self.coupled_equations(false, Some(tops)).0;
+                for g in group {
+                    let i = g.node;
+                    self.shift[i][c] = saved[i][c];
+                    let mut stamp = |row: usize| {
+                        if row >= plus.len() { return; }
+                        let d = (plus[row] - minus[row]) / (2.0 * h);
+                        if d != 0.0 { for &(col, v) in &g.columns { ac.add(row, col, d * v); } }
+                    };
+                    for row in self.columns[i] { stamp(row); }
+                    if self.solved[c] {
+                        if i % nx > 0 { stamp(self.columns[i-1][c+1]); }
+                        if i % nx + 1 < nx { stamp(self.columns[i+1][c+1]); }
+                        if i >= nx { stamp(self.columns[i-nx][c+1]); }
+                        if i + nx < self.columns.len() { stamp(self.columns[i+nx][c+1]); }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Quasi-static dQ_i/dV_j, including the signs of the mutual entries.
     /// One coupled factorization and one back-substitution per contact.
     pub fn capacitance(&mut self) -> Result<Vec<Vec<f64>>> {
@@ -1236,7 +1304,8 @@ impl Simulation {
         }
         lift.extend(0..count);
         let mut ac = SmallSignal { lift, matrix: Stamps::new(n), rhs: vec![vec![0.0; n]; count] };
-        self.assemble(true, None, Some(&mut ac));
+        let (_, tops) = self.assemble(true, None, Some(&mut ac));
+        self.stamp_subbands(&mut ac, &tops)?;
         let mut matrix = vec![vec![0.0; count]; count];
         if n > 0 {
             let mut lu = General::new(&ac.matrix.pattern, false)?;
@@ -1267,7 +1336,7 @@ impl Simulation {
         for c in 0..2 {
             let logs: Vec<f64> = nodes.iter().map(|&i| {
                 let eta = if c == 0 { self.state.psi[i] - self.state.phi[c][i] } else { self.state.phi[c][i] - self.state.psi[i] - m.gap };
-                m.mobile[c].eval(eta / m.vt).0 + self.geometry.area[i].ln()
+                m.mobile[c].eval((eta - self.shift[i][c]) / m.vt).0 + self.geometry.area[i].ln()
             }).collect();
             let top = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let (mut mass, mut weighted, mut normal_field) = (0.0, 0.0, 0.0);
@@ -1289,8 +1358,8 @@ impl Simulation {
         let mut out = [vec![f64::NAN; self.device.nodes()], vec![f64::NAN; self.device.nodes()]];
         for i in 0..self.device.nodes() {
             if self.geometry.semi[i] {
-                out[0][i] = m.all[0].eval((self.state.psi[i] - self.state.phi[0][i]) / m.vt).0 + m.ln_states[0];
-                out[1][i] = m.all[1].eval((self.state.phi[1][i] - self.state.psi[i] - m.gap) / m.vt).0 + m.ln_states[1];
+                out[0][i] = m.all[0].eval((self.state.psi[i] - self.state.phi[0][i] - self.shift[i][0]) / m.vt).0 + m.ln_states[0];
+                out[1][i] = m.all[1].eval((self.state.phi[1][i] - self.state.psi[i] - m.gap - self.shift[i][1]) / m.vt).0 + m.ln_states[1];
             }
         }
         out

@@ -28,3 +28,4 @@ pub mod solve;
 pub mod spec;
 pub mod stats;
 pub mod traps;
+mod quantum;

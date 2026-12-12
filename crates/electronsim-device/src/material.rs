@@ -46,6 +46,7 @@ pub struct Physics {
     pub nc: Option<f64>,
     pub nv: Option<f64>,
     pub permittivity: Option<f64>,
+    pub quantum: bool,
     pub interface_traps: Option<crate::traps::InterfaceTraps>,
     pub mobility_model: crate::mobility::MobilityModel,
     /// Charged surface scatterers per square cm (ideal oxide by default).
@@ -83,6 +84,7 @@ impl Default for Physics {
             nc: None,
             nv: None,
             permittivity: None,
+            quantum: false,
             interface_traps: None,
             mobility_model: Default::default(),
             surface_scatterers: 0.0,

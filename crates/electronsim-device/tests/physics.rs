@@ -303,3 +303,72 @@ fn the_biased_transistor_capacitance_is_the_derivative_of_contact_charge() {
         assert!((diff - c[2][drive]).abs() < 2e-6 * c[2][2], "drive {drive}: {diff:e} vs {:e}", c[2][drive]);
     }
 }
+
+// Gate voltage at a fixed inversion sheet density and the depth of its peak.
+// A lightly occupied first subband samples the near-triangular depletion well.
+fn inversion_threshold(temp: f64, quantum: bool) -> (f64, f64, f64) {
+    let m = Material::silicon(temp, &Physics { quantum, ..Default::default() }).unwrap();
+    let tox = 2.5e-7;
+    let mut si = layer("silicon", 1.5e-5, 0.0, 5e17);
+    si.spacing = Some(5e-9);
+    si.max_spacing = Some(3e-7);
+    let d = stack(vec![layer("oxide", tox, 0.0, 0.0), si], "gate", "body").build().unwrap();
+    let mut sim = Simulation::new(d, m, Controls { carriers: Some("none".into()), ..Default::default() }).unwrap();
+    let mut lo = -0.3;
+    let mut hi = 1.2;
+    let mut peak = 0.0;
+    let mut field = 0.0;
+    for _ in 0..20 {
+        let vg = 0.5 * (lo + hi);
+        sim.solve(&[vg, 0.0]).unwrap();
+        let logn = sim.ln_densities();
+        let sheet: f64 = logn[0].iter().enumerate().filter(|(i, _)| sim.geometry.semi[*i]).map(|(i, n)| n.exp() * sim.geometry.area[i]).sum();
+        let ix = (0..sim.device.nodes()).filter(|i| sim.geometry.semi[*i]).max_by(|&a, &b| logn[0][a].total_cmp(&logn[0][b])).unwrap();
+        peak = sim.device.y[ix / sim.device.nx()] - tox;
+        field = sim.contact_charges()[0] / sim.material.eps;
+        if sheet < 1e10 { lo = vg; } else { hi = vg; }
+    }
+    (0.5 * (lo + hi), peak, field)
+}
+
+#[test]
+fn confinement_displaces_the_charge_and_raises_the_threshold_of_a_mos_capacitor() {
+    for t in [300.0, 4.2] {
+        let (classical, _, _) = inversion_threshold(t, false);
+        let (quantum, peak, field) = inversion_threshold(t, true);
+        let length = (1e4 * 1.054571817e-34_f64.powi(2) / (2.0 * 0.916 * 9.1093837e-31 * Q * field)).cbrt();
+        let energy = 2.338107 * field * length;
+        let depth = (2.338107 - 1.018793) * length;
+        println!("Quantum {t} K: classical Vt {classical:.6}, quantum Vt {quantum:.6}, shift {:.6} V, Airy {energy:.6} eV; peak {:.4} nm, Airy {:.4} nm", quantum-classical, peak*1e7, depth*1e7);
+        assert!(((quantum-classical) / energy - 1.0).abs() < 0.2);
+        assert!((peak / depth - 1.0).abs() < 0.2);
+    }
+}
+
+#[test]
+fn quantized_channel_transport_converges_from_room_temperature_to_millikelvin() {
+    for t in [300.0, 77.0, 4.2, 1.0, 0.1] {
+        let spec = Spec { temperature: t, physics: Physics { quantum: true, tail_width: 0.0035, ..Default::default() },
+            structure: Structure::Mosfet(Mosfet::default()), controls: Controls::default(), bias: vec![] };
+        let mut sim = simulation(&spec).unwrap();
+        let effort = sim.solve(&[0.0, 0.01, 0.6, 0.0]).unwrap();
+        let currents = sim.terminals();
+        println!("Quantum MOSFET {t} K, Vg 0.6 V: Id {:.6e}, {} rounds, {} retries", currents[1].current, effort.rounds, effort.retries);
+        assert!(currents[1].current > 0.0 && (currents[1].ln_current - currents[0].ln_current).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn the_capacitance_includes_the_response_of_the_confined_subbands() {
+    let m = Material::silicon(4.2, &Physics { quantum: true, ..Default::default() }).unwrap();
+    let d = stack(vec![layer("oxide", 2.5e-7, 0.0, 0.0), layer("silicon", 1.5e-5, 0.0, 5e17)], "g", "b").build().unwrap();
+    let mut sim = Simulation::new(d, m, Controls { carriers: Some("none".into()), ..Default::default() }).unwrap();
+    sim.solve(&[0.6, 0.0]).unwrap();
+    let c = sim.capacitance().unwrap()[0][0];
+    sim.solve(&[0.60001, 0.0]).unwrap();
+    let hi = sim.contact_charges()[0];
+    sim.solve(&[0.59999, 0.0]).unwrap();
+    let lo = sim.contact_charges()[0];
+    println!("4.2 K quantum Cgg {c:e}, charge difference {:e}", (hi-lo)/2e-5);
+    assert!((c / ((hi-lo)/2e-5) - 1.0).abs() < 1e-3);
+}
