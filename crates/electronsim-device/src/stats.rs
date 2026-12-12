@@ -105,14 +105,14 @@ pub(crate) fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
 /// The occupied part of an exponential tail of states below the band edge,
 /// per state of the tail, and its derivative with respect to `eta`; `w` is
 /// the width of the tail in `kT`. For `eta` of the table (-40 and above).
-fn tail_occupied(eta: f64, w: f64, rule: &[(f64, f64)]) -> (f64, f64) {
+fn tail_occupied(eta: f64, w: f64, rule: &[(f64, f64)]) -> (f64, f64, f64) {
     // below eta - 40 every state is full; above the edge there are none
     let full_below = eta - 40.0;
     if full_below >= 0.0 {
-        return (1.0, 0.0);
+        return (1.0, 0.0, 0.0);
     }
     let width = (4.0 * w).clamp(0.1, 2.0);
-    let (mut s, mut ds) = (0.0, 0.0);
+    let (mut s, mut ds, mut d2s) = (0.0, 0.0, 0.0);
     let mut top = 0.0;
     loop {
         if top <= full_below {
@@ -127,6 +127,7 @@ fn tail_occupied(eta: f64, w: f64, rule: &[(f64, f64)]) -> (f64, f64) {
             let (f, g) = occupation(e - eta);
             s += half * weight * states * f;
             ds += half * weight * states * g;
+            d2s += half * weight * states * g * (1.0-2.0*f);
         }
         top = bottom;
         // all the states below `top` together
@@ -134,7 +135,7 @@ fn tail_occupied(eta: f64, w: f64, rule: &[(f64, f64)]) -> (f64, f64) {
             break;
         }
     }
-    (s, ds)
+    (s, ds, d2s)
 }
 
 /// The Fermi-Dirac integral and its derivative at the knots of the table.
@@ -170,6 +171,10 @@ impl Statistics {
     /// states of the tail per effective state of the band, `width` of the
     /// tail in `kT`.
     pub fn with_tail(ratio: f64, width: f64) -> Statistics {
+        Self::tail(ratio,width,true)
+    }
+
+    pub(crate) fn tail(ratio:f64, width:f64, tabulate:bool) -> Statistics {
         if ratio <= 0.0 || width <= 0.0 {
             return Statistics::fermi().clone();
         }
@@ -181,13 +186,16 @@ impl Statistics {
         if nearest >= 1.0 && (a - nearest).abs() < 1e-3 {
             a = nearest + if a >= nearest { 1e-3 } else { -1e-3 };
         }
+        if !tabulate {
+            return Statistics { l:vec![], l1:vec![], tail:Some((ratio,a)), boltzmann:false };
+        }
         let w = 1.0 / a;
         let rule = gauss_legendre(16);
         let (f, f1) = fermi_knots();
         let (l, l1) = (0..KNOTS)
             .into_par_iter()
             .map(|k| {
-                let (t, dt) = tail_occupied(LO + k as f64 * STEP, w, &rule);
+                let (t, dt, _) = tail_occupied(LO + k as f64 * STEP, w, &rule);
                 let n = f[k] + ratio * t;
                 (n.ln(), (f1[k] + ratio * dt) / n)
             })
@@ -214,6 +222,18 @@ impl Statistics {
             let n = f + self.tail.map_or(0.0, |(r, _)| r);
             let s = f1 / n;
             return (n.ln(), s, f2 / n - s * s);
+        }
+        if self.l.is_empty() {
+            // For a spatially varying lattice temperature evaluate just the
+            // occupied states needed at this node, without a table per node.
+            let (ratio,a) = self.tail.unwrap();
+            static RULE: OnceLock<Vec<(f64,f64)>> = OnceLock::new();
+            let (t,d,dd) = tail_occupied(eta,1.0/a,RULE.get_or_init(|| gauss_legendre(16)));
+            let (l,s,c) = Statistics::fermi().eval(eta);
+            let band = l.exp();
+            let n = band+ratio*t;
+            let slope = (band*s+ratio*d)/n;
+            return (n.ln(),slope,(band*(c+s*s)+ratio*dd)/n-slope*slope);
         }
         let u = (eta - LO) / STEP;
         let k = (u as usize).min(KNOTS - 2);

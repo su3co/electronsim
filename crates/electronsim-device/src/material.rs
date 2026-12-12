@@ -3,7 +3,7 @@
 use crate::stats::Statistics;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The elementary charge (C).
 pub const Q: f64 = 1.602_176_634e-19;
@@ -159,7 +159,11 @@ pub struct Material {
 
 impl Material {
     pub fn silicon(t: f64, physics: &Physics) -> Result<Material> {
-        if !(t > 0.0) {
+        Self::at_temperature(t,physics,true)
+    }
+
+    pub(crate) fn at_temperature(t:f64, physics:&Physics, tabulate:bool) -> Result<Self> {
+        if !(t.is_finite() && t > 0.0) {
             bail!("the temperature is {t} K: it must be above zero");
         }
         if !(physics.surface_scatterers >= 0.0 && physics.surface_scatterers.is_finite()) {
@@ -175,7 +179,10 @@ impl Material {
         let (nc, nv) = silicon_states(t);
         let (nc, nv) = (physics.nc.unwrap_or(nc), physics.nv.unwrap_or(nv));
         let band: Arc<Statistics> = match physics.statistics.as_str() {
-            "fermi" => Arc::new(Statistics::fermi().clone()),
+            "fermi" => {
+                static BAND: OnceLock<Arc<Statistics>> = OnceLock::new();
+                BAND.get_or_init(|| Arc::new(Statistics::fermi().clone())).clone()
+            }
             "boltzmann" => Arc::new(Statistics::boltzmann()),
             other => bail!("statistics {other:?}: use fermi or boltzmann"),
         };
@@ -187,7 +194,7 @@ impl Material {
             for (k, states) in [nc, nv].into_iter().enumerate() {
                 // by default the states the band has within the width of the tail: its effective density at kT = width
                 let tail = physics.tail_states.unwrap_or(states * (physics.tail_width / kt).powf(1.5));
-                all[k] = Arc::new(Statistics::with_tail(tail / states, physics.tail_width / kt));
+                all[k] = Arc::new(Statistics::tail(tail / states, physics.tail_width / kt, tabulate));
             }
         }
         let mobile = if physics.tail_mobile { all.clone() } else { [band.clone(), band] };

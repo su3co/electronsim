@@ -43,6 +43,7 @@ use electronsim_core::sparse::{General, Pattern};
 use serde::{Deserialize, Serialize};
 
 pub mod dynamics;
+pub mod thermal;
 
 const NONE: usize = usize::MAX;
 
@@ -57,6 +58,7 @@ pub struct Controls {
     /// Report quasi-static differential contact charges at each requested bias.
     pub capacitance: bool,
     pub frequencies: Vec<f64>,
+    pub thermal: Option<thermal::ThermalControls>,
     pub transient: Option<dynamics::TransientControls>,
     /// A solution is accepted when a further iteration moves no potential
     /// by more than this many `kT/q`.
@@ -71,7 +73,7 @@ pub struct Controls {
 
 impl Default for Controls {
     fn default() -> Controls {
-        Controls { carriers: None, capacitance: false, frequencies: vec![], transient: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
+        Controls { carriers: None, capacitance: false, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
     }
 }
 
@@ -210,6 +212,8 @@ pub struct Simulation {
     pub device: Device,
     pub geometry: Geometry,
     pub material: Material,
+    local: Vec<Material>,
+    pub heat: Option<thermal::Heat>,
     pub controls: Controls,
     /// The carriers solved (electrons, holes).
     pub solved: [bool; 2],
@@ -339,6 +343,7 @@ impl Simulation {
             device,
             geometry,
             material,
+            local:vec![], heat:None,
             controls,
             solved,
             contact_of,
@@ -372,8 +377,8 @@ impl Simulation {
     }
 
     fn init_mobility(&mut self) {
-        let m = &self.material;
         for i in 0..self.device.nodes() {
+            let m = self.local.get(i).unwrap_or(&self.material);
             if !self.geometry.semi[i] { continue; }
             let psi = self.neutral[i];
             let eta = [psi / m.vt, (-psi - m.gap) / m.vt];
@@ -421,9 +426,9 @@ impl Simulation {
     // potentials. Refresh both at every residual, lagging their derivatives
     // in the DC Newton matrix. The small-signal matrix includes both.
     fn refresh_mobility(&mut self) {
-        let m = &self.material;
-        if m.physics.mobility_model == MobilityModel::Constant { return; }
+        if self.material.physics.mobility_model == MobilityModel::Constant { return; }
         for (i, normal) in self.geometry.normal.iter().enumerate() {
+            let m = self.local.get(i).unwrap_or(&self.material);
             let table = &self.impurity_tables[i];
             if !table.is_empty() {
                 let dop = [self.device.donors[i], self.device.acceptors[i]];
@@ -468,14 +473,14 @@ impl Simulation {
     }
 
     fn screening(&self, i: usize, c: usize, energy_step: f64) -> f64 {
-        let m = &self.material;
+        let m = self.local.get(i).unwrap_or(&self.material);
         let energy = if c == 0 { self.state.psi[i]-self.state.phi[c][i] } else { self.state.phi[c][i]-self.state.psi[i]-m.gap };
         let (log, slope, _) = m.mobile[c].eval((energy + energy_step - self.shift[i][c]) / m.vt);
         Q * (log + m.ln_states[c]).exp() * slope / (m.eps * m.vt)
     }
 
     fn interface_rate(&self, i: usize, surface: usize, c: usize, field: f64) -> f64 {
-        let m = &self.material;
+        let m = self.local.get(i).unwrap_or(&self.material);
         let acoustic_roughness = mobility::surface_rate(c, field, self.acoustic[i][c]);
         if m.physics.surface_scatterers == 0.0 { return acoustic_roughness; }
         let nx = self.device.nx();
@@ -521,7 +526,7 @@ impl Simulation {
     /// The logarithms of the positive and of the negative charge of a
     /// silicon point (per cm^3) at given potentials.
     fn ln_charges(&self, i: usize, psi: f64, phin: f64, phip: f64) -> (f64, f64) {
-        let m = &self.material;
+        let m = self.local.get(i).unwrap_or(&self.material);
         let eta = [(psi - phin) / m.vt, (phip - psi - m.gap) / m.vt];
         let free = |c: usize| m.all[c].eval(eta[c]).0 + m.ln_states[c];
         let ionised = |c: usize, total: f64| {
@@ -620,7 +625,7 @@ impl Simulation {
     /// with its derivatives to the potential and the two quasi-Fermi
     /// potentials.
     fn charge(&self, i: usize, psi: f64) -> Dual<3> {
-        let m = &self.material;
+        let m = self.local.get(i).unwrap_or(&self.material);
         let psi = Dual::<3>::var(psi, 0);
         let eta = [(psi - Dual::var(self.state.phi[0][i], 1)) / m.vt, (Dual::var(self.state.phi[1][i], 2) - psi - m.gap) / m.vt];
         let free = |c: usize| (m.all[c].ln(eta[c] - self.shift[i][c] / m.vt) + m.ln_states[c]).exp();
@@ -640,10 +645,11 @@ impl Simulation {
     fn box_charge(&self, i: usize, psi: f64) -> Dual<3> {
         let mut charge = self.charge(i, psi) * self.geometry.area[i];
         if let Some(traps) = self.material.physics.interface_traps {
+            let m = self.local.get(i).unwrap_or(&self.material);
             let length = self.geometry.interface_length[i];
             if length > 0.0 {
                 charge = charge + traps.charge(Dual::var(psi, 0), Dual::var(self.state.phi[0][i], 1),
-                    Dual::var(self.state.phi[1][i], 2), self.material.vt, self.material.gap) * length;
+                    Dual::var(self.state.phi[1][i], 2), m.vt, m.gap) * length;
             }
         }
         charge
@@ -740,7 +746,8 @@ impl Simulation {
     /// to the potentials of `a` and `b` and the quasi-Fermi potentials of
     /// `a` and `b`.
     fn edge_terms(&self, carrier: usize, e: &Edge) -> EdgeTerms {
-        let m = &self.material;
+        let m = self.local.get(e.a).unwrap_or(&self.material);
+        let mb = self.local.get(e.b).unwrap_or(&self.material);
         // holes are electrons in potentials of the opposite sign
         let sign = if carrier == 0 { 1.0 } else { -1.0 };
         let offset = if carrier == 0 { 0.0 } else { m.gap / m.vt };
@@ -748,21 +755,36 @@ impl Simulation {
         let (fa, fb) = (Dual::<4>::var(self.state.phi[carrier][e.a], 2) * sign, Dual::<4>::var(self.state.phi[carrier][e.b], 3) * sign);
         let longitudinal = pb - pa;
         let (pa, pb) = (pa - self.shift[e.a][carrier], pb - self.shift[e.b][carrier]);
-        let (eta_a, eta_b) = ((pa - fa) / m.vt - offset, (pb - fb) / m.vt - offset);
+        let offset_b = if carrier == 0 { 0.0 } else { mb.gap / mb.vt };
+        let (eta_a, eta_b) = ((pa - fa) / m.vt - offset, (pb - fb) / mb.vt - offset_b);
         let st = &m.mobile[carrier];
-        let (la, lb) = (st.ln(eta_a), st.ln(eta_b));
+        let (la, lb) = (st.ln(eta_a), mb.mobile[carrier].ln(eta_b));
         // the diffusion enhancement along the edge: the step of eta over the step of the logarithm of the density
         let de = eta_b - eta_a;
-        let g = if de.v.abs() > 1e-3 { de / (lb - la) } else { st.slope((eta_a + eta_b) * 0.5).recip() };
+        let g = if de.v.abs() > 1e-3 {
+            let dl = if m.t!=mb.t && m.physics.tail_width>0. {
+                ((st.ln(eta_b)-la) + (lb-mb.mobile[carrier].ln(eta_a)))*0.5
+            } else { lb-la };
+            de/dl
+        } else { st.slope((eta_a + eta_b) * 0.5).recip() };
         // The mobility falls with the field along the edge so that the drift velocity saturates (Caughey and
         // Thomas: exponent 2 for electrons, 1 for holes). The field is that of the potential, the component
         // along the current: the equation stays linear in the density at a given potential.
         let rate = if e.b == e.a + 1 { &self.lateral_rate } else { &self.bulk_rate };
         let low = 2.0 / (rate[e.a][carrier] + rate[e.b][carrier]);
         let mut mobility = Dual::<4>::c(low);
-        if m.saturation[carrier] > 0.0 {
-            let r = longitudinal * (low / (e.len * m.saturation[carrier]));
+        let saturation = 0.5*(m.saturation[carrier]+mb.saturation[carrier]);
+        if saturation > 0.0 {
+            let r = longitudinal * (low / (e.len * saturation));
             mobility = if carrier == 0 { mobility / (r * r + 1.0).sqrt() } else { mobility / ((r * r + 1e-30).sqrt() + 1.0) };
+        }
+        if m.t != mb.t {
+            // In the absence of thermopower the driving force is the Fermi
+            // voltage gradient. Fit the edge to both local endpoint densities.
+            let diffusion = g*(0.5*(m.vt+mb.vt));
+            let delta = (fb-fa)/diffusion;
+            let (la,lb) = (la+m.ln_states[carrier],lb+mb.ln_states[carrier]);
+            return EdgeTerms { scale:(mobility*diffusion*e.c_semi).ln(), la, lb, x:lb-la+delta, delta };
         }
         EdgeTerms { scale: (mobility * g * (m.vt * e.c_semi)).ln() + m.ln_states[carrier], la, lb, x: (pb - pa) / (g * m.vt), delta: (fb - fa) / (g * m.vt) }
     }
@@ -783,7 +805,7 @@ impl Simulation {
     /// `split` (the distance of the two quasi-Fermi potentials in `kT/q`),
     /// with derivatives to its potential and its two quasi-Fermi potentials.
     fn recombination_terms(&self, i: usize) -> (Dual<3>, Dual<3>) {
-        let m = &self.material;
+        let m = self.local.get(i).unwrap_or(&self.material);
         let psi = Dual::<3>::var(self.state.psi[i], 0);
         let (fn_, fp) = (Dual::<3>::var(self.state.phi[0][i], 1), Dual::<3>::var(self.state.phi[1][i], 2));
         let ln_n = m.mobile[0].ln((psi - fn_ - self.shift[i][0]) / m.vt) + m.ln_states[0];
@@ -990,9 +1012,9 @@ impl Simulation {
     /// taken as that). Where the two parts oppose, what is left of the
     /// larger. Returns the largest change, in `kT/q`.
     fn apply(&mut self, base: &State, step: &[f64], t: f64) -> f64 {
-        let m = self.material.clone();
         let mut moved = 0.0f64;
         for i in 0..self.device.nodes() {
+            let m = self.local.get(i).unwrap_or(&self.material);
             let dpsi = if self.psi_index[i] != NONE { t * step[self.psi_index[i]] } else { 0.0 };
             self.state.psi[i] = base.psi[i] + dpsi;
             moved = moved.max(dpsi.abs() / m.vt);
@@ -1077,10 +1099,8 @@ impl Simulation {
     /// `kT/q`.
     fn continuity_step(&mut self, carrier: usize) -> Result<(f64, bool)> {
         self.refresh_mobility();
-        let m = self.material.clone();
         let nn = self.device.nodes();
         let sign = if carrier == 0 { 1.0 } else { -1.0 };
-        let offset = if carrier == 0 { 0.0 } else { m.gap / m.vt };
         let both = self.recombines();
         let edges: Vec<usize> = (0..self.geometry.edges.len()).filter(|e| self.geometry.edges[*e].c_semi > 0.0).collect();
         // the flux from a to b is exp(parts.0) of the ratio at a less exp(parts.1) of the ratio at b
@@ -1148,6 +1168,8 @@ impl Simulation {
             // (next to ratios of order one, a ratio below 1e-8 is known no better than as zero: it is taken as 1e-8)
             let ratio = r[k].max(1e-8);
             floored |= r[k] < 1e-8;
+            let m = self.local.get(i).unwrap_or(&self.material);
+            let offset = if carrier == 0 { 0.0 } else { m.gap/m.vt };
             let st = &m.mobile[carrier];
             let eta = (sign * (self.state.psi[i] - self.state.phi[carrier][i]) - self.shift[i][carrier]) / m.vt - offset;
             // (the logarithm of a ratio next to one, from its distance to one)
@@ -1259,6 +1281,13 @@ impl Simulation {
         if to.len() != self.bias.len() {
             bail!("{} voltages for {} contacts", to.len(), self.bias.len());
         }
+        if let Some(settings) = self.controls.thermal.clone() {
+            return self.solve_thermal(to,&settings);
+        }
+        self.solve_bias(to)
+    }
+
+    fn solve_bias(&mut self, to: &[f64]) -> Result<Effort> {
         let from = self.bias.clone();
         let span = from.iter().zip(to).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
         let pieces = ((span / self.controls.max_step).ceil() as usize).max(1);
@@ -1484,7 +1513,6 @@ impl Simulation {
     /// areas per unit lateral width. Scaling by the peak log density keeps
     /// this defined even below threshold at 0.1 K.
     pub fn effective_mobility(&self) -> ([f64; 2], [f64; 2]) {
-        let m = &self.material;
         let nx = self.device.nx();
         let mid = (self.device.x[0] + self.device.x[nx - 1]) * 0.5;
         let ix = (0..nx).min_by(|a, b| (self.device.x[*a] - mid).abs().total_cmp(&(self.device.x[*b] - mid).abs())).unwrap();
@@ -1493,8 +1521,9 @@ impl Simulation {
         let mut field = [f64::NAN; 2];
         for c in 0..2 {
             let logs: Vec<f64> = nodes.iter().map(|&i| {
+                let m = self.local.get(i).unwrap_or(&self.material);
                 let eta = if c == 0 { self.state.psi[i] - self.state.phi[c][i] } else { self.state.phi[c][i] - self.state.psi[i] - m.gap };
-                m.mobile[c].eval((eta - self.shift[i][c]) / m.vt).0 + self.geometry.area[i].ln()
+                m.mobile[c].eval((eta - self.shift[i][c]) / m.vt).0 + m.ln_states[c] + self.geometry.area[i].ln()
             }).collect();
             let top = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let (mut mass, mut weighted, mut normal_field) = (0.0, 0.0, 0.0);
@@ -1512,9 +1541,9 @@ impl Simulation {
     /// The natural logarithms of the electron and hole densities (cm^-3) at
     /// every silicon point (NaN elsewhere).
     pub fn ln_densities(&self) -> [Vec<f64>; 2] {
-        let m = &self.material;
         let mut out = [vec![f64::NAN; self.device.nodes()], vec![f64::NAN; self.device.nodes()]];
         for i in 0..self.device.nodes() {
+            let m = self.local.get(i).unwrap_or(&self.material);
             if self.geometry.semi[i] {
                 out[0][i] = m.all[0].eval((self.state.psi[i] - self.state.phi[0][i] - self.shift[i][0]) / m.vt).0 + m.ln_states[0];
                 out[1][i] = m.all[1].eval((self.state.phi[1][i] - self.state.psi[i] - m.gap - self.shift[i][1]) / m.vt).0 + m.ln_states[1];

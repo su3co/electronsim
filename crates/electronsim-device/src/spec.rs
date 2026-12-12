@@ -54,6 +54,8 @@ pub struct Point {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub spectrum: Vec<Spectrum>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub heat: Option<crate::solve::thermal::Heat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cutoff_frequency: Option<f64>,
     pub effort: Effort,
 }
@@ -107,7 +109,7 @@ pub fn run(spec: &Spec) -> Result<Output> {
             trace = Some(sim.transient(&levels,control)?);
         }
         points.push(Point { bias: names.iter().cloned().zip(to).collect(), terminals: sim.terminals(), charges: sim.contact_charges(),
-            effective_mobility, effective_field, capacitance, spectrum, cutoff_frequency, effort });
+            effective_mobility, effective_field, capacitance, spectrum, cutoff_frequency, heat:sim.heat.clone(), effort });
     }
     Ok(Output { grid: [sim.device.nx(), sim.device.ny()], points, transient:trace })
 }

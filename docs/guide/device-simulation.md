@@ -228,6 +228,29 @@ Both dynamic analyses restore the transport unknowns of a one-reservoir capacito
 default. Explicit carrier selections still apply. Dynamic analyses currently use
 classical transport.
 
+## Self-heating
+
+| Control or result | Meaning |
+|---|---|
+| `controls.thermal.contacts` | Map of electrode names to resistance to the temperature bath in K/W (K cm²/W for a stack). Zero fixes an electrode at the bath temperature. Other surfaces are adiabatic. |
+| `controls.thermal.thin_film` | Use the silicon film conductivity fit when true. The default uses high-purity bulk silicon. |
+| `result.lattice_temperature()` | Temperature in K with axes (bias, y, x). Void nodes are NaN. |
+| `result.heat()` | Per-bias terminal electrical power, lattice dissipation and heat flow to each sink in W (W/cm² for stacks), outer iterations, and mean front-interface temperature under the gate when present. |
+
+The steady heat equation shares the electrical grid. Dissipation comes from each carrier's
+flux times its quasi-Fermi voltage drop and from recombination. The outer iteration updates
+the local carrier statistics, band gap, dopant ionization, scattering and saturation velocities.
+Permittivity for Poisson's equation is fixed at the bath value. This classical DC calculation
+uses a prescribed bath and covers lattice temperatures of 1–573 K.
+
+Bulk silicon uses log interpolation of the published high-purity conductivity table. Thermal
+SiO₂ uses vitreous silica data. The thin-film silicon fit was calibrated for a 6 nm film and
+extrapolated by its authors at low temperature. The 1 K point of the bulk silicon table is
+also an extrapolation. Contact resistances and boundary scattering depend on the process.
+[Bulk silicon, p. 394](https://doi.org/10.1063/1.3253100) ·
+[Vitreous SiO₂](https://doi.org/10.1103/PhysRevB.4.2029) ·
+[Thin-film silicon, Eq. 6](https://arxiv.org/abs/2309.04199)
+
 ## What was checked
 
 `cargo test --release -p electronsim-device` checks the following cases.
@@ -246,7 +269,7 @@ classical transport.
 ## What it does not do yet
 
 The device solver covers silicon in two dimensions on the CPU. Open areas
-include process-specific calibration, multiband quantum wells, self-heating, tunnelling, impact ionisation and noise.
+include process-specific calibration, multiband quantum wells, thermoelectric transport, tunnelling, impact ionisation and noise.
 
 From Rust the same simulator is the crate `electronsim-device`. Use
 `electronsim_device::spec::run` for a typed specification or `run_json`

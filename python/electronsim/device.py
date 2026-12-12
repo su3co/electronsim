@@ -103,6 +103,16 @@ class Result:
             raise KeyError(f"no contact named {drive!r}")
         return matrix[:, self.contacts.index(contact), self.contacts.index(drive)]
 
+    def lattice_temperature(self) -> np.ndarray:
+        """Node temperatures in kelvin, axes (bias, y, x), NaN in void cells."""
+        return np.asarray([h["temperature"] for h in self.heat()], dtype=float).reshape(len(self), *self.grid[::-1])
+
+    def heat(self) -> list[dict]:
+        """Per-bias channel temperature, electrical and Joule power, and outgoing heat by contact."""
+        if any("heat" not in p for p in self.points):
+            raise ValueError("request self-heating with controls.thermal")
+        return [p["heat"] for p in self.points]
+
     def frequencies(self) -> np.ndarray:
         """Small-signal sample frequencies in Hz."""
         if not self.points or "spectrum" not in self.points[0]:

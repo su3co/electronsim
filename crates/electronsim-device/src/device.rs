@@ -57,6 +57,7 @@ pub struct Edge {
     pub c_eps: f64,
     /// The cross-section in silicon over the length.
     pub c_semi: f64,
+    pub c_insulator: f64,
 }
 
 /// What the equations need of the grid.
@@ -167,15 +168,14 @@ impl Device {
             }
         }
         let mut edge = |a: usize, b: usize, len: f64, sides: [Option<(Cell, f64)>; 2]| {
-            let (mut c_eps, mut c_semi) = (0.0, 0.0);
+            let (mut c_eps, mut c_semi, mut c_insulator) = (0.0, 0.0, 0.0);
             for (c, half) in sides.into_iter().flatten() {
                 c_eps += eps(c) * half / len;
-                if c == Cell::Silicon {
-                    c_semi += half / len;
-                }
+                if c == Cell::Silicon { c_semi += half / len; }
+                if matches!(c, Cell::Insulator(_)) { c_insulator += half / len; }
             }
             if c_eps > 0.0 {
-                g.edges.push(Edge { a, b, len, c_eps, c_semi });
+                g.edges.push(Edge { a, b, len, c_eps, c_semi, c_insulator });
             }
         };
         for iy in 0..ny {

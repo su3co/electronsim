@@ -74,3 +74,9 @@ if __name__ == "__main__":
                          [{}, {"top": 0.01}], physics={"incomplete_ionization": False, "recombination": False},
                          controls={"transient": {"duration": 2e-10, "tolerance": 2e-5}})
     print("Gate and body charge transferred by 0.2 ns (C/cm²)", pulse.transient()["transferred"][-1])
+
+    hot = device.soi(4.2, [{"gate": 1.3, "drain": 0.18927}], film_thickness=11e-7, buried_oxide=145e-7,
+                     mosfet={"gate_length": 50e-7, "well_length": 70e-7, "junction_spacing": 3e-7},
+                     controls={"thermal": {"thin_film": True, "contacts": {"source": 0, "drain": 0, "back": 0}}})
+    heat = hot.heat()[0]
+    print(f"SOI channel {heat['channel_temperature']:.2f} K at {1e6*heat['joule_power']:.2f} µW")

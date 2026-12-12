@@ -19,6 +19,8 @@
   on/off currents, individually or in a temperature sweep. Classical devices
   support terminal admittance, frequency-dependent gate capacitance, current-gain
   cutoff, finite trap response and adaptive second-order voltage-step transients.
+  Optional self-consistent DC lattice heating reports the temperature field,
+  electrical dissipation and heat delivered to each thermal contact.
   Constant mobility remains selectable. Optional donor and acceptor
   interface states contribute sheet charge, and a normal subband solver
   adds quantum confinement. Results include effective mobility, contact

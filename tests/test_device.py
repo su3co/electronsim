@@ -151,3 +151,13 @@ def test_frequency_and_time_outputs_keep_contact_order():
     trace = r.transient()
     assert np.all(np.diff(trace["time"]) > 0) and trace["time"][-1] == 2e-10
     assert trace["transferred"][-1, 0] == pytest.approx(np.diff(r.charge("top"))[0], rel=0.01)
+
+
+def test_the_lattice_reports_its_spatial_temperature_and_heat_flow():
+    result = device.stack(4.2, [{"material": "silicon", "thickness": 1e-4, "donors": 1e19}], [{"top": 0.005}],
+                          controls={"thermal": {"contacts": {"bottom": 0.01}}})
+    t = result.lattice_temperature()
+    h = result.heat()[0]
+    assert t.shape == (1, *result.grid[::-1]) and t.max() > t.min() > 4.2
+    assert h["terminal_power"] == pytest.approx(h["joule_power"], rel=0.01)
+    assert h["heat_out"]["bottom"] == pytest.approx(h["terminal_power"], rel=0.01)
