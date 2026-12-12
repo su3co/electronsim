@@ -23,6 +23,7 @@
 pub mod device;
 pub mod dual;
 pub mod material;
+pub mod mobility;
 pub mod solve;
 pub mod spec;
 pub mod stats;

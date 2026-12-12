@@ -8,7 +8,7 @@ import pytest
 from electronsim import device
 
 Q = 1.602176634e-19
-TEXTBOOK = {"statistics": "boltzmann", "incomplete_ionization": False, "velocity_saturation": False, "recombination": False}
+TEXTBOOK = {"mobility_model": "constant", "statistics": "boltzmann", "incomplete_ionization": False, "velocity_saturation": False, "recombination": False}
 
 
 def test_a_resistor_obeys_ohm():

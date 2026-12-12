@@ -17,7 +17,7 @@ fn stack(layers: Vec<Layer>, top: &str, bottom: &str) -> Stack {
 /// The physics of a textbook: every dopant ionised, Boltzmann's statistics,
 /// a constant mobility, no recombination.
 fn textbook() -> Physics {
-    Physics { statistics: "boltzmann".into(), incomplete_ionization: false, velocity_saturation: false, recombination: false, ..Default::default() }
+    Physics { mobility_model: electronsim_device::mobility::MobilityModel::Constant, statistics: "boltzmann".into(), incomplete_ionization: false, velocity_saturation: false, recombination: false, ..Default::default() }
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn a_mos_capacitor_satisfies_the_first_integral_warm_and_cold() {
 /// The drain current of the default MOSFET at 50 mV on the drain, as a
 /// logarithm, at each gate voltage.
 fn transfer(t: f64, tail: f64, gates: &[f64]) -> Vec<f64> {
-    let physics = Physics { tail_width: tail, ..Default::default() };
+    let physics = Physics { mobility_model: electronsim_device::mobility::MobilityModel::Constant, tail_width: tail, ..Default::default() };
     let spec = Spec { temperature: t, physics, structure: Structure::Mosfet(Mosfet::default()), controls: Controls::default(), bias: vec![] };
     let mut sim = simulation(&spec).unwrap();
     sim.solve(&[0.0, 0.05, 0.0, 0.0]).unwrap();
@@ -165,4 +165,33 @@ fn a_specification_runs_from_json() {
     let drain = |k: usize| points[k]["terminals"][1]["current"].as_f64().unwrap();
     assert!(drain(0) >= 0.0 && drain(1) > 1e-5 && drain(2) > 5.0 * drain(1), "{} {} {}", drain(0), drain(1), drain(2));
     assert!(run_json(r#"{"temperature": 4.2, "structure": {"mosfet": {"gate": 1}}, "bias": []}"#).is_err());
+}
+
+#[test]
+fn mobility_depends_on_field_temperature_and_the_impurity_charge_state() {
+    use electronsim_device::mobility::MobilityModel;
+    for t in [300.0, 4.2, 0.1] {
+        let d = stack(vec![layer("oxide", 2.5e-7, 0.0, 0.0), layer("silicon", 3e-5, 0.0, 1e16)], "gate", "body").build().unwrap();
+        let mut sim = Simulation::new(d, Material::silicon(t, &Physics::default()).unwrap(), Controls { carriers: Some("none".into()), ..Default::default() }).unwrap();
+        let mut peak = 0.0_f64;
+        let mut last_field = 0.0;
+        for vg in [0.0, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.6, 2.4, 3.2, 4.0] {
+            sim.solve(&[vg, 0.0]).unwrap();
+            let (mu, field) = sim.effective_mobility();
+            println!("MOS {t} K, {vg} V: Eeff {:.4} MV/cm, mu {:.1}", field[0] * 1e-6, mu[0]);
+            assert!(mu[0].is_finite() && mu[0] > 0.0 && field[0] > last_field);
+            last_field = field[0];
+            peak = peak.max(mu[0]);
+            if vg == 4.0 { assert!(mu[0] < 0.5 * peak); }
+        }
+    }
+    for t in [4.2, 0.1] {
+        let physics = Physics { mobility_model: MobilityModel::Bulk, ..Default::default() };
+        let d = stack(vec![layer("silicon", 1e-4, 1e16, 0.0)], "a", "b").build().unwrap();
+        let mut sim = Simulation::new(d, Material::silicon(t, &physics).unwrap(), Controls::default()).unwrap();
+        sim.solve(&[0.0, 0.0]).unwrap();
+        let mu = sim.effective_mobility().0[0];
+        println!("Neutral scatterers {t} K: mu {mu}");
+        assert!((1e4..1e6).contains(&mu));
+    }
 }

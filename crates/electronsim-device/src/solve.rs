@@ -37,6 +37,7 @@ use crate::device::{Device, Edge, Geometry};
 use crate::dual::Dual;
 use crate::material::{Carrier, Material, Q};
 use crate::stats::occupation;
+use crate::mobility::{self, MobilityModel};
 use anyhow::{Result, bail};
 use electronsim_core::sparse::{General, Pattern};
 use serde::{Deserialize, Serialize};
@@ -199,6 +200,9 @@ pub struct Simulation {
     /// The sum of the couplings of each point (the diagonal of Poisson's
     /// equation).
     diagonal: Vec<f64>,
+    bulk_rate: Vec<[f64; 2]>,
+    acoustic: Vec<[f64; 2]>,
+    lateral_rate: Vec<[f64; 2]>,
     /// The points that follow an ohmic contact rigidly: its doped region.
     region: Vec<Vec<usize>>,
     psi_index: Vec<usize>,
@@ -280,6 +284,9 @@ impl Simulation {
             contact_of,
             level,
             diagonal,
+            bulk_rate: vec![[0.0; 2]; nn],
+            acoustic: vec![[0.0; 2]; nn],
+            lateral_rate: vec![[0.0; 2]; nn],
             psi_index,
             phi_index,
         };
@@ -288,9 +295,55 @@ impl Simulation {
                 sim.neutral[i] = sim.neutral_potential(i);
             }
         }
+        sim.init_mobility();
         sim.regions();
         sim.start();
         Ok(sim)
+    }
+
+    fn init_mobility(&mut self) {
+        let m = &self.material;
+        for i in 0..self.device.nodes() {
+            if !self.geometry.semi[i] { continue; }
+            let psi = self.neutral[i];
+            let eta = [psi / m.vt, (-psi - m.gap) / m.vt];
+            let dop = [self.device.donors[i], self.device.acceptors[i]];
+            let mut ion = 0.0;
+            let mut neutral = 0.0;
+            for (c, kind) in [Carrier::Electron, Carrier::Hole].into_iter().enumerate() {
+                if self.level[c][i].is_nan() { ion += dop[c]; } else {
+                    let z = eta[c] + self.level[c][i] + m.ln_degeneracy(kind);
+                    ion += dop[c] * occupation(z).0;
+                    neutral += dop[c] * occupation(-z).0;
+                }
+            }
+            let majority = (0..2).map(|c| (m.ln_states[c] + m.all[c].eval(eta[c]).0).exp()).fold(0.0, f64::max);
+            for c in 0..2 {
+                self.bulk_rate[i][c] = match m.physics.mobility_model {
+                    MobilityModel::Constant => 1.0 / m.mobility[c],
+                    _ => mobility::bulk_rate(c, m.t, m.eps, ion, neutral, majority),
+                };
+                self.acoustic[i][c] = mobility::acoustic_coefficient(c, dop.iter().sum(), m.t);
+            }
+        }
+        self.lateral_rate.clone_from(&self.bulk_rate);
+    }
+
+    // The normal field involves nodes outside a transport edge. Update it
+    // for every residual, lagging only its derivative in the DC Newton step.
+    fn refresh_mobility(&mut self) {
+        let m = &self.material;
+        if m.physics.mobility_model != MobilityModel::Surface { return; }
+        for (i, normal) in self.geometry.normal.iter().enumerate() {
+            let Some((_, a, b, inv)) = *normal else { continue };
+            let field = (self.state.psi[a] - self.state.psi[b]) * inv;
+            for c in 0..2 {
+                let f = if c == 0 { field } else { -field };
+                let sheet = m.eps * f.max(0.0) / Q;
+                self.lateral_rate[i][c] = self.bulk_rate[i][c] + mobility::surface_rate(c, f, self.acoustic[i][c])
+                    + mobility::coulomb_rate(c, f, m.t, m.eps, m.physics.surface_scatterers, sheet);
+            }
+        }
     }
 
     /// The doped region each ohmic contact sits on: the silicon points
@@ -549,9 +602,11 @@ impl Simulation {
         // The mobility falls with the field along the edge so that the drift velocity saturates (Caughey and
         // Thomas: exponent 2 for electrons, 1 for holes). The field is that of the potential, the component
         // along the current: the equation stays linear in the density at a given potential.
-        let mut mobility = Dual::<4>::c(m.mobility[carrier]);
+        let rate = if e.b == e.a + 1 { &self.lateral_rate } else { &self.bulk_rate };
+        let low = 2.0 / (rate[e.a][carrier] + rate[e.b][carrier]);
+        let mut mobility = Dual::<4>::c(low);
         if m.saturation[carrier] > 0.0 {
-            let r = (pb - pa) * (m.mobility[carrier] / (e.len * m.saturation[carrier]));
+            let r = (pb - pa) * (low / (e.len * m.saturation[carrier]));
             mobility = if carrier == 0 { mobility / (r * r + 1.0).sqrt() } else { mobility / ((r * r + 1e-30).sqrt() + 1.0) };
         }
         EdgeTerms { scale: (mobility * g * (m.vt * e.c_semi)).ln() + m.ln_states[carrier], la, lb, x: (pb - pa) / (g * m.vt), delta: (fb - fa) / (g * m.vt) }
@@ -602,6 +657,7 @@ impl Simulation {
     /// with `matrix`, their Jacobian too. Returns the residual and the
     /// logarithms of the row divisors.
     fn coupled_equations(&mut self, matrix: bool, fixed: Option<&[Vec<f64>; 2]>) -> (Vec<f64>, [Vec<f64>; 2]) {
+        self.refresh_mobility();
         let nn = self.device.nodes();
         let mut r = vec![0.0; self.coupled.pattern.n];
         if matrix {
@@ -817,6 +873,7 @@ impl Simulation {
     /// one. Returns the largest change of the quasi-Fermi potential, in
     /// `kT/q`.
     fn continuity_step(&mut self, carrier: usize) -> Result<(f64, bool)> {
+        self.refresh_mobility();
         let m = self.material.clone();
         let nn = self.device.nodes();
         let sign = if carrier == 0 { 1.0 } else { -1.0 };
@@ -976,6 +1033,7 @@ impl Simulation {
                 }
             }
         }
+        self.refresh_mobility();
         effort.factorisations = self.factorisations - before;
         Ok(effort)
     }
@@ -1045,6 +1103,36 @@ impl Simulation {
             out.push(Terminal { contact: contact.name.clone(), current: if ln_current == f64::NEG_INFINITY { 0.0 } else { sum.signum() * ln_current.exp() }, ln_current, sign: sum.signum() });
         }
         out
+    }
+
+    /// Mobile-charge weighted lateral low-field mobility and transverse
+    /// field magnitude on the central silicon column. The weights are box
+    /// areas per unit lateral width. Scaling by the peak log density keeps
+    /// this defined even below threshold at 0.1 K.
+    pub fn effective_mobility(&self) -> ([f64; 2], [f64; 2]) {
+        let m = &self.material;
+        let nx = self.device.nx();
+        let mid = (self.device.x[0] + self.device.x[nx - 1]) * 0.5;
+        let ix = (0..nx).min_by(|a, b| (self.device.x[*a] - mid).abs().total_cmp(&(self.device.x[*b] - mid).abs())).unwrap();
+        let nodes: Vec<_> = (ix..self.device.nodes()).step_by(nx).filter(|i| self.geometry.semi[*i]).collect();
+        let mut mu = [f64::NAN; 2];
+        let mut field = [f64::NAN; 2];
+        for c in 0..2 {
+            let logs: Vec<f64> = nodes.iter().map(|&i| {
+                let eta = if c == 0 { self.state.psi[i] - self.state.phi[c][i] } else { self.state.phi[c][i] - self.state.psi[i] - m.gap };
+                m.mobile[c].eval(eta / m.vt).0 + self.geometry.area[i].ln()
+            }).collect();
+            let top = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let (mut mass, mut weighted, mut normal_field) = (0.0, 0.0, 0.0);
+            for (&i, log) in nodes.iter().zip(logs) {
+                let w = (log - top).exp();
+                mass += w;
+                weighted += w / self.lateral_rate[i][c];
+                normal_field += w * self.geometry.normal[i].map_or(0.0, |(_, a, b, inv)| ((self.state.psi[a] - self.state.psi[b]) * inv).abs());
+            }
+            if mass > 0.0 { mu[c] = weighted / mass; field[c] = normal_field / mass; }
+        }
+        (mu, field)
     }
 
     /// The natural logarithms of the electron and hole densities (cm^-3) at

@@ -69,6 +69,9 @@ pub struct Geometry {
     /// The area of silicon around each point (cm^2).
     pub area: Vec<f64>,
     pub edges: Vec<Edge>,
+    pub interface_length: Vec<f64>,
+    /// Nearest planar interface, the two Si nodes for d(psi)/dy, and signed inverse spacing.
+    pub normal: Vec<Option<(usize, usize, usize, f64)>>,
 }
 
 impl Device {
@@ -102,7 +105,7 @@ impl Device {
             Cell::Insulator(r) => r * EPS0,
             Cell::Silicon => eps_silicon,
         };
-        let mut g = Geometry { exists: vec![false; nx * ny], semi: vec![false; nx * ny], area: vec![0.0; nx * ny], edges: vec![] };
+        let mut g = Geometry { exists: vec![false; nx * ny], semi: vec![false; nx * ny], area: vec![0.0; nx * ny], edges: vec![], interface_length: vec![0.0; nx * ny], normal: vec![None; nx * ny] };
         for iy in 0..ny - 1 {
             for ix in 0..nx - 1 {
                 let c = cell(ix, iy);
@@ -115,6 +118,32 @@ impl Device {
                     if c == Cell::Silicon {
                         g.semi[n] = true;
                         g.area[n] += quarter;
+                    }
+                }
+            }
+        }
+        for ix in 0..nx - 1 {
+            for iy in 1..ny - 1 {
+                let down = match (cell(ix, iy - 1), cell(ix, iy)) {
+                    (Cell::Insulator(_), Cell::Silicon) => true,
+                    (Cell::Silicon, Cell::Insulator(_)) => false,
+                    _ => continue,
+                };
+                for col in [ix, ix + 1] {
+                    let surface = self.node(col, iy);
+                    g.interface_length[surface] += 0.5 * (self.x[ix + 1] - self.x[ix]);
+                    let mut row = iy;
+                    loop {
+                        let n = self.node(col, row);
+                        let next = if down { row.checked_add(1).filter(|r| *r < ny) } else { row.checked_sub(1) };
+                        let next = next.filter(|r| cell(ix, row.min(*r)) == Cell::Silicon);
+                        let prev = if row == iy { row } else if down { row - 1 } else { row + 1 };
+                        let far = next.unwrap_or(row);
+                        if prev != far && g.normal[n].is_none_or(|(old, _, _, _)| (self.y[row] - self.y[iy]).abs() < (self.y[row] - self.y[old / nx]).abs()) {
+                            let dy = (self.y[far] - self.y[prev]).abs();
+                            g.normal[n] = Some((surface, self.node(col, prev), self.node(col, far), 1.0 / dy));
+                        }
+                        match next { Some(r) => row = r, None => break }
                     }
                 }
             }
