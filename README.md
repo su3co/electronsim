@@ -30,8 +30,8 @@ of the two, and it stays the default ([features](https://developer.su3labs.com/e
 `electronsim.device` simulates the transistor itself: a MOSFET in
 cross-section (Poisson's equation and both continuity equations), from 300 K
 down to 0.1 K in ordinary double precision, with Fermi-Dirac statistics,
-dopant freeze-out and band tails. It is new and its mobility is still a
-constant ([device simulation](https://developer.su3labs.com/electronsim/docs/device-simulation/)).
+dopant freeze-out, band tails and bias-dependent mobility. It also computes
+interface-trap charge, quasi-static gate C-V and inversion subbands ([device simulation](https://developer.su3labs.com/electronsim/docs/device-simulation/)).
 
 ## Features
 
@@ -64,9 +64,9 @@ constant ([device simulation](https://developer.su3labs.com/electronsim/docs/dev
 - **Device simulation:** `electronsim.device` (the crate
   `electronsim-device`): planar MOSFETs and layer stacks on a grid, every
   density kept as its logarithm so that 4 K and 0.1 K run without extended
-  precision; currents are resolved far below the smallest double
-  (10^-337 A); the subthreshold swing saturates with band tails as measured
-  transistors do. Steady state, silicon, two dimensions.
+  precision. Logarithmic currents resolve values below 10^-336 A, and
+  band tails reproduce the observed saturation of subthreshold swing. Contact charges and the quasi-static capacitance matrix
+  are available at each bias point.
 - **Monte Carlo:** `gauss`, `agauss`, `unif`, `aunif` in parameters; batches
   run in parallel and come back as arrays over runs.
 - **Solver:** sparse LU with Markowitz ordering that records its pivoting

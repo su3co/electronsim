@@ -77,6 +77,47 @@ class Result:
         ln = [t["ln_current"] for t in self._terminal(contact)]
         return np.array([math.nan if v is None else v / math.log(10) for v in ln])
 
+    def charge(self, contact: str) -> np.ndarray:
+        """Gauss-law charge on a contact in C, or C/cm² for a stack."""
+        if contact not in self.contacts:
+            raise KeyError(f"no contact named {contact!r}")
+        k = self.contacts.index(contact)
+        return np.array([point["charges"][k] for point in self.points])
+
+    def capacitance(self, contact: str | None = None, drive: str | None = None) -> np.ndarray:
+        """Signed quasi-static dQ/dV in F (F/cm² for stacks). Request with
+        controls={"capacitance": True}. With no names, returns matrices in
+        contact order, shape (bias, contact, drive). A single name selects
+        its diagonal C-V curve. Two names select a mutual entry."""
+        if any("capacitance" not in point for point in self.points):
+            raise ValueError("request capacitance with controls={'capacitance': True}")
+        n = len(self.contacts)
+        matrix = np.asarray([point["capacitance"] for point in self.points]).reshape(len(self), n, n)
+        if contact is None and drive is None:
+            return matrix
+        if contact not in self.contacts:
+            raise KeyError(f"no contact named {contact!r}")
+        drive = contact if drive is None else drive
+        if drive not in self.contacts:
+            raise KeyError(f"no contact named {drive!r}")
+        return matrix[:, self.contacts.index(contact), self.contacts.index(drive)]
+
+    def _carrier_values(self, key: str, carrier: str) -> np.ndarray:
+        if carrier not in ("electron", "hole"):
+            raise ValueError("carrier must be 'electron' or 'hole'")
+        k = int(carrier == "hole")
+        return np.asarray([point[key][k] for point in self.points], dtype=float)
+
+    def effective_mobility(self, carrier: str = "electron") -> np.ndarray:
+        """Mobile-charge weighted lateral low-field mobility on the central
+        column in cm²/(V s)."""
+        return self._carrier_values("effective_mobility", carrier)
+
+    def effective_field(self, carrier: str = "electron") -> np.ndarray:
+        """Magnitude of the local normal field weighted by mobile charge on
+        the central column, in V/cm."""
+        return self._carrier_values("effective_field", carrier)
+
     def swing(self, gate: str = "gate", contact: str = "drain") -> float:
         """The steepest subthreshold swing of a gate sweep, in mV per decade
         of current: the smallest change of the gate voltage per decade

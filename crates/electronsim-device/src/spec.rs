@@ -41,6 +41,14 @@ pub struct Point {
     /// The voltage of every contact.
     pub bias: BTreeMap<String, f64>,
     pub terminals: Vec<Terminal>,
+    /// Contact order, as in terminals. C for a transistor, C/cm² for a stack.
+    pub charges: Vec<f64>,
+    /// Lateral low-field values on the central column, electrons then holes.
+    pub effective_mobility: [f64; 2],
+    pub effective_field: [f64; 2],
+    /// Signed dQ_i/dV_j (F or F/cm²), row and column in contact order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacitance: Option<Vec<Vec<f64>>>,
     pub effort: Effort,
 }
 
@@ -75,7 +83,10 @@ pub fn run(spec: &Spec) -> Result<Output> {
             to[sim.device.contact(name)?] = *v;
         }
         let effort = sim.solve(&to).with_context(|| format!("bias point {k}"))?;
-        points.push(Point { bias: names.iter().cloned().zip(to).collect(), terminals: sim.terminals(), effort });
+        let (effective_mobility, effective_field) = sim.effective_mobility();
+        let capacitance = if spec.controls.capacitance { Some(sim.capacitance().with_context(|| format!("capacitance at bias point {k}"))?) } else { None };
+        points.push(Point { bias: names.iter().cloned().zip(to).collect(), terminals: sim.terminals(), charges: sim.contact_charges(),
+            effective_mobility, effective_field, capacitance, effort });
     }
     Ok(Output { grid: [sim.device.nx(), sim.device.ny()], points })
 }

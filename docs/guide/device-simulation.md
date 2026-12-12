@@ -15,8 +15,8 @@ cold = device.mosfet(
     bias=[{"drain": 0.05}] + device.sweep("gate", np.linspace(0, 1.2, 61)),
 )
 print(cold.swing())                     # 9.2 mV per decade below threshold
-print(cold.log10_current("drain")[1])   # -41.2: the current at 0 V on the gate
-print(cold.current("drain")[-1])        # 7.4e-5 A at 1.2 V
+print(cold.log10_current("drain")[1])   # -40.8 at 0 V on the gate
+print(cold.current("drain")[-1])        # 7.53e-5 A at 1.2 V
 ```
 
 Lengths are in cm, densities in cm^-3, energies in eV, voltages in V and
@@ -28,14 +28,13 @@ unless `width` says otherwise), and per cm^2 for a stack.
 At 4.2 K the thermal voltage is 0.36 mV. A carrier density changes by a
 factor of ten every 0.83 mV, the minority density of doped silicon is near
 10^-1390 cm^-3, and a current below threshold is far under the smallest
-double (10^-308). A simulator that stores densities as numbers needs 80- or
-128-bit arithmetic for this and usually stops near 77 K.
+positive double (about 5 × 10^-324).
 
 Here every density is kept as its logarithm, the flux between two grid points
 is written as a product of an exponential and a bounded factor, and each
-equation is divided by its largest term. Nothing overflows or underflows in
-ordinary double precision, and a current of 10^-337 A is still resolved:
-`log10_current` returns its size where `current` can only say 0.
+equation is divided by its largest term. At 4.2 K the default transfer
+curve reaches a drain current below 10^-336 A. Its magnitude is available
+through `log10_current` even when `current` rounds to zero.
 
 ## The default transistor, from 300 K to 0.1 K
 
@@ -44,26 +43,22 @@ ordinary double precision, and a current of 10^-337 A is still resolved:
 drain, 61 bias points on a grid of 3330 points:
 
 ```text
-    T (K)  tail (meV)  log10 Id(0 V)  swing (mV/dec)  Id(1.2 V) (uA/um)  time (s)
-    300.0         0.0           -8.9           70.98              74.25      2.10
-     77.0         0.0          -24.3           17.52              74.01      2.14
-      4.2         0.0         -336.6            0.95              73.91      3.53
-    300.0         3.5           -8.9           71.01              74.33      2.04
-     77.0         3.5          -24.0           17.52              74.09      2.20
-      4.2         3.5          -41.2            9.20              74.11      2.68
-      1.0         3.5          -41.2            9.21              74.12      3.07
-      0.1         3.5          -41.2            9.21              74.12      3.98
+    T (K)  tail (meV)  log10 Id(0 V)  swing (mV/dec)  Id(1.2 V) (µA/µm)
+    300.0         0.0           -8.8           71.36              54.01
+     77.0         0.0          -24.1           17.54              57.35
+      4.2         0.0         -336.2            0.95              75.05
+    300.0         3.5           -8.8           71.38              54.08
+     77.0         3.5          -23.8           17.54              57.50
+      4.2         3.5          -40.8            9.21              75.34
+      1.0         3.5          -40.6            9.22              89.60
+      0.1         3.5          -40.4            9.23             101.45
 ```
 
-Without band tails the swing follows the temperature, down to 0.95 mV per
-decade at 4.2 K. Measured transistors do not do that: their swing stops
-falling near 40 K. An exponential tail of states below each band edge
-(`tail_width`, here 3.5 meV) reproduces it: the swing stays at 9.2 mV per
-decade from 4.2 K to 0.1 K.
-
-The current at 1.2 V is the same at every temperature because the mobility is
-a constant in this version (see below): it is not what a real transistor
-does when cooled.
+Without band tails, the swing follows the temperature down to 0.95 mV per
+decade at 4.2 K. A 3.5 meV tail holds the swing near 9.2 mV per decade
+from 4.2 K to 0.1 K. The table uses the default surface mobility model.
+To reproduce curves from the constant-mobility solver, set
+`physics={"mobility_model": "constant"}`.
 
 ## Structures
 
@@ -115,7 +110,11 @@ took.
 | `statistics` | `"fermi"` (Fermi-Dirac) or `"boltzmann"` | `"fermi"` |
 | `incomplete_ionization` | dopants freeze out; the dopant level moves to the band edge as the doping approaches the metallic density | on |
 | `tail_width`, `tail_states`, `tail_mobile` | exponential band tails | 0 (none) |
-| `electron_mobility`, `hole_mobility` | constant low-field mobilities, cm^2/(V s) | 400, 150 |
+| `mobility_model` | `"constant"`, `"bulk"`, or `"surface"`. Bulk includes lattice, ionized and neutral impurity scattering. Surface adds transverse-field scattering to lateral transport. | `"surface"` |
+| `electron_mobility`, `hole_mobility` | low-field mobilities for the constant model, cm²/(V s) | 400, 150 |
+| `surface_scatterers` | sheet density of charged scatterers at a planar Si/insulator interface, cm⁻² | 0 |
+| `interface_traps` | `donor` and `acceptor` bands. Each accepts `uniform`, `edge` (cm⁻² eV⁻¹), and the exponential edge `width` (eV). | absent |
+| `quantum` | solve normal inversion subbands self-consistently with Poisson and transport | false |
 | `velocity_saturation` | the drift velocity saturates with the field along the current | on |
 | `recombination` | Shockley-Read-Hall recombination when both carriers are solved | on |
 | `band_gap`, `nc`, `nv`, `permittivity` | overrides of the silicon values at the temperature of the run | |
@@ -123,31 +122,79 @@ took.
 The gap, the densities of states, the permittivity and the saturation
 velocities of silicon follow the temperature.
 
+Donor traps peak at the valence edge and carry positive charge when empty.
+Acceptor traps peak at the conduction edge and carry negative charge when
+occupied. Their occupations follow the local hole and electron quasi-Fermi
+potentials, respectively. For example, `{"acceptor": {"uniform": 2e12,
+"edge": 2e14, "width": 0.0035}}` specifies a constant background and an
+edge band with a 3.5 meV decay width. The solver integrates the sheet
+charge over the actual interface length. The independent
+`surface_scatterers` option controls momentum scattering. For a perfectly
+pure finite section, the bulk mobility ceiling uses the section depth as
+the limiting flight length and its lowest box-mode momentum.
+
+The quantum option solves the one-dimensional effective-mass Schrödinger
+equation along each planar interface normal. Bound states in the
+substrate minority band populate a two-dimensional DOS. Unbound carriers
+use the bulk DOS above the escape edge. The model retains the two normal
+electron valleys on (100) silicon or a single heavy-hole band. It uses a
+hard wall at the oxide and a reflecting back boundary. A subnanometre
+surface mesh resolves the charge peak. Quantum sweeps take additional
+iterations while the subband energies and Poisson potential settle.
+
+## Charges, capacitances and mobility
+
+| Result method | Quantity at each bias |
+|---|---|
+| `charge(contact)` | Gauss-law electrode charge, C for the specified device width or C/cm² for a stack |
+| `capacitance()` | matrix `dQ[i]/dV[j]` in contact order, shape `(points, contacts, contacts)` |
+| `capacitance(contact)`, `capacitance(contact, drive)` | diagonal gate C-V curve or signed mutual entry, F or F/cm² |
+| `effective_mobility(carrier)` | mobile-charge weighted lateral low-field mobility on the central silicon column, cm²/(V s) |
+| `effective_field(carrier)` | mobile-charge weighted magnitude of the local normal field on that column, V/cm |
+
+The carrier argument accepts `"electron"` (default) or `"hole"`. In JSON
+the mobility and field arrays have that order. The `charges` vector and
+both axes of `capacitance` follow `terminals`. Each capacitance is a
+quasi-static response at the bias point. The solver factors the coupled
+Jacobian once and solves one right-hand side per contact.
+
+```python
+cv = device.stack(
+    4.2,
+    [{"material": "oxide", "thickness": 2.5e-7},
+     {"material": "silicon", "thickness": 1.5e-5, "acceptors": 5e17}],
+    device.sweep("top", np.linspace(0, 0.8, 5)),
+    physics={"quantum": True},
+    controls={"carriers": "none", "capacitance": True},
+)
+print(cv.capacitance("top") * 1e6)  # µF/cm² versus gate voltage
+```
+
+`controls.capacitance` defaults to false. With `carriers="none"`, an
+unsolved carrier follows its specified reference or the first ohmic
+contact. For a single connected silicon slab with one ohmic reservoir, the solver
+eliminates the equilibrium quasi-Fermi levels exactly, even when both
+continuity equations are requested.
+
 ## What was checked
 
-`cargo test --release -p electronsim-device` runs these against closed forms:
+`cargo test --release -p electronsim-device` checks the following cases.
 
-- a doped bar obeys Ohm's law to 1e-9;
-- a junction diode follows the ideal law within 5 %;
-- the charge of a MOS capacitor satisfies the first integral of Poisson's
-  equation within 1 % at 300 K, 77 K, 4.2 K and 0.1 K, in accumulation,
-  depletion and inversion;
-- the swing of the transistor follows `ln(10) kT/q` times its body factor at
-  300 K, 77 K, 4.2 K and 1 K, and a band tail holds it up;
-- a cold transistor is swept into strong inversion at 4.2 K and 1 K.
-
-It has not yet been compared with measured transistors or with another
-device simulator.
+- A constant-mobility resistor obeys Ohm's law to 1e-9. A junction diode follows the ideal law within 5%.
+- Classical MOS charge satisfies the first integral of Poisson's equation within 1% from 300 K down to 0.1 K.
+- Room-temperature electron mobility agrees within 13.6% at ten measured fields spanning 0.1–1 MV/cm. The comparison uses sheet charge to determine effective field. [Takagi et al. (1994)](https://doi.org/10.1109/16.337449), [measurements reproduced in Sano, Fig. 4(b)](https://arxiv.org/abs/2604.22155).
+- For the default bulk nMOS at 1 mV drain bias, the largest mobility sampled in inversion is 495 cm²/(V s) at 300 K and 976 at 4.2 K. Inversion starts when the central surface electron density reaches the substrate doping. A published 28 nm bulk-CMOS study reports an approximately twofold increase in its low-field mobility parameter. A paired experimental peak-effective-mobility comparison is still open. [Bulk-CMOS low-field comparison](https://doi.org/10.1109/DCIS67520.2025.11281908).
+- A uniform trap band gives 85.46 mV/decade at 300 K against 83.63 from the depletion-plus-trap capacitance formula. At 4.2 K a 3.5 meV exponential edge band produces a local 9.15 mV/decade. A separate 1 µeV edge-band test gives 42.0, 41.5 and 40.7 mV/decade over 0.340–0.345 V at 4.2, 1 and 0.1 K. Deep-subthreshold slopes depend on the sampled gate interval.
+- A classical 30 nm oxide capacitor reaches 98.77% of oxide capacitance in accumulation and 98.92% in inversion at 300 K. The depletion value agrees with the series formula within 0.03%. A four-contact biased transistor passes the row-sum and independent charge-difference checks.
+- At a sheet density of 1e10 cm⁻², confinement shifts the gate voltage by 80.1 mV at 300 K and 106.3 mV at 4.2 K. Triangular-well estimates are 91.4 and 101.8 mV. Charge peaks at 1.27 nm at both temperatures, compared with 1.36 and 1.29 nm. Quantized transistor transport reaches inversion at 300, 77, 4.2, 1 and 0.1 K.
 
 ## What it does not do yet
 
-- The mobility is a constant: no dependence on temperature, doping or the
-  field across the channel, so on-currents are not those of a real process.
-- No quantum confinement in the inversion layer, no interface traps, no
-  self-heating, no tunnelling or impact ionisation.
-- Steady state only: no capacitances, small-signal, transient or noise.
-- Silicon in two dimensions, on the CPU.
+The device solver covers silicon in two dimensions on the CPU. Open areas
+include process-specific calibration, multiband and coupled double-gate
+quantum wells, self-heating, tunnelling, impact ionisation, transient
+transport, finite-frequency admittance and noise.
 
-From Rust the same simulator is the crate `electronsim-device`
-(`electronsim_device::spec::run` takes the specification as a struct,
-`run_json` as JSON).
+From Rust the same simulator is the crate `electronsim-device`. Use
+`electronsim_device::spec::run` for a typed specification or `run_json`
+for JSON.

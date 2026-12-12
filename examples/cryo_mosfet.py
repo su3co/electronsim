@@ -30,11 +30,21 @@ def run():
     for temperature, tail in CASES:
         start = time.perf_counter()
         r = curve(temperature, tail)
-        rows.append(dict(temperature=temperature, tail=tail, off=float(r.log10_current("drain")[1]), swing=r.swing(), on=float(r.current("drain")[-1]), seconds=time.perf_counter() - start, result=r))
+        rows.append(dict(temperature=temperature, tail=tail, off=float(r.log10_current("drain")[1]), swing=r.swing(), on=float(r.current("drain")[-1]), peak_mu=float(np.max(r.effective_mobility())), seconds=time.perf_counter() - start, result=r))
     return rows
 
 
 if __name__ == "__main__":
-    print("    T (K)  tail (meV)  log10 Id(0 V)  swing (mV/dec)  Id(1.2 V) (uA/um)  time (s)")
+    print("    T (K)  tail (meV)  log10 Id(0 V)  swing (mV/dec)  Id(1.2 V) (uA/um)  time (s)  peak electron mobility (cm²/Vs)")
     for row in run():
-        print(f"{row['temperature']:9.1f}  {row['tail'] * 1e3:10.1f}  {row['off']:13.1f}  {row['swing']:14.2f}  {row['on'] * 1e6:17.2f}  {row['seconds']:8.2f}")
+        print(f"{row['temperature']:9.1f}  {row['tail'] * 1e3:10.1f}  {row['off']:13.1f}  {row['swing']:14.2f}  {row['on'] * 1e6:17.2f}  {row['seconds']:8.2f}  {row['peak_mu']:10.1f}")
+
+    # Quasi-static C-V of a frozen-out substrate, including the movement
+    # of occupied inversion subbands with gate bias.
+    cv = device.stack(4.2, [{"material": "oxide", "thickness": 2.5e-7},
+                            {"material": "silicon", "thickness": 1.5e-5, "acceptors": 5e17}],
+                      device.sweep("top", np.linspace(0.0, 0.8, 5)),
+                      physics={"quantum": True}, controls={"carriers": "none", "capacitance": True})
+    print("Vgate (V)  Cgg (µF/cm²)")
+    for v, c in zip(cv.voltage("top"), cv.capacitance("top")):
+        print(f"{v:9.3f}  {c * 1e6:12.6f}")

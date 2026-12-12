@@ -53,3 +53,42 @@ def test_a_specification_is_plain_data():
     assert r.grid[0] > 10 and r.grid[1] > 10
     assert r.current("drain")[1] > 1e-6
     assert r.points[1]["effort"]["factorisations"] > 0
+
+
+def test_quantized_gate_cv_and_charge_are_available_in_contact_order():
+    layers = [{"material": "oxide", "thickness": 2.5e-7}, {"material": "silicon", "thickness": 1.5e-5, "acceptors": 5e17}]
+    r = device.stack(4.2, layers, device.sweep("top", [0.59, 0.60, 0.61]),
+                     physics={"quantum": True, "mobility_model": "surface", "interface_traps": {"donor": {"uniform": 1e10}}},
+                     controls={"carriers": "none", "capacitance": True})
+    assert r.capacitance().shape == (3, 2, 2)
+    np.testing.assert_allclose(r.capacitance("top"), r.capacitance()[:, 0, 0])
+    np.testing.assert_allclose(r.capacitance("top", "bottom"), -r.capacitance("top"), rtol=1e-8)
+    assert r.capacitance("top")[1] == pytest.approx((r.charge("top")[2] - r.charge("top")[0]) / 0.02, rel=0.003)
+    assert np.all(r.effective_mobility() > 0) and np.all(r.effective_field("hole") >= 0)
+    with pytest.raises(KeyError):
+        r.charge("missing")
+    with pytest.raises(ValueError, match="carrier"):
+        r.effective_mobility("proton")
+
+
+def test_mobility_models_and_opt_in_capacitance():
+    layer = [{"material": "silicon", "thickness": 1e-4, "donors": 1e16}]
+    r = device.stack(4.2, layer, [{}], physics={"mobility_model": "bulk"})
+    assert r.effective_mobility()[0] > 1e4
+    with pytest.raises(ValueError, match="controls"):
+        r.capacitance()
+    with pytest.raises(RuntimeError):
+        device.stack(4.2, layer, [{}], physics={"mobility_model": "unknown"})
+    with pytest.raises(RuntimeError):
+        device.stack(4.2, layer, [{}], physics={"interface_traps": {"acceptor": {"edge": 1e13}}})
+
+
+def test_surface_charge_scatterers_reduce_hole_mobility_in_a_reversed_stack():
+    layers = [{"material": "silicon", "thickness": 1.5e-5, "donors": 1e17},
+              {"material": "insulator", "permittivity": 3.9, "thickness": 3e-7}]
+    gate = [{"bottom": -1.6}]
+    controls = {"carriers": "none"}
+    ideal = device.stack(4.2, layers, gate, controls=controls)
+    defects = device.stack(4.2, layers, gate, controls=controls, physics={"surface_scatterers": 1e12})
+    assert 0 < defects.effective_mobility("hole")[0] < ideal.effective_mobility("hole")[0]
+    np.testing.assert_allclose(defects.charge("bottom"), ideal.charge("bottom"), rtol=1e-10)

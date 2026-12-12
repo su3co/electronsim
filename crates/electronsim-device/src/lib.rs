@@ -14,7 +14,8 @@
 //! The physics of the cold: Fermi-Dirac statistics, dopants that freeze out
 //! (and do not above the Mott density), band tails (which set the
 //! subthreshold swing below about 40 K), velocity saturation,
-//! Shockley-Read-Hall recombination ([`material::Physics`]).
+//! impurity and surface mobility, interface states, optional normal
+//! inversion subbands and Shockley-Read-Hall recombination ([`material::Physics`]).
 //!
 //! A simulation is a structure, a temperature and bias points:
 //! [`spec::run`], or [`spec::run_json`] from and to JSON. Lengths are in cm,
