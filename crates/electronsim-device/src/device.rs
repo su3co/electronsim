@@ -407,10 +407,36 @@ impl Default for Mosfet {
     }
 }
 
-impl Mosfet {
-    /// The device, and the gap of silicon needed for the default gate of a
-    /// p-channel.
+/// A fully depleted film on a buried oxide. The nested MOSFET supplies the
+/// lateral mask, doping and front oxide. Both work functions default to midgap.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Soi {
+    pub film_thickness: f64,
+    pub buried_oxide: f64,
+    pub back_barrier: Option<f64>,
+    pub mosfet: Mosfet,
+}
+
+impl Default for Soi {
+    fn default() -> Self {
+        Self { film_thickness: 7e-7, buried_oxide: 25e-7, back_barrier: None, mosfet: Mosfet::default() }
+    }
+}
+
+impl Soi {
     pub fn build(&self, gap: f64) -> Result<Device> {
+        if !self.film_thickness.is_finite() || !self.buried_oxide.is_finite() || self.film_thickness <= 0.0 || self.buried_oxide <= 0.0 {
+            bail!("film and buried oxide thickness must be positive and finite");
+        }
+        self.mosfet.build_section(gap,Some(self))
+    }
+}
+
+impl Mosfet {
+    pub fn build(&self, gap: f64) -> Result<Device> { self.build_section(gap,None) }
+
+    fn build_section(&self, gap: f64, soi: Option<&Soi>) -> Result<Device> {
         let n_channel = match self.channel.as_str() {
             "n" => true,
             "p" => false,
@@ -419,7 +445,7 @@ impl Mosfet {
         if self.overlap + self.spacer >= self.well_length {
             bail!("the wells ({} cm) are shorter than the overlap of the gate plus the spacer", self.well_length);
         }
-        if self.junction_depth >= self.depth || self.well_doping <= self.substrate_doping {
+        if (soi.is_none() && self.junction_depth >= self.depth) || self.well_doping <= self.substrate_doping {
             bail!("the wells must be shallower than the silicon and doped above the substrate");
         }
         let (lw, lg) = (self.well_length, self.gate_length);
@@ -428,12 +454,20 @@ impl Mosfet {
         let (source_end, drain_start) = (gate0 - self.spacer, gate1 + self.spacer);
         let hj = self.junction_spacing;
         let x = graded(&[0.0, source_end, gate0, lw, lw + lg, gate1, drain_start, total], &[(gate0, hj), (lw, hj), (lw + lg, hj), (gate1, hj)], self.growth, self.coarsest * lg);
-        let silicon = graded(&[0.0, self.junction_depth, self.depth], &[(0.0, self.surface_spacing), (self.junction_depth, 2.0 * hj)], self.growth, self.depth / 12.0);
+        let silicon = if let Some(s) = soi {
+            graded(&[0.0,s.film_thickness],&[(0.0,self.surface_spacing),(s.film_thickness,self.surface_spacing)],self.growth,s.film_thickness/12.0)
+        } else { graded(&[0.0, self.junction_depth, self.depth], &[(0.0, self.surface_spacing), (self.junction_depth, 2.0 * hj)], self.growth, self.depth / 12.0) };
         let no = self.oxide_lines.max(1);
         let mut y: Vec<f64> = (0..no).map(|k| -self.oxide_thickness * (no - k) as f64 / no as f64).collect();
         y.extend(&silicon);
+        let film_end = y.len()-1;
+        if let Some(s) = soi {
+            let box_grid = graded(&[s.film_thickness,s.film_thickness+s.buried_oxide],&[(s.film_thickness,hj)],self.growth,s.buried_oxide/4.0);
+            y.extend(&box_grid[1..]);
+        }
         let (nx, ny) = (x.len(), y.len());
         let mut cells = vec![Cell::Silicon; (nx - 1) * (ny - 1)];
+        cells[film_end*(nx-1)..].fill(Cell::Insulator(3.9));
         for iy in 0..no {
             for ix in 0..nx - 1 {
                 let mid = 0.5 * (x[ix] + x[ix + 1]);
@@ -451,7 +485,7 @@ impl Mosfet {
             self.well_doping * source.max(drain) * fall(py.max(0.0), sy)
         };
         let (mut wells, mut substrate) = (vec![0.0; nx * ny], vec![0.0; nx * ny]);
-        for iy in no..ny {
+        for iy in no..=film_end {
             for ix in 0..nx {
                 wells[ix + nx * iy] = well(x[ix], y[iy]);
                 substrate[ix + nx * iy] = self.substrate_doping;
@@ -463,11 +497,11 @@ impl Mosfet {
         let contacts = vec![
             Contact { name: "source".into(), nodes: surface(0.0, source_end), barrier: None },
             Contact { name: "drain".into(), nodes: surface(drain_start, total), barrier: None },
-            Contact { name: "gate".into(), nodes: gate, barrier: Some(self.gate_barrier.unwrap_or(if n_channel { 0.0 } else { gap })) },
-            Contact { name: "body".into(), nodes: (0..nx).map(|ix| ix + nx * (ny - 1)).collect(), barrier: None },
+            Contact { name: "gate".into(), nodes: gate, barrier: Some(self.gate_barrier.unwrap_or(if soi.is_some() { gap/2.0 } else if n_channel { 0.0 } else { gap })) },
+            Contact { name: if soi.is_some() { "back" } else { "body" }.into(), nodes: (0..nx).map(|ix| ix + nx * (ny - 1)).collect(), barrier: soi.map(|s| s.back_barrier.unwrap_or(gap/2.0)) },
         ];
         // the carriers of the substrate are not solved: they follow the substrate contact
-        let body = Some("body".to_string());
+        let body = Some(if soi.is_some() { "source" } else { "body" }.to_string());
         let reference = if n_channel { [None, body] } else { [body, None] };
         Ok(Device { x, y, cells, donors, acceptors, contacts, reference, width: self.width })
     }

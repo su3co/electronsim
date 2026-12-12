@@ -1,7 +1,7 @@
 //! A simulation as data: a structure, its physics and the bias points to
 //! solve, in and out as JSON.
 
-use crate::device::{Mosfet, Stack};
+use crate::device::{Mosfet, Soi, Stack};
 use crate::material::{Material, Physics};
 use crate::solve::{Controls, Effort, Simulation, Terminal};
 use anyhow::{Context, Result};
@@ -15,6 +15,7 @@ pub enum Structure {
     /// The cross-section of a planar MOSFET (contacts `source`, `drain`,
     /// `gate`, `body`).
     Mosfet(Mosfet),
+    Soi(Soi),
     /// Layers on top of one another, in one dimension (currents per cm^2).
     Stack(Stack),
 }
@@ -64,6 +65,7 @@ pub fn simulation(spec: &Spec) -> Result<Simulation> {
     let material = Material::silicon(spec.temperature, &spec.physics)?;
     let device = match &spec.structure {
         Structure::Mosfet(m) => m.build(material.gap)?,
+        Structure::Soi(s) => s.build(material.gap)?,
         Structure::Stack(s) => s.build()?,
     };
     let mut sim = Simulation::new(device, material, spec.controls.clone())?;

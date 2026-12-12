@@ -76,6 +76,18 @@ the contacts `source`, `drain`, `gate` and `body`:
 | `width` | width of the transistor | 1e-4 |
 | `surface_spacing`, `junction_spacing`, `growth`, `coarsest` | the grid | |
 
+`device.soi(temperature, bias, **structure)` builds a film with contacts
+`source`, `drain`, `gate` and `back`. The source provides the reference
+potential for the unsolved carrier. The classical depleted-film small-signal
+front-threshold shift is approximately −Cseries/Cfront per volt of back bias,
+where Cseries includes the silicon film and buried oxide in series.
+
+| SOI option | Meaning | Default |
+|---|---|---|
+| `film_thickness`, `buried_oxide` | silicon and buried SiO₂ thickness (cm) | 7e-7, 25e-7 |
+| `back_barrier` | back-plane work function above the Si electron affinity (V) | midgap |
+| `mosfet` | front oxide, lateral geometry, doping and polarity from the MOSFET table | bulk defaults with a midgap gate |
+
 `device.stack(temperature, layers, bias, top="top", bottom="bottom")` is a
 stack of layers in one dimension, each `{"material": "silicon" | "oxide" |
 "insulator", "thickness": ..., "donors": ..., "acceptors": ...}`: a
@@ -138,7 +150,7 @@ equation along each planar interface normal. Bound states in the
 substrate minority band populate a two-dimensional DOS. Unbound carriers
 use the bulk DOS above the escape edge. The model retains the two normal
 electron valleys on (100) silicon or a single heavy-hole band. It uses a
-hard wall at the oxide and a reflecting back boundary. A subnanometre
+hard wall at each oxide interface. A bulk substrate has a reflecting back boundary. A subnanometre
 surface mesh resolves the charge peak. Quantum sweeps take additional
 iterations while the subband energies and Poisson potential settle.
 
@@ -189,11 +201,12 @@ continuity equations are requested.
 - A classical 30 nm oxide capacitor reaches 98.77% of oxide capacitance in accumulation and 98.92% in inversion at 300 K. The depletion value agrees with the series formula within 0.03%. A four-contact biased transistor passes the row-sum and independent charge-difference checks.
 - At a sheet density of 1e10 cm⁻², confinement shifts the gate voltage by 80.1 mV at 300 K and 106.3 mV at 4.2 K. Triangular-well estimates are 91.4 and 101.8 mV. Charge peaks at 1.27 nm at both temperatures, compared with 1.36 and 1.29 nm. Quantized transistor transport reaches inversion at 300, 77, 4.2, 1 and 0.1 K.
 
+- In a 7 nm depleted film on 25 nm of buried oxide, the computed back-gate factors are −0.09146 at 300 K and −0.09130 at 4.2 K. A 5 nm film gives a 16.30 meV ground-state shift against the square-well estimate of 16.42 meV.
+
 ## What it does not do yet
 
 The device solver covers silicon in two dimensions on the CPU. Open areas
-include process-specific calibration, multiband and coupled double-gate
-quantum wells, self-heating, tunnelling, impact ionisation, transient
+include process-specific calibration, multiband quantum wells, self-heating, tunnelling, impact ionisation, transient
 transport, finite-frequency admittance and noise.
 
 From Rust the same simulator is the crate `electronsim-device`. Use

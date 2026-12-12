@@ -29,7 +29,7 @@ import numpy as np
 
 from . import _core
 
-__all__ = ["run", "mosfet", "stack", "sweep", "Result"]
+__all__ = ["run", "mosfet", "soi", "stack", "sweep", "Result"]
 
 
 class Result:
@@ -155,6 +155,13 @@ def mosfet(temperature: float, bias, *, physics: dict | None = None, controls: d
     transistor 250 nm long; `polarity="p"`, `gate_length`, `oxide_thickness`,
     `substrate_doping`, `width` and the others set it (lengths in cm)."""
     return run(_spec(temperature, {"mosfet": structure}, bias, physics, controls))
+
+
+def soi(temperature: float, bias, *, physics: dict | None = None, controls: dict | None = None, **structure) -> Result:
+    """Fully depleted silicon film between a front gate and a buried oxide.
+    The back-plane contact is named `back`. Set lateral and front-gate
+    parameters in the nested `mosfet` dictionary."""
+    return run(_spec(temperature, {"soi": structure}, bias, physics, controls))
 
 
 def stack(temperature: float, layers, bias, *, physics: dict | None = None, controls: dict | None = None, **structure) -> Result:

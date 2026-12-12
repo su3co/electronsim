@@ -17,12 +17,17 @@ pub(crate) struct Line {
     c: usize,
     width: Vec<f64>,
     held: Vec<bool>,
+    double_wall: bool,
     kinetic: Mat<f64>,
 }
 
 impl Line {
     pub(crate) fn build(device: &Device, geometry: &Geometry) -> Vec<Line> {
         let nx = device.nx();
+        let mut silicon_below = vec![false; device.nodes()];
+        for e in &geometry.edges {
+            if e.b == e.a+nx && e.c_semi > 0.0 { silicon_below[e.a] = true; }
+        }
         let mut lines = vec![];
         for surface in 0..device.nodes() {
             let Some((at, _, far, _)) = geometry.normal[surface] else { continue };
@@ -30,11 +35,13 @@ impl Line {
             let mut nodes = vec![surface];
             let mut i = surface;
             while let Some(next) = if far > surface { i.checked_add(nx) } else { i.checked_sub(nx) } {
-                if next >= device.nodes() || geometry.normal[next].is_none_or(|(s, _, _, _)| s != surface) { break; }
+                if next >= device.nodes() || !silicon_below[next.min(i)] { break; }
                 nodes.push(next);
                 i = next;
+                if geometry.normal[next].is_some_and(|(s,_,_,_)| s == next) { break; }
             }
-            if nodes.len() < 3 { continue; }
+            let double_wall = i != surface && geometry.normal[i].is_some_and(|(s,_,_,_)| s == i);
+            if nodes.len() < 3 || (double_wall && surface > i) { continue; }
             // Quantise the minority band of the substrate at this interface.
             let c = usize::from(device.donors[i] > device.acceptors[i]);
             let z: Vec<_> = nodes.iter().map(|n| (device.y[n / nx] - device.y[surface / nx]).abs()).collect();
@@ -48,6 +55,7 @@ impl Line {
             let n = nodes.len();
             let mut kinetic = Mat::zeros(n, n);
             kinetic[(0, 0)] = kappa / (centre[0] * width[0]);
+            if double_wall { kinetic[(n-1,n-1)] += kappa / ((z[n-1]-centre[n-1])*width[n-1]); }
             for j in 1..n {
                 let link = kappa / (centre[j] - centre[j-1]);
                 kinetic[(j,j)] += link / width[j];
@@ -55,7 +63,7 @@ impl Line {
                 kinetic[(j,j-1)] = -link / (width[j] * width[j-1]).sqrt();
             }
             let held = nodes.iter().map(|i| device.contacts.iter().any(|terminal| terminal.nodes.contains(i))).collect();
-            lines.push(Line { nodes, c, width, held, kinetic });
+            lines.push(Line { nodes, c, width, held, double_wall, kinetic });
         }
         lines
     }
@@ -66,7 +74,7 @@ impl Line {
         let sign = if c == 0 { 1.0 } else { -1.0 };
         let offset = if c == 0 { 0.0 } else { m.gap };
         let band: Vec<f64> = self.nodes.iter().map(|&i| offset - sign * state.psi[i]).collect();
-        let escape = band[n - 1];
+        let escape = if self.double_wall { f64::INFINITY } else { band[n - 1] };
         if band[0] >= escape { return Ok(vec![0.0; n]); }
         let mut h = self.kinetic.clone();
         for j in 0..n { h[(j,j)] += band[j]; }
@@ -112,19 +120,19 @@ impl Line {
             for j in turning+1..n { log_u[j] += log_u[j-1]; }
             amplitudes.push(log_u);
         }
-        for (j, &i) in self.nodes.iter().enumerate().take(n - 1) {
+        for (j, &i) in self.nodes.iter().enumerate().take(if self.double_wall { n } else { n - 1 }) {
             if self.held[j] { continue; }
             let fermi = -sign * state.phi[c][i];
             let eta = (fermi - band[j]) / m.vt;
             let above = (fermi - escape) / m.vt;
-            let mut log_n = m.ln_states[c] + st.eval(eta.min(above)).0;
+            let mut log_n = if self.double_wall { f64::NEG_INFINITY } else { m.ln_states[c] + st.eval(eta.min(above)).0 };
             for (k, log_u) in amplitudes.iter().enumerate() {
                 let e = energies[k];
                 let eta2 = (fermi - e) / m.vt;
                 // Integral of the 2-D Fermi DOS from e up to the escape
                 // edge. In the Boltzmann tail take the difference in logs.
                 let width = (escape - e) / m.vt;
-                let ln_sheet = if mobile_tail {
+                let ln_sheet = if self.double_wall { log_subband(eta2) } else if mobile_tail {
                     let upper = log_subband(eta2);
                     let lower = log_subband(above);
                     if lower >= upper { continue; }

@@ -527,3 +527,57 @@ fn complementary_devices_mirror_when_the_carrier_parameters_match() {
     }
     for (n,p) in curves[0].iter().zip(&curves[1]) { assert!((p/n-1.0).abs()<1e-5); }
 }
+
+#[test]
+fn the_back_gate_moves_the_front_inversion_threshold_by_the_series_capacitance_ratio() {
+    use electronsim_device::device::Soi;
+    let film = Soi { mosfet: Mosfet { substrate_doping: 1e14, ..Default::default() }, ..Default::default() };
+    for t in [300.,4.2] {
+        let spec = Spec { temperature:t, physics:Physics::default(), structure:Structure::Soi(film.clone()),
+            controls:Controls { carriers:Some("none".into()),..Default::default() }, bias:vec![] };
+        let mut sim = simulation(&spec).unwrap();
+        let i = sim.device.node(sim.device.nx()/2,film.mosfet.oxide_lines);
+        let mut threshold = |back| {
+            // Classical strong-inversion criterion at the front face: n = Na.
+            let (mut low,mut high) = (0.,1.);
+            for _ in 0..32 {
+                let v = (low+high)/2.;
+                sim.solve(&[0.,0.,v,back]).unwrap();
+                if sim.ln_densities()[0][i] > film.mosfet.substrate_doping.ln() { high=v; } else { low=v; }
+            }
+            (low+high)/2.
+        };
+        let measured = (threshold(0.02)-threshold(-0.02))/0.04;
+        let expected = -film.mosfet.oxide_thickness/(film.buried_oxide+film.film_thickness*3.9*EPS0/sim.material.eps);
+        println!("SOI body factor {t} K: {measured:.6}, divider {expected:.6}");
+        assert!((measured/expected-1.).abs()<0.05);
+    }
+}
+
+#[test]
+fn quantum_film_charge_gives_the_square_well_ground_energy() {
+    use electronsim_device::device::Soi;
+    // Both work functions align to a flat band in an almost empty film.
+    // At 4.2 K the second subband is thermally inaccessible. The sheet
+    // density divided by the 2-D DOS then gives the first subband energy.
+    let t = 4.2;
+    let film = Soi { film_thickness:5e-7, mosfet:Mosfet {substrate_doping:1e10, ..Default::default()}, ..Default::default() };
+    let spec = Spec { temperature:t, physics:Physics { quantum:true,..Default::default() }, structure:Structure::Soi(film.clone()),
+        controls:Controls {carriers:Some("none".into()),..Default::default()}, bias:vec![] };
+    let sim = simulation(&spec).unwrap();
+    let nx = sim.device.nx();
+    let ix = nx/2;
+    let dx = (sim.device.x[ix+1]-sim.device.x[ix-1])/2.;
+    let logs = sim.ln_densities();
+    let terms: Vec<_> = (ix..sim.device.nodes()).step_by(nx).filter(|&i| sim.geometry.semi[i]).map(|i| logs[0][i]+(sim.geometry.area[i]/dx).ln()).collect();
+    let top = terms.iter().copied().fold(f64::NEG_INFINITY,f64::max);
+    let sheet = top + terms.iter().map(|v|(v-top).exp()).sum::<f64>().ln();
+    let hbar: f64 = 1.054571817e-34;
+    let mass = 9.1093837e-31;
+    let dos = 2.*0.19*mass*Q*1e-4/(std::f64::consts::PI*hbar*hbar);
+    let edge = -sim.state.psi[sim.device.node(ix,film.mosfet.oxide_lines)];
+    let energy = -sim.material.vt*(sheet-(dos*sim.material.vt).ln())-edge;
+    let estimate = (std::f64::consts::PI*hbar/(film.film_thickness*0.01)).powi(2)/(2.*0.916*mass*Q);
+    println!("SOI 5 nm film: {energy:.6} eV, square well {estimate:.6} eV");
+    assert!((energy/estimate-1.).abs()<0.2);
+}

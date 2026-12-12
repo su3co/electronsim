@@ -13,7 +13,8 @@
   Shockley-Read-Hall recombination and bias-dependent mobility. The
   default includes bulk impurity, phonon and interface scattering. Inversion
   carriers screen charged impurities. The bulk builder accepts either channel
-  polarity, with measured electron and hole mobility regressions.
+  polarity, with measured electron and hole mobility regressions. Fully
+  depleted SOI adds a back gate and optional two-wall film confinement.
   Constant mobility remains selectable. Optional donor and acceptor
   interface states contribute sheet charge, and a normal subband solver
   adds quantum confinement. Results include effective mobility, contact

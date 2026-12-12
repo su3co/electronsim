@@ -43,6 +43,9 @@ if __name__ == "__main__":
     p = curve(4.2, 0.0035, "p")
     print(f"4.2 K pMOS on-current {p.current('drain')[-1]*1e6:.2f} µA")
 
+    film = device.soi(4.2, device.sweep("back", [-0.1, 0.0, 0.1], gate=0.6, drain=0.01))
+    print("SOI drain current (µA) at back biases −0.1, 0, +0.1 V", film.current("drain")*1e6)
+
     # Quasi-static C-V of a frozen-out substrate, including the movement
     # of occupied inversion subbands with gate bias.
     cv = device.stack(4.2, [{"material": "oxide", "thickness": 2.5e-7},

@@ -99,3 +99,10 @@ def test_polarity_selects_the_complementary_channel():
     p = device.mosfet(**spec, polarity="p")
     assert p.current("drain")[-1] < 0
     np.testing.assert_array_equal(p.current("drain"), device.mosfet(**spec, channel="p").current("drain"))
+
+
+def test_back_bias_controls_a_depleted_film():
+    film = device.soi(4.2, device.sweep("back", [-0.1, 0.1], gate=0.6, drain=0.01),
+                      film_thickness=6e-7, buried_oxide=2e-6, mosfet={"polarity": "n"})
+    assert film.contacts == ["source", "drain", "gate", "back"]
+    assert film.current("drain")[1] > film.current("drain")[0]

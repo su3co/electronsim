@@ -8,7 +8,7 @@
 //! band tails 3.5 meV wide the swing stops falling near 40 K, as it does in
 //! every measured technology; without them it follows the temperature.
 
-use electronsim_device::device::Mosfet;
+use electronsim_device::device::{Mosfet, Soi};
 use electronsim_device::material::Physics;
 use electronsim_device::solve::Controls;
 use electronsim_device::spec::{Spec, Structure, simulation};
@@ -17,11 +17,11 @@ use std::time::Instant;
 
 fn main() -> anyhow::Result<()> {
     println!("    T (K)  tail (meV)  log10 Id(0 V)  swing (mV/dec)  Id(on) (uA/um)  time (s)  retried steps  rounds  factors  peak mobility");
-    for channel in ["n", "p"] {
+    for (channel, film) in [("n",false), ("p",false), ("n",true)] {
         let sign = if channel == "n" { 1.0 } else { -1.0 };
-        println!("bulk {channel}MOS");
+        println!("{} {channel}MOS", if film { "SOI" } else { "bulk" });
         for (t, tail) in [(300.0, 0.0), (77.0, 0.0), (4.2, 0.0), (300.0, 3.5e-3), (77.0, 3.5e-3), (4.2, 3.5e-3), (1.0, 3.5e-3), (0.1, 3.5e-3)] {
-            let spec = Spec { temperature: t, physics: Physics { tail_width: tail, ..Default::default() }, structure: Structure::Mosfet(Mosfet { channel: channel.into(), ..Default::default() }), controls: Controls::default(), bias: vec![] };
+            let spec = Spec { temperature: t, physics: Physics { tail_width: tail, ..Default::default() }, structure: if film { Structure::Soi(Soi::default()) } else { Structure::Mosfet(Mosfet { channel: channel.into(), ..Default::default() }) }, controls: Controls::default(), bias: vec![] };
             let start = Instant::now();
             let mut sim = simulation(&spec)?;
             let mut retries = sim.solve(&[0.0, sign*0.05, 0.0, 0.0])?.retries;
