@@ -161,6 +161,13 @@ fn command(py: Python<'_>, args: Vec<String>) -> i32 {
     py.detach(|| electronsim_cli::run_command(&args))
 }
 
+/// Device simulation (`electronsim.device`): a specification as JSON, the
+/// bias points with the current of every contact back as JSON.
+#[pyfunction]
+fn device_run(py: Python<'_>, spec_json: &str) -> PyResult<String> {
+    py.detach(|| electronsim_device::spec::run_json(spec_json)).map_err(err)
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -172,5 +179,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read_touchstone, m)?)?;
     m.add_function(wrap_pyfunction!(touchstone_text, m)?)?;
     m.add_function(wrap_pyfunction!(command, m)?)?;
+    m.add_function(wrap_pyfunction!(device_run, m)?)?;
     Ok(())
 }

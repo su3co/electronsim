@@ -14,6 +14,7 @@
       {"file": "docs/guide/analyses.md", "title": "Analyses", "summary": "Operating point, DC, AC, transient, noise, transfer function, S-parameters."},
       {"file": "docs/guide/compact-models.md", "title": "Compact models (OSDI)", "summary": "Verilog-A models compiled to OSDI libraries, foundry model files, and what has been checked."},
       {"file": "docs/guide/monte-carlo.md", "title": "Monte Carlo", "summary": "Statistical parameters and batches."},
+      {"file": "docs/guide/device-simulation.md", "title": "Device simulation", "summary": "The transistor itself in cross-section, from room temperature to 0.1 K in double precision."},
       {"file": "docs/guide/examples.md", "title": "Examples", "summary": "An inverter, a current mirror, a resonator, a board trace, the supply mesh of a chip, and a MEMS gyroscope with its read-out."}
     ]},
     {"id": "evidence", "title": "Evidence", "pages": [

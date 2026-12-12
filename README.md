@@ -27,6 +27,12 @@ and Monte Carlo batches of them, can run on a GPU with double precision
 (Vulkan: NVIDIA, AMD); on the two machines measured the CPU is the faster
 of the two, and it stays the default ([features](https://developer.su3labs.com/electronsim/docs/features/)).
 
+`electronsim.device` simulates the transistor itself: a MOSFET in
+cross-section (Poisson's equation and both continuity equations), from 300 K
+down to 0.1 K in ordinary double precision, with Fermi-Dirac statistics,
+dopant freeze-out and band tails. It is new and its mobility is still a
+constant ([device simulation](https://developer.su3labs.com/electronsim/docs/device-simulation/)).
+
 ## Features
 
 - **Netlists:** elements `R C L K V I E G F H B T D Q M S X N`, `.model`,
@@ -55,6 +61,12 @@ of the two, and it stays the default ([features](https://developer.su3labs.com/e
   (per-device contributions), `.tf`, `.pz` (poles and zeros of a transfer
   function), and `.sp`: the S-parameters between the RF ports of a circuit,
   written as a Touchstone file.
+- **Device simulation:** `electronsim.device` (the crate
+  `electronsim-device`): planar MOSFETs and layer stacks on a grid, every
+  density kept as its logarithm so that 4 K and 0.1 K run without extended
+  precision; currents are resolved far below the smallest double
+  (10^-337 A); the subthreshold swing saturates with band tails as measured
+  transistors do. Steady state, silicon, two dimensions.
 - **Monte Carlo:** `gauss`, `agauss`, `unif`, `aunif` in parameters; batches
   run in parallel and come back as arrays over runs.
 - **Solver:** sparse LU with Markowitz ordering that records its pivoting
@@ -123,6 +135,8 @@ The same netlist as a file runs from the command line:
 - [Netlists](https://developer.su3labs.com/electronsim/docs/netlists/), [analyses](https://developer.su3labs.com/electronsim/docs/analyses/),
   [Monte Carlo](https://developer.su3labs.com/electronsim/docs/monte-carlo/)
 - [Device models](https://developer.su3labs.com/electronsim/docs/models/)
+- [Device simulation](https://developer.su3labs.com/electronsim/docs/device-simulation/): a transistor in
+  cross-section down to 0.1 K
 - [Validation against ngspice](https://developer.su3labs.com/electronsim/docs/validation/)
 - [Examples](https://developer.su3labs.com/electronsim/docs/examples/): an inverter, mismatch of a current
   mirror, a MEMS resonator, reflections on a board trace, the supply mesh of

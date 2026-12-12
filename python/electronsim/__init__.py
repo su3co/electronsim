@@ -14,9 +14,13 @@
 Netlists use SPICE syntax. A `Circuit` built from text takes the text as
 the elements themselves (no title line needed); `Circuit.from_file` reads a
 netlist file, whose first line is its title.
+
+`electronsim.device` simulates the transistor itself, in cross-section, from
+room temperature down to millikelvin.
 """
 
+from . import device  # noqa: F401
 from ._core import __version__  # noqa: F401
 from .circuit import Circuit, PoleZero, Result, SParameters, devices, osdi_modules, simulate  # noqa: F401
 
-__all__ = ["Circuit", "Result", "SParameters", "PoleZero", "simulate", "devices", "osdi_modules", "__version__"]
+__all__ = ["Circuit", "Result", "SParameters", "PoleZero", "simulate", "devices", "osdi_modules", "device", "__version__"]

@@ -21,6 +21,8 @@ electronsim-core = { path = "../electronsim-core" }
 # the `electronsim` command, which the package installs as a console script
 electronsim-cli = { path = "../electronsim-cli" }
 electronsim-wgpu = { path = "../electronsim-wgpu", optional = true }
+# `electronsim.device`
+electronsim-device = { path = "../electronsim-device" }
 anyhow.workspace = true
 serde_json.workspace = true
 num-complex.workspace = true

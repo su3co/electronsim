@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Device simulation, `electronsim.device` in Python and the crate
+  `electronsim-device` in Rust: the cross-section of a planar MOSFET, or a
+  stack of layers, with Poisson's equation and the continuity equations of
+  both carriers. Every density is kept as its logarithm, so a run at 4 K or
+  0.1 K needs no extended precision and a current of 10^-337 A is still
+  resolved. Fermi-Dirac statistics, dopant freeze-out with the Mott
+  transition, exponential band tails (the subthreshold swing stops falling
+  near 40 K with them, as in measured transistors), velocity saturation,
+  Shockley-Read-Hall recombination. A 61-point transfer curve of a 250 nm
+  transistor on 3330 grid points takes 2 to 4 s at any temperature. The
+  mobility is a constant in this version, and the simulator is steady
+  state only ([device simulation](docs/guide/device-simulation.md)).
+
 ## 0.1.2
 
 - The Windows wheel carries the Vulkan backend for frequency sweeps on a GPU

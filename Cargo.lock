@@ -297,6 +297,7 @@ dependencies = [
  "anyhow",
  "electronsim-cli",
  "electronsim-core",
+ "electronsim-device",
  "electronsim-wgpu",
  "num-complex",
  "numpy",
