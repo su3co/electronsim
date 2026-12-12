@@ -42,6 +42,7 @@ class Result:
         #: `terminals` (the current into the device at each contact) and
         #: `effort` (how the point was reached).
         self.points = out["points"]
+        self._transient = out.get("transient")
         first = self.points[0]["terminals"] if self.points else []
         #: The names of the contacts.
         self.contacts = [t["contact"] for t in first]
@@ -101,6 +102,41 @@ class Result:
         if drive not in self.contacts:
             raise KeyError(f"no contact named {drive!r}")
         return matrix[:, self.contacts.index(contact), self.contacts.index(drive)]
+
+    def frequencies(self) -> np.ndarray:
+        """Small-signal sample frequencies in Hz."""
+        if not self.points or "spectrum" not in self.points[0]:
+            raise ValueError("request a frequency grid with controls.frequencies")
+        return np.array([s["frequency"] for s in self.points[0]["spectrum"]])
+
+    def admittance(self, contact=None, drive=None) -> np.ndarray:
+        """Complex short-circuit Y in S, with axes (bias, frequency, terminal, drive)."""
+        self.frequencies()
+        parts = np.asarray([[s["y"] for s in p["spectrum"]] for p in self.points])
+        y = parts[..., 0] + 1j*parts[..., 1]
+        if contact is None and drive is None:
+            return y
+        drive = contact if drive is None else drive
+        if contact not in self.contacts or drive not in self.contacts:
+            raise KeyError("unknown admittance contact")
+        return y[:, :, self.contacts.index(contact), self.contacts.index(drive)]
+
+    def gate_capacitance(self, gate="gate", drive=None) -> np.ndarray:
+        """Imaginary gate admittance divided by angular frequency, F or F/cm²."""
+        return self.admittance(gate, drive).imag / (2*np.pi*self.frequencies())
+
+    def cutoff_frequency(self) -> np.ndarray:
+        """Short-circuit current-gain unity crossing, Hz. NaN outside the sampled band."""
+        self.frequencies()
+        return np.array([p.get("cutoff_frequency", np.nan) for p in self.points])
+
+    def transient(self) -> dict:
+        """Accepted time steps and terminal arrays in contact order. Time in s, current in
+        A and charge and cumulative transferred charge in C (per cm² for a stack)."""
+        if self._transient is None:
+            raise ValueError("request time evolution with controls.transient")
+        return {key: np.asarray([p[key] for p in self._transient])
+                for key in ("time", "bias", "charge", "current", "transferred")}
 
     def _carrier_values(self, key: str, carrier: str) -> np.ndarray:
         if carrier not in ("electron", "hole"):

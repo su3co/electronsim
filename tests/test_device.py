@@ -137,3 +137,17 @@ def test_temperature_table_uses_the_same_bias_curves_as_result():
         high = device.run(dict(spec, temperature=row["temperature"], bias=device.sweep("gate", [0., 0.4, 0.8], drain=0.1)))
         np.testing.assert_allclose(row["figures"]["gm"], low.transconductance())
         assert row["dibl"] == pytest.approx(low.dibl(high))
+
+
+def test_frequency_and_time_outputs_keep_contact_order():
+    layers = [{"material": "oxide", "thickness": 5e-7}, {"material": "silicon", "thickness": 2e-5, "donors": 1e18}]
+    r = device.stack(300, layers, [{}, {"top": 0.01}], physics={"incomplete_ionization": False, "recombination": False},
+                     controls={"capacitance": True, "frequencies": [1e3, 1e6],
+                               "transient": {"duration": 2e-10, "tolerance": 2e-5}})
+    assert r.admittance().shape == (2, 2, 2, 2)
+    np.testing.assert_allclose(r.gate_capacitance("top")[:, 0], r.capacitance("top"), rtol=0.01)
+    np.testing.assert_array_equal(r.admittance("top", "bottom"), r.admittance()[:, :, 0, 1])
+    assert np.isnan(r.cutoff_frequency()).all()
+    trace = r.transient()
+    assert np.all(np.diff(trace["time"]) > 0) and trace["time"][-1] == 2e-10
+    assert trace["transferred"][-1, 0] == pytest.approx(np.diff(r.charge("top"))[0], rel=0.01)

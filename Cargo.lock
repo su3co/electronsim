@@ -286,6 +286,7 @@ dependencies = [
  "anyhow",
  "electronsim-core",
  "faer",
+ "num-complex",
  "rayon",
  "serde",
  "serde_json",

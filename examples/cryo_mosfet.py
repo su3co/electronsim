@@ -65,3 +65,12 @@ if __name__ == "__main__":
     print("Vgate (V)  Cgg (µF/cm²)")
     for v, c in zip(cv.voltage("top"), cv.capacitance("top")):
         print(f"{v:9.3f}  {c * 1e6:12.6f}")
+
+    rf = device.mosfet(4.2, [{"drain": 0.05, "gate": 0.7}],
+                       controls={"frequencies": np.logspace(6, 12, 13).tolist()})
+    print("4.2 K short-circuit cutoff (GHz)", rf.cutoff_frequency()[0]/1e9)
+    pulse = device.stack(4.2, [{"material": "oxide", "thickness": 5e-7},
+                               {"material": "silicon", "thickness": 2e-5, "donors": 1e18}],
+                         [{}, {"top": 0.01}], physics={"incomplete_ionization": False, "recombination": False},
+                         controls={"transient": {"duration": 2e-10, "tolerance": 2e-5}})
+    print("Gate and body charge transferred by 0.2 ns (C/cm²)", pulse.transient()["transferred"][-1])

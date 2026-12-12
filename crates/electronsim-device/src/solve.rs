@@ -42,6 +42,8 @@ use anyhow::{Result, bail};
 use electronsim_core::sparse::{General, Pattern};
 use serde::{Deserialize, Serialize};
 
+pub mod dynamics;
+
 const NONE: usize = usize::MAX;
 
 /// How a solution is sought.
@@ -54,6 +56,8 @@ pub struct Controls {
     pub carriers: Option<String>,
     /// Report quasi-static differential contact charges at each requested bias.
     pub capacitance: bool,
+    pub frequencies: Vec<f64>,
+    pub transient: Option<dynamics::TransientControls>,
     /// A solution is accepted when a further iteration moves no potential
     /// by more than this many `kT/q`.
     pub tolerance: f64,
@@ -67,7 +71,7 @@ pub struct Controls {
 
 impl Default for Controls {
     fn default() -> Controls {
-        Controls { carriers: None, capacitance: false, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
+        Controls { carriers: None, capacitance: false, frequencies: vec![], transient: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
     }
 }
 
@@ -251,6 +255,10 @@ pub struct Simulation {
 
 impl Simulation {
     pub fn new(device: Device, material: Material, controls: Controls) -> Result<Simulation> {
+        Self::build(device, material, controls, false)
+    }
+
+    fn build(device: Device, material: Material, controls: Controls, dynamic: bool) -> Result<Simulation> {
         let geometry = device.geometry(material.eps);
         let nn = device.nodes();
         let mut contact_of = vec![NONE; nn];
@@ -280,7 +288,8 @@ impl Simulation {
         let single_reservoir = device.contacts.iter().filter(|c| c.barrier.is_none()).count() == 1
             && device.reference[0].is_some() && device.reference[0] == device.reference[1]
             && device.contacts.iter().any(|c| c.barrier.is_none() && Some(&c.name) == device.reference[0].as_ref());
-        let solved = if single_reservoir { [false; 2] } else { solved };
+        let solved = if single_reservoir && !dynamic { [false; 2] }
+            else if single_reservoir && controls.carriers.is_none() { [true; 2] } else { solved };
         let level = [
             (0..nn).map(|i| material.level(Carrier::Electron, device.donors[i]).unwrap_or(f64::NAN)).collect::<Vec<_>>(),
             (0..nn).map(|i| material.level(Carrier::Hole, device.acceptors[i]).unwrap_or(f64::NAN)).collect::<Vec<_>>(),
@@ -903,7 +912,7 @@ impl Simulation {
                         // The DC iteration lags transverse mobility derivatives. The
                         // quasi-static tangent needs those off-edge columns as well.
                         if let Some(ac) = signal.as_deref_mut() {
-                            self.stamp_mobility(ac, at + row, &self.geometry.edges[*e], carrier, w * m.v);
+                            self.mobility_derivatives(&self.geometry.edges[*e], carrier, w * m.v, |col, d| ac.add(at + row, col, d));
                         }
                     }
                 }
@@ -928,7 +937,7 @@ impl Simulation {
         (r, tops)
     }
 
-    fn stamp_mobility(&self, ac: &mut SmallSignal, row: usize, edge: &Edge, c: usize, flux: f64) {
+    fn mobility_derivatives(&self, edge: &Edge, c: usize, flux: f64, mut add: impl FnMut(usize, f64)) {
         let m = &self.material;
         if m.physics.mobility_model == MobilityModel::Constant || flux == 0.0 { return; }
         let lateral = edge.b == edge.a + 1;
@@ -951,12 +960,12 @@ impl Simulation {
                 ion_derivative = (model.rate(hi,inv)-model.rate(lo,inv))/(hi-lo);
                 let h = 1e-4*m.vt;
                 let d = weight*sign*(model.rate(f,self.screening(i,c,h))-model.rate(f,self.screening(i,c,-h)))/(2.0*h);
-                ac.add(row,self.columns[i][0],d);
-                ac.add(row,self.columns[i][c+1],-d);
+                add(self.columns[i][0],d);
+                add(self.columns[i][c+1],-d);
             }
             for j in 0..3 {
                 let d = ion_derivative * self.ion_slope[i][j];
-                if d != 0.0 { ac.add(row, self.columns[i][j], weight * d); }
+                if d != 0.0 { add( self.columns[i][j], weight * d); }
             }
             if m.physics.mobility_model != MobilityModel::Surface || !lateral { continue; }
             if let Some((surface, a, b, inv)) = self.geometry.normal[i] {
@@ -965,8 +974,8 @@ impl Simulation {
                 let rate = |e| self.interface_rate(i, surface, c, e);
                 let h = 1e-5 * f;
                 let deriv = weight * sign * inv * (rate(f + h) - rate(f - h)) / (2.0 * h);
-                ac.add(row, self.columns[a][0], deriv);
-                ac.add(row, self.columns[b][0], -deriv);
+                add( self.columns[a][0], deriv);
+                add( self.columns[b][0], -deriv);
             }
         }
     }
@@ -1434,9 +1443,7 @@ impl Simulation {
         Ok(())
     }
 
-    /// Quasi-static dQ_i/dV_j, including the signs of the mutual entries.
-    /// One coupled factorization and one back-substitution per contact.
-    pub fn capacitance(&mut self) -> Result<Vec<Vec<f64>>> {
+    fn small_signal(&self) -> SmallSignal {
         let n = self.coupled.pattern.n;
         let count = self.bias.len();
         let mut lift = vec![0; n];
@@ -1446,7 +1453,15 @@ impl Simulation {
             }
         }
         lift.extend(0..count);
-        let mut ac = SmallSignal { lift, matrix: Stamps::new(n), rhs: vec![vec![0.0; n]; count] };
+        SmallSignal { lift, matrix: Stamps::new(n), rhs: vec![vec![0.0; n]; count] }
+    }
+
+    /// Quasi-static dQ_i/dV_j, including the signs of the mutual entries.
+    /// One coupled factorization and one back-substitution per contact.
+    pub fn capacitance(&mut self) -> Result<Vec<Vec<f64>>> {
+        let mut ac = self.small_signal();
+        let n = ac.matrix.pattern.n;
+        let count = self.bias.len();
         let (_, tops) = self.assemble(true, None, Some(&mut ac));
         self.stamp_subbands(&mut ac, &tops)?;
         let mut matrix = vec![vec![0.0; count]; count];

@@ -5,6 +5,7 @@ use crate::device::{Mosfet, Soi, Stack};
 use crate::material::{Material, Physics};
 use crate::solve::{Controls, Effort, Simulation, Terminal};
 use anyhow::{Context, Result};
+use crate::solve::dynamics::{Spectrum,TimePoint,cutoff};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -50,6 +51,10 @@ pub struct Point {
     /// Signed dQ_i/dV_j (F or F/cm²), row and column in contact order.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capacitance: Option<Vec<Vec<f64>>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub spectrum: Vec<Spectrum>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cutoff_frequency: Option<f64>,
     pub effort: Effort,
 }
 
@@ -58,6 +63,8 @@ pub struct Output {
     /// The grid: points along and across.
     pub grid: [usize; 2],
     pub points: Vec<Point>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transient: Option<Vec<TimePoint>>,
 }
 
 /// The simulation a specification describes, at equilibrium.
@@ -79,6 +86,7 @@ pub fn run(spec: &Spec) -> Result<Output> {
     let mut sim = simulation(spec)?;
     let names: Vec<String> = sim.device.contacts.iter().map(|c| c.name.clone()).collect();
     let mut points = vec![];
+    let mut trace = None;
     for (k, point) in spec.bias.iter().enumerate() {
         let mut to = sim.bias.clone();
         for (name, v) in point {
@@ -87,10 +95,21 @@ pub fn run(spec: &Spec) -> Result<Output> {
         let effort = sim.solve(&to).with_context(|| format!("bias point {k}"))?;
         let (effective_mobility, effective_field) = sim.effective_mobility();
         let capacitance = if spec.controls.capacitance { Some(sim.capacitance().with_context(|| format!("capacitance at bias point {k}"))?) } else { None };
+        let spectrum = if spec.controls.frequencies.is_empty() { vec![] } else { sim.admittance(&spec.controls.frequencies)? };
+        let cutoff_frequency = sim.device.contact("gate").ok().zip(sim.device.contact("drain").ok()).and_then(|(g,d)| cutoff(&spectrum,g,d));
+        if let Some(control) = spec.controls.transient.as_ref().filter(|_| k==0) {
+            let mut target = to.clone();
+            let mut levels = vec![];
+            for point in &spec.bias[1..] {
+                for (name,v) in point { target[sim.device.contact(name)?] = *v; }
+                levels.push(target.clone());
+            }
+            trace = Some(sim.transient(&levels,control)?);
+        }
         points.push(Point { bias: names.iter().cloned().zip(to).collect(), terminals: sim.terminals(), charges: sim.contact_charges(),
-            effective_mobility, effective_field, capacitance, effort });
+            effective_mobility, effective_field, capacitance, spectrum, cutoff_frequency, effort });
     }
-    Ok(Output { grid: [sim.device.nx(), sim.device.ny()], points })
+    Ok(Output { grid: [sim.device.nx(), sim.device.ny()], points, transient:trace })
 }
 
 /// [`run`] from JSON to JSON. A current too small to be a number is 0 with

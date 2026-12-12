@@ -206,6 +206,28 @@ high_vds=...)` returns one row per temperature, including DIBL (V/V) when
 a second drain bias is supplied. Rust exposes the same extraction in
 `electronsim_device::metrics`.
 
+## Frequency response and gate steps
+
+| Control or result | Meaning |
+|---|---|
+| `controls.frequencies` | Increasing positive frequencies in Hz. Each DC bias gets a spectrum. |
+| `result.admittance(contact, drive)` | Complex short-circuit terminal current per applied volt, including displacement and carrier injection. JSON encodes complex numbers as real/imaginary pairs. |
+| `result.gate_capacitance(gate, drive)` | Imaginary gate current per angular frequency and applied volt. |
+| `result.cutoff_frequency()` | First downward crossing of unit short-circuit current gain, interpolated in log frequency and log gain. NaN if the grid misses the crossing. |
+| `physics.interface_traps.time_constant` | First-order occupation time in seconds, shared by the interface bands. Zero gives instantaneous occupation. |
+| `controls.transient` | `{"duration": 2e-10, "tolerance": 2e-5}`. The first bias is the DC initial condition. Subsequent bias vectors are ideal steps, each held for the specified number of seconds. Tolerance is the local potential error in volts. |
+| `result.transient()` | Accepted times, voltages, Gauss-law charges, instantaneous terminal currents and cumulative transferred charges. The initial displacement impulse is included in transferred charge. |
+
+The frequency solver factors the complex continuity and Poisson system once per frequency.
+The `charge_response` matrix in each spectrum gives the complex electrode charge per volt.
+It approaches the static capacitance matrix at low frequency. At an insulating gate
+the current is entirely displacement current. An ohmic reservoir also supplies mobile
+charge, and its total current includes conduction. Time evolution uses variable-step
+BDF2 with backward Euler at each voltage jump and a step-doubling estimate of local error.
+Both dynamic analyses restore the transport unknowns of a one-reservoir capacitor by
+default. Explicit carrier selections still apply. Dynamic analyses currently use
+classical transport.
+
 ## What was checked
 
 `cargo test --release -p electronsim-device` checks the following cases.
@@ -224,8 +246,7 @@ a second drain bias is supplied. Rust exposes the same extraction in
 ## What it does not do yet
 
 The device solver covers silicon in two dimensions on the CPU. Open areas
-include process-specific calibration, multiband quantum wells, self-heating, tunnelling, impact ionisation, transient
-transport, finite-frequency admittance and noise.
+include process-specific calibration, multiband quantum wells, self-heating, tunnelling, impact ionisation and noise.
 
 From Rust the same simulator is the crate `electronsim-device`. Use
 `electronsim_device::spec::run` for a typed specification or `run_json`

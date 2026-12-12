@@ -21,12 +21,15 @@ pub struct TrapBand {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InterfaceTraps {
+    /// Occupation relaxation time in seconds (zero for instantaneous capture).
+    pub time_constant: f64,
     pub donor: TrapBand,
     pub acceptor: TrapBand,
 }
 
 impl InterfaceTraps {
     pub(crate) fn validate(&self) -> Result<()> {
+        if !self.time_constant.is_finite() || self.time_constant < 0.0 { bail!("invalid trap time constant"); }
         for band in [self.donor, self.acceptor] {
             if [band.uniform, band.edge, band.width].iter().any(|v| !v.is_finite() || *v < 0.0) || (band.edge > 0.0 && band.width == 0.0) {
                 bail!("interface trap densities must be nonnegative and a nonzero edge density needs a positive width");
@@ -41,7 +44,7 @@ impl InterfaceTraps {
 }
 
 impl TrapBand {
-    fn occupied(&self, fermi: Dual<3>, vt: f64, gap: f64) -> Dual<3> {
+    pub(crate) fn occupied(&self, fermi: Dual<3>, vt: f64, gap: f64) -> Dual<3> {
         let x = fermi.v;
         let mut n = 0.0;
         let mut slope = 0.0;

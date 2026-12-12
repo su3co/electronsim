@@ -581,3 +581,75 @@ fn quantum_film_charge_gives_the_square_well_ground_energy() {
     println!("SOI 5 nm film: {energy:.6} eV, square well {estimate:.6} eV");
     assert!((energy/estimate-1.).abs()<0.2);
 }
+
+#[test]
+fn capacitor_displacement_current_approaches_static_charge_and_traps_relax() {
+    use electronsim_device::traps::{InterfaceTraps,TrapBand};
+    let stack = stack(vec![layer("oxide",3e-6,0.,0.), layer("silicon",1e-5,0.,1e17)],"gate","body");
+    let tau = 1e-4;
+    let mut values = vec![];
+    for dit in [0.,1e12] {
+        let physics = Physics { interface_traps:Some(InterfaceTraps { time_constant:tau,acceptor:TrapBand { uniform:dit,..Default::default() },..Default::default() }), ..textbook() };
+        let mut sim = Simulation::new(stack.build().unwrap(),Material::silicon(300.,&physics).unwrap(),Controls::default()).unwrap();
+        sim.solve(&[-0.5,0.]).unwrap();
+        let cv = sim.capacitance().unwrap();
+        let pole = 1./(std::f64::consts::TAU*tau);
+        // Hold carrier quasi-Fermi levels at the reservoir to isolate the trap pole.
+        sim.controls.carriers = Some("none".into());
+        let spectrum = sim.admittance(&[pole*1e-4,pole,pole*1e4]).unwrap();
+        let caps:Vec<_> = spectrum.iter().map(|s| s.y[0][0].im/(std::f64::consts::TAU*s.frequency)).collect();
+        for (i,row) in cv.iter().enumerate() {
+            for (j,v) in row.iter().enumerate() {
+                assert!((spectrum[0].charge_response[i][j].re-v).abs()<0.01*cv[0][0]);
+            }
+        }
+        for s in &spectrum {
+            assert!((s.y[0][0]+s.y[1][0]).norm()<1e-6*s.y[0][0].norm());
+        }
+        println!("AC Dit={dit:e}, QS {:.6e}, gate capacitances {caps:?}",cv[0][0]);
+        values.push(caps);
+    }
+    assert!(values[1][0]>1.05*values[0][0]);
+    assert!((values[1][1]-values[1][2])/(values[1][0]-values[1][2])>0.35);
+    assert!((values[1][1]-values[1][2])/(values[1][0]-values[1][2])<0.85);
+}
+
+#[test]
+fn a_gate_step_conserves_terminal_current_and_reaches_the_static_gate_charge() {
+    use electronsim_device::solve::dynamics::TransientControls;
+    let stack = stack(vec![layer("oxide",5e-7,0.,0.),layer("silicon",2e-5,1e18,0.)],"gate","body");
+    for t in [300.,4.2] {
+        // Metallic reservoir and majority accumulation. Minority carriers
+        // remain explicit continuity unknowns, including subnormal densities.
+        let physics = Physics {incomplete_ionization:false,recombination:false,..Default::default()};
+        let mut sim = Simulation::new(stack.build().unwrap(),Material::silicon(t,&physics).unwrap(),Controls::default()).unwrap();
+        sim.solve(&[0.,0.]).unwrap();
+        let min = sim.ln_densities()[1].iter().copied().filter(|v| v.is_finite()).fold(f64::INFINITY,f64::min)/LN_10;
+        let trace = sim.transient(&[vec![0.01,0.]],&TransientControls {duration:2e-10,tolerance:2e-5}).unwrap();
+        let last = trace.last().unwrap();
+        sim.solve(&[0.01,0.]).unwrap();
+        let expected = sim.contact_charges()[0]-trace[0].charge[0];
+        let error = (last.transferred[0]/expected-1.).abs();
+        let mut imbalance = 0.0f64;
+        for p in &trace[1..] {
+            imbalance = imbalance.max((p.transferred[0]+p.transferred[1]).abs()/expected.abs());
+        }
+        println!("Gate step {t} K, minority log10 {min:.1}, steps {}, gate {:.6e}, body {:.6e}, DC change {expected:.6e}, relative imbalance {imbalance:.2e}",trace.len()-1,last.transferred[0],last.transferred[1]);
+        assert!(error<0.01 && imbalance<1e-6);
+        assert_eq!(last.time,2e-10);
+        if t<10. { assert!(min< -300.); }
+    }
+}
+
+#[test]
+fn the_resistor_admittance_has_ohmic_conductance_and_dielectric_displacement() {
+    let m = Material::silicon(300.,&textbook()).unwrap();
+    let d = stack(vec![layer("silicon",1e-4,1e17,0.)],"a","b").build().unwrap();
+    let mut sim = Simulation::new(d,m.clone(),Controls::default()).unwrap();
+    sim.solve(&[0.,0.]).unwrap();
+    let s = sim.admittance(&[1e7]).unwrap();
+    let g = Q*400.*1e17/1e-4;
+    let w = std::f64::consts::TAU*1e7;
+    assert!((s[0].y[0][0].re/g-1.).abs()<1e-8);
+    assert!((s[0].y[0][0].im/(w*m.eps/1e-4)-1.).abs()<1e-8);
+}
