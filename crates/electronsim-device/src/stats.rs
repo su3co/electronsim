@@ -78,7 +78,7 @@ fn sommerfeld(eta: f64) -> (f64, f64, f64) {
 
 /// The nodes and weights of the Gauss-Legendre rule with `n` points on
 /// (-1, 1).
-fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
+pub(crate) fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
     (0..n)
         .map(|i| {
             let mut x = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();

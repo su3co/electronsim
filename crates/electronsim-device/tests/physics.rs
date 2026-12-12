@@ -195,3 +195,52 @@ fn mobility_depends_on_field_temperature_and_the_impurity_charge_state() {
         assert!((1e4..1e6).contains(&mu));
     }
 }
+
+#[test]
+fn a_uniform_interface_dos_adds_its_capacitance_to_the_subthreshold_swing() {
+    use electronsim_device::traps::{InterfaceTraps, TrapBand};
+    let temp = 300.0;
+    let dit = 2e12;
+    let physics = Physics { interface_traps: Some(InterfaceTraps { acceptor: TrapBand { uniform: dit, ..Default::default() }, ..Default::default() }), ..textbook() };
+    let m = Material::silicon(temp, &physics).unwrap();
+    let mos = Mosfet { gate_length: 1e-4, ..Default::default() };
+    let cox = mos.oxide_permittivity * EPS0 / mos.oxide_thickness;
+    let d = mos.build(m.gap).unwrap();
+    let node = d.node(d.nx() / 2, mos.oxide_lines);
+    let mut sim = Simulation::new(d, m.clone(), Controls::default()).unwrap();
+    let mut current = vec![];
+    for vg in [0.14, 0.15] {
+        sim.solve(&[0.0, 0.001, vg, 0.0]).unwrap();
+        current.push(sim.terminals()[1].ln_current);
+    }
+    let bending = sim.state.psi[node] - sim.neutral(node);
+    let cd = (Q * m.eps * mos.substrate_doping / (2.0 * bending)).sqrt();
+    let expected = LN_10 * m.vt * (1.0 + (cd + Q * dit) / cox);
+    let swing = LN_10 * 0.01 / (current[1] - current[0]);
+    println!("Uniform traps: swing {:.4}, predicted {:.4} mV/dec", 1e3 * swing, 1e3 * expected);
+    assert!((swing / expected - 1.0).abs() < 0.03);
+}
+
+#[test]
+fn a_cold_band_edge_trap_band_stretches_the_transfer_curve_near_threshold() {
+    use electronsim_device::traps::{InterfaceTraps, TrapBand};
+    let physics = Physics { interface_traps: Some(InterfaceTraps { acceptor: TrapBand { edge: 2e14, width: 0.0035, ..Default::default() }, ..Default::default() }), ..Default::default() };
+    let spec = Spec { temperature: 4.2, physics, structure: Structure::Mosfet(Mosfet::default()), controls: Controls::default(), bias: vec![] };
+    let mut sim = simulation(&spec).unwrap();
+    let mut previous = None;
+    let mut swings = vec![];
+    for k in 0..=60 {
+        let vg = 0.005 * k as f64 + 0.20;
+        sim.solve(&[0.0, 0.001, vg, 0.0]).unwrap();
+        let log = sim.terminals()[1].ln_current / LN_10;
+        if let Some(last) = previous {
+            if (-17.0..-11.0).contains(&log) {
+                let ss = 5.0 / (log - last);
+                swings.push(ss);
+                println!("Edge traps 4.2 K: Vg {vg:.3}, log10 Id {log:.2}, SS {ss:.3} mV/dec");
+            }
+        }
+        previous = Some(log);
+    }
+    assert!(swings.iter().any(|s| *s > 5.0 && *s < 15.0));
+}

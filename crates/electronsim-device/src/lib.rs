@@ -27,3 +27,4 @@ pub mod mobility;
 pub mod solve;
 pub mod spec;
 pub mod stats;
+pub mod traps;

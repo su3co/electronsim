@@ -496,6 +496,20 @@ impl Simulation {
         free(1) - free(0) + ionised(0, self.device.donors[i]) - ionised(1, self.device.acceptors[i])
     }
 
+    /// Number of elementary charges per unit depth in a silicon box,
+    /// including its share of each adjoining Si/oxide face.
+    fn box_charge(&self, i: usize, psi: f64) -> Dual<3> {
+        let mut charge = self.charge(i, psi) * self.geometry.area[i];
+        if let Some(traps) = self.material.physics.interface_traps {
+            let length = self.geometry.interface_length[i];
+            if length > 0.0 {
+                charge = charge + traps.charge(Dual::var(psi, 0), Dual::var(self.state.phi[0][i], 1),
+                    Dual::var(self.state.phi[1][i], 2), self.material.vt, self.material.gap) * length;
+            }
+        }
+        charge
+    }
+
     /// Poisson's equation at every free point, in volts (each row divided
     /// by the couplings of its point); with `matrix`, its Jacobian too.
     /// Returns the residual.
@@ -509,8 +523,8 @@ impl Simulation {
             if k == NONE {
                 continue;
             }
-            let rho = if self.geometry.semi[i] { self.charge(i, psi[i]) } else { Dual::c(0.0) };
-            let scale = Q * self.geometry.area[i] / self.diagonal[i];
+            let rho = if self.geometry.semi[i] { self.box_charge(i, psi[i]) } else { Dual::c(0.0) };
+            let scale = Q / self.diagonal[i];
             r[k] -= scale * rho.v;
             if matrix {
                 self.poisson.add(k, k, 1.0 - scale * rho.d[0]);
@@ -668,8 +682,8 @@ impl Simulation {
             if k == NONE {
                 continue;
             }
-            let rho = if self.geometry.semi[i] { self.charge(i, self.state.psi[i]) } else { Dual::c(0.0) };
-            let scale = Q * self.geometry.area[i] / self.diagonal[i];
+            let rho = if self.geometry.semi[i] { self.box_charge(i, self.state.psi[i]) } else { Dual::c(0.0) };
+            let scale = Q / self.diagonal[i];
             r[k] -= scale * rho.v;
             if matrix {
                 self.coupled.add(k, k, 1.0 - scale * rho.d[0]);
@@ -1152,7 +1166,7 @@ impl Simulation {
     /// The net charge of the silicon per cm of depth (C/cm): what Gauss's
     /// law says the contacts hold together, with the opposite sign.
     pub fn total_charge(&self) -> f64 {
-        (0..self.device.nodes()).filter(|i| self.geometry.semi[*i]).map(|i| Q * self.geometry.area[i] * self.charge(i, self.state.psi[i]).v).sum()
+        (0..self.device.nodes()).filter(|i| self.geometry.semi[*i]).map(|i| Q * self.box_charge(i, self.state.psi[i]).v).sum()
     }
 
     /// The charge density (C/cm^3) a silicon point would have at the
