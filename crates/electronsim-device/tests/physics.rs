@@ -462,3 +462,16 @@ fn the_clean_finite_device_has_a_bounded_low_temperature_mobility() {
     }
     assert!(values[0].is_finite() && (values[0]/values[1]-1.0).abs() < 1e-9);
 }
+
+#[test]
+fn a_single_reservoir_keeps_a_frozen_capacitor_in_equilibrium_at_each_gate_bias() {
+    let d = stack(vec![layer("oxide", 3e-6, 0.0, 0.0), layer("silicon", 8e-5, 0.0, 1e16)], "g", "b").build().unwrap();
+    let m = Material::silicon(0.1, &Physics::default()).unwrap();
+    let mut sim = Simulation::new(d, m, Controls { carriers: Some("np".into()), ..Default::default() }).unwrap();
+    for vg in [-0.5, 0.6] {
+        sim.solve(&[vg, 0.0]).unwrap();
+        let c = sim.capacitance().unwrap();
+        assert!(c[0][0] > 0.0 && (c[0][0] + c[0][1]).abs() < 1e-10 * c[0][0]);
+        assert!(sim.terminals().iter().all(|terminal| terminal.current == 0.0));
+    }
+}

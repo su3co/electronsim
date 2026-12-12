@@ -275,6 +275,10 @@ impl Simulation {
             Some("none") => [false, false],
             Some(other) => bail!("carriers {other:?}: use n, p, np or none"),
         };
+        let single_reservoir = device.contacts.iter().filter(|c| c.barrier.is_none()).count() == 1
+            && device.reference[0].is_some() && device.reference[0] == device.reference[1]
+            && device.contacts.iter().any(|c| c.barrier.is_none() && Some(&c.name) == device.reference[0].as_ref());
+        let solved = if single_reservoir { [false; 2] } else { solved };
         let level = [
             (0..nn).map(|i| material.level(Carrier::Electron, device.donors[i]).unwrap_or(f64::NAN)).collect::<Vec<_>>(),
             (0..nn).map(|i| material.level(Carrier::Hole, device.acceptors[i]).unwrap_or(f64::NAN)).collect::<Vec<_>>(),
@@ -398,8 +402,9 @@ impl Simulation {
         self.lateral_rate.clone_from(&self.bulk_rate);
     }
 
-    // The normal field involves nodes outside a transport edge. Update it
-    // for every residual, lagging only its derivative in the DC Newton step.
+    // Ionisation and the transverse field couple an edge to other
+    // potentials. Refresh both at every residual, lagging their derivatives
+    // in the DC Newton matrix. The small-signal matrix includes both.
     fn refresh_mobility(&mut self) {
         let m = &self.material;
         if m.physics.mobility_model == MobilityModel::Constant { return; }

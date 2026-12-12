@@ -326,7 +326,13 @@ impl Stack {
             Contact { name: self.top.clone(), nodes: vec![0, 1], barrier: barrier(cells[0]) },
             Contact { name: self.bottom.clone(), nodes: vec![2 * (ny - 1), 2 * (ny - 1) + 1], barrier: barrier(cells[ny - 2]) },
         ];
-        Ok(Device { x, y, cells, donors, acceptors, contacts, reference: [None, None], width: 1.0 })
+        // A capacitor with one connected Si slab and one ohmic reservoir
+        // is in equilibrium at every gate bias. Both quasi-Fermi levels
+        // follow that reservoir throughout the slab.
+        let ohmic: Vec<_> = contacts.iter().filter(|c| c.barrier.is_none()).collect();
+        let one_slab = cells.split(|c| *c != Cell::Silicon).filter(|slab| !slab.is_empty()).count() == 1;
+        let reference = if ohmic.len() == 1 && one_slab { [0, 1].map(|_| Some(ohmic[0].name.clone())) } else { [None, None] };
+        Ok(Device { x, y, cells, donors, acceptors, contacts, reference, width: 1.0 })
     }
 }
 
