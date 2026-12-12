@@ -15,6 +15,8 @@
   carriers screen charged impurities. The bulk builder accepts either channel
   polarity, with measured electron and hole mobility regressions. Fully
   depleted SOI adds a back gate and optional two-wall film confinement.
+  Transfer curves provide thresholds, gm, gm/Id, windowed swing, DIBL and
+  on/off currents, individually or in a temperature sweep.
   Constant mobility remains selectable. Optional donor and acceptor
   interface states contribute sheet charge, and a normal subband solver
   adds quantum confinement. Results include effective mobility, contact

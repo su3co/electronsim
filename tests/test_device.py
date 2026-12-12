@@ -106,3 +106,34 @@ def test_back_bias_controls_a_depleted_film():
                       film_thickness=6e-7, buried_oxide=2e-6, mosfet={"polarity": "n"})
     assert film.contacts == ["source", "drain", "gate", "back"]
     assert film.current("drain")[1] > film.current("drain")[0]
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_transfer_figures_agree_with_hand_interpolation(sign):
+    def curve(vds, shift):
+        points = []
+        for gate, amps in [(0., 1e-9), (0.1, 1e-8), (0.3, 1e-6)]:
+            points.append({"bias": {"source": 0., "gate": sign*(gate-shift), "drain": sign*vds},
+                           "terminals": [{"contact": "drain", "current": sign*amps, "ln_current": np.log(amps)}]})
+        return device.Result({"grid": [1, 1], "points": points[::-1]})
+
+    low = curve(0.1, 0.)
+    f = low.figures(window=(1e-9, 1e-7))
+    assert low.threshold() == pytest.approx(sign*0.2)
+    assert low.threshold(method="maximum_gm") == pytest.approx(sign*(0.1-0.2/99-0.05))
+    assert low.swing(window=(1e-9, 1e-7)) == pytest.approx(100.)
+    np.testing.assert_allclose(low.transconductance(), [9e-8, 4.95e-6])
+    np.testing.assert_allclose(low.gm_over_id(), sign*np.array([180/11, 990/101]))
+    assert (f["on_current"], f["off_current"]) == (sign*1e-6, sign*1e-9)
+    assert low.dibl(curve(0.6, 0.05)) == pytest.approx(0.1)
+
+
+def test_temperature_table_uses_the_same_bias_curves_as_result():
+    spec = {"temperature": 300, "structure": {"soi": {}}, "bias": device.sweep("gate", [0., 0.4, 0.8], drain=0.05)}
+    table = device.temperature_sweep(spec, [300, 77], high_vds=0.1)
+    assert [row["temperature"] for row in table] == [300, 77]
+    for row in table:
+        low = device.run(dict(spec, temperature=row["temperature"]))
+        high = device.run(dict(spec, temperature=row["temperature"], bias=device.sweep("gate", [0., 0.4, 0.8], drain=0.1)))
+        np.testing.assert_allclose(row["figures"]["gm"], low.transconductance())
+        assert row["dibl"] == pytest.approx(low.dibl(high))

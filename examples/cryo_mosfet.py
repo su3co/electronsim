@@ -40,9 +40,19 @@ if __name__ == "__main__":
     for row in run():
         print(f"{row['temperature']:9.1f}  {row['tail'] * 1e3:10.1f}  {row['off']:13.1f}  {row['swing']:14.2f}  {row['on'] * 1e6:17.2f}  {row['seconds']:8.2f}  {row['peak_mu']:10.1f}")
 
+    spec = {"temperature": 300, "structure": {"mosfet": {}}, "physics": {"tail_width": 0.0035},
+            "bias": device.sweep("gate", np.linspace(-0.2, 1.2, 36), drain=0.05)}
+    print("T (K)  Vth_cc (V)  Vth_gm (V)  SS (mV/dec)  peak gm (µS)  log10|Ioff/A|  Ion (µA)  DIBL (V/V)")
+    for row in device.temperature_sweep(spec, [300, 77, 4.2, 1, 0.1], window=(1e-10, 1e-8), high_vds=0.1):
+        f = row["figures"]
+        print(f"{row['temperature']:5g}  {f['threshold_cc']:10.4f}  {f['threshold_gm']:10.4f}  "
+              f"{f['swing_mv_dec']:11.2f}  {1e6*max(f['gm']):12.2f}  {f['log10_off_current']:13.2f}  "
+              f"{f['on_current']*1e6:8.2f}  {row['dibl']:10.4f}")
+
     p = curve(4.2, 0.0035, "p")
     print(f"4.2 K pMOS on-current {p.current('drain')[-1]*1e6:.2f} µA")
 
+    print(f"pMOS constant-current threshold {p.threshold():.3f} V")
     film = device.soi(4.2, device.sweep("back", [-0.1, 0.0, 0.1], gate=0.6, drain=0.01))
     print("SOI drain current (µA) at back biases −0.1, 0, +0.1 V", film.current("drain")*1e6)
 

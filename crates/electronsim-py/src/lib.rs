@@ -168,6 +168,19 @@ fn device_run(py: Python<'_>, spec_json: &str) -> PyResult<String> {
     py.detach(|| electronsim_device::spec::run_json(spec_json)).map_err(err)
 }
 
+#[pyfunction]
+fn device_figures(samples: &str, threshold: f64, window: [f64;2]) -> PyResult<String> {
+    let curve: Vec<electronsim_device::metrics::Sample> = serde_json::from_str(samples).map_err(|e| err(e.into()))?;
+    serde_json::to_string(&electronsim_device::metrics::extract(&curve, threshold, window).map_err(|e| err(e.into()))?).map_err(|e| err(e.into()))
+}
+
+#[pyfunction]
+fn device_temperature_sweep(py: Python<'_>, spec: &str, temperatures: Vec<f64>, threshold: f64, window: [f64;2], high_vds: Option<f64>) -> PyResult<String> {
+    let spec = serde_json::from_str(spec).map_err(|e| err(e.into()))?;
+    let table = py.detach(|| electronsim_device::metrics::temperature_sweep(&spec,&temperatures,threshold,window,high_vds)).map_err(|e| err(e.into()))?;
+    serde_json::to_string(&table).map_err(|e| err(e.into()))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -179,6 +192,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read_touchstone, m)?)?;
     m.add_function(wrap_pyfunction!(touchstone_text, m)?)?;
     m.add_function(wrap_pyfunction!(command, m)?)?;
+    m.add_function(wrap_pyfunction!(device_figures, m)?)?;
+    m.add_function(wrap_pyfunction!(device_temperature_sweep, m)?)?;
     m.add_function(wrap_pyfunction!(device_run, m)?)?;
     Ok(())
 }

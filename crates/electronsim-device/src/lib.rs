@@ -30,3 +30,4 @@ pub mod spec;
 pub mod stats;
 pub mod traps;
 mod quantum;
+pub mod metrics;

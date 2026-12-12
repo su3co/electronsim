@@ -188,6 +188,24 @@ contact. For a single connected silicon slab with one ohmic reservoir, the solve
 eliminates the equilibrium quasi-Fermi levels exactly, even when both
 continuity equations are requested.
 
+## Transfer figures
+
+Use a monotone gate sweep at fixed drain, source and body or back voltages.
+`result.figures(threshold_current, window)` returns signed endpoint
+`on_current` and `off_current` (A), their base-10 log magnitudes,
+`threshold_cc`, `threshold_gm` (V), and `swing_mv_dec`. A missing crossing
+is JSON null. Constant-current thresholds and window endpoints interpolate
+in log current. The linear maximum-gm intercept includes the −Vds/2
+correction. The `gm` and `gm_over_id` arrays use interval secants and
+midpoint current in order from off to on, indexed by `vgs_mid`.
+
+`result.threshold()`, `result.transconductance()`, `result.gm_over_id()`,
+`result.swing(window=(low, high))` and `result.dibl(high_result)` select
+individual quantities. `device.temperature_sweep(spec, temperatures,
+high_vds=...)` returns one row per temperature, including DIBL (V/V) when
+a second drain bias is supplied. Rust exposes the same extraction in
+`electronsim_device::metrics`.
+
 ## What was checked
 
 `cargo test --release -p electronsim-device` checks the following cases.

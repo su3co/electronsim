@@ -29,7 +29,7 @@ import numpy as np
 
 from . import _core
 
-__all__ = ["run", "mosfet", "soi", "stack", "sweep", "Result"]
+__all__ = ["run", "mosfet", "soi", "stack", "sweep", "temperature_sweep", "Result"]
 
 
 class Result:
@@ -118,10 +118,52 @@ class Result:
         the central column, in V/cm."""
         return self._carrier_values("effective_field", carrier)
 
-    def swing(self, gate: str = "gate", contact: str = "drain") -> float:
+    def figures(self, threshold_current: float = 1e-7, window=(1e-12, 1e-8)) -> dict:
+        """Extract signed currents, thresholds in V, interval gm in S and gm/Id in 1/V.
+        Currents specifying crossings are positive magnitudes in amperes."""
+        samples = []
+        for point, drain in zip(self.points, self._terminal("drain")):
+            bias = point["bias"]
+            if any(v != self.points[0]["bias"][name] for name, v in bias.items() if name != "gate"):
+                raise ValueError("a transfer sweep needs fixed non-gate biases")
+            samples.append(dict(vgs=bias["gate"]-bias["source"], vds=bias["drain"]-bias["source"],
+                                current=drain["current"], ln_current=drain["ln_current"]))
+        return json.loads(_core.device_figures(json.dumps(samples), threshold_current, window))
+
+    def threshold(self, current: float = 1e-7, method: str = "constant_current") -> float:
+        """Constant-current threshold or linear maximum-gm intercept minus Vds/2."""
+        key = {"constant_current": "threshold_cc", "maximum_gm": "threshold_gm"}[method]
+        value = self.figures(current)[key]
+        if value is None:
+            raise ValueError("threshold is outside the measured transfer curve")
+        return value
+
+    def transconductance(self) -> np.ndarray:
+        return np.asarray(self.figures()["gm"])
+
+    def gm_over_id(self) -> np.ndarray:
+        return np.asarray(self.figures()["gm_over_id"], dtype=float)
+
+    def dibl(self, high, current: float = 1e-7) -> float:
+        """Barrier lowering in V/V from two sweeps at increasing |Vds|."""
+        lo, hi = self.figures(current), high.figures(current)
+        if lo["vds"]*hi["vds"] <= 0 or abs(hi["vds"]) <= abs(lo["vds"]):
+            raise ValueError("DIBL needs increasing drain bias magnitudes of the same polarity")
+        if lo["threshold_cc"] is None or hi["threshold_cc"] is None:
+            raise ValueError("the threshold current must lie on both sweeps")
+        return np.sign(lo["vds"])*(lo["threshold_cc"]-hi["threshold_cc"])/(abs(hi["vds"])-abs(lo["vds"]))
+
+    def swing(self, gate: str = "gate", contact: str = "drain", *, window=None) -> float:
         """The steepest subthreshold swing of a gate sweep, in mV per decade
         of current: the smallest change of the gate voltage per decade
         between two consecutive bias points where the current rises."""
+        if window is not None:
+            if (gate, contact) != ("gate", "drain"):
+                raise ValueError("windowed swing uses the gate and drain")
+            value = self.figures(window=window)["swing_mv_dec"]
+            if value is None:
+                raise ValueError("the current window extends beyond the sweep")
+            return value
         v, l = self.voltage(gate), self.log10_current(contact)
         dv, dl = np.diff(v), np.diff(l)
         rising = (dl > 0) & (dv != 0) & np.isfinite(dl)
@@ -175,3 +217,7 @@ def sweep(contact: str, values, **fixed: float) -> list[dict]:
     """Bias points that step one contact through `values`, with other
     contacts held at the voltages given by name."""
     return [{contact: float(v), **{k: float(x) for k, x in fixed.items()}} for v in values]
+
+def temperature_sweep(spec: dict, temperatures, *, threshold_current=1e-7, window=(1e-12, 1e-8), high_vds=None) -> list[dict]:
+    """Run the same transfer specification at each temperature, optionally extracting DIBL."""
+    return json.loads(_core.device_temperature_sweep(json.dumps(spec), list(temperatures), threshold_current, window, high_vds))
