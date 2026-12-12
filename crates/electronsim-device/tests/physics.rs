@@ -447,7 +447,11 @@ fn cooling_increases_the_peak_channel_mobility_in_inversion() {
         peak.push(best.1);
     }
     println!("4.2 K / 300 K peak inversion mobility: {:.4}", peak[1] / peak[0]);
-    assert!(peak[0] > 0.0 && peak[1] > peak[0]);
+    // Paired peak effective mobilities, read from measured curves for bulk
+    // silicon controls. Wong et al., SISPAD 2023, Fig. 4 (STD): ~1920/425.
+    // Thomas, Warwick PhD thesis (2011), Fig. 5.19, (100): ~3150/455.
+    // The thesis labels the liquid-helium measurement "4 K" (Sec. 3.2).
+    assert!((4.5..=7.0).contains(&(peak[1] / peak[0])));
 }
 
 #[test]

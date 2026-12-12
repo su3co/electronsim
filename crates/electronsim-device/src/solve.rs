@@ -232,6 +232,8 @@ pub struct Simulation {
     impurity_tables: Vec<Vec<[f64; 2]>>,
     ion_slope: Vec<[f64; 3]>,
     rate_slope: Vec<[f64; 2]>,
+    inversion: Vec<mobility::InversionScattering>,
+    ionized: Vec<f64>,
     acoustic: Vec<[f64; 2]>,
     lateral_rate: Vec<[f64; 2]>,
     /// The points that follow an ohmic contact rigidly: its doped region.
@@ -342,6 +344,8 @@ impl Simulation {
             impurity_tables: vec![vec![]; nn],
             ion_slope: vec![[0.0; 3]; nn],
             rate_slope: vec![[0.0; 2]; nn],
+            inversion: vec![Default::default(); nn],
+            ionized: vec![1.0; nn],
             acoustic: vec![[0.0; 2]; nn],
             lateral_rate: vec![[0.0; 2]; nn],
             psi_index,
@@ -383,6 +387,8 @@ impl Simulation {
             // the physical section depth for the finite-size ceiling.
             let length = self.device.y.last().unwrap() - self.device.y[0];
             let floor = std::f64::consts::PI * mobility::HBAR / (Q * length * length);
+            let minority = usize::from(dop[0] > dop[1]);
+            self.inversion[i] = mobility::InversionScattering::new(minority, m.t, m.eps, total, majority, floor);
             let rates = |ion, neutral| [0, 1].map(|c| mobility::bulk_rate(c, m.t, m.eps, ion, neutral, majority).max(floor));
             self.bulk_rate[i] = match m.physics.mobility_model {
                 MobilityModel::Constant => m.mobility.map(|mu| 1.0 / mu),
@@ -429,7 +435,8 @@ impl Simulation {
                     }
                 }
                 let steps = table.len()-1;
-                let u = (ion / total).clamp(0.0, 1.0) * steps as f64;
+                self.ionized[i] = (ion / total).clamp(0.0, 1.0);
+                let u = self.ionized[i] * steps as f64;
                 let k = (u as usize).min(steps-1);
                 self.ion_slope[i] = df;
                 for c in 0..2 {
@@ -442,11 +449,20 @@ impl Simulation {
             if m.physics.mobility_model == MobilityModel::Bulk { continue; }
             let Some((surface, a, b, inv)) = *normal else { continue };
             let field = (self.state.psi[a] - self.state.psi[b]) * inv;
+            let c = usize::from(self.device.donors[i] > self.device.acceptors[i]);
+            self.lateral_rate[i][c] = self.inversion[i].rate(self.ionized[i], self.screening(i,c,0.0));
             for c in 0..2 {
                 let f = if c == 0 { field } else { -field };
-                self.lateral_rate[i][c] = self.bulk_rate[i][c] + self.interface_rate(i, surface, c, f);
+                self.lateral_rate[i][c] += self.interface_rate(i, surface, c, f);
             }
         }
+    }
+
+    fn screening(&self, i: usize, c: usize, energy_step: f64) -> f64 {
+        let m = &self.material;
+        let energy = if c == 0 { self.state.psi[i]-self.state.phi[c][i] } else { self.state.phi[c][i]-self.state.psi[i]-m.gap };
+        let (log, slope, _) = m.mobile[c].eval((energy + energy_step - self.shift[i][c]) / m.vt);
+        Q * (log + m.ln_states[c]).exp() * slope / (m.eps * m.vt)
     }
 
     fn interface_rate(&self, i: usize, surface: usize, c: usize, field: f64) -> f64 {
@@ -925,8 +941,21 @@ impl Simulation {
         }
         let sign = if c == 0 { 1.0 } else { -1.0 };
         for i in [edge.a, edge.b] {
+            let mut ion_derivative = self.rate_slope[i][c];
+            if lateral && m.physics.mobility_model == MobilityModel::Surface && self.geometry.normal[i].is_some()
+                && c == usize::from(self.device.donors[i] > self.device.acceptors[i]) {
+                let f = self.ionized[i];
+                let model = self.inversion[i];
+                let inv = self.screening(i,c,0.0);
+                let (lo, hi) = ((f-1e-5).max(0.0), (f+1e-5).min(1.0));
+                ion_derivative = (model.rate(hi,inv)-model.rate(lo,inv))/(hi-lo);
+                let h = 1e-4*m.vt;
+                let d = weight*sign*(model.rate(f,self.screening(i,c,h))-model.rate(f,self.screening(i,c,-h)))/(2.0*h);
+                ac.add(row,self.columns[i][0],d);
+                ac.add(row,self.columns[i][c+1],-d);
+            }
             for j in 0..3 {
-                let d = self.rate_slope[i][c] * self.ion_slope[i][j];
+                let d = ion_derivative * self.ion_slope[i][j];
                 if d != 0.0 { ac.add(row, self.columns[i][j], weight * d); }
             }
             if m.physics.mobility_model != MobilityModel::Surface || !lateral { continue; }
