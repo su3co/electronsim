@@ -340,27 +340,28 @@ def extract_card(curves, pol, length_um=.13):
     """Fit the 10 µm-wide reference with the standard cells' drawn length."""
     start = dict(polarity=pol, vth0=.5, tail_ev=.003, beta0=.04 if pol=="n" else .015,
                  cox_wl=1.7e-14, overlap=2e-15, dibl=.02)
-    fit = device.extract_ekv(curves, initial=start, width_um=10., length_um=length_um, fit_gm_over_id=True)
-    if not fit["converged"]:
+    def converge(initial, *, gds):
+        # Restart a budget-limited fit from its returned state, with exactly
+        # the same observations, weights and convergence criteria.
+        for _ in range(7):
+            fit=device.extract_ekv(curves,initial=initial,width_um=10.,length_um=length_um,
+                                   fit_gm_over_id=True,fit_gds=gds)
+            if fit["converged"]:
+                return fit
+            if fit["termination"]!="maximum number of iterations reached":
+                break
+            initial=fit["card"]
         raise RuntimeError(fit["termination"])
+
+    fit=converge(start,gds=False)
     # Strong drain coupling in a short channel can leave no output secant
     # below the extractor's 10% incremental/chord conductance criterion.
     try:
-        fit = device.extract_ekv(curves, initial=fit["card"], width_um=10., length_um=length_um,
-                                 fit_gm_over_id=True, fit_gds=True)
+        fit=converge(fit["card"],gds=True)
     except RuntimeError as err:
         if "fit_gds needs saturation output intervals" not in str(err):
             raise
         print(pol, "No qualifying saturation secants. Retaining the current and Cgg fit.")
-    # A weakly identified saturation coefficient may need more than one
-    # optimizer budget. Restart from the solution with the same residuals.
-    for _ in range(6):
-        if fit["converged"] or fit["termination"] != "maximum number of iterations reached":
-            break
-        fit = device.extract_ekv(curves, initial=fit["card"], width_um=10., length_um=length_um,
-                                 fit_gm_over_id=True, fit_gds=True)
-    if not fit["converged"]:
-        raise RuntimeError(fit["termination"])
     sign = 1 if pol == "n" else -1
     for c in curves:
         v = np.asarray(c["volts"])
