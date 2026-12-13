@@ -1,0 +1,22 @@
+{
+  "psp": {
+    "threshold_mv": 78.6881740204688,
+    "ion_ua_um": -41.68561978360394,
+    "ion_ratio": 0.7947613868408819
+  },
+  "grid": {
+    "threshold_mv": 78.17484922413736,
+    "ion_ua_um": -41.68461922917002,
+    "ion_ratio": 0.7501824098385625
+  },
+  "ratios": {
+    "toxo": 1.04,
+    "toxovo": 1.04,
+    "rsw1": 1.213082901554404,
+    "cjorbot": 1.08,
+    "cjorsti": 1.08,
+    "cjorgat": 1.08
+  },
+  "current_error_pct": 0.0007993270157102828,
+  "threshold_error_mv": -0.5133247963314318
+}
