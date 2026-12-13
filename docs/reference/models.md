@@ -64,6 +64,7 @@ diffusion charge `tf i_be / q_b`. Read but not modelled: `irb`, `rbm`, `xtf`,
 | `gamma` | body-effect parameter (V^0.5) | 0, or from `nsub` |
 | `phi` | surface potential (V) | 0.6, or from `nsub` |
 | `lambda` | channel-length modulation (1/V) | 0 |
+| `capmod` | 0 for Meyer capacitances, 1 for conserved terminal charges | 0 |
 | `tox` | oxide thickness (m); enables the gate capacitances | none |
 | `u0`, `nsub` | mobility (cm^2/V/s), substrate doping (1/cm^3) | 600, none |
 | `ld` | lateral diffusion (m): `leff = l - 2 ld` | 0 |
@@ -83,7 +84,13 @@ vbs) - sqrt(phi))` and `beta = kp w / leff`,
 - linear: `id = beta vds (vgst - vds/2) (1 + lambda vds)`
 
 and the device is symmetric in drain and source. Gate capacitances follow
-Meyer's model, integrated with the mean of two time points, as in SPICE.
+Meyer's model by default for compatibility with ngspice. Its transient
+stamp uses the mean of two successive capacitances. With `capmod=1`, the
+gate carries the inversion and depletion charges, and linear Ward–Dutton
+partition assigns inversion charge to drain and source. Overlap charges
+enter both terminals with opposite signs. AC, shooting and harmonic
+balance differentiate the same terminal charges used in transients.
+[Ward and Dutton (1978)](https://doi.org/10.1109/JSSC.1978.1051123)
 
 Other levels are rejected with a message rather than approximated.
 

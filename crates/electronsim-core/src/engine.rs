@@ -615,8 +615,14 @@ impl Engine {
                     br.push(mk(b, dint, &[(b, dint)], Some(state())));
                     br.push(mk(b, sint, &[(b, sint)], Some(state())));
                     let mut meyer = vec![];
-                    for (p, n, overlap) in [(g, sint, op.cgso), (g, dint, op.cgdo), (g, b, op.cgbo)] {
-                        meyer.push(Meyer { p, n, s: quad(&mut pat, p, n, p, n), st: state(), half1: 0.0, half0: 0.0, v1: 0.0, overlap });
+                    if op.conserved_charge {
+                        for p in [g,dint,b] {
+                            br.push(mk(p,sint,&[(g,sint),(dint,sint),(b,sint)],Some(state())));
+                        }
+                    } else {
+                        for (p, n, overlap) in [(g, sint, op.cgso), (g, dint, op.cgdo), (g, b, op.cgbo)] {
+                            meyer.push(Meyer { p, n, s: quad(&mut pat, p, n, p, n), st: state(), half1: 0.0, half0: 0.0, v1: 0.0, overlap });
+                        }
                     }
                     Elem::Mos { vgs: op.vto * op.polarity, vds: 0.0, vbs: -1.0, ev: MosEval::default(), op, br, meyer, res }
                 }
@@ -976,6 +982,12 @@ impl Engine {
                     let (qbs, cbs) = op.bulk_charge(vb, op.cbs, op.cbssw);
                     self.stamp(&br[3], pol * qbd, &[cbd], &[pol * vbd], ld);
                     self.stamp(&br[4], pol * qbs, &[cbs], &[pol * vb], ld);
+                    if op.conserved_charge {
+                        for (branch,q) in br[5..].iter().zip(op.terminal_charges(vg,vd,vb)) {
+                            self.stamp(branch,pol*q.v,&q.d,&[pol*vg,pol*vd,pol*vb],ld);
+                        }
+                        continue;
+                    }
                     // Meyer capacitances, in the frame of the conducting direction
                     let (hgs, hgd, hgb) = if !e.reversed {
                         op.meyer(vg - e.von, vd, e.vdsat)
@@ -1308,7 +1320,7 @@ impl Engine {
             let why = match element {
                 Elem::Tline { .. } if analysis=="PSS" => "the propagating wave has a delay history outside the lumped state",
                 Elem::Nport(_) if analysis=="PSS" => "the Touchstone small-signal table and transient rational fit have different states",
-                Elem::Mos { op, .. } if op.cox != 0.0 => "Meyer gate charge is path dependent and has no terminal charge Jacobian",
+                Elem::Mos { op, .. } if op.cox != 0.0 && !op.conserved_charge => "Meyer gate charge is path dependent and has no terminal charge Jacobian",
                 _ => continue,
             };
             anyhow::bail!("{analysis} does not support {}: {why}", device.name);
@@ -1515,6 +1527,10 @@ impl Engine {
                     branch(solver, &br[2], &[op.bulk_diode(vb, op.iss, gmin).1]);
                     branch(solver, &br[3], &[op.bulk_charge(vbd, op.cbd, op.cbdsw).1]);
                     branch(solver, &br[4], &[op.bulk_charge(vb, op.cbs, op.cbssw).1]);
+                    if op.conserved_charge {
+                        for (br,q) in br[5..].iter().zip(op.terminal_charges(vg,vd,vb)) { branch(solver,br,&q.d); }
+                        continue;
+                    }
                     let (hgs, hgd, hgb) = if !ev.reversed {
                         op.meyer(vg - ev.von, vd, ev.vdsat)
                     } else {
@@ -1752,15 +1768,19 @@ impl Engine {
                     let (vg, vd, vb) = (pol * (v(g) - v(s)), pol * (v(d) - v(s)), pol * (v(b) - v(s)));
                     let ev = op.eval(vg, vd, vb);
                     let region = if ev.ids == 0.0 { 0.0 } else if vd.abs() >= ev.vdsat { 2.0 } else { 1.0 };
-                    let (hgs, hgd, hgb) = if !ev.reversed {
-                        op.meyer(vg - ev.von, vd, ev.vdsat)
+                    let (cgs,cgd,cgb)=if op.conserved_charge {
+                        let q=op.terminal_charges(vg,vd,vb)[0];
+                        (q.d.iter().sum(),-q.d[1],-q.d[2])
                     } else {
-                        let (a, b2, c) = op.meyer(vg - vd - ev.von, -vd, ev.vdsat);
-                        (b2, a, c)
+                        let (gs,gd,gb)=if !ev.reversed { op.meyer(vg-ev.von,vd,ev.vdsat) } else {
+                            let (gs,gd,gb)=op.meyer(vg-vd-ev.von,-vd,ev.vdsat);
+                            (gd,gs,gb)
+                        };
+                        (2.*gs+op.cgso,2.*gd+op.cgdo,2.*gb+op.cgbo)
                     };
                     out.push((
                         name.to_string(),
-                        vec![("vgs", pol * vg), ("vds", pol * vd), ("vbs", pol * vb), ("id", pol * ev.ids), ("vth", pol * ev.von), ("vdsat", pol * ev.vdsat), ("gm", ev.gm.abs()), ("gds", ev.gds), ("gmbs", ev.gmbs.abs()), ("region", region), ("cgs", 2.0 * hgs + op.cgso), ("cgd", 2.0 * hgd + op.cgdo), ("cgb", 2.0 * hgb + op.cgbo)],
+                        vec![("vgs", pol * vg), ("vds", pol * vd), ("vbs", pol * vb), ("id", pol * ev.ids), ("vth", pol * ev.von), ("vdsat", pol * ev.vdsat), ("gm", ev.gm.abs()), ("gds", ev.gds), ("gmbs", ev.gmbs.abs()), ("region", region), ("cgs", cgs), ("cgd", cgd), ("cgb", cgb)],
                     ));
                 }
                 _ => {}

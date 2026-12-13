@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Optional level-1 terminal charges (`capmod=1`) and iterative oscillator phase vectors.
+
 - Typical 130 nm SG13G2 cards carry bias- and temperature-dependent device-grid noise, with room-temperature flicker calibration against PSP.
 
 - Sampled voltage spectra, driven edge jitter and fixed-step transient noise with seeded ensembles.

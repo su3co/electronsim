@@ -7,6 +7,7 @@
 
 pub mod cryo_ekv;
 
+use crate::dual::Dual;
 use crate::circuit::{BjtModel, CHARGE, DiodeModel, EPS_OX, K_OVER_Q, MosModel};
 
 /// Largest exponent passed to `exp`.
@@ -487,6 +488,7 @@ pub struct MosOp {
     pub vt: f64,
     /// Total oxide capacitance `cox W Leff` (0 without `tox`).
     pub cox: f64,
+    pub conserved_charge: bool,
     pub cgso: f64,
     pub cgdo: f64,
     pub cgbo: f64,
@@ -542,6 +544,7 @@ impl MosOp {
             lambda: m.lambda,
             vbi: m.vto * m.polarity - m.gamma * m.phi.sqrt(),
             vt,
+            conserved_charge: m.conserved_charge,
             cox: coxa * w * leff * mult,
             cgso: m.cgso * w * mult,
             cgdo: m.cgdo * w * mult,
@@ -608,6 +611,38 @@ impl MosOp {
             let (i, gm, gds, gmbs, von, vdsat) = self.forward(vgs - vds, -vds, vbs - vds);
             MosEval { ids: -i, gm: -gm, gds: gm + gds + gmbs, gmbs: -gmbs, von, vdsat, reversed: true }
         }
+    }
+
+    /// Quasistatic terminal charges (gate, drain, bulk) in the polarity-normalised
+    /// frame. Linear Ward-Dutton partition assigns the channel charge to drain
+    /// and source. Source charge is the negative sum of the three returned here.
+    pub fn terminal_charges(&self, vg:f64, vd:f64, vb:f64) -> [Dual<3>;3] {
+        let (g,d,b)=(Dual::var(vg,0),Dual::var(vd,1),Dual::var(vb,2));
+        let zero=Dual::c(0.);
+        let (gate,drain,bulk)=if vd>=0. {(g,d,b)} else {(g-d,-d,b-d)};
+        let root=if bulk.v<=0. { (Dual::c(self.phi)-bulk).sqrt() } else {
+            let root=Dual::c(self.phi.sqrt())-bulk/(2.*self.phi.sqrt());
+            if root.v>0. {root} else {zero}
+        };
+        let over=gate-self.vbi-root*self.gamma;
+        let (inversion,qd,depletion)=if over.v>0. {
+            let r=if drain.v<over.v {(over-drain)/over} else {zero};
+            // Integrate the gradual-channel sheet charge and its first moment.
+            let den=r+1.;
+            let total=over*(r*r+r+1.)/den*(2./3.);
+            let end=over*(((r*3.+6.)*r+4.)*r+2.)/(den*den)*(2./15.);
+            (total,if vd>=0. {end} else {total-end},root*self.gamma)
+        } else {
+            let drop=over+root*(root+self.gamma);
+            let depletion=if drop.v<=0. {drop} else {
+                ((drop+self.gamma.powi(2)/4.).sqrt()-self.gamma/2.)*self.gamma
+            };
+            (zero,zero,depletion)
+        };
+        let qgd=(g-d)*self.cgdo;
+        let qgb=(g-b)*self.cgbo;
+        [(inversion+depletion)*self.cox+g*self.cgso+qgd+qgb,
+         -qd*self.cox-qgd,-depletion*self.cox-qgb]
     }
 
     /// Half the Meyer gate capacitances `(cgs, cgd, cgb)` for the gate

@@ -201,7 +201,9 @@ locates rising crossings of the phase node (by default the external node
 with the largest swing). Newton updates the period together with the two
 boundary states. The default startup lasts twenty estimated periods.
 Delay lines, Touchstone blocks and bias-dependent Meyer gate capacitances
-require history beyond the terminal-charge formulation and raise an error.
+require history beyond the terminal-charge formulation and raise an error. Set
+`capmod=1` on a level-1 MOS model to use its conserved terminal charges.
+Meyer remains the default for compatibility with ngspice.
 
 ## Periodic AC, transfer and noise
 

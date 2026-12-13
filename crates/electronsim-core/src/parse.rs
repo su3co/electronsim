@@ -1226,6 +1226,7 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                     bail!("{line}: model {:?} is not a MOSFET model", pos[5]);
                 }
                 let p = model_params(&m, scope, MOS_KEYS, &[], &pos[5], &mut ctx.circuit.warnings)?;
+                anyhow::ensure!(matches!(p.get("capmod").copied().unwrap_or(0.),0. | 1.),"{line}: level 1 capmod must be 0 (Meyer) or 1 (terminal charges)");
                 let level = p.get("level").copied().unwrap_or(1.0);
                 if level != 1.0 {
                     bail!("{line}: MOSFET level {level} is not implemented (level 1 is; see the roadmap for BSIM)");

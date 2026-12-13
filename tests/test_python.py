@@ -421,6 +421,18 @@ def test_kit_ring_shoots_with_warm_psp_and_the_cold_card():
         assert np.ptp(r[f"v({node})"]) > 1
 
 
+def test_level_one_terminal_charges_conserve_current_and_close_a_periodic_orbit():
+    deck=("Vg g 0 sin(.8 .03 10meg)\nVd d 0 -.1\nVs s 0 0\nVb b 0 -.12\n"
+          "M1 d g s b m w=10u l=1u\n.model m nmos (vto=.4 gamma=.4 tox=10n")
+    with pytest.raises(RuntimeError,match="Meyer"):
+        es.Circuit(deck+")").pss(steps=128)
+    c=es.Circuit(deck+" capmod=1)")
+    r=c.hb(1e7,8)
+    currents=[r.coefficient(f"i(v{k})",1) for k in "gdsb"]
+    assert abs(sum(currents))<1e-10*max(map(abs,currents))
+    assert abs(c.pss(steps=2048).harmonics("i(vg)")[1]/currents[0]-1)<1e-5
+
+
 def test_harmonic_balance_cards_and_api_agree_on_a_charge_mixer():
     c = es.Circuit("V1 a 0 sin(0 .1 2)\nV2 x a sin(0 .2 3.7)\n"
                    "B1 y 0 q=v(x)**3\nR1 y 0 1\n.hb 2 4 3.7 4 guard=2")

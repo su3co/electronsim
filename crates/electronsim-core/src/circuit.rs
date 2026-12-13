@@ -387,6 +387,8 @@ pub struct MosModel {
     pub js: f64,
     /// Oxide thickness (m); 0: no intrinsic gate capacitance.
     pub tox: f64,
+    #[serde(default)]
+    pub conserved_charge: bool,
     pub ld: f64,
     pub fc: f64,
     pub kf: f64,
@@ -394,7 +396,7 @@ pub struct MosModel {
     pub tnom: f64,
 }
 
-pub const MOS_KEYS: &[&str] = &["level", "vto", "vt0", "kp", "gamma", "phi", "lambda", "rd", "rs", "cbd", "cbs", "is", "pb", "cgso", "cgdo", "cgbo", "cj", "mj", "cjsw", "mjsw", "js", "tox", "ld", "fc", "kf", "af", "tnom", "u0", "uo", "nsub", "tpg", "nss", "rsh", "xj", "delta", "nfs"];
+pub const MOS_KEYS: &[&str] = &["level", "vto", "vt0", "kp", "gamma", "phi", "lambda", "rd", "rs", "cbd", "cbs", "is", "pb", "cgso", "cgdo", "cgbo", "cj", "mj", "cjsw", "mjsw", "js", "tox", "ld", "fc", "kf", "af", "tnom", "u0", "uo", "nsub", "tpg", "nss", "rsh", "xj", "delta", "nfs", "capmod"];
 
 impl MosModel {
     pub fn from_params(p: &HashMap<String, f64>, nmos: bool) -> MosModel {
@@ -442,6 +444,7 @@ impl MosModel {
             mjsw: get(p, "mjsw", 0.5),
             js: get(p, "js", 0.0),
             tox,
+            conserved_charge: get(p, "capmod", 0.) == 1.,
             ld: get(p, "ld", 0.0),
             fc: get(p, "fc", 0.5),
             kf: get(p, "kf", 0.0),
