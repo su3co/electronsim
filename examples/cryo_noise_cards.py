@@ -108,20 +108,55 @@ def extract(out, cards, pol, pdk):
     (cards/"sg13_lv.spice").write_text(substitution(pdk,family))
 
 
+def compare(pdk, cards, pol):
+    # The finished card against the kit's PSP model at 300 K, on the extraction
+    # grid and between its points: gate-referred flicker and white drain noise.
+    sign=1 if pol=="n" else -1
+    def spectra(model,vg,vd):
+        head=(f'.include "{cards}/sg13_lv.spice"' if model=="card" else
+              f'.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt')
+        c=Circuit(f'''{head}
+.temp 26.85
+Vd d 0 {sign*vd}
+Vg g 0 {sign*vg} ac 1
+X1 d g 0 0 sg13_lv_{pol}mos w=10u l=.13u
+Hout out 0 Vd 1''',osdi=[] if model=="card" else [pdk/"libs.tech/ngspice/osdi/psp103.osdi"])
+        r=c.noise("out","vg","dec",1,1.,1e5)
+        flicker=sum(r[k] for k in r.names if ":flicker)" in k)
+        white=sum(r[k][-1] for k in r.names if k.startswith("onoise(") and ":flicker)" not in k)
+        return flicker/r["gain2"],white
+    for label,gates,drains in (("grid",GATES,DRAINS[1:]),("between",[.5,.7,.9,1.1],[.1,.3,.9])):
+        rows=[]
+        for vd in drains:
+            for vg in gates:
+                a,b=spectra("card",vg,vd),spectra("psp",vg,vd)
+                rows.append((np.max(abs(10*np.log10(a[0]/b[0]))),a[1]/b[1],vg))
+        rows=np.array(rows)
+        strong=rows[rows[:,2]>=.6]
+        print(pol,label,"worst flicker difference dB %.2f, white card/PSP %.3f to %.3f (%.3f to %.3f at |Vg| >= 0.6 V)"
+              %(rows[:,0].max(),rows[:,1].min(),rows[:,1].max(),strong[:,1].min(),strong[:,1].max()),flush=True)
+
+
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--sections",type=Path)
     p.add_argument("--pdk",type=Path,required=True)
-    p.add_argument("--out",type=Path,required=True)
+    p.add_argument("--out",type=Path)
     p.add_argument("--pol",choices=("n","p"),required=True)
     p.add_argument("--temperature",type=float)
     p.add_argument("--apply-to",type=Path,help="assemble the completed grid runs into an existing card directory")
+    p.add_argument("--compare",action="store_true",help="compare the committed card with the kit's PSP model at 300 K")
     a=p.parse_args()
+    if a.compare:
+        compare(a.pdk.resolve(),CARDS,a.pol)
+        raise SystemExit
     if a.apply_to:
+        if a.out is None:
+            p.error("--apply-to requires --out")
         extract(a.out,a.apply_to,a.pol,a.pdk.resolve())
         raise SystemExit
-    if a.sections is None or a.pdk is None or a.temperature is None:
-        p.error("grid extraction requires --sections, --pdk and --temperature")
+    if a.sections is None or a.out is None or a.temperature is None:
+        p.error("grid extraction requires --sections, --out and --temperature")
     section=json.loads((a.sections/f"section-{a.pol}.json").read_text())["short"]
     a.out.mkdir(parents=True,exist_ok=True)
     for vd in DRAINS:

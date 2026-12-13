@@ -362,6 +362,20 @@ def test_driven_noise_uses_the_step_adjoint_and_preserves_the_fourier_solver():
         assert shifted["gain2"][0] == pytest.approx(.25)
 
 
+def test_time_domain_noise_reduces_to_stationary_noise_when_the_drive_does_not_reach_the_circuit():
+    # The decoupled sine keeps the orbit from being constant, so the adjoint
+    # sweep runs instead of the stationary shortcut.
+    c = es.Circuit("V1 in 0 ac 1\nR1 in x 1k\nR2 x 0 1k\nC1 x 0 1n\n"
+                   "Vp p 0 sin(0 1 1meg)\nRp p 0 1k\n.pss 1u steps=256")
+    for f,tolerance in ((1e5,1e-8),(3.18e5,1e-6),(4.2e6,1e-4)):
+        periodic = c.pnoise("x","v1","lin",1,f,f)
+        stationary = c.noise("x","v1","lin",1,f,f)
+        assert periodic.meta["method"] == "time"
+        for name in ("onoise","gain2","onoise(r1:thermal)","onoise(r2:thermal)"):
+            assert periodic[name][0] == pytest.approx(stationary[name][0],rel=tolerance,abs=0)
+        assert periodic["onoise(rp:thermal)"][0] <= 1e-12*stationary["onoise"][0]
+
+
 def test_sampled_edge_jitter_refers_voltage_noise_to_the_crossing_slope():
     c=es.Circuit("Vclk in 0 sin(0 1 1meg)\nR1 in x 100\nC1 x 0 20p\n.pss auto steps=128")
     edge=c.edge_jitter("x",0,"lin",8,100.,5e5)

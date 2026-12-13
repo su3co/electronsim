@@ -49,7 +49,7 @@ except its bipolar transistors, which are VBIC models.
 | DC sweep, one or two sources | yes |
 | AC | yes |
 | Transient, trapezoidal, adaptive | yes |
-| Transient noise | fixed-step white and band-limited flicker generators, seeded CPU ensembles |
+| Transient noise | fixed-step white and band-limited flicker generators, seeded CPU ensembles. With the SG13G2 PSP model the ensembles are about 4% low in variance against the periodic analyses (open) |
 | Gear integration | yes, variable-step BDF2 |
 | Noise with per-device contributions | yes |
 | Transfer function | yes |
@@ -59,7 +59,7 @@ except its bipolar transistors, which are VBIC models.
 | Periodic steady state | Shooting for driven and autonomous charge-based lumped circuits |
 | Periodic AC and transfer | driven-orbit sideband gains |
 | Periodic noise | time-domain adjoint and Fourier folding with per-source spectra. The time-domain solver resolves induced gate noise in the switched PSP mixer |
-| Oscillator phase noise | dense modes or an iterated neutral adjoint, white and 1/f sources |
+| Oscillator phase noise | dense modes or an iterated neutral adjoint, white and 1/f sources. Flicker enters through its cycle mean. Flicker noise converted from around the oscillation harmonics is not included |
 | Driven harmonic balance | yes, one or two tones, including intermodulation |
 | Envelope analysis | no |
 | Monte Carlo | yes, in parallel on CPU cores |

@@ -218,11 +218,20 @@ the final rising edge of four fan-out-of-four inverters. It gives the
 integration bandwidth in the example and reports each device's fraction
 of jitter variance. Use `--model psp --temperature 300` for the kit model.
 `cryo_noise_cards.py` extracts terminal white noise and calibrates oxide traps
-after the DC and charge extraction. [Card extraction](device-simulation.md#noise-of-the-130-nm-typical-cards)
+after the DC and charge extraction. Its `--compare` option sets the finished
+card against the kit's PSP model at 300 K. [Card extraction](device-simulation.md#noise-of-the-130-nm-typical-cards)
+
+`transient_noise.py` runs seeded ensembles and reports each result with its
+standard error. `rc` checks kT/C at three temperatures, `spectra` a resistor
+and a flicker spectrum, `hold` the sampled switched capacitor against
+`sampled_noise`, `clock --model card --temperature 4.2` the edge jitter of the
+clock buffer against `edge_jitter`, and `ring` the timing error a free-running
+ring accumulates over 1 to 16 periods against its phase noise. `--fmax` limits
+the flicker band of the ring runs.
 
 `oscillator_phase_noise.py tank` checks the absolute resistor phase-noise
 level at three temperatures. Its `lc` and `ring` cases use the SG13G2
-circuits. `--impulses` compares the phase vector with positive and
+circuits. `ring --stages 101` uses the iterated phase vector. `--impulses` compares the phase vector with positive and
 negative charge pulses at 16 phases on each of two nodes.
 
 `harmonic_balance.py rectifier` compares DC through the 25th output harmonic with a two-mesh shooting reference. The `amplifier` case checks DC through the fifth harmonic of a common-source stage. The `cubic` case checks both third-order mixing lines analytically. The `intercept` case measures the common-source input intercept at 300 and 4.2 K with a two-tone transient and a Hann window. These four cases use the devices and card in the repository. [Harmonic balance](analyses.md#harmonic-balance)

@@ -272,6 +272,9 @@ observed voltage has power above 50 MHz. Integrating its spectrum to
 50 MHz recovers 99.898% of kT/C, and extending to 150 MHz gives 99.966%.
 `examples/driven_clock_noise.py` constructs the four-stage
 fan-out-of-four buffer, including receiver transistor loads at every stage.
+At 1 GHz its final rising edge has 263.2 fs of rms jitter with the kit's PSP
+model at 300 K and 211.0, 94.7 and 20.2 fs with the cards at 300, 77 and
+4.2 K (100 kHz to 500 MHz, 4,096 steps).
 
 ## Transient noise
 
@@ -300,6 +303,37 @@ b = ckt.noise_ensemble(32, 1e-12, 2e-9, signals=["v(out)"], seed=81)
 The ensemble uses the CPU batch executor and consecutive generator seeds on a
 fixed circuit. Each retained signal has shape (runs, points). Its `failed`
 list identifies unsuccessful draws.
+
+`examples/transient_noise.py` compares ensembles with closed forms and with
+the periodic analyses. Each figure is a mean over runs with its standard
+error. A resistor on a capacitor holds 0.9937 ± 0.0110 of kT/C at 300, 77
+and 4.2 K. A resistor's spectrum is 1.0008 ± 0.0017 of 4kTR between 1 and
+80 kHz. A diode's flicker spectrum between 200 Hz and 20 kHz has 0.994 ± 0.009
+of its level and a slope of −0.985 ± 0.009. The end-of-hold variance of the
+switched capacitor is 0.962 ± 0.045 of the sampled-noise result. For the
+clock buffer above, ensembles on a 768-step mesh give 213.4 ± 5.5, 95.5 ± 1.9
+and 21.2 ± 0.5 fs with the cards at 300, 77 and 4.2 K. Edge jitter on the same
+mesh gives 211.1, 94.1 and 20.4 fs. With PSP on a 1,024-step mesh the ensemble
+gives 251.6 ± 4.3 fs against 261.8 fs, 2.4 standard errors low.
+
+The `ring` case measures the timing error the five-stage ring accumulates
+over 1 to 16 periods. Oscillator phase noise predicts the number of periods
+times the squared white period jitter, plus the integral of its 1/f part over
+the generator's band. With 112 runs and the cards, the variance after one
+period is 1.035 ± 0.019, 1.065 ± 0.019 and 1.057 ± 0.018 times the prediction
+at 300, 77 and 4.2 K. After 16 periods it is 1.02 ± 0.08 times at each
+temperature. Limiting the flicker band to 100 MHz (`--fmax 1e8`) gives
+0.981 ± 0.015 and 0.979 ± 0.015 after one period at 300 and 4.2 K. The excess
+with the full band is flicker noise around the oscillation frequency and its
+harmonics, which oscillator phase noise does not include.
+
+With the kit's PSP model the ensembles come out low. The ring at 300 K with
+256 runs gives 0.988 ± 0.011 after one period with the full flicker band and
+0.956 ± 0.010 with the band limited to 100 MHz, and the clock figure above is
+2.4 standard errors low. Transient noise with PSP is about 4% low in variance
+against the periodic analyses. The cause is open. PSP carries the part of its
+channel noise that is correlated with the induced gate noise through a probe
+of the noise branch current, which the cards do not have.
 
 ## Oscillator phase noise
 
@@ -346,6 +380,12 @@ SSB spectrum `(f0/df)² (W + F/df)/2`, corner `F/W`, white period jitter
 integral needs an observation bandwidth. [Demir, Mehrotra and Roychowdhury
 (2000)](https://doi.org/10.1109/81.847872), [Demir (2002)](https://doi.org/10.1109/TCSI.2002.805707)
 
+The flicker coefficient keeps only the cycle mean of each modulated source,
+the part that converts noise near DC. Flicker noise around the oscillation
+frequency and its harmonics diffuses the phase like a white source and is
+not included. In the five-stage card ring it adds 4 to 9% to the white part,
+measured with transient ensembles. [Transient noise](#transient-noise)
+
 For a sinusoidal parallel tank with peak voltage A, phase is the polar
 angle of voltage and scaled inductor current. Injecting charge dq changes
 voltage by dq/C and angle by −sin(θ) dq/(CA). Squaring and averaging gives
@@ -358,6 +398,26 @@ dependence Rseries ∝ √ρ gives unloaded Q of 20, 31.7 and 44.7. This is
 a winding-loss scenario for the 5 GHz tank. Patra et al. measured a
 fivefold change of low-frequency winding resistance in a different stack,
 with square-root loss scaling above 10 GHz. [Patra et al., Fig. 4](https://doi.org/10.1109/JEDS.2020.2986722)
+
+`examples/oscillator_phase_noise.py` gives these single-sideband levels for the
+SG13G2 LC and five-stage ring oscillators, with 8,192 and 32,768 steps.
+
+| Oscillator | Model | K | f0, GHz | dBc/Hz at 100 kHz / 1 MHz / 10 MHz | 1/f³ corner | White period jitter, fs |
+|---|---|---:|---:|---|---:|---:|
+| LC | PSP | 300 | 4.946 | −100.01 / −120.09 / −140.10 | 2.19 kHz | 2.84 |
+| LC | card | 300 | 4.960 | −100.12 / −120.27 / −140.28 | 3.88 kHz | 2.77 |
+| LC | card | 77 | 4.951 | −108.08 / −131.14 / −151.61 | 128 kHz | 0.750 |
+| LC | card | 4.2 | 4.939 | −122.46 / −147.00 / −167.89 | 258 kHz | 0.115 |
+| Ring | PSP | 300 | 2.021 | −47.66 / −77.49 / −106.05 | 21.9 MHz | 307.0 |
+| Ring | card | 300 | 2.131 | −46.82 / −76.71 / −105.74 | 34.8 MHz | 248.0 |
+| Ring | card | 77 | 2.645 | −49.70 / −79.61 / −108.84 | 45.3 MHz | 112.9 |
+| Ring | card | 4.2 | 3.080 | −61.16 / −91.07 / −120.25 | 42.4 MHz | 24.8 |
+
+At 300 K the cards and PSP agree within 0.9 dB on both oscillators. The cold
+rows are the response of the extracted model, with the limits below. The
+101-stage ring (`ring --stages 101 --steps 16384`) takes 118 s and 1.0 GB with
+the iterated phase vector and gives −85.77, −114.03 and −137.69 dBc/Hz. Its
+normalization error is 9.4e-5 at 16,384 steps and 2.3e-3 at 4,096.
 
 With the typical cards, the mesh-refined circuit model gives a 27.61 dB
 reduction at 10 MHz and 22.34 dB at 100 kHz on cooling from 300 to 4.2 K.

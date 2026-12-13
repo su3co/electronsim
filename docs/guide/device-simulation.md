@@ -328,6 +328,19 @@ to 1.2 V and six frequencies from 1 Hz to 100 kHz. Use
 for each polarity and temperature, then `--apply-to CARD_DIR --pdk KIT --out GRID --pol n`
 for each polarity.
 
+`examples/cryo_noise_cards.py --pdk KIT --pol n --compare` sets the finished
+card against the kit's PSP model at 300 K. Between the grid points (gate 0.5
+to 1.1 V, drain 0.1 to 0.9 V) the flicker spectra differ by up to 1.38 dB (n)
+and 2.37 dB (p). White drain noise was not calibrated. On the grid the nMOS
+card gives 0.57 to 1.14 times the PSP white noise (0.80 to 1.14 at gate
+voltages of 0.6 V and above) and the pMOS card 0.42 to 0.75 times. The kit's
+pMOS model multiplies its thermal noise by 1.85 (`fnto`), which gives 1.89
+times 4kT gd0 at zero drain bias. The device grid has no such factor and
+returns 4kT gd0 there. Circuits limited by pMOS white noise are therefore
+quieter with the cards than with PSP at 300 K: the clock buffer of
+`examples/driven_clock_noise.py` has 211 fs of edge jitter with the cards
+and 263 fs with PSP.
+
 At 4.2 K and 0.8 V gate, 1.2 V drain, the typical nMOS grid gives only
 0.0050 times full shot noise. Its diffusion sources omit injection partition
 noise and hot-carrier transport in short saturated channels. The cold flicker
@@ -336,11 +349,12 @@ to low temperature. The 1/f approximation uses the low-frequency level.
 Cold minority-carrier and displacement responses can depart from it near
 cutoff. Spatial refinement also changes some strong-inversion cold source
 densities appreciably. Cold circuit tables quantify the model response.
-At a matched gate and drain bias of 0.8 and 0.1 V, the nMOS grid gives
-S/(2qI + 4kTgds) of 0.373, 0.160 and 0.00757 at 300, 100 and 4.2 K.
-Ohmori and Amakawa report 0.44, 0.36 and 0.29 at 300, 100 and 4 K
-in a different 180 nm device. Measured low-frequency noise also depends
-on geometry and polarity. [Ohmori and Amakawa](https://doi.org/10.1109/EDTM55494.2023.10103124), [Kiene et al.](https://arxiv.org/abs/2405.17685)
+At a gate and drain bias of 0.8 and 0.1 V, the nMOS grid gives
+S/(2qI + 4kTgds) of 0.373, 0.160 and 0.00757 at 300, 100 and 4.2 K. Its
+white noise falls with temperature as thermal noise does. Ohmori and
+Amakawa measured white noise dominated by shot noise from 300 K down to
+3 K, which depends on temperature far less. Measured low-frequency noise
+also depends on geometry and polarity. [Ohmori and Amakawa](https://doi.org/10.1109/EDTM55494.2023.10103124), [Kiene et al.](https://arxiv.org/abs/2405.17685)
 
 ## Re-centring the SG13G2 low-voltage MOSFETs
 
@@ -807,7 +821,7 @@ The example uses a 0.8 V supply, 1 µm-wide devices and 5 fF of external load on
 | 4.2 | 0.37311 | 0.37131 | −181.8 | 14.99 | 2.797 | 3.67 |
 | 1 | 0.37299 | — | −179.9 | 15.58 | 2.832 | 3.67 |
 
-The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.998 and input noise 1.54e−25 A²/Hz. A 20 µA differential pair with two 20 kΩ loads gives 0.600 V at both drains, differential gain 7.34 and input noise 1.19e−18 V²/Hz. Both spectra are historical 1 kHz values from the earlier thermal-only cards. Circuit gain, delay and noise are predictions of the fitted cards. The two grids give inverter gains of −81.3, −187.5 and −224.1 at their unity crossings.
+The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.998 and input noise 1.54e−25 A²/Hz. A 20 µA differential pair with two 20 kΩ loads gives 0.600 V at both drains, differential gain 7.34 and input noise 1.19e−18 V²/Hz. Both spectra are at 1 kHz with the 250 nm cards’ default thermal noise. Circuit gain, delay and noise are predictions of the fitted cards. The two grids give inverter gains of −81.3, −187.5 and −224.1 at their unity crossings.
 
 ## What was checked
 

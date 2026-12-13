@@ -31,8 +31,8 @@ B1 x 0 i=(-1.1*v(x)+0.13333333333333*v(x)**3)/3162.277660168
           "error dB",*(p["l"]-exact),flush=True)
 
 
-def kit(pdk,model,temp,kind,steps,impulses):
-    c,estimate,node = oscillator(pdk,model,temp,kind)
+def kit(pdk,model,temp,kind,steps,impulses,stages=5):
+    c,estimate,node = oscillator(pdk,model,temp,kind,stages)
     # Compute PSS once, then use precisely that orbit for the noise.
     cards = f"\n.pss {estimate} osc phase={node} tstab={16*estimate} steps={steps}\n.phasenoise 100k 1meg 10meg"
     bench=Circuit(c.netlist+cards,osdi=c.osdi,title=False)
@@ -50,6 +50,8 @@ def kit(pdk,model,temp,kind,steps,impulses):
     print(kind,model,temp,"steps",steps,"frequency",r.frequency,"normalization",p.meta["normalization_error"],
           "L",*p["l"],"corner",p.meta["corner"],"white jitter",white,"W",supply,"FoM",*fom,
           "top linear L at 1 MHz",contributions[:3],flush=True)
+    print("phase vector",p.meta["phase_method"],"adjoint periods",p.meta["adjoint_periods"],
+          "seconds PSS plus phase noise",noise_seconds,flush=True)
     if kind=="ring" and model=="card":
         import json
         # Abidi (2006), Eq. 33, symmetric square-law inverter estimate.
@@ -105,11 +107,12 @@ if __name__=="__main__":
     p.add_argument("--temperature",type=float,default=300)
     p.add_argument("--steps",type=int,default=2048)
     p.add_argument("--impulses",action="store_true")
+    p.add_argument("--stages",type=int,default=5,help="inverters in the ring")
     args=p.parse_args()
     if args.kind=="tank":
         for temp in (300,77,4.2):
             tank(temp,args.steps)
     elif os.environ.get("IHP_PDK"):
-        kit(Path(os.environ["IHP_PDK"]).resolve(),args.model,args.temperature,args.kind,args.steps,args.impulses)
+        kit(Path(os.environ["IHP_PDK"]).resolve(),args.model,args.temperature,args.kind,args.steps,args.impulses,args.stages)
     else:
         print("Skipped: set IHP_PDK to the SG13G2 kit directory.")
