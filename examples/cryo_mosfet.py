@@ -7,6 +7,9 @@ The current below threshold falls far under the smallest double when cold
 (its logarithm is still exact), and the swing follows the temperature until
 the band tails stop it: with tails 3.5 meV wide it stays near 9 mV per decade
 below about 40 K, as measured transistors do.
+
+For a measured multi-length calibration of the same cross-section solver, run
+cryo_joint_lengths.py with the process kit and calibrated warm sections.
 """
 
 import json

@@ -549,3 +549,18 @@ V2 d2 0 {sign*.8}
             assert -op[f"i({source})"]==pytest.approx(expected,rel=1e-9,abs=1e-30)
     with pytest.raises(RuntimeError,match="finite and positive"):
         Circuit(model+"\nM1 d g 0 0 cold factuo=0")
+
+
+def test_joint_calibration_uses_a_separate_grid_at_each_drawn_length():
+    from electronsim import device
+    section=dict(structure=dict(polarity="n",gate_length=1.3e-5,width=1e-4,
+                                junction_spacing=5e-7,surface_spacing=1e-7,growth=1.4,coarsest=.12),barrier_shift=.02)
+    biases=[[.05,.5,0.,0.],[.05,.8,0.,0.]]
+    longer=dict(section,structure=dict(section["structure"],gate_length=section["structure"]["gate_length"]+3.7e-5))
+    currents=[*device.grid_current(section,300.,biases),*device.grid_current(longer,300.,biases)]
+    knobs=[dict(parameter="barrier_shift",initial=.025,min=-.05,max=.08,step=.0005)]
+    data=section,300.,biases*2,currents,knobs
+    result=device.calibrate_mosfet(*data,length_offsets_cm=[0.,0.,3.7e-5,3.7e-5])
+    assert result["converged"] and result["section"]["barrier_shift"]==pytest.approx(.02,abs=1e-5)
+    with pytest.raises(RuntimeError,match="length offsets"):
+        device.calibrate_mosfet(*data,length_offsets_cm=[0.])
