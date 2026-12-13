@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A Yosys and OpenSTA example maps Verilog against the common SG13G2 cells and times one netlist across libraries. It reconstructs the 4.2 K critical path at transistor level with sensitised side inputs and fanout loads. [Accumulator results](docs/guide/device-simulation.md#a-design-through-synthesis-and-timing)
+
 - SG13G2 characterisation accepts slow, fast and mixed PSP processes. A physical corner extraction example transfers room-temperature threshold and drive shifts to the grid, including a temperature-independent factor on the silicon saturation velocity. [Process assumptions](docs/guide/device-simulation.md#process-corners)
 
 - Liberty characterisation measures all 84 typical SG13G2 cells, including gated clocks, three-state drivers and asynchronous set/reset. The counter example compares OpenSTA power with transistor supply energy over the same 16 increments.

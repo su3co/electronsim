@@ -441,7 +441,7 @@ The typical PSP file retains every cell and timing arc. Eleven leakage condition
 
 ### Timing with the cold cards
 
-The original 130 nm-only card libraries included 75 cells. Six additional kit cells contain a transistor drawn at a length outside the 130 nm extraction. They are `decap_4`, `decap_8`, `dlygate4sd2_1`, `dlygate4sd3_1`, `o21ai_1` and `sighold`. The length-specific wrapper now selects a separate extracted card for each of these geometries. For the matched delay points, changing from 25 °C PSP to the 300 K cards costs 6.33% median / 17.04% P95 on rising delays and 8.51% / 16.58% on falling delays. Rising-slew differences are 11.90% / 16.93% and falling-slew differences 6.51% / 16.43%.
+The typical card libraries now contain all 84 cells at 300, 77 and 4.2 K. Each took 117,734 solves and omitted the same 11 unreachable leakage states as PSP. The original 130 nm-only card libraries included 75 cells. Six additional kit cells contain a transistor drawn at a length outside the 130 nm extraction. They are `decap_4`, `decap_8`, `dlygate4sd2_1`, `dlygate4sd3_1`, `o21ai_1` and `sighold`. The length-specific wrapper now selects a separate extracted card for each of these geometries. For the matched delay points, changing from 25 °C PSP to the 300 K cards costs 6.33% median / 17.04% P95 on rising delays and 8.51% / 16.58% on falling delays. Rising-slew differences are 11.90% / 16.93% and falling-slew differences 6.51% / 16.43%.
 
 With the length-specific cards, all six additional cells run at 300, 77 and 4.2 K. The 300 K delay comparison below uses PSP at exactly 300 K, identical schematics, input slews and loads. The two decaps and the signal keeper have no propagation arcs. The longer delay gate exceeds the typical-cell delay differences on both edges. The rising-delay tail of the O21AI also exceeds the earlier 17.04% comparison.
 
@@ -514,6 +514,20 @@ The 300 K comparisons below list PSP / physical grid at the same biases. The lar
 | ss | p | +78.69 / +78.17 | -41.69 / -41.68 | +0.001% | 1.86e+18 | 0.831 |
 
 All lengths and temperatures use the same physical changes. No cold SG13G2 process-corner device or timing measurements are available. The cold distributions are extrapolations. [Extraction example](../../examples/cryo_process.py)
+
+### A design through synthesis and timing
+
+The offline example is a 12-bit enabled sample accumulator with asynchronous reset. Yosys maps against the typical kit library restricted to cells usable in every selected library. The resulting 87 cells occupy 1,339.03 µm² by their Liberty areas, including 12 flip-flops and eight O21AI gates. OpenSTA reads the same structural netlist at every operating point. The table uses a 50 ps full clock ramp, ideal clocks, no external output loads and no wire parasitics. Each row reports hold and power at its own minimum register-to-register setup period. Non-clock primary inputs have 0.10 transitions per cycle and 50% duty. OpenSTA propagates this activity, so these are workload assumptions.
+
+| Library | K | Minimum period (ps) | Hold slack (ps) | Switching (µW) | Leakage (nW) |
+|---|---:|---:|---:|---:|---:|
+| Kit typical | 298.15 | 1787.44 | 258.57 | 180.24 | 15.854 |
+| PSP typical | 298.15 | 1717.51 | 234.72 | 171.58 | 14.949 |
+| Card typical | 300.00 | 1506.82 | 216.48 | 169.41 | 12.991 |
+| Card typical | 77.00 | 1169.57 | 167.98 | 208.36 | 11.919 |
+| Card typical | 4.20 | 984.80 | 143.61 | 246.59 | 11.916 |
+
+The 4.2 K typical setup path runs from a launch register through 13 combinational cells to the capture D pin. OpenSTA gives 918.30 ps from the launching clock to D, including clock-to-Q. The transistor transient gives 917.64 ps, a −0.07% difference. The 984.80 ps setup period also includes the capture setup constraint. The path deck gives every repeated side net a consistent static value, drives the actual launch register with two clock pulses, and loads each net with its off-path fanout pin capacitances. The next on-path transistor input provides its own capacitance. This checks the selected path under a sensitising state. Placement, wiring and silicon timing at 4.2 K remain unmeasured. [Synthesis and timing example](../../examples/cryo_design_timing.py)
 
 ## Circuits with an extracted card
 
