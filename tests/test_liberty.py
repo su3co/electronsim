@@ -147,6 +147,7 @@ def test_cold_flip_flop_has_clock_reset_and_data_constraints_at_the_first_table_
     from electronsim.characterize import Conditions,logic
     events=report["sequential_events"][cell.label]
     assert len(events)==36
+    assert any(r.quantity=="rise_power" and r.pin=="Q_N" and r.arc=="CLK" for r in report["records"])
     for event in events:
         src=event["pin"]
         state=event["inputs"]|{"Q":event["stored"],"Q_N":1-event["stored"]}

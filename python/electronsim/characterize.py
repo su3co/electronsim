@@ -704,6 +704,13 @@ class Cell:
     def finish(self,data,pin_charge_window="ramp"):
         if self.power_events is not None:
             self.event_report=sequential_power.finish(self,data,self.power_events)
+            # The reference groups have different event ownership. Preserve
+            # generated coordinates for comparisons between model libraries.
+            for (owner,src,when),group in self.power_events[0].items():
+                for tab in group.groups("rise_power")+group.groups("fall_power"):
+                    for i,row in enumerate(tab.rows()):
+                        for j,value in enumerate(row):
+                            self.records.append(Record(self.cell.label,owner,src,when,tab.name,i,j,math.nan,value))
         self.runs=sum(r.get("runs",0) for st in data for r in st) + len(data)
         remove=set()
         for pin,arc,tab,refs,shape in self.dest:
