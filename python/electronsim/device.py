@@ -38,6 +38,7 @@ class Result:
     def __init__(self, out: dict):
         #: The grid: points along and across.
         self.grid = tuple(out["grid"])
+        self.temperature = out.get("temperature")
         #: Every bias point as data: `bias` (the voltage of each contact),
         #: `terminals` (the current into the device at each contact) and
         #: `effort` (how the point was reached).
@@ -203,8 +204,14 @@ class Result:
         the central column, in V/cm."""
         return self._carrier_values("effective_field", carrier)
 
-    def extraction_curve(self, temperature, *, current=True, capacitance=False):
+    def extraction_curve(self, temperature=None, *, current=True, capacitance=False):
         """Build fit arrays at this run's temperature. The SOI back gate occupies B."""
+        if temperature is None:
+            temperature = self.temperature
+        if temperature is None or self.temperature is not None and temperature != self.temperature:
+            raise ValueError("the curve needs the temperature of the original run")
+        if not current and not capacitance:
+            raise ValueError("select current or gate capacitance for extraction")
         body = "back" if "back" in self.contacts else "body"
         curve = {"temperature": float(temperature),
                  "volts": np.column_stack([self.voltage(k) for k in ("drain", "gate", "source", body)]).tolist()}
@@ -318,10 +325,14 @@ def temperature_sweep(spec: dict, temperatures, *, threshold_current=1e-7, windo
     """Run the same transfer specification at each temperature, optionally extracting DIBL."""
     return json.loads(_core.device_temperature_sweep(json.dumps(spec), list(temperatures), threshold_current, window, high_vds))
 
-def extract_ekv(curves, *, initial=None, width_um=1., floor_current=1e-15, weak_current=1e-7):
+def extract_ekv(curves, *, initial=None, width_um=1., floor_current=1e-15, weak_current=1e-7, fit_gm_over_id=False,
+                weak_scale=0.3, relative_scale=0.1):
     """Fit one geometry-specific JSON card to measured or simulated curves across temperatures.
     Each curve has temperature, volts (D,G,S,B rows), and id in A and/or cgg in F.
-    Current classification thresholds are absolute amperes per micrometre of width."""
+    Current classification thresholds are absolute amperes per micrometre of width.
+    fit_gm_over_id adds relative errors of adjacent transfer slopes to the objective.
+    Each residual refers to its curve and point. standard_errors contains local covariance
+    estimates in card units, with None for active bounds or unresolved parameters."""
     data = []
     for curve in curves:
         row = dict(curve)
@@ -330,7 +341,8 @@ def extract_ekv(curves, *, initial=None, width_um=1., floor_current=1e-15, weak_
                 row[k] = np.asarray(row[k], dtype=float).tolist()
         data.append(row)
     options = dict(initial={} if initial is None else initial, width_um=width_um,
-                   floor_current=floor_current, weak_current=weak_current)
+                   floor_current=floor_current, weak_current=weak_current, fit_gm_over_id=fit_gm_over_id,
+                   weak_scale=weak_scale, relative_scale=relative_scale)
     return json.loads(_core.device_extract_ekv(json.dumps(data), json.dumps(options)))
 
 

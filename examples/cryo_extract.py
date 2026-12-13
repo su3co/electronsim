@@ -25,14 +25,16 @@ def curves_for(kind):
             pilot = transfer(gates)
             # A 15 mV step spans many decades at 4 K. Resolve both sides
             # of threshold with a new solve at each interpolated gate voltage.
-            extra = np.interp(np.linspace(-15.1, -5., 51), pilot.log10_current("drain"), gates)
+            log_id = pilot.log10_current("drain")
+            finite = np.isfinite(log_id)
+            extra = np.interp(np.linspace(-15.1, -5., 51), log_id[finite], gates[finite])
             gates = np.unique(np.r_[gates, extra])
-            curves.append(transfer(gates).extraction_curve(t))
+            curves.append(transfer(gates).extraction_curve())
         for vg in (0.35, 0.55, 0.8, 1.2):
             output = run(t, device.sweep("drain", sign*np.linspace(.01, .8, 17), gate=sign*vg), **geometry)
-            curves.append(output.extraction_curve(t))
+            curves.append(output.extraction_curve())
         cv = run(t, device.sweep("gate", sign*np.linspace(-.4, 1.2, 21)), controls={"capacitance": True}, **geometry)
-        curves.append(cv.extraction_curve(t, current=False, capacitance=True))
+        curves.append(cv.extraction_curve(current=False, capacitance=True))
     return curves
 
 
@@ -50,7 +52,7 @@ def errors(curves, fit):
                 continue
             # Use the interval gm divided by the mean current, as in Result.figures().
             use = np.abs(curve["id"]) >= 1e-15
-            use = use[:-1] & use[1:] & (np.abs(np.diff(volts[:, 1])) > 1e-10)
+            use = use[:-1] & use[1:] & (np.diff(volts[:, 1]) != 0) & (np.diff(curve["id"]) != 0)
             model = device.evaluate_ekv(fit["card"], t, volts)
             d_model = np.diff([p["ln_abs_id"] for p in model])[use]
             current = np.abs(curve["id"])
@@ -59,7 +61,7 @@ def errors(curves, fit):
         weak, strong, cv = (values(k) for k in ("weak_current", "strong_current", "gate_capacitance"))
         rms = lambda v: np.sqrt(np.mean(np.square(v)))
         print(f"{t:5.1f} K   {rms(strong):8.2%}   {rms(weak):8.3f}   {max(abs(weak)):8.3f}   "
-              f"{rms(gm):8.2%}   {rms(cv):8.2%}")
+              f"{rms(gm):8.2%}   {max(np.abs(gm)):8.2%}   {rms(cv):8.2%}")
 
 
 if __name__ == "__main__":
@@ -69,9 +71,9 @@ if __name__ == "__main__":
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for kind, filename in [("n", "bulk-n.json"), ("p", "bulk-p.json"), ("soi", "soi-n.json")]:
         curves = curves_for(kind)
-        fit = device.extract_ekv(curves, initial={"polarity": "p" if kind == "p" else "n"})
+        fit = device.extract_ekv(curves, fit_gm_over_id=True, initial={"polarity": "p" if kind == "p" else "n"})
         if not fit["converged"]:
             raise RuntimeError(fit["termination"])
         (args.output_dir/filename).write_text(json.dumps(fit["card"], indent=2)+"\n")
-        print(filename, "   strong RMS   weak RMS   weak max   gm/Id RMS    Cgg RMS", flush=True)
+        print(filename, "   strong RMS   weak RMS   weak max   gm/Id RMS   gm/Id max    Cgg RMS", flush=True)
         errors(curves, fit)

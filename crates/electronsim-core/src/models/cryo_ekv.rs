@@ -18,25 +18,42 @@ pub enum Polarity { N, P }
 #[serde(default,deny_unknown_fields)]
 pub struct Card {
     pub polarity:Polarity,
+    /// Cold threshold and its linear and band-gap temperature shifts, in V.
     pub vth0:f64,
     pub vth_linear:f64,
     pub vth_gap:f64,
+    /// Cold limit of the depletion slope factor.
     pub slope:f64,
+    /// Band-tail energy in eV.
     pub tail_ev:f64,
+    /// Cold transport prefactor for this W/L, in A/V².
     pub beta0:f64,
+    /// Room-temperature phonon contribution to normalized channel resistance.
     pub phonon:f64,
+    pub phonon_power:f64,
+    /// Depletion slope factor at room temperature.
+    pub slope_room:f64,
+    /// Unscreened impurity contribution to normalized channel resistance.
+    pub coulomb:f64,
+    /// Linear and temperature-dependent surface terms in 1/V.
     pub theta:f64,
+    pub theta_phonon:f64,
+    /// Quadratic surface term in 1/V².
     pub roughness:f64,
+    /// Longitudinal velocity saturation coefficient in 1/V.
     pub velocity:f64,
+    /// Drain-induced barrier lowering, V/V.
     pub dibl:f64,
+    /// Total channel oxide capacitance in F.
     pub cox_wl:f64,
+    /// Gate overlap capacitance of each end in F.
     pub overlap:f64,
 }
 
 impl Default for Card {
     fn default() -> Self {
         Self { polarity:Polarity::N,vth0:0.45,vth_linear:-0.12,vth_gap:-0.05,slope:1.15,tail_ev:0.002,
-            beta0:0.004,phonon:1.,theta:0.5,roughness:1.,velocity:1.,dibl:0.02,cox_wl:3.5e-15,overlap:1e-16 }
+            beta0:0.004,phonon:1.,phonon_power:1.5,slope_room:1.15,coulomb:0.5,theta:0.5,theta_phonon:0.5,roughness:1.,velocity:1.,dibl:0.02,cox_wl:3.5e-15,overlap:1e-16 }
     }
 }
 
@@ -64,7 +81,8 @@ fn log_charge(x:Dual<4>) -> Dual<4> {
 impl Card {
     pub fn validate(&self) -> Result<()> {
         ensure!([self.vth0,self.vth_linear,self.vth_gap].iter().all(|v| v.is_finite())
-            && [self.tail_ev,self.phonon,self.theta,self.roughness,self.velocity,self.dibl,self.overlap].iter().all(|v| v.is_finite() && *v>=0.)
+            && [self.tail_ev,self.phonon,self.coulomb,self.theta,self.theta_phonon,self.roughness,self.velocity,self.dibl,self.overlap].iter().all(|v| v.is_finite() && *v>=0.)
+            && self.phonon_power.is_finite() && self.phonon_power>0. && self.slope_room.is_finite() && self.slope_room>=1.
             && self.slope.is_finite() && self.slope>=1. && self.beta0.is_finite() && self.beta0>0.
             && self.cox_wl.is_finite() && self.cox_wl>0., "invalid cryogenic EKV card");
         Ok(())
@@ -81,7 +99,10 @@ impl Card {
         let threshold = self.vth0+self.vth_linear*t+self.vth_gap*t*t*936./(temperature+636.);
         let vds = d-s;
         let drain_magnitude = vds.chain(vds.v.hypot(u)-u,vds.v/vds.v.hypot(u));
-        let vp = (g-b-threshold+drain_magnitude*self.dibl)/self.slope;
+        // The depletion-to-oxide capacitance ratio changes as the substrate cools.
+        // Interpolate its two endpoint values over the extraction range.
+        let slope = self.slope+(self.slope_room-self.slope)*t.min(1.);
+        let vp = (g-b-threshold+drain_magnitude*self.dibl)/slope;
         let ls = log_charge((vp-(s-b))/u);
         let ld = log_charge((vp-(d-b))/u);
         let (qs,qd) = (ls.exp(),ld.exp());
@@ -97,11 +118,12 @@ impl Card {
             let fraction = -(lo-hi).exp_m1();
             (hi.exp()*fraction*delta.v.signum(), hi.v+fraction.v.ln())
         };
-        let overdrive = (qs+qd)*(self.slope*u);
+        let overdrive = (qs+qd)*(slope*u);
         let channel_drop = diff*(2.*u);
         let abs_drop = channel_drop.chain(channel_drop.v.hypot(1e-9)-1e-9,channel_drop.v/channel_drop.v.hypot(1e-9));
-        let resistance = overdrive*self.theta+overdrive*overdrive*self.roughness+abs_drop*self.velocity+1.+self.phonon*t.powf(1.5);
-        let scale = 2.*self.slope*self.beta0*u*u;
+        // A screened impurity contribution decreases as mobile charge fills the channel.
+        let resistance = Dual::c(self.coulomb)/total+overdrive*(self.theta+self.theta_phonon*t)+overdrive*overdrive*self.roughness+abs_drop*self.velocity+1.+self.phonon*t.powf(self.phonon_power);
+        let scale = 2.*slope*self.beta0*u*u;
         let id = diff*total*(sign*scale)/resistance;
         // Ward–Dutton partition in the charge coordinate. The integrand is
         // quartic, so a three-point Gauss rule is exact even at pinch-off.
@@ -109,11 +131,11 @@ impl Card {
         for (z,w) in [(0.5-0.6_f64.sqrt()/2.,5./18.),(0.5,4./9.),(0.5+0.6_f64.sqrt()/2.,5./18.)] {
             let q = qd+(qs-qd)*z;
             let x = (qs+q+1.)*(1.-z)/total;
-            let element = q*(q*2.+1.)/total*(-2.*self.slope*u*self.cox_wl*w);
+            let element = q*(q*2.+1.)/total*(-2.*slope*u*self.cox_wl*w);
             drain = drain+x*element;
             source = source+(Dual::c(1.)-x)*element;
         }
-        let gate = -(drain+source)/self.slope+(g-b-threshold)*(self.cox_wl*(1.-1./self.slope));
+        let gate = -(drain+source)/slope+(g-b-threshold)*(self.cox_wl*(1.-1./slope));
         let body = -(gate+drain+source);
         let qgd = (g-d)*self.overlap;
         let qgs = (g-s)*self.overlap;

@@ -62,6 +62,8 @@ pub struct Point {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Output {
+    /// Bath temperature (K) used by this run.
+    pub temperature:f64,
     /// The grid: points along and across.
     pub grid: [usize; 2],
     pub points: Vec<Point>,
@@ -111,7 +113,7 @@ pub fn run(spec: &Spec) -> Result<Output> {
         points.push(Point { bias: names.iter().cloned().zip(to).collect(), terminals: sim.terminals(), charges: sim.contact_charges(),
             effective_mobility, effective_field, capacitance, spectrum, cutoff_frequency, heat:sim.heat.clone(), effort });
     }
-    Ok(Output { grid: [sim.device.nx(), sim.device.ny()], points, transient:trace })
+    Ok(Output { temperature:spec.temperature, grid: [sim.device.nx(), sim.device.ny()], points, transient:trace })
 }
 
 /// [`run`] from JSON to JSON. A current too small to be a number is 0 with
