@@ -325,6 +325,17 @@ On the 300 K inversion-polarity transfers, the strong-current RMS error (%) and 
 
 At 27 °C and zero body bias, the measured nMOS threshold at 50 mV drain bias rises from 264 mV (10 µm long) to 321 mV (130 nm). At 1.2 V it rises from 225 to 268 mV. Raising the drain bias thus lowers the short-device threshold by 53 mV, compared with 30 mV in the laterally uniform channel-implant fit. This supports testing a pocket of counterdoping near each junction. These transfers alone do not identify its profile. The pMOS threshold at 50 mV instead falls from 583 to 342 mV with decreasing length. At that drain bias removing the fitted pMOS access resistance raises the short-device on-current from 21.1 to 24.9 µA/µm, past the measured 21.9. A change in access resistance alone cannot be inferred from the high-drain on-current deficit. With both contacts ideal, the high-drain current is 176 µA/µm. Disabling velocity saturation gives 276 µA/µm and adding quantum confinement gives 109 µA/µm, each with the original contacts. The measurement is 193 µA/µm. These tests distinguish the directions of the corrections but do not determine a high-field mobility coefficient.
 
+The room-temperature pocket fit reached 3.25 × 10¹⁸ cm⁻³ with a lateral 1/e width of 15.6 nm and a fixed 30 nm depth. The effective gate length and junction depth reached their lower bounds of 100 nm and 20 nm. Its high-drain threshold is 292 mV (24 mV high) and swing is 82.9 mV/dec (5.2% high). The warm current errors improve, but the 398 K strong-transfer error rises from 24.1% to 34.6%. The cold extraction also encountered a grid bias without a finite solution. The timing libraries use the previous nMOS profile. The pMOS 15 nm implant trial gave 15.47% / .215 decade on the 300 K transfers. The selected 30 nm trial gave 13.35% / .209 decade. It met both threshold and swing targets, matched the PSP strong-transfer error and improved on both output errors. Its weak-transfer error remains above PSP's .158 decade. Its access resistance reached 180 Ω·µm and the overlap and effective length reached 2 and 70 nm. These bounds and the on-current deficit limit the physical interpretation of the fit. The long sections are identical across trials.
+
+| Short-device trial | K | Inversion transfer, % / decades | Inversion output, % / decades | Opposite-gate transfer, decades |
+|---|---:|---:|---:|---:|
+| nMOS pocket | 233 | 21.74 / .721 | 25.70 / .566 | 8.039 |
+| nMOS pocket | 300 | 18.62 / .265 | 15.72 / .243 | 4.279 |
+| nMOS pocket | 398 | 34.64 / .372 | 29.94 / .253 | 1.053 |
+| Selected pMOS | 233 | 18.48 / .763 | 15.18 / .231 | 8.957 |
+| Selected pMOS | 300 | 13.35 / .209 | 11.02 / .168 | 5.374 |
+| Selected pMOS | 398 | 10.19 / .099 | 8.81 / .113 | 2.063 |
+
 Run `python examples/cryo_recenter.py --pdk DIR --extract OUTPUT` after calibration to extract one card per polarity. A 3 meV mobile band tail and the peak and integrated in-gap density of localized edge states come from published 28 nm bulk nMOS measurements. Each exponential has a peak of 3.99 × 10¹³ cm⁻² eV⁻¹ and a decay energy of 12.53 meV. Transferring the parameters across processes and reflecting the states about the valence edge for pMOS are assumptions. The kit's lowest measurement temperature is 233 K. [Beckers, Jazaeri and Enz, Fig. 4](https://arxiv.org/abs/2309.13667)
 
 | Polarity | Grid temperature (K) | Threshold magnitude (V) | Swing (mV/dec) | On-current magnitude (µA/µm) |
