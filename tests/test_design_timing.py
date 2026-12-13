@@ -61,3 +61,15 @@ def test_accumulator_maps_and_times_with_the_kit_and_installed_tools(tmp_path,mo
         path=transient_path(tmp_path,ref,pdk,"accumulator",model=f'.lib "{models}" mos_tt',osdi=[osdi])
         assert path["cells"]>1 and path["fanout_loads_f"]
         assert path["transistor_ps"]==pytest.approx(path["sta_ps"],rel=.10)
+
+
+def test_missing_rise_table_excludes_a_partly_characterised_cell(monkeypatch):
+    monkeypatch.syspath_prepend(str(EXAMPLES))
+    from cryo_design_timing import timing_tables
+    cell=liberty.loads('''cell (a) { pin (Y) { timing () { related_pin : A;
+        cell_rise (x) { values ("0.1"); } cell_fall (x) { values ("0.1"); }
+    } } }''')
+    required=timing_tables(cell)
+    arc=cell.group("pin","Y").groups("timing")[0]
+    arc.items=[item for item in arc.items if item.name!="cell_rise"]
+    assert not required<=timing_tables(cell)

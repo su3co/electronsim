@@ -44,13 +44,28 @@ def library_paths(pdk, folder, generate, threads):
     return paths
 
 
+def timing_tables(cell):
+    # An arc may survive with just one measured transition. Such a cell would
+    # create an optimistic path if synthesis used it for the missing edge.
+    tables=Counter()
+    quantities={"cell_rise","cell_fall","rise_transition","fall_transition","rise_constraint","fall_constraint"}
+    for pin in cell.groups("pin"):
+        for arc in pin.groups("timing"):
+            context=tuple("".join(arc.attr(k,"").split()) for k in ("related_pin","timing_type","timing_sense","when"))
+            for g in arc.items:
+                if g.name in quantities:
+                    tables[(pin.label,*context,g.name)]+=1
+    return tables
+
+
 def synthesis(out, yosys, design, top, paths):
     reference=liberty.read(paths[0])
-    def usable(lib):
-        return {c.label for c in lib.groups("cell") if c.attr("dont_use","false").lower()!="true"}
-    common=usable(reference)
+    expected={c.label:timing_tables(c) for c in reference.groups("cell")}
+    common={c.label for c in reference.groups("cell") if c.attr("dont_use","false").lower()!="true"}
     for path in paths[1:]:
-        common.intersection_update(usable(liberty.read(path)))
+        lib=liberty.read(path)
+        common.intersection_update(c.label for c in lib.groups("cell") if c.label in expected and
+                                   c.attr("dont_use","false").lower()!="true" and expected[c.label]<=timing_tables(c))
     reference.items=[g for g in reference.items if g.name!="cell" or g.label in common]
     liberty.write(reference,out/"common.lib")
     area={g.label:float(g.attr("area")) for g in reference.groups("cell")}
