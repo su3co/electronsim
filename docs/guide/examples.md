@@ -27,7 +27,7 @@ curve and its switching into a second inverter.
 
 ## Standard-cell timing libraries
 
-`cryo_design_timing.py --pdk DIR --design examples/data/sg13-cryo/accumulator.v --top accumulator --libraries OUTPUT --out DESIGN` synthesises the RTL with Yosys, reports register timing and power with OpenSTA and simulates the 4.2 K critical path. Omit `--libraries` to generate the typical-process timing libraries first. [Design results](device-simulation.md#a-design-through-synthesis-and-timing)
+`cryo_design_timing.py --pdk DIR --design examples/data/sg13-cryo/accumulator.v --top accumulator --libraries OUTPUT --out DESIGN` synthesises the RTL with Yosys, reports register timing and power with OpenSTA and simulates the 4.2 K critical path. Omit `--libraries` to generate the typical-process timing libraries first. For a local PicoRV32 source, pass `--design picorv32.v --top picorv32`. The 4.2 K path runs use the matching process substitutions under `--card-root`. [Design results](device-simulation.md#a-design-through-synthesis-and-timing)
 
 `cryo_process.py --pdk DIR --sections TYPICAL --out OUTPUT` calibrates the slow, fast and mixed process shifts at 300 K and extracts cards over three temperatures. Pass `--calibrate-only` to inspect the threshold and drive shifts or `--extract-only` to reuse the saved sections. Select a generated directory with `cryo_liberty.py --process ss --card-dir OUTPUT/ss`. [Physical assumptions](device-simulation.md#process-corners)
 

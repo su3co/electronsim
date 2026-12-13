@@ -153,6 +153,8 @@ def main():
     ap.add_argument("--top",required=True)
     ap.add_argument("--clock",default="clk")
     ap.add_argument("--out",type=Path,default=Path("cryo-design"))
+    ap.add_argument("--card-root",type=Path,default=Path(__file__).resolve().parent/"data/sg13-cryo",
+                    help="matching substitution directory, with per-process subdirectories")
     ap.add_argument("--libraries",type=Path,help="directory containing the generated timing libraries")
     ap.add_argument("--threads",type=int,choices=range(1,33),metavar="N",default=4)
     ap.add_argument("--yosys")
@@ -190,12 +192,14 @@ def main():
         row=measure(str(Path(sta).resolve()),out,path,args.top,args.clock,args.activity)
         report["corners"].append(row)
         print(f"{row['library']} period {row['setup_period_ps']:.2f} ps, hold {row['hold_slack_ps']:.2f} ps",flush=True)
-        if path.stem==library_name("card","tt",4.2):
+        process=next((c for c in REFERENCE if path.stem==library_name("card",c,4.2)),None)
+        if process:
             from cryo_design_path import transient_path
-            card=Path(__file__).resolve().parent/"data/sg13-cryo/sg13_lv.spice"
+            card_dir=args.card_root if process=="tt" else args.card_root/process
+            card=card_dir.resolve()/"sg13_lv.spice"
             row["critical_path"]=transient_path(out,path,pdk,args.top,model=f'.include "{card}"')
             delay=row["critical_path"]
-            print(f"  4.2 K critical path: STA {delay['sta_ps']:.2f} ps, transient {delay['transistor_ps']:.2f} ps",flush=True)
+            print(f"  {process.upper()} 4.2 K critical path: STA {delay['sta_ps']:.2f} ps, transient {delay['transistor_ps']:.2f} ps",flush=True)
     (out/"design.json").write_text(json.dumps(report,indent=2)+"\n")
 
 
