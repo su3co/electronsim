@@ -352,7 +352,11 @@ def extract_card(curves, pol, length_um=.13):
         if "fit_gds needs saturation output intervals" not in str(err):
             raise
         print(pol, "No qualifying saturation secants. Retaining the current and Cgg fit.")
-    if not fit["converged"] and fit["termination"] == "maximum number of iterations reached":
+    # A weakly identified saturation coefficient may need more than one
+    # optimizer budget. Restart from the solution with the same residuals.
+    for _ in range(6):
+        if fit["converged"] or fit["termination"] != "maximum number of iterations reached":
+            break
         fit = device.extract_ekv(curves, initial=fit["card"], width_um=10., length_um=length_um,
                                  fit_gm_over_id=True, fit_gds=True)
     if not fit["converged"]:
@@ -466,24 +470,41 @@ def width_shift(pdk, pol):
     return best[1:]
 
 
+def card_filename(pol, nm):
+    return f"{pol}mos.json" if nm == 130 else f"{pol}mos-{nm}nm.json"
+
+
 def substitution(pdk, cards):
-    """A standalone SPICE include. The kit passes total width across its fingers."""
-    lines = ["* SG13G2 LV cold substitution, derived from 300 K layout C-V and nmos.json and pmos.json"]
-    for pol,card in cards.items():
-        name = f"sg13_cryo_{pol}"
-        area, sidewall, fringe = layout_capacitances(pdk, pol, card)
+    """A standalone SPICE include with a distinct model for each drawn length."""
+    lines = ["* SG13G2 LV cold substitution from calibrated device grids and 300 K layout C-V"]
+    for pol, lengths in cards.items():
         _, short = reference_files(pdk,pol,300)
         forward, reverse = gate_leakage(short)
         sign = 1 if pol=="n" else -1
         amplitude, edge = width_shift(pdk,pol)
-        # One set of temperature parameters. Only the threshold intercept
-        # changes with the width of a finger, in micrometres.
-        parameters = dict(card)
-        threshold = parameters.pop("vth0")
-        model = device.ekv_model(name,parameters).removesuffix(")") + f" vth0={{{threshold}+dwth}})"
-        lines.extend([model,
-                      f".subckt sg13_lv_{pol}mos d g s b w=1u l=.13u ng=1 m=1 ad=0 as=0 pd=0 ps=0",
-                      f"Mc d g s b {name} w={{w}} l={{l}} m={{m}}"])
+        instances = {}
+        for nm, card in sorted(lengths.items()):
+            if card["polarity"] != pol or abs(card["length_um"]*1000-nm) > 1e-9:
+                raise ValueError(f"{pol}MOS {nm} nm card has incompatible reference geometry")
+            name = f"sg13_cryo_{pol}_{nm}"
+            area, sidewall, fringe = layout_capacitances(pdk, pol, card)
+            parameters = dict(card)
+            threshold = parameters.pop("vth0")
+            lines.append(device.ekv_model(name,parameters).removesuffix(")") + f" vth0={{{threshold}+dwth}})")
+            instances[nm] = [f"Mc d g s b {name} w={{w}} l={{l}} m={{m}}"]
+            if fringe:
+                instances[nm].extend(f"Cg{end} g {end} {{m*w*{fringe:.12g}}}" for end in ("d","s"))
+        lines.append(f".subckt sg13_lv_{pol}mos d g s b w=1u l=.13u ng=1 m=1 ad=0 as=0 pd=0 ps=0")
+        # The default model also enforces its reference length. An unmatched
+        # instance therefore fails the same geometry check as a bare EKV device.
+        for i,nm in enumerate(n for n in instances if n != 130):
+            lines.append(f".{'if' if i==0 else 'elseif'} (abs(l/{nm}n-1)<=1e-12)")
+            lines.extend(instances[nm])
+        if len(instances)>1:
+            lines.append(".else")
+        lines.extend(instances[130])
+        if len(instances)>1:
+            lines.append(".endif")
         # Count shared and outer diffusion regions if no layout was supplied.
         lines.extend([".param wf={w/ng} ind={floor(ng/2)} ed={ng-2*ind}",
                       f".param dwth={{{amplitude:.12g}*({edge:.12g}/(wf*1e6+{edge:.12g})-{edge/(10.+edge):.12g})}}",
@@ -499,8 +520,6 @@ def substitution(pdk, cards):
             lines.append(f"Big{end} g {end} I={{m*w*{sign}*("
                          f"{forward[0]:.12g}*max(0,{field})^{forward[1]:.12g}-"
                          f"{reverse[0]:.12g}*max(0,-{field})^{reverse[1]:.12g})}}")
-            if fringe:
-                lines.append(f"Cg{end} g {end} {{m*w*{fringe:.12g}}}")
         lines.append(".ends")
     return "\n".join(lines)+"\n"
 
@@ -620,9 +639,13 @@ if __name__ == "__main__":
             cards = {}
             for pol in ("n", "p"):
                 section = json.loads((args.extract/f"section-{pol}.json").read_text())["short"]
-                card = extract_card(cold_curves(section), pol)
-                (args.extract/f"{pol}mos.json").write_text(json.dumps(card, indent=2)+"\n")
-                cards[pol] = card
+                cards[pol] = {}
+                for nm in CELL_LENGTHS[pol]:
+                    print(f"Extracting {pol}MOS at {nm} nm", flush=True)
+                    curves = cold_curves(section_at_length(section, nm/1000))
+                    card = extract_card(curves, pol, nm/1000)
+                    (args.extract/card_filename(pol, nm)).write_text(json.dumps(card, indent=2)+"\n")
+                    cards[pol][nm] = card
             (args.extract/"sg13_lv.spice").write_text(substitution(pdk,cards))
         elif args.calibrate:
             args.calibrate.mkdir(parents=True, exist_ok=True)

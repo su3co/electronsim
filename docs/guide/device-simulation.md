@@ -339,7 +339,7 @@ The room-temperature pocket fit reached 3.25 × 10¹⁸ cm⁻³ with a lateral 1
 | Selected pMOS | 300 | 13.35 / .209 | 11.02 / .168 | 5.374 |
 | Selected pMOS | 398 | 10.19 / .099 | 8.81 / .113 | 2.063 |
 
-Run `python examples/cryo_recenter.py --pdk DIR --extract OUTPUT` after calibration to extract one card per polarity. A 3 meV mobile band tail and the peak and integrated in-gap density of localized edge states come from published 28 nm bulk nMOS measurements. Each exponential has a peak of 3.99 × 10¹³ cm⁻² eV⁻¹ and a decay energy of 12.53 meV. Transferring the parameters across processes and reflecting the states about the valence edge for pMOS are assumptions. The kit's lowest measurement temperature is 233 K. [Beckers, Jazaeri and Enz, Fig. 4](https://arxiv.org/abs/2309.13667)
+Run `python examples/cryo_recenter.py --pdk DIR --extract OUTPUT` after calibration to extract one card per polarity and drawn standard-cell length. A 3 meV mobile band tail and the peak and integrated in-gap density of localized edge states come from published 28 nm bulk nMOS measurements. Each exponential has a peak of 3.99 × 10¹³ cm⁻² eV⁻¹ and a decay energy of 12.53 meV. Transferring the parameters across processes and reflecting the states about the valence edge for pMOS are assumptions. The kit's lowest measurement temperature is 233 K. [Beckers, Jazaeri and Enz, Fig. 4](https://arxiv.org/abs/2309.13667)
 
 | Polarity | Grid temperature (K) | Threshold magnitude (V) | Swing (mV/dec) | On-current magnitude (µA/µm) |
 |---|---:|---:|---:|---:|
@@ -411,7 +411,15 @@ These are typical-process, reference-arc libraries. The 77 and 4.2 K predictions
 
 ### Timing with the cold cards
 
-Each card library includes 75 cells. Six additional kit cells contain a transistor drawn at a length outside the 130 nm extraction. They are `decap_4`, `decap_8`, `dlygate4sd2_1`, `dlygate4sd3_1`, `o21ai_1` and `sighold`. The generator reports the incompatible geometry for each. For the matched delay points, changing from 25 °C PSP to the 300 K cards costs 6.33% median / 17.04% P95 on rising delays and 8.51% / 16.58% on falling delays. Rising-slew differences are 11.90% / 16.93% and falling-slew differences 6.51% / 16.43%.
+The original 130 nm-only card libraries included 75 cells. Six additional kit cells contain a transistor drawn at a length outside the 130 nm extraction. They are `decap_4`, `decap_8`, `dlygate4sd2_1`, `dlygate4sd3_1`, `o21ai_1` and `sighold`. The length-specific wrapper now selects a separate extracted card for each of these geometries. For the matched delay points, changing from 25 °C PSP to the 300 K cards costs 6.33% median / 17.04% P95 on rising delays and 8.51% / 16.58% on falling delays. Rising-slew differences are 11.90% / 16.93% and falling-slew differences 6.51% / 16.43%.
+
+With the length-specific cards, all six additional cells run at 300, 77 and 4.2 K. The 300 K delay comparison below uses PSP at exactly 300 K, identical schematics, input slews and loads. The two decaps and the signal keeper have no propagation arcs. The longer delay gate exceeds the typical-cell delay differences on both edges. The rising-delay tail of the O21AI also exceeds the earlier 17.04% comparison.
+
+| Cell | Points per edge | Rising delay median / P95 error | Falling delay median / P95 error |
+|---|---:|---:|---:|
+| dlygate4sd2_1 | 49 | 7.49% / 16.73% | 3.93% / 10.41% |
+| dlygate4sd3_1 | 49 | 27.47% / 42.94% | 15.13% / 32.87% |
+| o21ai_1 | 196 | 10.88% / 22.40% | 5.10% / 11.73% |
 
 Each entry below gives **rising delay (ps) / output slew (ps) / mean state leakage (pW)**. All five drive 1 fF at 1.2 V with 18.6 ps input slew. The XOR uses A with B low. The flip-flop uses CLK to Q. Leakage averages the published state-group values. The PSP column uses exactly 300 K.
 

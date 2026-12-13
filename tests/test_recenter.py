@@ -145,8 +145,9 @@ def test_kit_layout_measurements_regenerate_the_substitution(pdk):
     import runpy
     examples = Path(__file__).resolve().parents[1]/"examples"
     data = examples/"data/sg13-cryo"
-    cards = {p: json.loads((data/f"{p}mos.json").read_text()) for p in ("n","p")}
     script = runpy.run_path(str(examples/"cryo_recenter.py"))
+    cards = {p: {nm: json.loads((data/script["card_filename"](p,nm)).read_text()) for nm in lengths}
+             for p,lengths in script["CELL_LENGTHS"].items()}
     assert script["substitution"](pdk,cards)==(data/"sg13_lv.spice").read_text()
 
 
@@ -187,3 +188,26 @@ def test_changing_drawn_length_keeps_the_calibrated_process():
     assert short["structure"]["gate_length"] == 70e-7
     assert extended["structure"]["overlap"] == short["structure"]["overlap"]
     assert extended["barrier_shift"] == short["barrier_shift"]
+
+
+@pytest.mark.parametrize("pol,sign", [("n", 1), ("p", -1)])
+def test_each_drawn_length_selects_its_extracted_card(pol, sign):
+    import json
+    import runpy
+    from electronsim import Circuit, device
+    examples = Path(__file__).resolve().parents[1]/"examples"
+    data = examples/"data/sg13-cryo"
+    script = runpy.run_path(str(examples/"cryo_recenter.py"))
+    for nm in script["CELL_LENGTHS"][pol]:
+        card = json.loads((data/script["card_filename"](pol,nm)).read_text())
+        voltage = sign*1.2
+        expected = device.evaluate_ekv(card,77.,[[voltage,voltage,0.,0.]])[0]["id"]
+        # Reference finger width cancels the width correction. Tying Vg to
+        # Vd makes the gate-to-drain leakage zero in this DC measurement.
+        current = Circuit(f'''.include "{data}/sg13_lv.spice"
+.temp -196.15
+Vd d 0 {voltage}
+Vg g 0 {voltage}
+Xtest d g 0 0 sg13_lv_{pol}mos w=10u l={nm}n
+''').op()["i(vd)"]
+        assert -current == pytest.approx(expected, rel=1e-7)

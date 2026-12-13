@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- SG13G2 cold-card extraction covers the drawn lengths used in the standard-cell schematics. The wrapper selects by length, and the re-centring example compares the fixed process description with measured wide devices at other lengths.
 - Liberty import and export preserve conditional arcs and table precision. A parallel transistor-level characteriser measures delay, slew, pin capacitance, leakage, internal energy and sequential constraints. The SG13G2 example generates typical-process libraries at 300, 77 and 4.2 K and compares counter paths in OpenSTA with transistor transients. [Characterisation results and limits](docs/guide/device-simulation.md#characterising-cells-to-liberty)
 
 - Planar and SOI device cross-sections accept symmetric Gaussian pocket implants at the source and drain junctions. Their concentration and lateral and vertical widths can be fitted to measured currents.
