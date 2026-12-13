@@ -36,6 +36,10 @@ def library_paths(pdk, folder, generate, threads):
                 raise FileNotFoundError(f"Missing generated timing library: {path}")
         paths.extend(selected)
     for process in ("ss","ff","sf","fs"):
+        if process in ("ss","ff"):
+            kit_corner=kit.with_name(f"sg13g2_stdcell_{REFERENCE[process]}.lib")
+            if kit_corner.is_file():
+                paths.append(kit_corner)
         paths.extend(sorted(folder.glob(f"sg13g2_stdcell_*_{process}_*K.lib")))
     return paths
 
