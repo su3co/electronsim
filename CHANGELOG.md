@@ -19,6 +19,8 @@
   on/off currents, individually or in a temperature sweep. Classical devices
   support terminal admittance, complex electrode charge response, gate capacitance versus frequency, current-gain
   cutoff, finite trap response and adaptive second-order voltage-step transients.
+  AC adjoints give terminal current-noise cross-spectra, gate-referred noise and
+  spatial contributions from diffusion, SRH and interface or oxide traps.
   Optional self-consistent DC lattice heating reports the temperature field,
   electrical dissipation and heat delivered to each thermal contact. An optional
   area-specific Si/oxide thermal resistance resolves the interface temperature jump.

@@ -2,6 +2,7 @@
 //! so dN/dt enters both continuity equations with a positive sign. Donor
 //! electrons and acceptor holes participate when the dopant charge changes.
 use super::*;
+pub mod noise;
 use anyhow::ensure;
 use num_complex::Complex64 as Complex;
 use std::f64::consts::TAU;
@@ -18,6 +19,8 @@ pub struct TransientControls {
 #[derive(Clone, Debug, Serialize)]
 pub struct Spectrum {
     pub frequency: f64,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub noise: Option<noise::Noise>,
     pub y: Vec<Vec<Complex>>,
     /// Gauss-law electrode charge divided by the applied small-signal voltage.
     pub charge_response: Vec<Vec<Complex>>,
@@ -124,6 +127,38 @@ impl Simulation {
         }
     }
 
+    // Terminal particle current and charge exchanged by a held carrier.
+    // The coefficients multiply voltage differences, preserving common mode.
+    fn current_tangent(&self, pop:&Populations, iw:Complex, trap_factor:Complex, mut add:impl FnMut(usize,usize,usize,Complex)) {
+        let unit = Q*self.device.width;
+        for e in &self.geometry.edges {
+            let (a,b) = (self.contact_of[e.a],self.contact_of[e.b]);
+            if a==b || e.c_semi<=0.0 { continue; }
+            for c in 0..2 {
+                if !self.solved[c] { continue; }
+                let (ln,m) = self.flux(c,e);
+                let cols = [self.columns[e.a][0],self.columns[e.b][0],self.columns[e.a][c+1],self.columns[e.b][c+1]];
+                let sign = if c==0 {-1.} else {1.};
+                let mut stamp = |col,derivative| {
+                    let amps = Complex::from(sign*unit*(ln.v.exp()*derivative));
+                    if a!=NONE { add(a,col,cols[0],amps); }
+                    if b!=NONE { add(b,col,cols[0],-amps); }
+                };
+                for (j,col) in cols.iter().enumerate() { stamp(*col,ln.d[j]*m.v+m.d[j]); }
+                self.mobility_derivatives(e,c,m.v,stamp);
+            }
+        }
+        // A carrier held in equilibrium throughout the device exchanges
+        // its charge directly with the selected reservoir.
+        for (i,p) in pop.iter().enumerate().filter(|(i,_)| self.phi_index[*i]!=NONE) {
+            for c in 0..2 {
+                if !self.solved[c] {
+                    add(self.reference[c],self.columns[i][0],self.columns[i][c+1], -iw*unit*(p[c].derivative(0.)+trap_factor*p[c].trap_slope.exp()));
+                }
+            }
+        }
+    }
+
     /// The complex short-circuit terminal admittance for frequencies in Hz.
     pub fn admittance(&self, frequencies: &[f64]) -> Result<Vec<Spectrum>> {
         ensure!(frequencies.iter().all(|f| f.is_finite() && *f>0.0) && frequencies.windows(2).all(|f| f[1]>f[0]),
@@ -167,10 +202,12 @@ impl Simulation {
                 values[index].im += im.matrix.values[k];
             }
             let count = sim.bias.len();
-            let mut result = Spectrum { frequency, y:vec![vec![Complex::default();count];count],
+            let mut result = Spectrum { frequency, noise:None, y:vec![vec![Complex::default();count];count],
                 charge_response:vec![vec![Complex::default();count];count] };
             let mut lu = General::new(&pattern,false)?;
             if n>0 { lu.factor_unchecked(&values).map_err(|_| anyhow::anyhow!("singular AC system at {frequency} Hz"))?; }
+            let mut current = Vec::new();
+            sim.current_tangent(&pop,iw,trap_factor,|k,a,b,v| current.push((k,a,b,v)));
             for drive in 0..count {
                 let mut x: Vec<_> = re.rhs[drive].iter().zip(&im.rhs[drive]).map(|(&r,&i)| Complex::new(r,i)).collect();
                 if n>0 { lu.solve(&mut x,false); }
@@ -187,32 +224,12 @@ impl Simulation {
                     let base = i32::from(re.lift[a]==drive)-i32::from(re.lift[b]==drive);
                     x.get(a).copied().unwrap_or_default()-x.get(b).copied().unwrap_or_default()+base as f64
                 };
-                let unit = Q*sim.device.width;
-                for e in &sim.geometry.edges {
-                    let (a,b) = (sim.contact_of[e.a],sim.contact_of[e.b]);
-                    if a==b || e.c_semi<=0.0 { continue; }
-                    for c in 0..2 {
-                        if !sim.solved[c] { continue; }
-                        let (ln,m) = sim.flux(c,e);
-                        let cols = [sim.columns[e.a][0],sim.columns[e.b][0],sim.columns[e.a][c+1],sim.columns[e.b][c+1]];
-                        let mut d = Complex::default();
-                        for (j,col) in cols.iter().enumerate() { d += (ln.d[j]*m.v+m.d[j])*drop(*col,cols[0]); }
-                        sim.mobility_derivatives(e,c,m.v,|col,v| d += v*drop(col,cols[0]));
-                        let current = d*(unit*ln.v.exp()*if c==0 {-1.0} else {1.0});
-                        if a!=NONE { result.y[a][drive] += current; }
-                        if b!=NONE { result.y[b][drive] -= current; }
-                    }
+                for &(k,a,b,v) in &current {
+                    result.y[k][drive] += v*drop(a,b);
                 }
-                // A carrier held in equilibrium throughout the device exchanges
-                // its charge directly with the selected reservoir.
-                for (i,p) in pop.iter().enumerate().filter(|(i,_)| sim.phi_index[*i]!=NONE) {
-                    for c in 0..2 {
-                        if !sim.solved[c] {
-                            let delta = drop(sim.columns[i][0],sim.columns[i][c+1]);
-                            result.y[sim.reference[c]][drive] -= iw*unit*delta*(p[c].derivative(0.)+trap_factor*p[c].trap_slope.exp());
-                        }
-                    }
-                }
+            }
+            if let Some(settings) = &sim.controls.noise {
+                result.noise = Some(sim.terminal_noise(settings,&result,&pattern,&values,&current,&scales,&pop)?);
             }
             Ok(result)
         }).collect()

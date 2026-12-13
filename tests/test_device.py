@@ -202,3 +202,48 @@ def test_a_silicon_oxide_heat_boundary_has_a_nonnegative_resistivity():
     np.testing.assert_allclose(r.lattice_temperature(), 4.2)
     with pytest.raises(RuntimeError, match="interface_resistivity"):
         device.stack(4.2, layers, [{}], controls={"thermal": dict(thermal, interface_resistivity=-1.)})
+
+
+def test_discrete_interface_trap_has_its_charge_variance_and_relaxation_corner():
+    q = 1.602176634e-19
+    vt = 8.617333262e-5*300
+    cox = 3.9*8.8541878128e-14/1e-6
+    tau = 1e-4
+    corner = 1/(2*np.pi*tau)
+    level = {"density": 1e8, "depth": 0.15}
+    layers = [{"material": "oxide", "thickness": 1e-6},
+              {"material": "silicon", "thickness": 1e-5, "donors": 1e17}]
+    r = device.stack(300, layers, [{"top": -0.15}], physics={"incomplete_ionization": False,
+                     "recombination": False, "interface_traps": {"acceptor": {"level": level}, "time_constant": tau}},
+                     controls={"frequencies": [corner/1000, corner, corner*10], "capacitance": True, "noise": {"spatial": True}})
+    surface = -0.15-r.charge("top")[0]/cox
+    f = 1/(1+np.exp((-level["depth"]-surface)/vt))
+    partition = 1-r.capacitance("top")[0]/cox
+    plateau = 4*tau*q*q*level["density"]*f*(1-f)*partition**2
+    charge_psd = r.noise("top", source="interface_traps")[0].real/(2*np.pi*r.frequencies())**2
+    np.testing.assert_allclose(charge_psd/plateau, [1., 0.5, 1/101], rtol=0.05)
+    np.testing.assert_allclose(r.noise(spatial=True).sum(axis=(2, 3)), r.noise(), rtol=1e-10)
+
+
+def test_channel_diffusion_and_distributed_traps_follow_the_long_channel_limits():
+    q = 1.602176634e-19
+    kt = 8.617333262e-5*300
+    ph = {"mobility_model": "constant", "incomplete_ionization": False,
+          "recombination": False, "velocity_saturation": False}
+    freqs = [1., 10., 100., 1000., 1e4]
+    oxide = {"density": 1e17, "lambda": 1e-8, "depth": 3e-7, "tau0": 1e-9}
+    r = device.mosfet(300, [{"gate": 0.6, "drain": 0.001}], physics=ph, gate_length=1e-4, overlap=0.,
+                      controls={"frequencies": freqs, "noise": {"oxide_traps": oxide}})
+    gain = abs(r.admittance("drain", "gate"))**2
+    svg = r.noise("drain", source="oxide_traps").real/gain
+    ideal = q*q*kt*oxide["lambda"]*oxide["density"]/(1e-8*(3.9*8.8541878128e-14/2.5e-7)**2*np.array(freqs))
+    np.testing.assert_allclose(svg[0]/ideal, 1., rtol=0.2)
+    assert abs(np.polyfit(np.log(freqs), np.log(svg[0]), 1)[0]+1) < 0.1
+    np.testing.assert_allclose(r.gate_referred_noise(), r.noise("drain").real/gain)
+    for t in [300, 4.2]:
+        bias = [{"gate": 0.9}, {"drain": 0.8}] if t == 300 else [{"gate": 0.9}]
+        r = device.mosfet(t, bias, physics=ph, gate_length=2e-4, controls={"frequencies": [1.], "noise": {}})
+        thermal = 4*1.380649e-23*t*r.admittance("drain")[0, 0].real
+        assert r.noise("drain")[0, 0].real/thermal == pytest.approx(1., rel=0.01)
+        if t == 300:
+            assert r.noise("drain")[1, 0].real/thermal == pytest.approx(2/3, rel=0.10)

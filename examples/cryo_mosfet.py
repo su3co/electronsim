@@ -71,6 +71,10 @@ if __name__ == "__main__":
     print("4.2 K short-circuit cutoff (GHz)", rf.cutoff_frequency()[0]/1e9)
     for i in [0, -1]:
         print(f"{rf.frequencies()[i]:.1e} Hz gate capacitance {rf.gate_capacitance('gate')[0, i]*1e15:.3f} fF")
+    lf = device.mosfet(4.2, [{"gate": 0.6, "drain": 0.001}],
+                       controls={"frequencies": [1., 10., 100.], "noise": {"oxide_traps":
+                                 {"density": 1e17, "lambda": 1e-8, "depth": 3e-7, "tau0": 1e-9}}})
+    print("Gate-referred noise (V²/Hz)", lf.gate_referred_noise()[0])
     pulse = device.stack(4.2, [{"material": "oxide", "thickness": 5e-7},
                                {"material": "silicon", "thickness": 2e-5, "donors": 1e18}],
                          [{}, {"top": 0.01}], physics={"incomplete_ionization": False, "recombination": False},

@@ -142,6 +142,38 @@ class Result:
         """Imaginary gate admittance divided by angular frequency, F or F/cm²."""
         return self.admittance(gate, drive).imag / (2*np.pi*self.frequencies())
 
+    def noise(self, contact=None, other=None, *, source=None, spatial=False) -> np.ndarray:
+        """One-sided current cross-spectrum in A²/Hz, indexed by bias, frequency and
+        contact pair. Select a source by name, or set spatial=True for total
+        contributions on the (y, x) grid requested by controls.noise.spatial."""
+        if spatial and source is not None:
+            raise ValueError("spatial maps include all source types")
+        self.frequencies()
+        def select(s):
+            if "noise" not in s:
+                raise ValueError("request noise with controls.noise and controls.frequencies")
+            n = s["noise"]
+            if spatial and "nodes" not in n:
+                raise ValueError("request node contributions with controls.noise.spatial")
+            return n["nodes"] if spatial else n["current"] if source is None else n["sources"][source]
+        parts = np.asarray([[select(s) for s in p["spectrum"]] for p in self.points])
+        matrix = parts[..., 0] + 1j*parts[..., 1]
+        if spatial:
+            matrix = matrix.reshape(*matrix.shape[:2], *self.grid[::-1], *matrix.shape[-2:])
+        if contact is None and other is None:
+            return matrix
+        other = contact if other is None else other
+        if contact not in self.contacts or other not in self.contacts:
+            raise KeyError("unknown noise contact")
+        return matrix[..., self.contacts.index(contact), self.contacts.index(other)]
+
+    def gate_referred_noise(self) -> np.ndarray:
+        """Drain current noise divided by |Ydg|² in V²/Hz. NaN for undefined gain."""
+        if any("noise" not in s for p in self.points for s in p.get("spectrum", [{}])):
+            raise ValueError("request noise with controls.noise and controls.frequencies")
+        self.frequencies()
+        return np.asarray([[s["noise"]["gate_referred"] for s in p["spectrum"]] for p in self.points], dtype=float)
+
     def cutoff_frequency(self) -> np.ndarray:
         """Short-circuit current-gain unity crossing, Hz. NaN outside the sampled band."""
         self.frequencies()

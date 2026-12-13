@@ -58,6 +58,7 @@ pub struct Controls {
     /// Report quasi-static differential contact charges at each requested bias.
     pub capacitance: bool,
     pub frequencies: Vec<f64>,
+    pub noise: Option<dynamics::noise::NoiseControls>,
     pub thermal: Option<thermal::ThermalControls>,
     pub transient: Option<dynamics::TransientControls>,
     /// A solution is accepted when a further iteration moves no potential
@@ -73,7 +74,7 @@ pub struct Controls {
 
 impl Default for Controls {
     fn default() -> Controls {
-        Controls { carriers: None, capacitance: false, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
+        Controls { carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
     }
 }
 
@@ -159,6 +160,7 @@ impl SmallSignal {
 /// The flux of an edge from `a` to `b` is `exp(scale) * (exp(la) B(-x) -
 /// exp(lb) B(x))`, which is `exp(scale + la) B(-x) (1 - exp(-delta))`.
 struct EdgeTerms<const N:usize> {
+    enhancement:f64,
     scale: Dual<N>,
     /// The logarithms of the occupations of the two ends.
     la: Dual<N>,
@@ -279,6 +281,10 @@ impl Simulation {
                 }
                 contact_of[*n] = k;
             }
+        }
+        if let Some(noise) = &controls.noise {
+            noise.validate()?;
+            if controls.frequencies.is_empty() { bail!("noise needs a frequency grid in controls.frequencies"); }
         }
         let by_device = [device.reference[0].is_none(), device.reference[1].is_none()];
         let solved = match controls.carriers.as_deref() {
@@ -785,9 +791,9 @@ impl Simulation {
             let diffusion = g*(0.5*(m.vt+mb.vt));
             let delta = (fb-fa)/diffusion;
             let (la,lb) = (la+m.ln_states[carrier],lb+mb.ln_states[carrier]);
-            return EdgeTerms { scale:(mobility*diffusion*e.c_semi).ln(), la, lb, x:lb-la+delta, delta };
+            return EdgeTerms { enhancement:g.v, scale:(mobility*diffusion*e.c_semi).ln(), la, lb, x:lb-la+delta, delta };
         }
-        EdgeTerms { scale: (mobility * g * (m.vt * e.c_semi)).ln() + m.ln_states[carrier], la, lb, x: (pb - pa) / (g * m.vt), delta: (fb - fa) / (g * m.vt) }
+        EdgeTerms { enhancement:g.v, scale: (mobility * g * (m.vt * e.c_semi)).ln() + m.ln_states[carrier], la, lb, x: (pb - pa) / (g * m.vt), delta: (fb - fa) / (g * m.vt) }
     }
 
     /// The flux of a carrier along an edge from `a` to `b`, in carriers per
@@ -798,6 +804,10 @@ impl Simulation {
 
     fn edge_flux<const N:usize>(&self, carrier:usize, e:&Edge) -> (Dual<N>,Dual<N>) {
         let t = self.edge_terms::<N>(carrier, e);
+        Self::net_flux(t)
+    }
+
+    fn net_flux<const N:usize>(t:EdgeTerms<N>) -> (Dual<N>,Dual<N>) {
         if t.delta.v >= 0.0 {
             (t.scale + t.la + ln_bernoulli(-t.x), -((-t.delta).exp_m1()))
         } else {

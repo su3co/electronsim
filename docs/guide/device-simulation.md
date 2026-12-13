@@ -230,6 +230,20 @@ Both dynamic analyses restore the transport unknowns of a one-reservoir capacito
 default. Explicit carrier selections still apply. Dynamic analyses currently use
 classical isothermal transport.
 
+## Terminal noise
+
+| Control or result | Meaning |
+|---|---|
+| `controls.noise` | Pass `{}` with `controls.frequencies` to request one-sided spectra at each bias and frequency. Uses the classical isothermal AC system. |
+| `result.noise(contact, other)` | Short-circuit current cross-spectrum E[Iᵢ Iⱼ*] in A²/Hz. One contact selects an autospectrum. With no contacts the last two axes are the full contact matrix. Stack noise refers to 1 cm² of area. |
+| `result.noise(source=...)` | Select `electron_diffusion`, `hole_diffusion`, `bulk_recombination`, `interface_traps` or `oxide_traps`. |
+| `controls.noise.spatial` | Store a matrix per grid node. `result.noise(spatial=True)` has axes (bias, frequency, y, x, contact, contact). An edge contributes half to each end. |
+| `result.gate_referred_noise()` | Total drain noise divided by squared gate-to-drain admittance, in V²/Hz. An undefined gain gives NaN. |
+| `physics.interface_traps.acceptor.level`, `donor.level` | An optional discrete level with `density` in cm⁻² and `depth` in eV inward from its band edge. Shares the interface occupation time constant. |
+| `controls.noise.oxide_traps` | Dilute uniform DOS `density` (cm⁻³ eV⁻¹), `depth` and attenuation length `lambda` (cm), surface time `tau0` (s), and `carrier` (`electron` by default or `hole`). |
+
+The impedance-field calculation solves a transposed complex Jacobian per contact and frequency. Local diffusion uses both directional fluxes and the Fermi-gas compressibility. An SRH capture or release changes both carrier populations in the same box. Interface occupation has variance f(1−f). Near-interface oxide charge is projected onto the silicon interface, with independent fluctuations and τ(z) = τ₀ exp(z/λ). Its depth integral gives a finite band of flicker noise. This dilute oxide source omits its own feedback on the DC charge and AC capacitance. Process-specific trap densities and kinetics must come from the device under study.
+
 ## Self-heating
 
 | Control or result | Meaning |
@@ -257,6 +271,7 @@ also an extrapolation. A finite boundary conductance couples the two material te
 
 `cargo test --release -p electronsim-device` checks the following cases.
 
+- Noise checks cover 4kT/R at 300 and 4.2 K, zero-drain-bias transistor noise, a long-channel saturation factor of 0.686 at 300 K and ideal forward diode shot noise. A discrete trap reproduces its Lorentzian charge plateau and corner. Uniform oxide traps in a 1 µm channel give a gate-referred PSD within 1% of the number-fluctuation expression from 1 Hz to 10 kHz at 300 K.
 - A constant-mobility resistor obeys Ohm's law to 1e-9. A junction diode follows the ideal law within 5%.
 - Classical MOS charge satisfies the first integral of Poisson's equation within 1% from 300 K down to 0.1 K.
 - Room-temperature electron mobility agrees within 14.0% at ten measured fields spanning 0.1–1 MV/cm. The comparison uses sheet charge to determine effective field. [Takagi et al. (1994)](https://doi.org/10.1109/16.337449), [measurements reproduced in Sano, Fig. 4(b)](https://arxiv.org/abs/2604.22155).
@@ -275,7 +290,7 @@ also an extrapolation. A finite boundary conductance couples the two material te
 ## What it does not do yet
 
 The device solver covers silicon in two dimensions on the CPU. Open areas
-include raised source/drain and metal interconnect thermal meshes, process-specific calibration, multiband quantum wells, thermoelectric transport, tunnelling, impact ionisation and noise.
+include raised source/drain and metal interconnect thermal meshes, process-specific calibration, multiband quantum wells, thermoelectric transport, tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.
 
 From Rust the same simulator is the crate `electronsim-device`. Use
 `electronsim_device::spec::run` for a typed specification or `run_json`

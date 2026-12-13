@@ -721,3 +721,31 @@ fn local_tail_statistics_agree_with_the_uniform_temperature_table() {
     assert!((hot.terminals()[0].current/cold.terminals()[0].current-1.).abs()<1e-3);
     assert!(hot.heat.unwrap().iterations>1);
 }
+
+#[test]
+fn adjoint_diffusion_noise_obeys_nyquist_and_the_ideal_diode_shot_law() {
+    use electronsim_device::solve::dynamics::noise::NoiseControls;
+    let controls = Controls { noise:Some(NoiseControls { spatial:true,..Default::default() }), frequencies:vec![1.], ..Default::default() };
+    for t in [300.,4.2] {
+        let physics = Physics { statistics:"fermi".into(), ..textbook() };
+        let m = Material::silicon(t,&physics).unwrap();
+        let mut slab = layer("silicon",1e-4,1e19,0.);
+        slab.spacing=Some(1e-5);
+        let mut sim = Simulation::new(stack(vec![slab],"a","b").build().unwrap(),m,controls.clone()).unwrap();
+        sim.solve(&[0.,0.]).unwrap();
+        let ac = sim.admittance(&[1.]).unwrap().remove(0);
+        let noise = ac.noise.unwrap();
+        let g = Q*physics.electron_mobility*1e19/1e-4;
+        let nyquist = 4.*Q*sim.material.vt*g;
+        assert!((noise.current[0][0].re/nyquist-1.).abs()<0.01);
+        assert!((noise.current[0][1].re/nyquist+1.).abs()<0.01);
+        let sum:f64 = noise.nodes.iter().map(|n| n[0][0].re).sum();
+        assert!((sum/noise.current[0][0].re-1.).abs()<1e-10);
+    }
+    let diode = stack(vec![layer("silicon",2e-4,0.,1e17),layer("silicon",2e-4,1e17,0.)],"p","n");
+    let mut sim = Simulation::new(diode.build().unwrap(),Material::silicon(300.,&textbook()).unwrap(),controls).unwrap();
+    sim.solve(&[0.35,0.]).unwrap();
+    let shot = 2.*Q*sim.terminals()[0].current;
+    let ac = sim.admittance(&[1.]).unwrap().remove(0);
+    assert!((ac.noise.unwrap().current[0][0].re/shot-1.).abs()<0.05);
+}
