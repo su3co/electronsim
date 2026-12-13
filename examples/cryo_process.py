@@ -141,7 +141,9 @@ def main():
             # Parallelize independent lengths within one bounded worker pool.
             # The grid sweeps of an individual fit run sequentially.
             try:
-                card=extract_card(cold_curves(section,workers=1),pol,nm/1000)
+                nominal=Path(__file__).resolve().parent/"data/sg13-cryo"/card_filename(pol,nm)
+                card=extract_card(cold_curves(section,workers=1),pol,nm/1000,
+                                  retry_from=json.loads(nominal.read_text()))
             except (RuntimeError,ValueError) as err:
                 raise RuntimeError(f"{corner} {pol}MOS {nm} nm: {err}") from err
             (directory/card_filename(pol,nm)).write_text(json.dumps(card,indent=2)+"\n")

@@ -304,3 +304,19 @@ X2 d2 g 0 0 sg13_lv_nmos w=.5u l=130n
     assert not np.array_equal(draws["i(v1)"],draws["i(v2)"])
     again=c.monte_carlo(12,signals=["i(v1)"],seed=5)
     np.testing.assert_array_equal(draws["i(v1)"],again["i(v1)"])
+
+
+def test_slow_150nm_pmos_preserves_drive_on_cooling(pdk,monkeypatch):
+    import json
+    from electronsim import device
+    examples=Path(__file__).resolve().parents[1]/"examples"
+    monkeypatch.syspath_prepend(str(examples))
+    from cryo_recenter import section_at_length
+    data=examples/"data/sg13-cryo/ss"
+    section=section_at_length(json.loads((data/"section-p.json").read_text()),.15)
+    card=json.loads((data/"pmos-150nm.json").read_text())
+    volts=[[-1.2,-1.2,0.,0.]]
+    for temp in (300.,77.,4.2):
+        grid=device.grid_current(section,temp,volts)[0]
+        current=device.evaluate_ekv(card,temp,volts)[0]["id"]
+        assert current==pytest.approx(grid,rel=.10)

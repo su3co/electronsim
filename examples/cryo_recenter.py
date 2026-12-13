@@ -337,7 +337,7 @@ def cold_curves(section, *, workers=None):
         return list(pool.map(simulate, jobs))
 
 
-def extract_card(curves, pol, length_um=.13):
+def extract_card(curves, pol, length_um=.13, *, retry_from=None):
     """Fit the 10 µm-wide reference with the standard cells' drawn length."""
     start = dict(polarity=pol, vth0=.5, tail_ev=.003, beta0=.04 if pol=="n" else .015,
                  cox_wl=1.7e-14, overlap=2e-15, dibl=.02)
@@ -354,15 +354,33 @@ def extract_card(curves, pol, length_um=.13):
             initial=fit["card"]
         raise RuntimeError(fit["termination"])
 
-    fit=converge(start,gds=False)
-    # Strong drain coupling in a short channel can leave no output secant
-    # below the extractor's 10% incremental/chord conductance criterion.
-    try:
-        fit=converge(fit["card"],gds=True)
-    except RuntimeError as err:
-        if "fit_gds needs saturation output intervals" not in str(err):
-            raise
-        print(pol, "No qualifying saturation secants. Retaining the current and Cgg fit.")
+    def solve(initial):
+        fit=converge(initial,gds=False)
+        # Strong drain coupling can leave no qualifying saturation secants.
+        try:
+            return converge(fit["card"],gds=True)
+        except RuntimeError as err:
+            if "fit_gds needs saturation output intervals" not in str(err):
+                raise
+            print(pol, "No qualifying saturation secants. Retaining the current and Cgg fit.")
+            return fit
+
+    fit=solve(start)
+    if retry_from is not None:
+        def on_current(r):
+            v=curves[r["curve"]]["volts"][r["point"]]
+            return r["quantity"]=="strong_current" and abs(v[0])==1.2 and v[1]==v[0] and v[2:]==[0.,0.]
+        # A locally converged but poorly identified mobility law can lose most
+        # of the drive on cooling. Retry from the nominal-process card when a
+        # supply endpoint exceeds the extractor's 10% relative residual scale.
+        if any(on_current(r) and abs(r["residual"])>.1 for r in fit["residuals"]):
+            alternative=solve(retry_from)
+            def objective(result):
+                scales={"weak_current":.3,"output_conductance":.2}
+                return sum((r["residual"]/scales.get(r["quantity"],.1))**2 for r in result["residuals"])
+            if objective(alternative)<objective(fit):
+                print(pol, "Selected the lower-residual fit from the same-length typical card.")
+                fit=alternative
     sign = 1 if pol == "n" else -1
     for c in curves:
         v = np.asarray(c["volts"])
