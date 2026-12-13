@@ -158,15 +158,15 @@ impl SmallSignal {
 
 /// The flux of an edge from `a` to `b` is `exp(scale) * (exp(la) B(-x) -
 /// exp(lb) B(x))`, which is `exp(scale + la) B(-x) (1 - exp(-delta))`.
-struct EdgeTerms {
-    scale: Dual<4>,
+struct EdgeTerms<const N:usize> {
+    scale: Dual<N>,
     /// The logarithms of the occupations of the two ends.
-    la: Dual<4>,
-    lb: Dual<4>,
+    la: Dual<N>,
+    lb: Dual<N>,
     /// The steps of the potential and of the quasi-Fermi potential, over
     /// the diffusion enhancement and `kT/q`.
-    x: Dual<4>,
-    delta: Dual<4>,
+    x: Dual<N>,
+    delta: Dual<N>,
 }
 
 /// The logarithm of the Bernoulli function `x / (exp(x) - 1)`, at any `x`.
@@ -423,8 +423,8 @@ impl Simulation {
     }
 
     // Ionisation and the transverse field couple an edge to other
-    // potentials. Refresh both at every residual, lagging their derivatives
-    // in the DC Newton matrix. The small-signal matrix includes both.
+    // potentials. Refresh both at every residual. Small-signal analysis and
+    // cold isothermal Newton steps also differentiate the rates.
     fn refresh_mobility(&mut self) {
         if self.material.physics.mobility_model == MobilityModel::Constant { return; }
         for (i, normal) in self.geometry.normal.iter().enumerate() {
@@ -745,14 +745,15 @@ impl Simulation {
     /// What the flux of a carrier along an edge is made of, with derivatives
     /// to the potentials of `a` and `b` and the quasi-Fermi potentials of
     /// `a` and `b`.
-    fn edge_terms(&self, carrier: usize, e: &Edge) -> EdgeTerms {
+    fn edge_terms<const N:usize>(&self, carrier: usize, e: &Edge) -> EdgeTerms<N> {
         let m = self.local.get(e.a).unwrap_or(&self.material);
         let mb = self.local.get(e.b).unwrap_or(&self.material);
         // holes are electrons in potentials of the opposite sign
         let sign = if carrier == 0 { 1.0 } else { -1.0 };
         let offset = if carrier == 0 { 0.0 } else { m.gap / m.vt };
-        let (pa, pb) = (Dual::<4>::var(self.state.psi[e.a], 0) * sign, Dual::<4>::var(self.state.psi[e.b], 1) * sign);
-        let (fa, fb) = (Dual::<4>::var(self.state.phi[carrier][e.a], 2) * sign, Dual::<4>::var(self.state.phi[carrier][e.b], 3) * sign);
+        let var = |v,k| if N==0 { Dual::<N>::c(v) } else { Dual::var(v,k) };
+        let (pa, pb) = (var(self.state.psi[e.a], 0) * sign, var(self.state.psi[e.b], 1) * sign);
+        let (fa, fb) = (var(self.state.phi[carrier][e.a], 2) * sign, var(self.state.phi[carrier][e.b], 3) * sign);
         let longitudinal = pb - pa;
         let (pa, pb) = (pa - self.shift[e.a][carrier], pb - self.shift[e.b][carrier]);
         let offset_b = if carrier == 0 { 0.0 } else { mb.gap / mb.vt };
@@ -772,7 +773,7 @@ impl Simulation {
         // along the current: the equation stays linear in the density at a given potential.
         let rate = if e.b == e.a + 1 { &self.lateral_rate } else { &self.bulk_rate };
         let low = 2.0 / (rate[e.a][carrier] + rate[e.b][carrier]);
-        let mut mobility = Dual::<4>::c(low);
+        let mut mobility = Dual::<N>::c(low);
         let saturation = 0.5*(m.saturation[carrier]+mb.saturation[carrier]);
         if saturation > 0.0 {
             let r = longitudinal * (low / (e.len * saturation));
@@ -792,7 +793,11 @@ impl Simulation {
     /// The flux of a carrier along an edge from `a` to `b`, in carriers per
     /// second and cm of depth, as `exp(A) * M`.
     fn flux(&self, carrier: usize, e: &Edge) -> (Dual<4>, Dual<4>) {
-        let t = self.edge_terms(carrier, e);
+        self.edge_flux(carrier,e)
+    }
+
+    fn edge_flux<const N:usize>(&self, carrier:usize, e:&Edge) -> (Dual<N>,Dual<N>) {
+        let t = self.edge_terms::<N>(carrier, e);
         if t.delta.v >= 0.0 {
             (t.scale + t.la + ln_bernoulli(-t.x), -((-t.delta).exp_m1()))
         } else {
@@ -893,7 +898,20 @@ impl Simulation {
             if at == NONE {
                 continue;
             }
-            let fluxes: Vec<(Dual<4>, Dual<4>)> = edges.iter().map(|e| self.flux(carrier, &self.geometry.edges[*e])).collect();
+            // Once kT is narrow, screening and freeze-out can change markedly
+            // within a gate step. Include their tangent in the cold DC matrix.
+            let implicit = matrix && signal.is_none() && self.controls.thermal.is_none()
+                && self.material.t < 10. && self.material.physics.mobility_model!=MobilityModel::Constant;
+            let gradients:Vec<_> = if implicit {
+                (0..nn).map(|i| [false,true].map(|lateral| self.mobility_gradient(i,carrier,lateral))).collect()
+            } else { Vec::new() };
+            let fluxes: Vec<(Dual<4>, Dual<4>)> = edges.iter().map(|e| {
+                if matrix { self.flux(carrier,&self.geometry.edges[*e]) }
+                else {
+                    let (a,m) = self.edge_flux::<0>(carrier,&self.geometry.edges[*e]);
+                    (Dual::c(a.v),Dual::c(m.v))
+                }
+            }).collect();
             let top = match fixed {
                 Some(f) => f[carrier].clone(),
                 None => {
@@ -931,10 +949,19 @@ impl Simulation {
                         stamp!(at + row, self.columns[other][carrier + 1], d(far));
                         stamp!(at + row, self.columns[node][0], d(own - 2));
                         stamp!(at + row, self.columns[other][0], d(far - 2));
-                        // The DC iteration lags transverse mobility derivatives. The
-                        // quasi-static tangent needs those off-edge columns as well.
                         if let Some(ac) = signal.as_deref_mut() {
-                            self.mobility_derivatives(&self.geometry.edges[*e], carrier, w * m.v, |col, d| ac.add(at + row, col, d));
+                            self.mobility_derivatives(&self.geometry.edges[*e],carrier,w*m.v,|col,d| ac.add(at+row,col,d));
+                        } else if implicit {
+                            let lateral = b==a+1;
+                            let weight = w*m.v*self.mobility_weight(&self.geometry.edges[*e],carrier,lateral);
+                            for i in [a,b] {
+                                let d = gradients[i][usize::from(lateral)];
+                                for j in 0..3 { stamp!(at+row,self.columns[i][j],weight*d[j]); }
+                                if let Some((_,lo,hi,_)) = self.geometry.normal[i].filter(|_| lateral) {
+                                    stamp!(at+row,self.columns[lo][0],weight*d[3]);
+                                    stamp!(at+row,self.columns[hi][0],-weight*d[3]);
+                                }
+                            }
                         }
                     }
                 }
@@ -959,45 +986,58 @@ impl Simulation {
         (r, tops)
     }
 
-    fn mobility_derivatives(&self, edge: &Edge, c: usize, flux: f64, mut add: impl FnMut(usize, f64)) {
+    // Rate derivatives at a node with respect to (psi, Fn, Fp) and
+    // the normal potential difference. Several edge rows share these.
+    fn mobility_gradient(&self, i:usize, c:usize, lateral:bool) -> [f64;4] {
         let m = &self.material;
-        if m.physics.mobility_model == MobilityModel::Constant || flux == 0.0 { return; }
-        let lateral = edge.b == edge.a + 1;
-        let rate = if lateral { &self.lateral_rate } else { &self.bulk_rate };
-        let rates = rate[edge.a][c] + rate[edge.b][c];
-        let mut weight = -flux / rates;
-        if m.saturation[c] > 0.0 {
-            let r = (self.state.psi[edge.a] - self.state.psi[edge.b]).abs() * 2.0 / (edge.len * m.saturation[c] * rates);
-            weight /= if c == 0 { 1.0 + r * r } else { 1.0 + r };
-        }
-        let sign = if c == 0 { 1.0 } else { -1.0 };
-        for i in [edge.a, edge.b] {
-            let mut ion_derivative = self.rate_slope[i][c];
-            if lateral && m.physics.mobility_model == MobilityModel::Surface && self.geometry.normal[i].is_some()
-                && c == usize::from(self.device.donors[i] > self.device.acceptors[i]) {
+        let mut ion = self.rate_slope[i][c];
+        let mut screening = 0.0;
+        let mut field = 0.0;
+        let sign = if c==0 {1.} else {-1.};
+        if let Some((surface,a,b,inv)) = self.geometry.normal[i].filter(|_| lateral && m.physics.mobility_model==MobilityModel::Surface) {
+            if c == usize::from(self.device.donors[i] > self.device.acceptors[i]) {
                 let f = self.ionized[i];
                 let model = self.inversion[i];
-                let inv = self.screening(i,c,0.0);
-                let (lo, hi) = ((f-1e-5).max(0.0), (f+1e-5).min(1.0));
-                ion_derivative = (model.rate(hi,inv)-model.rate(lo,inv))/(hi-lo);
+                let screening_sq = self.screening(i,c,0.);
+                let (lo,hi) = ((f-1e-5).max(0.),(f+1e-5).min(1.));
+                ion = (model.rate(hi,screening_sq)-model.rate(lo,screening_sq))/(hi-lo);
                 let h = 1e-4*m.vt;
-                let d = weight*sign*(model.rate(f,self.screening(i,c,h))-model.rate(f,self.screening(i,c,-h)))/(2.0*h);
-                add(self.columns[i][0],d);
-                add(self.columns[i][c+1],-d);
+                screening = sign*(model.rate(f,self.screening(i,c,h))-model.rate(f,self.screening(i,c,-h)))/(2.*h);
             }
-            for j in 0..3 {
-                let d = ion_derivative * self.ion_slope[i][j];
-                if d != 0.0 { add( self.columns[i][j], weight * d); }
+            let f = sign*inv*(self.state.psi[a]-self.state.psi[b]);
+            if f>0. {
+                let h = 1e-5*f;
+                field = sign*inv*(self.interface_rate(i,surface,c,f+h)-self.interface_rate(i,surface,c,f-h))/(2.*h);
             }
-            if m.physics.mobility_model != MobilityModel::Surface || !lateral { continue; }
-            if let Some((surface, a, b, inv)) = self.geometry.normal[i] {
-                let f = sign * inv * (self.state.psi[a] - self.state.psi[b]);
-                if f <= 0.0 { continue; }
-                let rate = |e| self.interface_rate(i, surface, c, e);
-                let h = 1e-5 * f;
-                let deriv = weight * sign * inv * (rate(f + h) - rate(f - h)) / (2.0 * h);
-                add( self.columns[a][0], deriv);
-                add( self.columns[b][0], -deriv);
+        }
+        let mut d = self.ion_slope[i].map(|s| s*ion);
+        d[0] += screening;
+        d[c+1] -= screening;
+        [d[0],d[1],d[2],field]
+    }
+
+    fn mobility_weight(&self, edge:&Edge, c:usize, lateral:bool) -> f64 {
+        let rate = if lateral { &self.lateral_rate } else { &self.bulk_rate };
+        let rates = rate[edge.a][c]+rate[edge.b][c];
+        let mut weight = -1./rates;
+        let vs = self.material.saturation[c];
+        if vs>0. {
+            let r = (self.state.psi[edge.a]-self.state.psi[edge.b]).abs()*2./(edge.len*vs*rates);
+            weight /= if c==0 { 1.+r*r } else { 1.+r };
+        }
+        weight
+    }
+
+    fn mobility_derivatives(&self, edge:&Edge, c:usize, flux:f64, mut add:impl FnMut(usize,f64)) {
+        if self.material.physics.mobility_model==MobilityModel::Constant || flux==0. { return; }
+        let lateral = edge.b==edge.a+1;
+        let weight = flux*self.mobility_weight(edge,c,lateral);
+        for i in [edge.a,edge.b] {
+            let d = self.mobility_gradient(i,c,lateral);
+            for j in 0..3 { add(self.columns[i][j],weight*d[j]); }
+            if let Some((_,a,b,_)) = self.geometry.normal[i].filter(|_| lateral) {
+                add(self.columns[a][0],weight*d[3]);
+                add(self.columns[b][0],-weight*d[3]);
             }
         }
     }
@@ -1107,7 +1147,7 @@ impl Simulation {
         let parts: Vec<(f64, f64)> = edges
             .iter()
             .map(|e| {
-                let t = self.edge_terms(carrier, &self.geometry.edges[*e]);
+                let t = self.edge_terms::<0>(carrier, &self.geometry.edges[*e]);
                 ((t.scale + t.la + ln_bernoulli(-t.x)).v, (t.scale + t.lb + ln_bernoulli(t.x)).v)
             })
             .collect();
@@ -1300,11 +1340,17 @@ impl Simulation {
             let target: Vec<f64> = from.iter().zip(to).map(|(a, b)| a + (b - a) * next).collect();
             let saved = (self.state.clone(), self.bias.clone());
             let old_shift = self.material.physics.quantum.then(|| self.shift.clone());
-            if self.predict(&target) {
+            let predicted = self.predict(&target);
+            if predicted {
                 self.bias.clone_from(&target);
                 self.hold_contacts();
             } else { self.move_contacts(&target); }
-            match self.settle() {
+            // The secant predicts the coupled solution. A separate Poisson
+            // solve would discard its change along the transport tangent.
+            let solved = if predicted && self.quantum_lines.is_empty() && self.solved.iter().any(|&s| s) && self.newton()? {
+                Ok(1)
+            } else { self.settle() };
+            match solved {
                 Ok(rounds) => {
                     if target.iter().zip(&saved.1).any(|(a,b)| (a-b).abs() > 1e-14) {
                         self.previous = Some((saved.1, saved.0));
