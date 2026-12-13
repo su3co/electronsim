@@ -32,7 +32,7 @@ VDD = 1.2
 PERIOD = 1e-9
 
 
-def netlist(pdk, bits=4, periods=None, *, models=None):
+def netlist(pdk, bits=4, periods=None, *, models=None, period=PERIOD, clock_ramp=50e-12, load=2e-15):
     """The counter of `bits` bits for `periods` clock periods (two more than a full round by default)."""
     pdk = Path(pdk)
     periods = periods or 2**bits + 2
@@ -41,12 +41,12 @@ def netlist(pdk, bits=4, periods=None, *, models=None):
         f'.include "{pdk}/libs.ref/sg13g2_stdcell/spice/sg13g2_stdcell.spice"',
         f"Vdd vdd 0 {VDD}",
         # the reset is let go a quarter of a period before the first rising edge
-        f"Vrst rb 0 pwl(0 0 {0.25 * PERIOD} 0 {0.25 * PERIOD + 50e-12} {VDD})",
-        f"Vclk clk 0 pulse(0 {VDD} {0.5 * PERIOD} 50p 50p {0.5 * PERIOD - 50e-12} {PERIOD})",
+        f"Vrst rb 0 pwl(0 0 {0.25 * period} 0 {0.25 * period + 50e-12} {VDD})",
+        f"Vclk clk 0 pulse(0 {VDD} {0.5 * period} {clock_ramp} {clock_ramp} {0.5 * period - clock_ramp} {period})",
     ]
     for k in range(bits):
         lines.append(f"Xff{k} q{k} qn{k} clk d{k} rb vdd 0 sg13g2_dfrbp_1")
-        lines.append(f"Cq{k} q{k} 0 2f")
+        lines.append(f"Cq{k} q{k} 0 {load}")
     # the carries: c1 = q0, c2 = q0 q1, ...
     lines.append("Xbuf0 d0 qn0 vdd 0 sg13g2_buf_1")
     carry = "q0"
