@@ -68,7 +68,9 @@ def van_der_pol(steps):
             w = 1-eps**2/16+17*eps**4/3072+35*eps**6/884736
             period = 2*np.pi/w
         else:
+            start = perf_counter()
             tr = ckt.tran(0.001,150,tstart=120,tmax=0.001,uic=True)
+            print("van der Pol transient seconds",perf_counter()-start,flush=True)
             a = max(tr["v(x)"])
             period = np.diff(crossings(tr.time,tr["v(x)"],0)).mean()
         print("van der Pol",eps,"period",r.period,"reference",period,"peak",max(r["v(x)"]),
