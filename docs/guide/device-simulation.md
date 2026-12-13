@@ -378,6 +378,27 @@ After calibration, `--check-lengths OUTPUT` changes the grid gate length by the 
 
 The laterally uniform channel implant increasingly overestimates the threshold as length grows. At 500 nm and 300 K the nMOS threshold at 1.2 V drain bias is 418 mV in the grid versus 199 mV measured, with 129 versus 255 µA/µm on-current. The short-device implant extends across the entire longer channel, while the independently calibrated 10 µm section uses the background doping. The measurements constrain the missing length dependence but do not determine a unique lateral dopant profile. The cold cards inherit this systematic error.
 
+#### Joint fit with a held-out gate length
+
+The joint trial uses the long-device background doping and fitted work function for each polarity. It replaces the uniform channel implant with Gaussian pockets at both ends, with a fixed vertical 1/e depth of 30 nm. At the recorded room temperature of 300.15 K, 160 transfer points per polarity span five lengths and both weak and strong inversion. The fit adjusts peak concentration, lateral reach, one electrical-length offset and equal source/drain access resistances. The 180 nm geometry, 233 K and 398 K never enter the objective. The table uses every recorded inversion-polarity transfer and output sweep in validation. Entries give strong-current RMS (%) / weak-current RMS (decades). [Joint calibration example](../../examples/cryo_joint_lengths.py)
+
+| K | L (nm) | MOS | Pocket transfer | PSP transfer | Pocket output | PSP output |
+|---:|---:|---|---:|---:|---:|---:|
+| 233 | 130 | p | 20.97 / 0.670 | 14.57 / 0.244 | 18.55 / 0.157 | 18.52 / 0.299 |
+| 233 | 180 | p | 23.52 / 0.763 | 21.26 / 0.298 | 24.39 / 0.100 | 24.53 / 0.361 |
+| 233 | 10000 | p | 3.42 / 1.346 | 4.76 / 0.214 | 3.96 / 0.081 | 5.18 / 0.107 |
+| 300 | 130 | p | 15.24 / 0.143 | 13.39 / 0.158 | 14.09 / 0.117 | 17.27 / 0.224 |
+| 300 | 150 | p | 13.16 / 0.169 | 21.76 / 0.221 | 12.47 / 0.095 | 25.37 / 0.329 |
+| 300 | 180 | p | 16.43 / 0.199 | 22.92 / 0.235 | 17.34 / 0.059 | 26.29 / 0.323 |
+| 300 | 500 | p | 11.72 / 0.358 | 10.43 / 0.230 | 15.03 / 0.109 | 13.42 / 0.265 |
+| 300 | 1200 | p | 5.23 / 0.394 | 5.06 / 0.193 | 6.05 / 0.070 | 5.41 / 0.181 |
+| 300 | 10000 | p | 1.71 / 0.597 | 3.46 / 0.161 | 1.69 / 0.031 | 3.64 / 0.132 |
+| 398 | 130 | p | 11.78 / 0.070 | 8.35 / 0.288 | 11.55 / 0.085 | 8.77 / 0.079 |
+| 398 | 180 | p | 11.11 / 0.044 | 15.48 / 0.351 | 12.03 / 0.041 | 18.68 / 0.154 |
+| 398 | 10000 | p | 1.94 / 0.203 | 4.10 / 0.640 | 1.41 / 0.009 | 4.27 / 0.175 |
+
+The pMOS fit converged in 15 iterations at 1.19 × 10¹⁸ cm⁻³, 30.7 nm lateral reach, 61.3 nm electrical length at drawn 130 nm and the lower bound of zero access resistance. At 180 nm and 300 K the strong transfer/output errors fall from 53.28%/58.60% to 16.43%/17.34%. All 24 pMOS strong-inversion errors meet the 1.5× PSP bound. Four weak-inversion errors exceed 0.5 decade. At 130 nm and 300 K, the strong-transfer and output errors worsen from 13.35%/11.02% to 15.24%/14.09%, and on-current falls from 166.83 to 154.26 µA/µm against 193.24 measured. These errors rule out replacing the card-generating sections.
+
 ### Standard cells
 
 Run `python examples/cryo_recenter.py --pdk DIR` to compare the extracted cards and typical PSP in the kit's unchanged cells. The substitution scales the transistor by total width, corrects threshold for measured finger-width dependence, and adds area and perimeter junction charge, Miller fringe capacitance and empirical gate current. The corrections come from the 300 K transistor and junction fixtures and the process specification. Their temperature dependence below 233 K is unmeasured. [Substitution file and provenance](../../examples/data/sg13-cryo)
