@@ -329,6 +329,9 @@ The room-temperature pocket fit reached 3.25 × 10¹⁸ cm⁻³ with a lateral 1
 
 | Short-device trial | K | Inversion transfer, % / decades | Inversion output, % / decades | Opposite-gate transfer, decades |
 |---|---:|---:|---:|---:|
+| Selected nMOS | 233 | 26.06 / 1.312 | 27.93 / 1.109 | 9.617 |
+| Selected nMOS | 300 | 22.87 / .628 | 20.52 / .653 | 5.234 |
+| Selected nMOS | 398 | 24.09 / .259 | 18.93 / .285 | 1.285 |
 | nMOS pocket | 233 | 21.74 / .721 | 25.70 / .566 | 8.039 |
 | nMOS pocket | 300 | 18.62 / .265 | 15.72 / .243 | 4.279 |
 | nMOS pocket | 398 | 34.64 / .372 | 29.94 / .253 | 1.053 |
@@ -395,6 +398,8 @@ At 1.20 V and 25 °C, 81 of 84 reference cells produced measurements. The full r
 | Pin capacitance, both edges | 378 | 15.11% | 28.56% |
 | State leakage | 597 | 5.77% | 8.82% |
 | Internal energy | 26,086 | 58.75% | 277.87% |
+| All sequential constraints | 1,852 | 5.85% | 52.82% |
+| Minimum pulse width (included above) | 124 | 0.99% | 21.57% |
 
 Both delay polarities meet the 5% median and 15% tail targets. For slew, the rising 95th percentile is 9.98% and the falling one is 15.08%. Pin capacitance is typically low (median signed deviation −14.90%). Capacitance depends on the integration window and output feedback. For the inverter's rising input, integrating until the output settles gives 3.80 fF, integrating the input ramp gives 2.99 fF and the kit gives 2.92 fF. The whole-library 5% capacitance target remains unmet.
 
@@ -403,6 +408,38 @@ The inverter at 18.6 ps input slew and 1 fF load gives 4.337 and −1.248 fJ on 
 The two integrated clock gates (`lgcp_1`, `slgcp_1`) require an internal state-table fixture. The scan flip-flop with both asynchronous set and reset (`sdfbbp_1`) requires dual-control preparation and checks. All three are absent. The six `ebufn` and `einvn` drive variants omit high-impedance enable/disable arcs and associated power; these require an external drive fixture. At 25 °C one input-power table for `antennanp` failed to converge. Six leakage conditions for `dllr_1` and one each for the four single-reset scan variants had no reachable state under their reference conditions. The counter flip-flop, single-reset scan flip-flops and latches have measured sequential timing. Each JSON identifies omissions specific to its corner.
 
 These are typical-process, reference-arc libraries. The 77 and 4.2 K predictions rely on the extrapolated cards and room-temperature parasitic assumptions. The lowest supplied SG13G2 device measurement is 233 K.
+
+### Timing with the cold cards
+
+Each card library includes 75 cells. Six additional kit cells contain a transistor drawn at a length outside the 130 nm extraction. They are `decap_4`, `decap_8`, `dlygate4sd2_1`, `dlygate4sd3_1`, `o21ai_1` and `sighold`. The generator reports the incompatible geometry for each. For the matched delay points, changing from 25 °C PSP to the 300 K cards costs 6.33% median / 17.04% P95 on rising delays and 8.51% / 16.58% on falling delays. Rising-slew differences are 11.90% / 16.93% and falling-slew differences 6.51% / 16.43%.
+
+Each entry below gives **rising delay (ps) / output slew (ps) / mean state leakage (pW)**. All five drive 1 fF at 1.2 V with 18.6 ps input slew. The XOR uses A with B low. The flip-flop uses CLK to Q. Leakage averages the published state-group values. The PSP column uses exactly 300 K.
+
+| Cell and arc | PSP 300 K | Card 300 K | Card 77 K | Card 4.2 K |
+|---|---:|---:|---:|---:|
+| `inv_1` A→Y | 19.41 / 11.02 / 63.87 | 19.39 / 11.53 / 42.55 | 17.41 / 9.03 / 37.54 | 15.95 / 8.10 / 37.54 |
+| `nand2_1` A→Y | 22.13 / 14.14 / 81.37 | 22.75 / 14.66 / 65.33 | 19.92 / 11.14 / 60.00 | 18.07 / 9.83 / 59.99 |
+| `nor2_1` A→Y | 43.85 / 28.95 / 83.14 | 41.67 / 28.14 / 73.12 | 32.30 / 20.36 / 67.96 | 27.59 / 16.83 / 67.93 |
+| `xor2_1` A→X | 69.50 / 31.56 / 184.31 | 60.28 / 29.79 / 147.49 | 50.20 / 21.56 / 135.56 | 44.24 / 17.82 / 135.47 |
+| `dfrbp_1` CLK→Q | 181.00 / 19.41 / 558.70 | 154.83 / 16.35 / 447.79 | 126.24 / 11.06 / 406.50 | 107.82 / 9.09 / 406.48 |
+
+| `dfrbp_1`, rising D and CLK, 18.6 ps slew on each | PSP 300 K | Card 300 K | Card 77 K | Card 4.2 K |
+|---|---:|---:|---:|---:|
+| Setup (ps) | 121.02 | 88.97 | 68.22 | 57.32 |
+| Hold (ps) | −43.62 | −41.62 | −35.11 | −32.18 |
+
+### Four-bit counter in OpenSTA
+
+Add `--counter` to run OpenSTA and the matching transistor netlist. The example accepts `--sta PATH`, otherwise searches for `sta` and skips the timing-tool comparison if unavailable. It links four resettable flip-flops, a buffer, two AND gates and three XOR gates. Both descriptions use a 50 ps rail-to-rail clock ramp (30 ps from 20% to 80%), 2 fF on every output bit and an ideal clock net. STA measures the maximum clock-to-Q3 delay and the worst setup-limited register-to-register period with reset inactive. The transient measures the slower Q3 transition at 1 GHz, then bisects the period to a bracket narrower than 1 ps. A passing period must count correctly on all 18 edges, including carry and wraparound. [Structural Verilog](../../examples/data/sg13-cryo/counter4.v) · [Timing comparison](../../examples/cryo_counter_timing.py)
+
+| Model | Clock→Q3, STA / transient (ps) | Minimum period, STA (ps) | Transient failing / passing period (ps) | Absolute error, delay / period |
+|---|---:|---:|---:|---:|
+| PSP 300 K | 203.93 / 205.49 | 601.75 | 591.54 / 592.41 | 0.76% / 1.58% |
+| Card 300 K | 178.06 / 178.84 | 524.22 | 504.57 / 505.45 | 0.44% / 3.71% |
+| Card 77 K | 145.27 / 145.98 | 417.32 | 400.04 / 400.92 | 0.48% / 4.09% |
+| Card 4.2 K | 124.64 / 125.37 | 354.04 | 338.55 / 339.43 | 0.58% / 4.30% |
+
+OpenSTA read all generated corners without library warnings. All eight comparisons meet the 10% target against the corresponding transistor model. Period errors use the passing edge of the transient bracket. Agreement here tests the Liberty representation of each circuit model; cold silicon timing remains unmeasured.
 
 ## Circuits with an extracted card
 
