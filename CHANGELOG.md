@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Variable-step second-order Gear integration for circuit transients with `.options method=gear`.
+
 - Liberty input capacitance can include charge through output settling. The SG13G2 guide compares pin states, the integration window and routed-metal estimates across 199 input pins. [Capacitance controls](docs/guide/device-simulation.md#pin-charge-feedback-and-cell-wiring)
 
 - Sequential Liberty power assigns hidden transitions to input pins and shares visible event energy among switching outputs. A traced power example checks individual cells and the whole accumulator. [Power measurements](docs/guide/device-simulation.md#counter-power-from-measured-switching-activity)

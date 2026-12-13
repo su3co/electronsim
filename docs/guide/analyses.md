@@ -42,6 +42,12 @@ restarts with a short backward-Euler step. `tmax` bounds the step (by default
 the smaller of `tstep` and a fiftieth of the run). The result holds the time
 points the integrator chose.
 
+Select second-order Gear integration with `.options method=gear`. It uses two
+accepted charge or flux values and their actual step lengths. The first
+step and the first step after a source corner use backward Euler. For example,
+`es.Circuit("R1 out 0 1k\nC1 out 0 1u ic=1\n.options method=gear").tran(1e-5, 1e-3, uic=True)`
+discharges a capacitor for one time constant.
+
 The run starts from the operating point with the sources at their value at
 time zero; with `uic` it starts from `.ic` and the `ic=` of capacitors and
 inductors instead.

@@ -465,7 +465,10 @@ impl Engine {
             // predictor: linear extrapolation of the last two points
             let xp: Option<Vec<f64>> = xprev.as_ref().map(|(xo, ho)| (0..self.n).map(|i| x[i] + (x[i] - xo[i]) * h / ho).collect());
             let mut xn = xp.clone().unwrap_or_else(|| x.clone());
-            let ld = Load { dc: false, a0: if trap { 2.0 / h } else { 1.0 / h }, trap, time: t + h, src_scale: 1.0, gmin: o.gmin, gshunt: 0.0, init: false, uic: false, tran_op: false };
+            let gear = o.method == "gear" && xprev.is_some();
+            let ld = if gear {
+                Load::gear(h, xprev.as_ref().unwrap().1, t + h, o.gmin)
+            } else { Load { dc: false, a2: 0.0, a0: if trap { 2.0 / h } else { 1.0 / h }, trap, time: t + h, src_scale: 1.0, gmin: o.gmin, gshunt: 0.0, init: false, uic: false, tran_op: false } };
             match self.newton(&mut xn, ld, o.itl4.max(10)) {
                 Err(e) => {
                     res.rejected += 1;
@@ -493,10 +496,12 @@ impl Engine {
                     // derivative does not see.
                     let mut err = 0.0f64;
                     let floor = 0.01 * vglob;
-                    let third = trap && !delayed && older.is_some() && xprev.is_some();
+                    let third = (trap || gear) && !delayed && older.is_some() && xprev.is_some();
                     if third {
                         let ((x1, h1), (x2, h2)) = (xprev.as_ref().unwrap(), older.as_ref().unwrap());
-                        let scale = h * h * h / (2.0 * (h + h1 + h2));
+                        // The derivative of the quadratic interpolant at the new point
+                        // misses h(h+h1) times the third divided difference.
+                        let scale = if gear { h * (h + h1) / ld.a0 } else { h * h * h / 2.0 } / (h + h1 + h2);
                         for i in 0..self.n {
                             if self.is_voltage[i] {
                                 let (d1a, d1b, d1c) = ((xn[i] - x[i]) / h, (x[i] - x1[i]) / h1, (x1[i] - x2[i]) / h2);
@@ -1110,6 +1115,24 @@ Q1 c b e qn
         for (t, x) in r.time.iter().zip(&r.x) {
             let exact = (-alpha * t).exp() * ((wd * t).cos() + alpha / wd * (wd * t).sin());
             assert!((x[k] - exact).abs() < 5e-3, "t {t}: {} vs {exact}", x[k]);
+        }
+    }
+
+    #[test]
+    fn gear_converges_quadratically_on_a_discharging_capacitor() {
+        let mut last = 0.0;
+        for steps in [32, 64, 128, 256] {
+            let mut e = engine("RC decay
+R1 x 0 1
+C1 x 0 1 ic=1
+.options method=gear
+");
+            let h = 1.0 / steps as f64;
+            let r = e.tran(h, 1.0, 0.0, Some(h), true).unwrap();
+            let error = (r.x.last().unwrap()[0] - (-1.0_f64).exp()).abs();
+            println!("Gear steps {steps}, endpoint error {error:.9e}");
+            if last > 0.0 { assert!((3.7..4.3).contains(&(last / error))); }
+            last = error;
         }
     }
 

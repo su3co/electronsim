@@ -49,7 +49,7 @@ except its bipolar transistors, which are VBIC models.
 | DC sweep, one or two sources | yes |
 | AC | yes |
 | Transient, trapezoidal, adaptive | yes |
-| Gear integration | no |
+| Gear integration | yes, variable-step BDF2 |
 | Noise with per-device contributions | yes |
 | Transfer function | yes |
 | S-parameters of a circuit (`.sp` between RF ports, or between named nodes from Python), written as a Touchstone file | yes: each port with its own reference resistance |
@@ -197,6 +197,6 @@ In the order planned:
    on it. The measurement below sets the bar: a GPU thread per system only
    matches some tens of CPU threads.
 3. `.measure`, lossy and coupled lines.
-4. Gear integration; periodic steady state; sensitivity.
+4. Periodic steady state; sensitivity.
 5. Co-simulation with atomsim: a MEMS device as a circuit element with its
    mechanics solved alongside.

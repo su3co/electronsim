@@ -313,3 +313,9 @@ def test_the_command_stops_quietly_when_its_reader_does():
     p.wait(timeout=120)
     assert "Traceback" not in err and "panicked" not in err, err
     assert p.returncode in (0, -signal.SIGPIPE), (p.returncode, err)
+
+
+def test_gear_integrates_a_capacitor_discharge_to_second_order():
+    ckt = es.Circuit("R1 x 0 1\nC1 x 0 1 ic=1\n.options method=gear")
+    errors = [abs(ckt.tran(h, 1, tmax=h, uic=True)["v(x)"][-1] - np.exp(-1)) for h in (1/64, 1/128)]
+    assert 3.8 < errors[0] / errors[1] < 4.2

@@ -334,8 +334,10 @@ fn delayed(hist: &[[f64; 3]], t: f64) -> (f64, f64) {
 pub struct Load {
     /// DC: capacitors open, inductors shorted.
     pub dc: bool,
-    /// Integration coefficient: `1/h` (backward Euler) or `2/h` (trapezoidal).
+    /// Coefficient of the present charge in its time derivative.
     pub a0: f64,
+    /// Coefficient of the charge two accepted steps back (BDF2).
+    pub a2: f64,
     pub trap: bool,
     pub time: f64,
     /// Factor on the independent sources (source stepping).
@@ -354,8 +356,13 @@ pub struct Load {
 }
 
 impl Load {
+    pub(crate) fn gear(h: f64, previous: f64, time: f64, gmin: f64) -> Load {
+        let fraction = h / (h + previous);
+        Load { dc: false, a0: (1.0 + fraction) / h, a2: fraction / previous, time, ..Load::dc(gmin) }
+    }
+
     pub fn dc(gmin: f64) -> Load {
-        Load { dc: true, a0: 0.0, trap: false, time: 0.0, src_scale: 1.0, gmin, gshunt: 0.0, init: false, uic: false, tran_op: false }
+        Load { dc: true, a0: 0.0, a2: 0.0, trap: false, time: 0.0, src_scale: 1.0, gmin, gshunt: 0.0, init: false, uic: false, tran_op: false }
     }
 }
 
@@ -392,6 +399,7 @@ pub struct Engine {
     /// Charge (or flux) of each storage branch: this iteration, previous step.
     q0: Vec<f64>,
     q1: Vec<f64>,
+    q2: Vec<f64>,
     /// Current (or inductor voltage) of each storage branch.
     i0: Vec<f64>,
     i1: Vec<f64>,
@@ -692,7 +700,7 @@ impl Engine {
         let mut solver = solver;
         solver.reuse = linear;
         solver.method = ckt.options.solver;
-        Ok(Engine { ckt, names, n, is_voltage, elems, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, bp_req: vec![], fault: None, batch: None })
+        Ok(Engine { ckt, names, n, is_voltage, elems, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, bp_req: vec![], fault: None, batch: None })
     }
 
     #[inline]
@@ -717,6 +725,10 @@ impl Engine {
 
     /// Stamp a branch: `value` is its current or charge at the controlling
     /// voltages `vc`, `der` the derivatives.
+    fn derivative(&self, ld: &Load, st: usize, q: f64) -> f64 {
+        ld.a0 * (q - self.q1[st]) - ld.a2 * (self.q1[st] - self.q2[st]) - if ld.trap { self.i1[st] } else { 0.0 }
+    }
+
     fn stamp(&mut self, b: &Branch, value: f64, der: &[f64], vc: &[f64], ld: &Load) {
         let (i, scale) = match b.charge {
             None => (value, 1.0),
@@ -726,7 +738,7 @@ impl Engine {
                     self.i0[st] = 0.0;
                     return;
                 }
-                let i = ld.a0 * (value - self.q1[st]) - if ld.trap { self.i1[st] } else { 0.0 };
+                let i = self.derivative(ld, st, value);
                 self.i0[st] = i;
                 (i, ld.a0)
             }
@@ -793,7 +805,7 @@ impl Engine {
                         for (_, m, sl) in coupled.iter() {
                             self.add(*sl, -ld.a0 * m);
                         }
-                        let hist = -ld.a0 * self.q1[*st] - if ld.trap { self.i1[*st] } else { 0.0 };
+                        let hist = self.derivative(ld, *st, 0.0);
                         self.rhs[*br] += hist;
                         self.i0[*st] = v(*a) - v(*b);
                     }
@@ -1075,7 +1087,7 @@ impl Engine {
                         for (l, cs) in &o.charge {
                             let q = st.inst.q[*l];
                             self.q0[*cs] = q;
-                            let i = ld.a0 * (q - self.q1[*cs]) - if ld.trap { self.i1[*cs] } else { 0.0 };
+                            let i = self.derivative(ld, *cs, q);
                             self.i0[*cs] = i;
                             st.inst.rhs[*l] -= i;
                         }
@@ -1134,6 +1146,7 @@ impl Engine {
     /// Accept the last load as a time point: its charges and currents
     /// become the history of the next step.
     pub fn accept(&mut self, x: &[f64]) {
+        std::mem::swap(&mut self.q2, &mut self.q1);
         self.q1.copy_from_slice(&self.q0);
         self.i1.copy_from_slice(&self.i0);
         let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
