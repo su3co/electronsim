@@ -187,7 +187,7 @@ def test_counter_activity_includes_simultaneous_pin_transitions(tmp_path, monkey
     class Count:
         time = np.array([0., 1e-9, 2e-9])
         def __getitem__(self, signal):
-            return [0.,1.2,0.] if signal=="v(q0)" else [0.,0.,0.]
+            return np.array([0.,1.2,0.] if signal=="v(q0)" else [0.,0.,0.])
     path=tmp_path/"activity.vcd"
     export(path,Count(),0.,2e-9,1.2)
     body=path.read_text()
