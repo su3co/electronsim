@@ -515,6 +515,20 @@ The 300 K comparisons below list PSP / physical grid at the same biases. The lar
 
 All lengths and temperatures use the same physical changes. No cold SG13G2 process-corner device or timing measurements are available. The cold distributions are extrapolations. [Extraction example](../../examples/cryo_process.py)
 
+### Threshold and current-factor mismatch
+
+The kit supplies one-sigma coefficients of 3.9 and 2.2 mV·µm for the nMOS and pMOS threshold offsets, and 0.005 and 0.0033 µm for their relative current-factor variations. Each standard deviation scales with the inverse square root of the total device area, including parallel multiplicity. On a `CRYOEKV` instance, `delvto` shifts the threshold magnitude in volts and positive `factuo` multiplies the current factor. The Monte Carlo substitution draws both independently for every transistor. The kit PSP mismatch section also varies width and length by 4 and 2 nm RMS, respectively. Fixed-length cold cards retain their extracted geometry.
+
+The table gives the sample standard deviation of rising / falling propagation delay, in ps, over 128 draws (seed 17). Each cell uses the first unconditional combinational timing arc, the middle tabulated input slew of 329.4 ps and output load of 64.8 fF. At 300 K, rising-edge spread is smaller for all three card cells than for PSP. Cold runs hold the room-temperature mismatch coefficients fixed. Their spread measures the change in circuit sensitivity with temperature under that assumption.
+
+| Cell | PSP 300 K (ps) | Card 300 K (ps) | Card 4.2 K (ps) |
+|---|---:|---:|---:|
+| Inverter | 5.94 / 6.69 | 3.91 / 6.14 | 3.06 / 5.90 |
+| NAND2 | 6.02 / 9.01 | 3.94 / 8.93 | 3.09 / 7.84 |
+| NOR2 | 8.51 / 6.92 | 5.28 / 6.31 | 3.96 / 5.92 |
+
+P. ’t Hart, M. Babaie, E. Charbon, A. Vladimirescu and F. Sebastiano studied subthreshold mismatch in nanometre CMOS at cryogenic temperatures (ESSDERC 2019, pp. 98–101). The available kit and local literature do not establish a measured temperature multiplier for SG13G2. The fixed-coefficient study above supplies no such measurement. [Monte Carlo example](../../examples/cryo_mismatch.py)
+
 ### A design through synthesis and timing
 
 The offline example is a 12-bit enabled sample accumulator with asynchronous reset. Yosys maps against the typical kit library restricted to cells usable in every selected library. The resulting 87 cells occupy 1,339.03 µm² by their Liberty areas, including 12 flip-flops and eight O21AI gates. OpenSTA reads the same structural netlist at every operating point. The table uses a 50 ps full clock ramp, ideal clocks, no external output loads and no wire parasitics. Each row reports hold and power at its own minimum register-to-register setup period. Non-clock primary inputs have 0.10 transitions per cycle and 50% duty. OpenSTA propagates this activity, so these are workload assumptions.

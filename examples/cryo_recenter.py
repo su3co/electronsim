@@ -9,6 +9,7 @@ the warm device fit and holdouts, and --extract OUTPUT for the cold cards.
 import argparse
 import json
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 from pathlib import Path
@@ -481,7 +482,7 @@ def card_filename(pol, nm):
     return f"{pol}mos.json" if nm == 130 else f"{pol}mos-{nm}nm.json"
 
 
-def substitution(pdk, cards, layout_ratios=None):
+def substitution(pdk, cards, layout_ratios=None, *, mismatch=False):
     """A standalone SPICE include with a distinct model for each drawn length."""
     lines = ["* SG13G2 LV cold substitution from calibrated device grids and 300 K layout C-V"]
     for pol, lengths in cards.items():
@@ -490,6 +491,15 @@ def substitution(pdk, cards, layout_ratios=None):
         sign = 1 if pol=="n" else -1
         amplitude, edge = width_shift(pdk,pol)
         instances = {}
+        if mismatch:
+            params=(pdk/"libs.tech/ngspice/models/sg13g2_moslv_mismatch.lib").read_text()
+            def coefficient(key):
+                m=re.search(rf"^\s*\.param\s+sg13g2_lv_{pol}mos_{key}_mm\s*=\s*([-+.\deE]+)",
+                            params,re.I|re.M)
+                if not m:
+                    raise ValueError(f"Missing {pol}MOS mismatch coefficient {key}")
+                return float(m[1])
+            avt,abeta=coefficient("delvto"),coefficient("factuo")
         for nm, card in sorted(lengths.items()):
             if card["polarity"] != pol or abs(card["length_um"]*1000-nm) > 1e-9:
                 raise ValueError(f"{pol}MOS {nm} nm card has incompatible reference geometry")
@@ -499,9 +509,15 @@ def substitution(pdk, cards, layout_ratios=None):
             threshold = parameters.pop("vth0")
             lines.append(device.ekv_model(name,parameters).removesuffix(")") + f" vth0={{{threshold}+dwth}})")
             instances[nm] = [f"Mc d g s b {name} w={{w}} l={{l}} m={{m}}"]
+            if mismatch:
+                instances[nm][0]+=" delvto={delvto+dv_mm} factuo={factuo*gain_mm}"
             if fringe:
                 instances[nm].extend(f"Cg{end} g {end} {{m*w*{fringe:.12g}}}" for end in ("d","s"))
         lines.append(f".subckt sg13_lv_{pol}mos d g s b w=1u l=.13u ng=1 m=1 ad=0 as=0 pd=0 ps=0")
+        if mismatch:
+            lines[-1]+=" delvto=0 factuo=1"
+            lines.append(f".param dv_mm={{agauss(0,{avt:.12g}/sqrt(m*w*l*1e12),1)}}")
+            lines.append(f".param gain_mm={{agauss(1,{abeta:.12g}/sqrt(m*w*l*1e12),1)}}")
         # The default model also enforces its reference length. An unmatched
         # instance therefore fails the same geometry check as a bare EKV device.
         for i,nm in enumerate(n for n in instances if n != 130):

@@ -254,3 +254,28 @@ def test_kit_corner_changes_have_the_expected_polarity_and_layout_scaling(pdk, m
             a,b,_=layout_capacitances(pdk,pol,card,ratios)
             assert a/area==pytest.approx(ratios["cjorbot"])
             assert b/perimeter==pytest.approx(ratios["cjorsti"])
+
+
+def test_mismatch_wrapper_draws_independent_reproducible_devices(pdk,monkeypatch):
+    import json
+    from electronsim import Circuit
+    examples=Path(__file__).resolve().parents[1]/"examples"
+    monkeypatch.syspath_prepend(str(examples))
+    from cryo_recenter import substitution
+    if not (pdk/"libs.tech/ngspice/models/sg13g2_moslv_mismatch.lib").is_file():
+        pytest.skip("SG13G2 mismatch model is absent")
+    cards={p:{130:json.loads((examples/f"data/sg13-cryo/{p}mos.json").read_text())} for p in ("n","p")}
+    body=substitution(pdk,cards,mismatch=True)+"""
+V1 d1 0 1.2
+V2 d2 0 1.2
+Vg g 0 .9
+X1 d1 g 0 0 sg13_lv_nmos w=.5u l=130n
+X2 d2 g 0 0 sg13_lv_nmos w=.5u l=130n
+"""
+    c=Circuit(body)
+    draws=c.monte_carlo(12,signals=["i(v1)","i(v2)"],seed=5)
+    assert not draws.failed
+    assert np.std(draws["i(v1)"])>0
+    assert not np.array_equal(draws["i(v1)"],draws["i(v2)"])
+    again=c.monte_carlo(12,signals=["i(v1)"],seed=5)
+    np.testing.assert_array_equal(draws["i(v1)"],again["i(v1)"])

@@ -31,7 +31,7 @@ curve and its switching into a second inverter.
 
 `cryo_process.py --pdk DIR --sections TYPICAL --out OUTPUT` calibrates the slow, fast and mixed process shifts at 300 K and extracts cards over three temperatures. Pass `--calibrate-only` to inspect the threshold and drive shifts or `--extract-only` to reuse the saved sections. Select a generated directory with `cryo_liberty.py --process ss --card-dir OUTPUT/ss`. [Physical assumptions](device-simulation.md#process-corners)
 
-`cryo_liberty.py --pdk DIR --out OUTPUT --threads 8` generates the typical PSP comparison and the 300, 77 and 4.2 K card libraries. Add `--counter` for OpenSTA and a matching transistor-level period sweep. Pass `--sta PATH` to select the OpenSTA executable. [Cell tables, coverage and timing results](device-simulation.md#characterising-cells-to-liberty)
+`cryo_liberty.py --pdk DIR --out OUTPUT --threads 8` generates the typical PSP comparison and the 300, 77 and 4.2 K card libraries. Add `--counter` for OpenSTA and a matching transistor-level period sweep. Pass `--sta PATH` to select the OpenSTA executable. With `--monte-carlo 128 --seed 17`, the example measures inverter, NAND2 and NOR2 delay spread using the process mismatch model and independent card-instance offsets. [Cell tables, coverage and timing results](device-simulation.md#characterising-cells-to-liberty)
 
 ## Mismatch of a current mirror
 

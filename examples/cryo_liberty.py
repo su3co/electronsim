@@ -120,6 +120,8 @@ def main():
     ap.add_argument("--process",choices=REFERENCE,default="tt",help="select the process; mixed corners use the typical supply and reference axes")
     ap.add_argument("--card-dir",type=Path,help="directory of the selected process substitution")
     ap.add_argument("--sta",help="OpenSTA executable (default: sta on PATH)")
+    ap.add_argument("--monte-carlo",type=int,metavar="N",help="measure mismatch delay spread for combinational cells")
+    ap.add_argument("--seed",type=int,default=17,help="first Monte Carlo sample seed")
     ap.add_argument("--counter",action="store_true",help="compare counter STA and transistor timing")
     args=ap.parse_args()
     pdk=args.pdk.resolve()
@@ -135,6 +137,10 @@ def main():
         ap.error("temperature must be positive and finite")
     args.out.mkdir(exist_ok=True,parents=True)
     cells=["sg13g2_"+c.removeprefix("sg13g2_") for c in args.cells] if args.cells else None
+    if args.monte_carlo is not None:
+        from cryo_mismatch import run
+        run(args,pdk,reference,spice,cells)
+        return
     sta=shutil.which(args.sta or "sta")
     reference_k = float(reference.attr("nom_temperature")) + 273.15
     if not sta and (args.counter or args.sta):
