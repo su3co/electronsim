@@ -129,6 +129,7 @@ took.
 | `surface_scatterers` | sheet density of charged scatterers at a planar Si/insulator interface, cm⁻² | 0 |
 | `interface_traps` | `donor` and `acceptor` bands. Each accepts `uniform`, `edge` (cm⁻² eV⁻¹), and the exponential edge `width` (eV). | absent |
 | `quantum` | solve normal inversion subbands self-consistently with Poisson and transport | false |
+| `saturation_velocity_scale` | positive multiplier on both carrier saturation velocities at the local temperature | 1 |
 | `velocity_saturation` | the drift velocity saturates with the field along the current | on |
 | `recombination` | Shockley-Read-Hall recombination when both carriers are solved | on |
 | `band_gap`, `nc`, `nv`, `permittivity` | overrides of the silicon values at the temperature of the run | |

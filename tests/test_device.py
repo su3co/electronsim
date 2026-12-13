@@ -511,3 +511,16 @@ def test_counterdoped_junction_pockets_raise_the_channel_barrier():
     pocket = device.mosfet(300., bias, **geometry, pocket_doping=2e18,
                            pocket_reach=30e-7, pocket_depth=30e-7)
     assert 0 < pocket.current("drain")[0] < base.current("drain")[0]
+
+
+def test_process_saturation_velocity_scale_changes_high_field_drive():
+    from electronsim import device
+    section = dict(structure=dict(gate_length=.13e-4,growth=1.5,
+                                  surface_spacing=1e-7,junction_spacing=4e-7))
+    v=[[1.2,1.2,0.,0.]]
+    for t in (300.,77.):
+        typical=device.grid_current(section,t,v)[0]
+        slow=device.grid_current(dict(section,physics=dict(saturation_velocity_scale=.7)),t,v)[0]
+        assert 0 < slow < typical
+    with pytest.raises((RuntimeError,ValueError),match="saturation_velocity_scale"):
+        device.grid_current(dict(section,physics=dict(saturation_velocity_scale=0.)),300.,v)

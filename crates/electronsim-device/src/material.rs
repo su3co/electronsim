@@ -57,6 +57,9 @@ pub struct Physics {
     /// that the drift velocity saturates (by default at the saturation
     /// velocity of silicon at the temperature of the run).
     pub velocity_saturation: bool,
+    /// Process multiplier on the silicon saturation velocities, preserving
+    /// their temperature dependence when no absolute override is supplied.
+    pub saturation_velocity_scale: f64,
     pub electron_saturation_velocity: Option<f64>,
     pub hole_saturation_velocity: Option<f64>,
     /// Recombination through traps at mid-gap (Shockley-Read-Hall), when
@@ -91,6 +94,7 @@ impl Default for Physics {
             electron_mobility: 400.0,
             hole_mobility: 150.0,
             velocity_saturation: true,
+            saturation_velocity_scale: 1.,
             electron_saturation_velocity: None,
             hole_saturation_velocity: None,
             recombination: true,
@@ -200,7 +204,11 @@ impl Material {
         let mobile = if physics.tail_mobile { all.clone() } else { [band.clone(), band] };
         let vn = physics.electron_saturation_velocity.unwrap_or_else(|| silicon_saturation_velocity(t));
         let vp = physics.hole_saturation_velocity.unwrap_or_else(|| 0.8 * silicon_saturation_velocity(t));
-        let saturation = if physics.velocity_saturation { [vn, vp] } else { [0.0, 0.0] };
+        let scale=physics.saturation_velocity_scale;
+        if !(scale.is_finite() && scale>0.) {
+            bail!("saturation_velocity_scale must be finite and positive");
+        }
+        let saturation = if physics.velocity_saturation { [scale*vn, scale*vp] } else { [0.0, 0.0] };
         Ok(Material {
             t,
             vt: kt,
