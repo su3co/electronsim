@@ -25,22 +25,34 @@ Mn out g 0 0 nch
 .options reltol=1e-9 vntol=1e-12 abstol=1e-16""")
 
 
-def compare_shooting(case,steps):
+def compare_shooting(case,steps,direct):
     c,f,h,guard=(rectifier_circuit(),1e3,25,102) if case=="rectifier" else (amplifier(300,0.06,False),F1,5,10)
     start=perf_counter()
     hb=c.hb(f,h,guard=guard)
     hb_seconds=perf_counter()-start
     start=perf_counter()
-    # BDF2 has an O(h²) phase error. Combine two independent meshes
-    # to resolve weak harmonics without subtracting nearly equal capacitor
-    # charges on an excessively fine time grid.
-    coarse=c.pss(1/f,steps=steps//2).harmonics("v(out)")[:h+1]
-    fine=c.pss(1/f,steps=steps).harmonics("v(out)")[:h+1]
+    if direct:
+        bench=c
+        offset=0.
+        if case=="rectifier":
+            # The physical output is about 0.75 V with sub-mV ripple.
+            # Translate the source and load reference together. The linear
+            # capacitor's DC charge changes by a constant; dQ/dt is identical.
+            offset=0.75
+            net=c.netlist.replace("Vin in 0","Vin in ref").replace("Rload out 0","Rload out ref")
+            bench=Circuit(net+f"\nVref ref 0 {-offset}\n",title=False)
+        ref=bench.pss(1/f,steps=steps).harmonics("v(out)")[:h+1]
+        ref[0]+=offset
+    else:
+        # BDF2 has an O(h²) phase error. Combine two independent meshes to
+        # resolve weak harmonics using the original circuit reference.
+        coarse=c.pss(1/f,steps=steps//2).harmonics("v(out)")[:h+1]
+        fine=c.pss(1/f,steps=steps).harmonics("v(out)")[:h+1]
+        ref=(4*fine-coarse)/3
     shoot_seconds=perf_counter()-start
-    ref=(4*fine-coarse)/3
     computed=np.array([hb.coefficient("v(out)",k) for k in range(h+1)])
     print(case,"HB / shooting seconds",hb_seconds,shoot_seconds,"updates",hb.meta["iterations"],"scaled residual",hb.meta["mismatch"],flush=True)
-    print("shooting meshes",steps//2,steps,flush=True)
+    print("shooting mesh sizes",[steps] if direct else [steps//2,steps],flush=True)
     for k in range(6):
         print(k,"magnitude",abs(ref[k]),"relative complex error",abs(computed[k]/ref[k]-1),flush=True)
     print("all reported orders 0 through",h,"guard",guard,"worst relative error",max(abs(computed/ref-1)),
@@ -88,9 +100,10 @@ if __name__=="__main__":
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument("case",choices=("rectifier","amplifier","cubic","intercept"))
     cli.add_argument("--steps",type=int,default=32768)
+    cli.add_argument("--direct",action="store_true",help="compare with a single shooting mesh (use --steps 262144 for the rectifier)")
     args=cli.parse_args()
     if args.case in ("rectifier","amplifier"):
-        compare_shooting(args.case,args.steps)
+        compare_shooting(args.case,args.steps,args.direct)
     elif args.case=="cubic":
         cubic()
     else:
