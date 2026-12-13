@@ -687,46 +687,46 @@ The offline example is a 12-bit enabled sample accumulator with asynchronous res
 | Kit TT | 1.20 | 298.15 | 1787.44 | 258.57 | 180.24 | 15.854 |
 | PSP TT | 1.20 | 298.15 | 1717.51 | 234.72 | 171.58 | 14.949 |
 | Card TT | 1.20 | 300.00 | 1506.82 | 216.48 | 169.41 | 12.991 |
-| Card TT | 1.20 | 77.00 | 1169.57 | 167.98 | 208.36 | 11.919 |
-| Card TT | 1.20 | 4.20 | 984.80 | 143.61 | 246.59 | 11.916 |
+| Card TT | 1.20 | 77.00 | 1169.58 | 167.57 | 208.36 | 11.919 |
+| Card TT | 1.20 | 4.20 | 984.66 | 142.99 | 246.62 | 11.916 |
 | Kit SS | 1.08 | 398.15 | 2811.48 | 405.19 | 86.89 | 70.895 |
+| Card SS | 1.08 | 4.20 | 1745.62 | 242.87 | 95.10 | 6.880 |
+| Card SS | 1.08 | 77.00 | 2011.60 | 275.91 | 84.01 | 6.880 |
 | PSP SS | 1.08 | 398.15 | 2694.94 | 366.29 | 79.83 | 70.158 |
-| Card SS | 1.08 | 77.00 | 2011.64 | 276.10 | 84.00 | 6.880 |
-| Card SS | 1.08 | 4.20 | 1745.77 | 243.08 | 95.09 | 6.880 |
 | Kit FF | 1.32 | 233.15 | 1183.04 | 175.92 | 354.35 | 35.374 |
+| Card FF | 1.32 | 4.20 | 673.23 | 99.98 | 506.22 | 19.616 |
+| Card FF | 1.32 | 77.00 | 792.58 | 116.17 | 427.98 | 19.624 |
 | PSP FF | 1.32 | 233.15 | 1148.13 | 157.41 | 346.05 | 34.275 |
-| Card FF | 1.32 | 77.00 | 780.94 | 117.76 | 434.36 | 19.624 |
-| Card FF | 1.32 | 4.20 | 664.58 | 102.16 | 512.81 | 19.616 |
 
 At each 4.2 K corner the critical path runs from the launch register through 13 combinational cells to the capture D pin. The transient drives the launch register with two clock pulses, holds each shared side net at a consistent sensitising value, and adds the capacitance of every off-path and capture input. The next on-path transistor input supplies its own load. The measured interval includes clock-to-Q. The setup period above also includes the capture setup constraint.
 
 | 4.2 K process | OpenSTA clock-to-D (ps) | Transistor clock-to-D (ps) | Transistor vs OpenSTA |
 |---|---:|---:|---:|
-| TT | 918.30 | 917.64 | -0.07% |
+| TT | 918.20 | 917.64 | -0.06% |
 | SS | 1605.00 | 1627.69 | +1.41% |
-| FF | 626.10 | 623.81 | -0.37% |
+| FF | 635.30 | 623.81 | -1.81% |
 
 All three paths meet the 10% cross-check against their transistor models. These results assume the room-temperature physical process shifts persist on cooling. SG13G2 has no cold silicon timing data for this comparison. [Synthesis and timing example](../../examples/cryo_design_timing.py)
 
 PicoRV32 maps to 8,353 cells on 155,697.71 µm², including 1,597 flip-flops and 196 added buffers. Pass a local copy of the ISC-licensed RTL with `--design picorv32.v --top picorv32`. After technology mapping, synthesis sizes overloaded drivers and divides larger loads among buffers using sink capacitance and driver slew tables from every selected library. A common netlist allows a direct comparison across supply and temperature. The accumulator requires no repairs.
 
-OpenSTA reports **zero maximum capacitance and maximum slew violations in all thirteen libraries**. The last column identifies lookups below a table’s first knot on the path setting the period. Loads are in fF and slews in ps. All measured path coordinates fall within the upper bounds.
+OpenSTA reports **zero maximum capacitance and maximum slew violations in all thirteen libraries**. With the cold timing tables extended, every propagation and capture-setup lookup on the period-setting path is inside its measured axes in both designs.
 
-| Library | Minimum period (ps) | Below the first knot |
+| Library | Minimum period (ps) | Out-of-range lookups |
 |---|---:|---|
-| typ_1p20V_25C | 5480.45 | None |
-| psp_298p15K | 5245.12 | None |
-| card_300K | 4477.26 | None |
-| card_77K | 3512.33 | None |
-| card_4p2K | 3017.03 | Slew 16.45 (minimum 18.6) |
-| slow_1p08V_125C | 8754.29 | None |
-| card_ss_4p2K | 5416.85 | Load 0.91 (minimum 1) |
-| card_ss_77K | 6233.21 | Load 0.92 (minimum 1) |
-| psp_ss_398p15K | 8339.98 | None |
-| fast_1p32V_m40C | 3649.79 | None |
-| card_ff_4p2K | 2019.81 | Slew 13.03 (minimum 18.6) |
-| card_ff_77K | 2333.43 | Slew 15.17 (minimum 18.6) |
-| psp_ff_233p15K | 3541.75 | None |
+| typ_1p20V_25C | 5480.45 | 0 |
+| psp_298p15K | 5245.12 | 0 |
+| card_300K | 4477.26 | 0 |
+| card_77K | 3512.32 | 0 |
+| card_4p2K | 3016.83 | 0 |
+| slow_1p08V_125C | 8754.29 | 0 |
+| card_ss_4p2K | 5416.61 | 0 |
+| card_ss_77K | 6233.13 | 0 |
+| psp_ss_398p15K | 8339.98 | 0 |
+| fast_1p32V_m40C | 3649.79 | 0 |
+| card_ff_4p2K | 2018.83 | 0 |
+| card_ff_77K | 2332.83 | 0 |
+| psp_ff_233p15K | 3541.75 | 0 |
 
 At typical supply the PSP period is 4.29% shorter than the kit period, down from 24.1% before repair. Substituting the kit’s input capacitances and their rise/fall ranges into the PSP library raises its period from 5,245.12 to 5,420.11 ps on the same netlist. Pin load accounts for 175.00 ps of the 235.33 ps difference. The remaining 60.34 ps comes from the timing tables at matched loads.
 
@@ -734,10 +734,10 @@ The five worst register paths end at the same five distinct pins in each 4.2 K p
 
 | Endpoint | Typical | Slow | Fast |
 |---|---:|---:|---:|
-| `_14244_/D` | 2944 / 2872.67 | 5265 / 5117.06 | 1978 / 1959.41 |
+| `_14244_/D` | 2943 / 2872.67 | 5265 / 5117.06 | 1977 / 1959.41 |
 | `_14243_/D` | 2924 / 2848.58 | 5227 / 5075.39 | 1966 / 1942.17 |
 | `_14242_/D` | 2881 / 2814.73 | 5150 / 5010.63 | 1937 / 1920.26 |
-| `_14241_/D` | 2828 / 2756.02 | 5056 / 4911.34 | 1901 / 1878.85 |
+| `_14241_/D` | 2828 / 2756.02 | 5055 / 4911.34 | 1901 / 1878.85 |
 | `_14240_/D` | 2784 / 2719.59 | 4977 / 4842.68 | 1871 / 1854.87 |
 
 ## Circuits with an extracted card
@@ -812,7 +812,7 @@ The compact card represents a single drawn length. SG13 extraction includes two 
 
 The scan clock gate exceeds the 10% individual-cell power target at eight of ten libraries, reaching +11.40% at fast 4.2 K. OpenSTA uses per-pin activity and duty, and the event-by-event transistor comparison gives the remaining difference after allowing for correlations. [Counter energy measurements](#counter-power-from-measured-switching-activity)
 
-Design timing assumes ideal clocks and zero wire parasitics. Some cold critical paths reach below the lowest characterised load or slew. [PicoRV32 measurements](#a-design-through-synthesis-and-timing)
+Design timing assumes ideal clocks and zero wire parasitics. The six cold libraries cover the critical-path loads and slews on the accumulator and PicoRV32. Other loads and drive patterns require a fresh check of the table bounds. [PicoRV32 measurements](#a-design-through-synthesis-and-timing)
 
 From Rust the same simulator is the crate `electronsim-device`. Use
 `electronsim_device::spec::run` for a typed specification or `run_json`
