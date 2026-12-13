@@ -14,7 +14,10 @@ use std::collections::BTreeMap;
 #[derive(Deserialize)]
 struct Bench { netlist:String, states:Vec<State> }
 #[derive(Deserialize)]
-struct State { initial:BTreeMap<String,f64>, points:Vec<Point> }
+struct State {
+    initial:BTreeMap<String,f64>, points:Vec<Point>,
+    #[serde(default)] resistors:BTreeMap<String,f64>,
+}
 
 #[derive(Deserialize)]
 struct Point {
@@ -53,6 +56,7 @@ struct Measure {
     signal:String, kind:String,
     #[serde(default)] from:f64,
     level:Option<f64>,
+    fraction:Option<f64>,
     to:Option<f64>,
 }
 
@@ -71,7 +75,13 @@ impl Measure {
         let mut sum=0.;
         let mut extreme=prev;
         let rising=self.kind=="rise";
-        let level=self.level.unwrap_or(0.);
+        // A clamped three-state output signals turn-off by the loss of
+        // drive current. Resolve its threshold between the two DC levels.
+        let level=if let Some(f)=self.fraction {
+            let last=r.x.last().unwrap()[index];
+            ensure!((0.0..=1.).contains(&f) && (last>prev)==rising && last!=prev,"invalid relative crossing");
+            prev.min(last)+f*(last-prev).abs()
+        } else {self.level.unwrap_or(0.)};
         for j in k..r.time.len() {
             let (mut t,mut v)=(r.time[j],r.x[j][index]);
             if t>end {
@@ -191,6 +201,14 @@ fn point(c:&Circuit,bias:&[f64],names:&[String],p:&Point,runs:&mut usize) -> Res
 fn state(base:&Circuit,s:&State) -> Result<Vec<Value>> {
     let mut c=base.clone();
     for (name,&v) in &s.initial {let src=voltage_source(&mut c,name)?;src.dc=v;src.wave=None;}
+    for (name,&resistance) in &s.resistors {
+        ensure!(resistance.is_finite() && resistance>0.,"invalid fixture resistance");
+        let i=c.find_device(name).with_context(|| format!("missing fixture {name}"))?;
+        match &mut c.devices[i].kind {
+            Kind::Resistor{r,..}=>*r=resistance,
+            _=>bail!("{name} is not a resistor"),
+        }
+    }
     let mut engine=Engine::new(c.clone())?;
     let bias=engine.op_for(true)?.x;
     let names=engine.names.clone();

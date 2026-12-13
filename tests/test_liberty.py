@@ -97,6 +97,14 @@ def test_one_bad_batch_point_does_not_stop_its_siblings():
     assert two["values"]==pytest.approx([1.])
 
 
+def first_corner(group):
+    for item in group.items:
+        if isinstance(item, liberty.Group):
+            first_corner(item)
+        elif isinstance(item, liberty.Call) and item.name in ("index_1", "index_2", "values"):
+            group.set_rows([[group.rows(item.name)[0][0]]], item.name)
+
+
 def test_cold_flip_flop_has_clock_reset_and_data_constraints_at_the_first_table_corner():
     from electronsim.characterize import characterize
 
@@ -112,12 +120,6 @@ def test_cold_flip_flop_has_clock_reset_and_data_constraints_at_the_first_table_
     cell = ref.group("cell", "sg13g2_dfrbp_1")
     # One actual reference corner exercises every type of sequential search
     # without running the characterization of a complete 7 x 7 library.
-    def first_corner(group):
-        for item in group.items:
-            if isinstance(item, liberty.Group):
-                first_corner(item)
-            elif isinstance(item, liberty.Call) and item.name in ("index_1", "index_2", "values"):
-                group.set_rows([[group.rows(item.name)[0][0]]], item.name)
     first_corner(cell)
     for template in ref.groups("lu_table_template") + ref.groups("power_lut_template"):
         first_corner(template)
@@ -147,3 +149,30 @@ def test_minimum_width_preserves_the_specified_slope_and_full_voltage_swing(firs
                  states=[dict(initial={}, points=[point])])]
     got = json.loads(_core.characterize_batch(json.dumps(body), [], 1))[0][0][0]
     assert got["values"] == pytest.approx([width*ramp], abs=1e-15)
+
+def test_special_cell_fixtures_measure_the_reference_arcs():
+    from electronsim.characterize import characterize
+    root = os.environ.get("IHP_PDK")
+    if not root:
+        pytest.skip("set IHP_PDK for the clock, preset and high-impedance fixtures")
+    folder = Path(root)/"libs.ref/sg13g2_stdcell"
+    path = folder/"lib/sg13g2_stdcell_typ_1p20V_25C.lib"
+    spice = folder/"spice/sg13g2_stdcell.spice"
+    if not path.is_file() or not spice.is_file():
+        pytest.skip("standard-cell reference files absent")
+    ref = liberty.read(path)
+    names = ["sg13g2_"+s for s in ("lgcp_1","slgcp_1","sdfbbp_1","ebufn_2")]
+    for cell in names:
+        first_corner(ref.group("cell",cell))
+    for template in ref.groups("lu_table_template")+ref.groups("power_lut_template"):
+        first_corner(template)
+    model = Path(__file__).resolve().parents[1]/"examples/data/sg13-cryo/sg13_lv.spice"
+    result,report = characterize(ref,spice,f'.include "{model}"',300,cells=names,threads=2)
+    for name in names:
+        have=result.group("cell",name)
+        for pin in ref.group("cell",name).groups("pin"):
+            expected=pin.groups("timing")
+            assert len(have.group("pin",pin.label).groups("timing"))==len(expected),report["errors"]
+    records=report["records"]
+    for kind in ("three_state_enable","three_state_disable","non_seq_hold_rising","non_seq_setup_rising"):
+        assert any(r.timing_type==kind for r in records)

@@ -122,15 +122,60 @@ class Record:
     timing_type: str = ""
 
 
+def clock_gate_latch(cell, pins):
+    """Decode a level-sensitive clock gate with one stored enable bit."""
+    table = cell.groups("statetable")[0]
+    names = liberty.unquote(table.args[0]).split()
+    stored = liberty.unquote(table.args[1]).split()
+    clocks = [p.label for p in pins if p.attr("clock_gate_clock_pin")=="true"]
+    if len(stored)!=1 or len(clocks)!=1 or clocks[0] not in names:
+        raise ValueError("unsupported clock-gate state table")
+    clk = clocks[0]
+    data = [pin for pin in names if pin!=clk]
+    rows = []
+    for row in table.attr("table").replace(chr(92), "").split(","):
+        inputs, previous, following = (field.strip() for field in row.split(":"))
+        pattern = inputs.split()
+        if len(pattern)!=len(names) or previous!="-" or following not in ("L","H","N") or not set(pattern)<=set("HL-"):
+            raise ValueError("unsupported clock-gate state transition")
+        rows.append((pattern, following))
+    truth = {}
+    for bits in itertools.product((0,1), repeat=len(names)):
+        matches = {result for pattern,result in rows
+                   if all(v=="-" or (v=="H")==b for v,b in zip(pattern,bits))}
+        if len(matches)!=1:
+            raise ValueError("incomplete or ambiguous clock-gate state table")
+        truth[bits] = matches.pop()
+    held = [level for level in (0,1) if all(result=="N" for bits,result in truth.items()
+                                             if bits[names.index(clk)]==level)]
+    if len(held)!=1:
+        raise ValueError("clock gate needs one opaque phase")
+    terms = []
+    for bits,result in truth.items():
+        if bits[names.index(clk)]==held[0]:
+            continue
+        if result=="N":
+            raise ValueError("clock gate needs one transparent phase")
+        if result=="H":
+            terms.append("("+"*".join(("" if bits[names.index(pin)] else "!")+pin for pin in data)+")")
+    latch = liberty.Group("latch", stored)
+    latch.set_attr("enable", ("!" if held[0] else "")+clk)
+    latch.set_attr("data_in", "+".join(terms) or "0")
+    return latch
+
+
 class Cell:
     def __init__(self, cell, cfg, ports, include, cell_file, celsius):
         self.cell, self.c = cell, cfg
         pins = cell.groups("pin")
         self.inputs = [p.label for p in pins if p.attr("direction") in ("input","inout")]
-        self.outputs = {p.label:p.attr("function") for p in pins if p.attr("direction") == "output"}
+        self.outputs = {p.label:p.attr("function", p.attr("state_function")) for p in pins if p.attr("direction") == "output"}
         self.three_state = {p.label:p.attr("three_state") for p in pins if p.attr("three_state")}
         self.states = list(dict(zip(self.inputs,bits)) for bits in itertools.product((0,1), repeat=len(self.inputs)))
         self.seq = next(iter(cell.groups("ff") + cell.groups("latch")), None)
+        self.clock_gate = bool(cell.groups("statetable") and cell.attr("clock_gating_integrated_cell"))
+        if self.clock_gate:
+            self.seq = clock_gate_latch(cell, pins)
         self.latch = self.seq is not None and self.seq.name == "latch"
         if self.seq:
             trigger = self.seq.attr("enable" if self.latch else "clocked_on")
@@ -138,13 +183,21 @@ class Cell:
             self.active = int(trigger == self.clock)
             self.data_expr = self.seq.attr("data_in" if self.latch else "next_state")
             self.data_pins = [p for p in self.inputs if p in re.findall(r"\w+", self.data_expr)]
-            if not self.data_pins or self.seq.attr("preset"):
-                raise ValueError("dual asynchronous controls or unknown next-state inputs")
+            if not self.data_pins:
+                raise ValueError("unknown next-state inputs")
             self.data = self.data_pins[0]
             clear = self.seq.attr("clear", "")
             self.reset = clear.strip("!'")
             self.reset_active = int(clear == self.reset)
-        if any(p.attr("direction")=="internal" for p in pins):
+            preset = self.seq.attr("preset", "")
+            self.preset = preset.strip("!'")
+            self.preset_active = int(preset == self.preset)
+            if self.reset and self.preset:
+                simultaneous = (self.seq.attr("clear_preset_var1"), self.seq.attr("clear_preset_var2"))
+                if simultaneous not in (("H","L"), ("L","H")):
+                    raise ValueError("dual asynchronous controls need complementary simultaneous outputs")
+                self.both_active = int(simultaneous[0]=="H")
+        if not self.clock_gate and any(p.attr("direction")=="internal" for p in pins):
             raise ValueError("internal clock-gating state table requires a clock-gate fixture")
         wires = {p:p for p in [*self.inputs,*self.outputs]}
         wires.update(VSS="0", VDD="supply")
@@ -152,6 +205,9 @@ class Cell:
                 "Xcell "+" ".join(wires[p] for p in ports)+" "+cell.label]
         body += [f"V_{p} {p} 0 0" for p in self.inputs]
         body += [f"C_{p} {p} 0 1e-18" for p in self.outputs]
+        # The fixture is open for ordinary data and leakage measurements.
+        for pin in self.three_state:
+            body += [f"V_pull_{pin} pull_{pin} 0 0", f"R_pull_{pin} pull_{pin} {pin} 1e30"]
         self.bench = {"netlist":"\n".join(body)+"\n", "states":[]}
         self.by_state = {}
         self.experiments = {}
@@ -189,33 +245,44 @@ class Cell:
             full[pin] = None if pin in self.three_state and logic(self.three_state[pin],state) else logic(function,full)
         return full
 
+    def forced_state(self, state):
+        clear = self.reset and state[self.reset]==self.reset_active
+        preset = self.preset and state[self.preset]==self.preset_active
+        if clear and preset:
+            return self.both_active
+        if clear or preset:
+            return int(bool(preset))
+        return None
+
     def valid(self,s,q):
         if not self.seq:
             return True
-        if self.reset and s[self.reset]==self.reset_active:
-            return q==0
+        forced = self.forced_state(s)
+        if forced is not None:
+            return q==forced
         return not (self.latch and s[self.clock]==self.active and q!=logic(self.data_expr,s))
 
     def successor(self,s,q,after):
         if not self.seq:
             return None
-        if self.reset and after[self.reset]==self.reset_active:
-            return 0
+        forced = self.forced_state(after)
+        if forced is not None:
+            return forced
         if after[self.clock]==self.active and (self.latch or s[self.clock]!=self.active):
             return int(logic(self.data_expr,after))
         return q
 
     def data_vector(self,state,q):
         if len(self.data_pins)==1:
-            return {self.data:q}
+            return {self.data:int(logic(self.data_expr,{self.data:1})==bool(q))}
         candidates=(dict(zip(self.data_pins,bits)) for bits in itertools.product((0,1),repeat=len(self.data_pins)))
         return min((v for v in candidates if logic(self.data_expr,state|v)==q),
                    key=lambda v:sum(v[k]!=state[k] for k in v))
 
-    def prepare(self, state, q):
+    def prepare(self, state, q, settle=0.):
         if not self.seq:
             return Stimulus(state,self.c),0.
-        clk, d, a, t = self.clock,self.data,self.active,self.settle
+        clk, d, a, t = self.clock,self.data,self.active,max(self.settle,settle)
         initial = dict(state)
         # Choose a data vector that captures q on the conditioning clock,
         # changing as few data and scan inputs as possible.
@@ -223,6 +290,8 @@ class Cell:
         initial[clk]=1-a
         if self.reset:
             initial[self.reset] = self.reset_active
+        if self.preset:
+            initial[self.preset] = 1-self.preset_active
         w = Stimulus(initial,self.c)
         if self.reset:
             w.edge(self.reset,1-self.reset_active,t,self.fast)
@@ -233,13 +302,21 @@ class Cell:
             w.edge(pin,state[pin],4*t,self.fast)
         if self.reset:
             w.edge(self.reset,state[self.reset],5*t,self.fast)
+        if self.preset:
+            w.edge(self.preset,state[self.preset],5*t,self.fast)
         return w,6*t
 
-    def add(self, wave, point):
-        key = tuple(sorted(wave.initial.items()))
+    def add(self, wave, point, fixture=None):
+        key = tuple(sorted(wave.initial.items())), fixture
         if key not in self.by_state:
             self.by_state[key] = len(self.bench["states"])
-            self.bench["states"].append(dict(initial={"v_"+p:b*self.c.vdd for p,b in key},points=[]))
+            initial = {"v_"+p:b*self.c.vdd for p,b in key[0]}
+            resistors = {}
+            if fixture:
+                pin,voltage,resistance = fixture
+                initial["v_pull_"+pin] = voltage
+                resistors["r_pull_"+pin] = resistance
+            self.bench["states"].append(dict(initial=initial,resistors=resistors,points=[]))
         i = self.by_state[key]
         pts = self.bench["states"][i]["points"]
         point["waves"] = wave.events
@@ -269,25 +346,43 @@ class Cell:
         direction = "rise" if after[src] else "fall"
         v0=self.full(s,q)
         v1=self.full(after,self.successor(s,q,after))
-        edge="rise" if out and v1[out] else "fall"
-        wave,start=self.prepare(s,q)
+        enable = out in self.three_state and v0[out] is None and v1[out] is not None
+        disable = out in self.three_state and v1[out] is None and v0[out] is not None
+        rising = out and (not v0[out] if disable else v1[out])
+        edge="rise" if rising else "fall"
+        fixture = None
+        if enable or disable:
+            # The table axes include the three-state driver's own output
+            # capacitance. Its devices already supply this charge.
+            cap = self.cell.group("pin",out).attr(edge+"_capacitance","0")
+            external_load=max(0., load-float(cap))
+            # Precharge Z to the opposite rail for enable. For turn-off,
+            # clamp at mid-supply and sense the disappearance of drive current.
+            fixture=(out,(.5 if disable else int(not rising))*self.c.vdd, 1e-3 if disable else 1e6)
+        else:
+            external_load=load
+        scale=self.window(slew,load)
+        wave,start=self.prepare(s,q,3*scale if self.clock_gate else 0.)
         ramp=self.c.ramp(slew,direction)
         center=start+ramp
         wave.edge(src,after[src],center,ramp,fraction=self.c.levels[direction][0]/self.c.vdd)
-        scale=self.window(slew,load)
         stop=start+2*ramp+8*scale
         measures=[_measure("v("+src+")",direction,start,self.c.levels[direction][0])]
         dst="v("+out+")" if out else "v("+src+")"
         _,mid,low,high=self.c.levels[edge]
-        measures += [_measure(dst,edge,start,x) for x in (mid,low,high)]
+        if disable:
+            measures += [dict(_measure("i(v_pull_"+out+")",edge,start),fraction=x/self.c.vdd)
+                         for x in (mid,low,high)]
+        else:
+            measures += [_measure(dst,edge,start,x) for x in (mid,low,high)]
         for n in ("i(v_supply)","i(v_"+src+")"):
             measures += [_measure(n,k,start) for k in ("integral","first","last")]
         # Only charge delivered during the input ramp defines the pin cap.
         ramp_start,ramp_end = wave.events["v_"+src][-2:]
         measures.append(dict(_measure("i(v_"+src+")","integral",ramp_start[0]),to=ramp_end[0]))
-        job=self.add(wave,dict(loads={"c_"+out:load*self.c.cap} if out else {},
-                               stop=stop,step=max(self.fast,scale)/18.,measures=measures))
-        result=(job,start,stop,after[src],bool(out and v1[out] and not v0[out]),load,ramp_start[0],ramp_end[0])
+        job=self.add(wave,dict(loads={"c_"+out:external_load*self.c.cap} if out else {},
+                               stop=stop,step=max(self.fast,scale)/18.,measures=measures),fixture)
+        result=(job,start,stop,after[src],bool(out and v1[out] and not v0[out]),external_load,ramp_start[0],ramp_end[0])
         self.experiments[key]=result
         return result
 
@@ -317,6 +412,15 @@ class Cell:
                 continue
             if out:
                 if before[out] is None or after[out] is None:
+                    if before[out] is after[out]:
+                        continue
+                    enable = before[out] is None
+                    if kind.startswith("three_state_enable" if enable else "three_state_disable") or kind=="power":
+                        rising = bool(after[out]) if enable else not before[out]
+                        if rising==(direction=="rise"):
+                            yield s,q
+                    continue
+                if kind.startswith("three_state"):
                     continue
                 if before[out]==after[out] or bool(after[out])!=(direction=="rise"):
                     continue
@@ -367,8 +471,6 @@ class Cell:
             self.dest.append((self.cell,leak,"value",jobs,None))
 
     def table(self,pin,arc,tab,src,kind,when):
-        if kind.startswith("three_state"):
-            raise ValueError("enable/disable delay requires a high-impedance output load fixture")
         axes=self.c.axes(tab)
         rows=tab.rows()
         if len(axes)==1 and len(rows)==1 and len(rows[0])>1:
@@ -388,7 +490,7 @@ class Cell:
                 continue
             slew=point.get("input_net_transition",point.get("input_transition_time",self.slew0))
             load=point.get("total_output_net_capacitance",self.load0)
-            states=list(self.matching(src,out,direction,when,kind))
+            states=list(self.matching(src,out,direction,when,"power" if arc.name=="internal_power" else kind))
             if not states and tab.label=="scalar" and out and arc.name=="internal_power":
                 # A constant zero in the reference denotes a transition the
                 # cell's logic cannot make (e.g. reset raising Q).
@@ -410,11 +512,11 @@ class Cell:
                 before=logic(self.data_expr,data)
                 after=logic(self.data_expr,data|{pin:1-data[pin]})
                 if before!=after:
-                    refs.append(self.constraint_point(pin,kind,direction,point,when,data,int(after if kind.startswith("setup") else before)))
+                    refs.append(self.constraint_point(pin,src,kind,direction,point,when,data,int(after if kind.startswith("setup") else before)))
             return refs
-        return [self.constraint_point(pin,kind,direction,point,when,{},None)]
+        return [self.constraint_point(pin,src,kind,direction,point,when,{},None)]
 
-    def constraint_point(self,pin,kind,direction,point,when,data,capture):
+    def constraint_point(self,pin,src,kind,direction,point,when,data,capture):
         c=self.c
         rising=direction=="rise"
         cslew=point["constrained_pin_transition"]
@@ -426,10 +528,12 @@ class Cell:
         bound=3*max(rd,rc,self.settle,return_ramp if kind=="min_pulse_width" else 0.)
         # Use the noninverting output to observe the stored bit. Initialize it
         # opposite to the bit to be captured so a missing clock cannot pass.
-        out=next(name for name,expr in self.outputs.items() if expr==self.seq.args[0])
+        out=(next(iter(self.outputs)) if self.clock_gate else
+             next(name for name,expr in self.outputs.items() if expr==self.seq.args[0]))
         sense="v("+out+")"
         s={p:0 for p in self.inputs}
         if self.reset: s[self.reset]=1-self.reset_active
+        if self.preset: s[self.preset]=1-self.preset_active
         a=self.active
         clk=self.clock
         s[clk]=1-a
@@ -438,23 +542,40 @@ class Cell:
         recovery=kind.startswith("recovery")
         removal=kind.startswith("removal")
         width=kind=="min_pulse_width"
-        if not (setup or hold or recovery or removal or width):
+        dual=kind.startswith("non_seq_") and {src,pin}=={self.preset,self.reset}
+        if not (setup or hold or recovery or removal or width or dual):
             raise ValueError(f"unsupported constraint {kind}")
         target=capture if capture is not None else int(rising) if setup else int(not rising)
-        if recovery or removal:
-            s[pin]=self.reset_active
-            s.update(self.data_vector(s,1))
+        forced=int(pin==self.preset)
+        asserted=self.preset_active if forced else self.reset_active
+        if dual:
+            # Both controls are asserted. The one released last sets the
+            # retained bit. Sweep releases with the clock held inactive.
+            s[self.reset]=self.reset_active
+            s[self.preset]=self.preset_active
+            q=self.both_active
+            target=int(src==self.preset) if "setup" in kind else forced
+        elif recovery or removal:
+            s[pin]=asserted
+            s.update(self.data_vector(s,1-forced))
             if self.latch: s[clk]=a
-            target=int(recovery)
-            q=0
+            target=1-forced if recovery else forced
+            q=forced
+        elif width and self.clock_gate:
+            # A clock pulse must propagate when enabled. In the transparent
+            # phase a pulse must also admit a new enable value to the latch.
+            s[clk]=int(not rising)
+            q=int(s[clk]==a)
+            target=1
+            s.update(self.data_vector(s,q))
         elif width:
-            target=int(pin==clk)
+            target=int(pin==clk or pin==self.preset)
             q=1-target
             if pin==clk:
                 s[clk]=int(not rising)
                 s.update(self.data_vector(s,q if self.latch and s[clk]==a else target))
-            elif pin==self.reset and rising==bool(self.reset_active):
-                s.update(self.data_vector(s,1))
+            elif pin in (self.reset,self.preset) and rising==bool(asserted):
+                s.update(self.data_vector(s,1-forced))
             else:
                 raise ValueError("unsupported pulse direction")
         else:
@@ -471,11 +592,11 @@ class Cell:
         quiet=None
         at=center-max(rd,rc)
         if width:
-            if pin==clk and self.latch and s[clk]==a:
+            if pin==clk and self.latch and s[clk]==a and not self.clock_gate:
                 # A closing pulse must store a bit despite a change to D
                 # while the latch is opaque. Observe before it reopens.
                 raise ValueError("minimum opaque latch pulse requires a retention fixture")
-            if pin==clk and s[clk]==a:
+            if pin==clk and (s[clk]==a or self.clock_gate):
                 for dp,bit in self.data_vector(s,target).items():
                     w.edge(dp,bit,start+self.settle,self.fast)
             first = c.levels[direction][0]/c.vdd
@@ -483,17 +604,34 @@ class Cell:
             kw["pulse"]=dict(source="v_"+pin,center=center,ramp=rd,return_ramp=return_ramp,
                              leading_fraction=first if rising else 1.-first,
                              trailing_fraction=1.-last if rising else last,voltage=c.vdd,high=rising)
+        elif dual:
+            other_asserted=self.preset_active if src==self.preset else self.reset_active
+            w.edge(src,1-other_asserted,center,rc,fraction=c.levels[clock_edge][0]/c.vdd)
+            w.edge(pin,int(rising),center,rd,-1. if "setup" in kind else 1.,
+                   fraction=c.levels[direction][0]/c.vdd)
         else:
             w.edge(clk,1-a if self.latch else a,center,rc,
                    fraction=c.levels[clock_edge][0]/c.vdd)
             w.edge(pin,int(rising),center,rd,-1. if setup or recovery else 1.,
                    fraction=c.levels[direction][0]/c.vdd)
         stop=center+2*bound+self.settle
-        if self.latch or removal or width:
+        if self.clock_gate and width and s[clk]==a:
+            # Gated output must reach the active clock rail during the short
+            # opaque pulse, before it returns to its idle level.
+            high=bool(1-a)
+            quiet=[1. if high else -1., c.vdd*(.9 if high else .1)]
+            measures=[_measure(sense,"max" if high else "min",at)]
+        elif self.latch or removal or width or dual:
             # A transparent latch can change before its closing edge. Verify
             # the stored bit after the data is challenged in its opaque phase.
             if self.latch and setup:
                 w.edge(pin,1-target,center+1.5*bound,self.fast)
+            if self.clock_gate:
+                # The external clock, at its opaque level here, exposes the
+                # stored enable through the Liberty state_function.
+                final = dict(s)
+                final[clk]=1-a
+                target=self.full(final,target)[out]
             sign=1. if target else -1.
             quiet=[sign,c.vdd*(.9 if target else .1)]
             measures=[_measure(sense,"min" if target else "max",stop-self.settle/2)]
