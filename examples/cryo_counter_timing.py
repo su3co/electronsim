@@ -78,7 +78,7 @@ def transistor(pdk, models, osdi, kelvin, period, *, vdd=VDD, vcd=None):
     counts=sum(2**k*(np.interp(samples,result.time,v)>vdd/2) for k,v in enumerate(outputs))
     passed=np.array_equal(counts,(np.arange(n)+1)%16)
     delay=None
-    if period==PERIOD and passed:
+    if passed and (period==PERIOD or vcd is not None):
         edges=clock_to_output(result.time,result["v(clk)"],outputs[-1],vdd/2)
         if len(edges)<2:
             raise ValueError("clock-to-Q3 measurement requires both transition directions")
@@ -97,11 +97,18 @@ def compare(pdk,out,lib,models,osdi,kelvin,sta):
         print("OpenSTA read the library. Counter cells are absent from this selection.")
         return
     cfg=Conditions(lib)
-    period=PERIOD/cfg.time
     slew=lambda edge: RAMP*(cfg.levels[edge][3]-cfg.levels[edge][2])/cfg.vdd/cfg.derate/cfg.time
-    ok,delay,energy=transistor(pdk,models,osdi,kelvin,PERIOD,vdd=cfg.vdd,vcd=out/(lib.label+".vcd"))
-    if not ok:
-        raise ValueError("counter fails its 1 GHz reference count")
+    # Keep a complete, correct count for power even when a slow corner
+    # cannot operate at the nominal 1 GHz comparison clock.
+    clock_period=PERIOD
+    for _ in range(6):
+        ok,delay,energy=transistor(pdk,models,osdi,kelvin,clock_period,vdd=cfg.vdd,vcd=out/(lib.label+".vcd"))
+        if ok:
+            break
+        clock_period*=2
+    else:
+        raise ValueError("counter failed every reference clock period")
+    period=clock_period/cfg.time
     commands=f"""read_verilog $::env(ES_COUNTER)
 link_design counter4
 create_clock -name clk -period {period:.12g} [get_ports clk]
@@ -133,7 +140,7 @@ report_power -digits 9
     if not total or not annotated or not re.search(r"^unannotated\s+0\b",log,re.M):
         raise ValueError(f"missing annotated power report in {lib.label}.sta.log")
     powers={k:float(v) for k,v in zip(("internal","switching","leakage","total"),total.groups())}
-    low,high=2.01*RAMP,PERIOD
+    low,high=2.01*RAMP,clock_period
     if transistor(pdk,models,osdi,kelvin,low,vdd=cfg.vdd)[0]:
         raise ValueError("no failing lower period at this clock ramp")
     while high-low>1e-12:
@@ -142,8 +149,8 @@ report_power -digits 9
             high=mid
         else:
             low=mid
-    row=dict(kelvin=kelvin, annotated_pins=int(annotated[1]), sta_power_w=powers,
-             sta_energy_fj=powers["total"]*PERIOD*1e15, spice_energy_fj=energy*1e15, sta_delay_ps=sta_delay*1e12,spice_delay_ps=delay*1e12,
+    row=dict(kelvin=kelvin, reference_period_ps=clock_period*1e12, annotated_pins=int(annotated[1]), sta_power_w=powers,
+             sta_energy_fj=powers["total"]*clock_period*1e15, spice_energy_fj=energy*1e15, sta_delay_ps=sta_delay*1e12,spice_delay_ps=delay*1e12,
              sta_period_ps=sta_period*1e12,spice_fail_ps=low*1e12,spice_pass_ps=high*1e12)
     (out/(lib.label+".counter.json")).write_text(json.dumps(row,indent=2)+"\n")
     print(f"  counter clock-to-Q3 (STA / transient) {sta_delay*1e12:.2f} / {delay*1e12:.2f} ps, "

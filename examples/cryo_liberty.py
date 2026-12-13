@@ -50,7 +50,7 @@ def corners(pdk, model, temperatures, reference_k, *, counter=False, process="tt
         osdi=pdk/"libs.tech/ngspice/osdi/psp103.osdi"
         if osdi.is_file():
             warm = temperatures if model=="psp" and temperatures else [reference_k]
-            if counter and not temperatures and 300. not in warm:
+            if counter and process=="tt" and not temperatures and 300. not in warm:
                 warm = [*warm, 300.]
             for t in warm:
                 yield "psp",t,f'.lib "{models}/cornerMOSlv.lib" mos_{process}'+diode,[osdi]
@@ -149,7 +149,7 @@ def main():
         save(args.out,lib,report,args.threads,psp_points)
         if sta:
             from cryo_counter_timing import compare, run_sta
-            if args.counter and (temps or model == "card" or t == 300.):
+            if args.counter:
                 compare(pdk,args.out.resolve(),lib,include,osdi,t,sta)
             else:
                 run_sta(sta,args.out.resolve(),lib,"")
