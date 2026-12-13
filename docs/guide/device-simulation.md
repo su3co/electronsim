@@ -367,6 +367,43 @@ Run `python examples/cryo_recenter.py --pdk DIR` to compare the extracted cards 
 
 The inverter and NAND drive 5 fF at 1.2 V with 20 ps input edges. Delay uses the half-supply crossings, and switching energy integrates VDD current over two full periods. The NAND’s other input is held high. Static high inputs are tied to VDD. The four-bit counter uses the original 1 GHz clock, reset, and 2 fF on each bit. Its energy averages 16 increments and its delay averages the clock edges on which Q3 changes. All three card temperatures count correctly through wraparound. At 4.2 K, typical PSP gives inverter and NAND output minima of 1.163 and 1.200 V. Neither produces a falling transition. The PSP counter operating point fails with a singular matrix.
 
+## Characterising cells to Liberty
+
+`python examples/cryo_liberty.py --pdk DIR --out OUTPUT --threads 8` measures the typical PSP library at its reference temperature (25 °C) and writes card libraries at 300, 77 and 4.2 K. Use `--cells inv_1 nand2_1 dfrbp_1` to select cells, `--temperature 77` to select a card temperature or `--model psp --temperature 300` for PSP at exactly 300 K. Each corner has a named operating condition and a Celsius nominal temperature. Beside each Liberty file, a compressed CSV contains the measured and reference values at each table coordinate. The JSON gives per-cell and pooled percentiles, throughput and omissions. In the same output directory, the 300 K card report also compares common points with the measured 25 °C PSP library. [Generator](../../examples/cryo_liberty.py)
+
+`electronsim.liberty.read` and `write` use a small, dependency-free parser. The group tree preserves the order of repeated arcs, conditions, unknown fields, table templates, numeric text and the initial license comment. The complete 84-cell kit library round-trips through this representation. The characteriser takes pin functions, arc types, conditions, table axes, thresholds, units and slew derating from this tree. Its input is a reference topology, one SPICE cell file and a model include.
+
+| Quantity | Measurement |
+|---|---|
+| Delay and output slew | Drive a linear input ramp at each specified input slew and output load. Measure input-to-output propagation at the library thresholds and output slew between its two slew thresholds. Evaluate all sensitising side-input and stored states consistent with the arc condition. Write the largest delay and largest slew independently. |
+| Pin capacitance | Integrate the driven input-source current across its full voltage ramp, remove quiescent current, divide by voltage swing and average across input states at the first slew/load corner. Store separate rising and falling values and their mean. |
+| Static power | For each reachable input and stored state, multiply the supply voltage by the total current delivered by VDD and the high input sources. For sequential cells, establish the stored state with a clock and solve DC again from that state. |
+| Internal switching energy | Integrate the VDD energy across the transition, remove initial and final static power over their respective intervals, then subtract Cload·VDD² for a charging output. A discharging output has no load-charge term. Average the signed energies of sensitising states. Input-pin power groups use the input transition direction. |
+| Setup, hold and recovery | Bisect the data or asynchronous-release offset about the active clock edge. An edge-triggered cell must switch in the correct direction within 110% of its unconstrained clock-to-Q delay. For a closing latch, check that the captured bit holds after the data changes. |
+| Removal and minimum pulse width | Removal must preserve the reset state through the clock. Pulse widths use the interval between half-supply crossings of two full-swing ramps with the specified slew. Bisect until the expected state is retained, within 10% of its rail. Test the shortest admissible full-swing pulse directly. |
+
+The native batch releases the Python interpreter lock, parses each circuit once, and shares a DC solution across points with the same initial input voltages. A single 1–32-thread pool distributes cells, states and table points. A failed experiment names its cell, arc and quantity in the report. An incomplete timing group is omitted from the output library.
+
+### Comparison with the typical library
+
+At 1.20 V and 25 °C, 81 of 84 reference cells produced measurements. The full run made 96,126 state or transient solves in 361 s on 24 threads (266/s), including constraint bisections. That timing includes Python planning and reduction. The full-swing pulse measurements were subsequently repeated separately. Relative errors below use absolute differences from the kit's nonzero reference values. The distribution pools points, so cells with more arcs contribute more observations. The JSON also reports each cell separately.
+
+| Quantity | Compared points | Median absolute error | 95th percentile |
+|---|---:|---:|---:|
+| Delay, both edges | 23,373 | 2.54% | 9.48% |
+| Output slew, both edges | 23,373 | 1.39% | 13.10% |
+| Pin capacitance, both edges | 378 | 15.11% | 28.56% |
+| State leakage | 597 | 5.77% | 8.82% |
+| Internal energy | 26,086 | 58.75% | 277.87% |
+
+Both delay polarities meet the 5% median and 15% tail targets. For slew, the rising 95th percentile is 9.98% and the falling one is 15.08%. Pin capacitance is typically low (median signed deviation −14.90%). Capacitance depends on the integration window and output feedback. For the inverter's rising input, integrating until the output settles gives 3.80 fF, integrating the input ramp gives 2.99 fF and the kit gives 2.92 fF. The whole-library 5% capacitance target remains unmet.
+
+The inverter at 18.6 ps input slew and 1 fF load gives 4.337 and −1.248 fJ on rising and falling outputs. The corresponding kit values are 1.518 and 1.549 fJ. A complete cycle gives 3.089 versus 3.068 fJ. The agreement of the cycle total does not extend to the assignment of energy to each edge. The supplied SPICE view identifies itself as schematic. The snapshot supplies the typical Liberty file and process specification, but does not identify the reference characterisation simulator, extraction deck, per-pin charge window or energy allocation. The calculations here include the devices' declared junction geometry and omit extracted interconnect. Those differences can affect the comparison, and their individual contributions are unknown.
+
+The two integrated clock gates (`lgcp_1`, `slgcp_1`) require an internal state-table fixture. The scan flip-flop with both asynchronous set and reset (`sdfbbp_1`) requires dual-control preparation and checks. All three are absent. The six `ebufn` and `einvn` drive variants omit high-impedance enable/disable arcs and associated power; these require an external drive fixture. At 25 °C one input-power table for `antennanp` failed to converge. Six leakage conditions for `dllr_1` and one each for the four single-reset scan variants had no reachable state under their reference conditions. The counter flip-flop, single-reset scan flip-flops and latches have measured sequential timing. Each JSON identifies omissions specific to its corner.
+
+These are typical-process, reference-arc libraries. The 77 and 4.2 K predictions rely on the extrapolated cards and room-temperature parasitic assumptions. The lowest supplied SG13G2 device measurement is 233 K.
+
 ## Circuits with an extracted card
 
 Place the two bulk JSON cards beside this netlist and run a DC sweep. Circuit temperatures use degrees Celsius, so this example uses a 4.2 K bath.
@@ -398,6 +435,8 @@ The example uses a 0.8 V supply, 1 µm-wide devices and 5 fF of external load on
 The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.998 and input noise 1.54e−25 A²/Hz. A 20 µA differential pair with two 20 kΩ loads gives 0.600 V at both drains, differential gain 7.34 and input noise 1.19e−18 V²/Hz. Both spectra are at 1 kHz with the cards’ default thermal noise. Circuit gain, delay and noise are predictions of the fitted cards. The two grids give inverter gains of −81.3, −187.5 and −224.1 at their unity crossings.
 
 ## What was checked
+
+- The 84-cell typical Liberty library round-trips, and a hand-written RC fixture recovers its input capacitance and output rise time at two loads using the reference units. A cold flip-flop regression covers clock, data and reset constraints. [Library measurements](#characterising-cells-to-liberty)
 
 The Rust device and core tests, Python tests and extraction example cover the following cases.
 
