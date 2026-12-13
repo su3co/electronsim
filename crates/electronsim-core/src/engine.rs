@@ -1267,6 +1267,22 @@ impl Engine {
     /// Times at which a source has a corner, sorted, up to `tstop`.
     /// Whether an element answers with what it was given a delay ago (an
     /// ideal transmission line): its past is read between stored time points.
+    pub(crate) fn check_formula_period(&self, period: f64) -> Result<()> {
+        for e in &self.elems {
+            if let Elem::Behav { prog,xv,grad,.. } = e && prog.uses_time() {
+                let mut work = vec![];
+                let mut other = vec![0.;xv.len()];
+                let next = prog.eval(xv,self.time+period,self.temp,&mut work,&mut other);
+                let now = prog.eval(xv,self.time,self.temp,&mut work,&mut vec![0.;xv.len()]);
+                let agrees = |a:f64,b:f64| (a-b).abs()<=1e-10*(1.0+a.abs().max(b.abs()));
+                if !agrees(now,next) || grad.iter().zip(&other).any(|(&a,&b)| !agrees(a,b)) {
+                    anyhow::bail!("behavioural formula {} does not repeat over the specified period",prog.source);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_shooting_devices(&self) -> Result<()> {
         for (element, device) in self.elems.iter().zip(self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. }))) {
             let why = match element {

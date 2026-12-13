@@ -359,3 +359,12 @@ def test_phase_noise_of_a_tank_has_the_resistor_level_and_neutral_mode():
     assert p.meta["normalization_error"] < 1e-6
     assert len(p.ppv("v(x)")) == 512
     assert min(abs(complex(*z)-1) for z in p.meta["multipliers"]) < 1e-5
+
+
+def test_shooting_checks_time_formulas_and_supports_a_committed_cold_card():
+    with pytest.raises(RuntimeError, match="does not repeat"):
+        es.Circuit("B1 x 0 v=time\nR1 x 0 1").pss(1.)
+    cards = ROOT / "examples/data/cryo-ekv"
+    c = es.Circuit('Vg g 0 sin(.45 .02 1meg)\nVdd s 0 .8\nR1 s d 10k\n'
+                   'M1 d g 0 0 nch\n.model nch cryoekv file="bulk-n.json"\n.temp -268.95',base_dir=cards)
+    assert abs(c.pss(steps=64).harmonics("v(d)")[1]) > 1e-7

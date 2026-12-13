@@ -195,7 +195,7 @@ error scaled by the boundary signal magnitude with floors of 1 V and
 Choose enough steps to resolve pulse edges. A time-dependent formula
 requires an explicit drive period.
 
-For a free-running oscillator supply a period estimate, `oscillator=True`,
+For a free-running oscillator supply a period estimate or a startup duration, `oscillator=True`,
 and initial energy using `.ic` or an element's `ic=`. A startup transient
 locates rising crossings of the phase node (by default the external node
 with the largest swing). Newton updates the period together with the two

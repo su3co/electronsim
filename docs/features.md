@@ -204,3 +204,7 @@ In the order planned:
 4. Sensitivity.
 5. Co-simulation with atomsim: a MEMS device as a circuit element with its
    mechanics solved alongside.
+
+The ngspice manual describes experimental time-domain shooting for autonomous
+circuits. Xyce documents harmonic balance for driven circuits with multiple
+independent tones. [ngspice manual, §1.2.8](https://ngspice.sourceforge.io/docs/ngspice-43-manual.pdf#page=40) · [Xyce Users’ Guide, §7.7](https://xyce.sandia.gov/files/xyce/Xyce_Users_Guide_7.7.pdf#page=110)

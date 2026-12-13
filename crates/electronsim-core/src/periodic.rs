@@ -185,7 +185,7 @@ impl Engine {
         }
         let common = |p: f64| periods.iter().all(|s| { let r = p/s; r.round() >= 1.0 && (r-r.round()).abs() < 1e-9 });
         let longest = periods.iter().copied().fold(0.0,f64::max);
-        let p = opts.period.or_else(|| (1..=1024).map(|m| m as f64 * longest).find(|p| *p > 0.0 && common(*p)))
+        let p = opts.period.or_else(|| (opts.oscillator && opts.tstab>0.0).then_some(opts.tstab/20.0)).or_else(|| (1..=1024).map(|m| m as f64 * longest).find(|p| *p > 0.0 && common(*p)))
             .ok_or_else(|| anyhow!("PSS needs a period or commensurate source waveforms (an oscillator takes a period estimate)"))?;
         ensure!(p.is_finite() && p > 0.0 && common(p), "PSS period must be positive and commensurate with every drive");
         Ok((p,delay))
@@ -210,10 +210,12 @@ impl Engine {
         }
         let mut x = start[n..].to_vec();
         let mut sweep = Sweep { wave: vec![x.clone()], initial_c, steps: Vec::with_capacity(steps), h };
+        let check_time = self.ckt.devices.iter().any(|d| matches!(&d.kind,Kind::Behav {prog,..} if prog.uses_time()));
         for i in 1..=steps {
             let ld = Load::gear(h,h,base + period*(i as f64/steps as f64),gmin);
             self.newton(&mut x,ld,self.ckt.options.itl4.max(30)).with_context(|| format!("PSS step {i}/{steps}"))?;
             self.load(&x,&ld);
+            if check_time { self.check_formula_period(period)?; }
             self.accept(&x);
             let factor = if self.linear && i > 1 {
                 sweep.steps[0].factor.clone()
