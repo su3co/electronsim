@@ -40,6 +40,7 @@ impl Table {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
+    Phasenoise { orbit:Option<crate::periodic::PssOptions>, offsets:Vec<f64> },
     Pac { #[serde(flatten)] rf: RfSweep, input: String },
     Ptf { #[serde(flatten)] rf: RfSweep, output:String, reference:Option<String> },
     Pnoise { #[serde(flatten)] rf: RfSweep, input:String, output:String, reference:Option<String> },
@@ -114,6 +115,11 @@ fn node_of(e: &Engine, name: &str) -> Result<usize> {
 impl Request {
     fn to_analysis(&self, e: &Engine) -> Result<Analysis> {
         Ok(match self {
+            Request::Phasenoise { orbit,offsets } => {
+                let opts=orbit.clone().or_else(|| e.ckt.analyses.iter().rev().find_map(|a| match a {
+                    Analysis::Pss(o) => Some(o.clone()), _ => None })).ok_or_else(|| anyhow!("phase noise needs oscillator PSS options"))?;
+                Analysis::PhaseNoise(opts,offsets.clone())
+            }
             Request::Pac { rf,input } => rf.analysis(e,crate::conversion::Probe::Ac(input.clone()))?,
             Request::Ptf { rf,output,reference } => rf.analysis(e,crate::conversion::Probe::Transfer {
                 out:node_of(e,output)?,reference:node_of(e,reference.as_deref().unwrap_or("0"))? })?,

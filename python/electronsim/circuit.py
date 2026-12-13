@@ -95,7 +95,16 @@ class PeriodicResult(Result):
         return a[:, 0] + 1j * a[:, 1]
 
 
+class PhaseNoiseResult(Result):
+    def ppv(self, name):
+        """Time advance per unit impulse in the named circuit equation."""
+        i = self.meta["ppv_names"].index(name.lower())
+        return np.asarray(self.meta["ppv"])[:, i]
+
+
 def _result(table):
+    if table["kind"] == "phasenoise":
+        return PhaseNoiseResult(table)
     return (PeriodicResult if table["kind"] == "pss" else Result)(table)
 
 
@@ -296,6 +305,10 @@ class Circuit:
         """Shoot a driven circuit or find an oscillator period from a startup transient."""
         return self._run(dict(type="pss", period=period, steps=steps, tstab=tstab,
                               oscillator=oscillator, phase=phase))
+
+    def phase_noise(self, offsets, orbit=None):
+        """Oscillator SSB phase noise (dBc/Hz), PPV, Floquet modes and white period jitter."""
+        return self._run(dict(type="phasenoise",offsets=list(offsets),orbit=orbit))
 
     def pac(self, source, sweep, points, fstart, fstop, sidebands, orbit=None):
         """Unit-source conversion to each signal at f + k*f0, named signal@k."""

@@ -865,13 +865,19 @@ impl Engine {
         let mut out = vec![];
         let mut orbit = None;
         for a in self.ckt.analyses.clone() {
-            if !matches!(a,Analysis::Conversion(..) | Analysis::Pss(_)) { orbit = None; }
+            if !matches!(a,Analysis::Conversion(..) | Analysis::PhaseNoise(..) | Analysis::Pss(_)) { orbit = None; }
             out.push(match a {
                 Analysis::Pss(opts) => {
                     let r = self.pss(&opts)?;
                     orbit = Some((opts,out.len()));
                     Outcome::Pss(r)
                 }
+                Analysis::PhaseNoise(opts,offsets) => Outcome::Conversion(
+                    if let Some((cached,i)) = &orbit && cached == &opts && let Outcome::Pss(r) = &out[*i] {
+                        if !opts.oscillator { bail!("phase noise requires an oscillator"); }
+                        self.phase_noise_at(r,&offsets)?
+                    } else { self.phase_noise(&opts,&offsets)? }
+                ),
                 Analysis::Conversion(opts,spec) => Outcome::Conversion(
                     if let Some((cached,i)) = &orbit && cached == &opts && let Outcome::Pss(r) = &out[*i] {
                         self.conversion_at(r,&spec)?

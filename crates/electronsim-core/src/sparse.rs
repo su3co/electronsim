@@ -599,6 +599,13 @@ pub(crate) enum StepFactor {
 }
 
 impl StepFactor {
+    pub fn transpose(&self, rhs: &mut [f64]) {
+        match self {
+            Self::Program(lu, values) => lu.solve_transposed(values,rhs),
+            Self::General(g) => g.solve(rhs,true),
+        }
+    }
+
     pub fn solve(&self, rhs: &mut [f64]) {
         match self {
             Self::Program(lu, values) => lu.solve(values, rhs),

@@ -1536,8 +1536,14 @@ impl Engine {
                     // the model evaluates its sources at the operating point; their densities are asked per frequency
                     let mut st = o.state.borrow_mut();
                     o.small_signal(&mut st, x, gmin);
+                    // A compiled model may give several distinct injections the
+                    // same label. Keep each observable in the named result.
+                    let mut labels = std::collections::HashMap::new();
                     for (k, nb) in st.inst.noise.iter().enumerate() {
-                        out.push(NoiseSource { device: name.into(), kind: nb.name.clone(), p: o.glob[nb.p], n: o.glob[nb.n], white: 0.0, flicker: 0.0, model: Some((ei, k)) });
+                        let count = labels.entry(&nb.name).or_insert(0);
+                        *count += 1;
+                        let kind = if *count == 1 { nb.name.clone() } else { format!("{}#{}",nb.name,count) };
+                        out.push(NoiseSource { device: name.into(), kind, p: o.glob[nb.p], n: o.glob[nb.n], white: 0.0, flicker: 0.0, model: Some((ei, k)) });
                     }
                 }
                 Elem::Switch { br, model } => thermal(&mut out,name,"thermal",br.p,br.n,switch_g(model,v(br.ctrl[1].cp)-v(br.ctrl[1].cn)).0),

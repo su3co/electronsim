@@ -337,7 +337,112 @@ mod tests {
     fn an_autonomous_cubic_conductance_sustains_the_van_der_pol_cycle() {
         let mut e = Engine::new(parse("van der Pol\nL1 x 0 1\nC1 x 0 1\nB1 x 0 i=0.1*(v(x)**3/3-v(x))\n.ic v(x)=1\n").unwrap()).unwrap();
         let r = e.pss(&PssOptions { oscillator:true, period:Some(6.3), steps:512, ..Default::default() }).unwrap();
+        let pn = e.phase_noise_at(&r,&[1e-3]).unwrap();
+        assert!((pn.meta["normalization_error"].as_f64().unwrap()) < 1e-4);
         assert!((r.period-6.2871).abs() < 0.001,"{}",r.period);
         assert!((r.x.iter().map(|x| x[0]).fold(0.0,f64::max)-2.0001).abs() < 0.001);
+    }
+}
+
+/// Far-from-linewidth single-sideband phase noise. The Floquet matrix is the
+/// monodromy of the two-history BDF map, including its computational modes.
+impl Engine {
+    pub fn phase_noise(&mut self, opts:&PssOptions, offsets:&[f64]) -> Result<crate::run::Table> {
+        ensure!(opts.oscillator,"phase noise needs a free-running .pss");
+        let orbit = self.pss(opts)?;
+        self.phase_noise_at(&orbit,offsets)
+    }
+
+    pub(crate) fn phase_noise_at(&mut self, orbit:&PssResult, offsets:&[f64]) -> Result<crate::run::Table> {
+        ensure!(!offsets.is_empty() && offsets.iter().all(|f| f.is_finite() && *f>0.),"phase-noise offsets must be positive");
+        let steps = orbit.x.len()-1;
+        let start = [orbit.x[steps-1].as_slice(),orbit.x[0].as_slice()].concat();
+        let sweep = self.shoot(&start,orbit.period,0.0,steps,false)?;
+        let n = self.n;
+        let m = 2*n;
+        let entries = &self.solver.pattern.entries;
+        let scale: Vec<_> = (0..m).map(|i| if self.is_voltage[i%n] { 1.0 } else { 1e-3 }).collect();
+        let boundary = Boundary { sweep:&sweep, entries, phase:None, scale };
+        let mut monodromy = Mat::<f64>::identity(m,m);
+        let mut v = vec![0.;m];
+        for col in 0..m {
+            v[col]=1.;
+            for (row,z) in boundary.product(&v).iter().enumerate() { monodromy[(row,col)] -= z; }
+            v[col]=0.;
+        }
+        let eigen = monodromy.eigen().map_err(|e| anyhow!("Floquet decomposition: {e:?}"))?;
+        let multipliers:Vec<_> = (0..m).map(|k| eigen.S()[k]).collect();
+        let modes:Vec<Vec<_>> = (0..m).map(|k| (0..m).map(|i| eigen.U()[(i,k)]*boundary.scale[i]).collect()).collect();
+        let left = monodromy.transpose().eigen().map_err(|e| anyhow!("adjoint Floquet decomposition: {e:?}"))?;
+        let k = (0..m).min_by(|&a,&b| (left.S()[a]-1.).norm().total_cmp(&(left.S()[b]-1.).norm())).unwrap();
+        ensure!((left.S()[k]-1.).norm()<1e-4,"no neutral Floquet multiplier (closest {}); refine the PSS mesh",left.S()[k]);
+        // Reverse differentiation of the two-history map. An impulse in
+        // the step equation is current averaged over h, hence u/h below.
+        let mut w:Vec<_> = (0..m).map(|i| left.U()[(i,k)].re/boundary.scale[i]).collect();
+        let mut ppv = vec![vec![];steps];
+        let mut products = vec![0.;steps];
+        for i in (0..steps).rev() {
+            let mut u = w[n..].to_vec();
+            sweep.steps[i].factor.transpose(&mut u);
+            let c1 = if i>=1 { &sweep.steps[i-1].charge } else { &sweep.initial_c[1] };
+            let c2 = if i>=2 { &sweep.steps[i-2].charge } else { &sweep.initial_c[i] };
+            w.copy_within(0..n,n);
+            w[..n].fill(0.0);
+            for z in &mut u { *z /= sweep.h; }
+            let j = (i+1)%steps;
+            let velocity:Vec<_> = (0..n).map(|k| {
+                (orbit.x[(j+steps-2)%steps][k]-8.*orbit.x[(j+steps-1)%steps][k]
+                    +8.*orbit.x[(j+1)%steps][k]-orbit.x[(j+2)%steps][k])/(12.*sweep.h)
+            }).collect();
+            for (slot,&(r,c)) in entries.iter().enumerate() {
+                w[c as usize] -= 0.5*c2[slot]*u[r as usize];
+                w[n+c as usize] += 2.0*c1[slot]*u[r as usize];
+                products[j] += u[r as usize]*sweep.steps[i].charge[slot]*velocity[c as usize];
+            }
+            ppv[j] = u;
+        }
+        let norm = products.iter().sum::<f64>()/steps as f64;
+        ensure!(norm.is_finite() && norm.abs()>f64::MIN_POSITIVE,"phase vector is orthogonal to the orbit tangent");
+        // A single scale leaves variation in u^T C xdot visible to the caller.
+        let normalization_error = products.iter().map(|z| (z/norm-1.).abs()).fold(0.,f64::max);
+        for u in &mut ppv { for v in u { *v /= norm; } }
+        let sources = self.noise_sources(&orbit.x[0]);
+        let mut white = vec![0.;sources.len()];
+        let mut flicker_amplitude = white.clone();
+        for (j,u) in ppv.iter().enumerate() {
+            let local = self.noise_sources(&orbit.x[j]);
+            let a = self.model_noise(1.);
+            let b = self.model_noise(10.);
+            let check = self.model_noise(100.);
+            let at = |k:i32| if k<0 {0.} else {u[k as usize]};
+            for (i,s) in local.iter().enumerate() {
+                let projection = at(s.p)-at(s.n);
+                let (sw,kf) = if let Some((e,ix)) = s.model {
+                    let get = |a:&[(usize,Vec<f64>)]| a.iter().find(|(idx,_)| *idx==e).unwrap().1[ix];
+                    let (s1,s10,s100) = (get(&a),get(&b),get(&check));
+                    let kf = ((s1-s10)/0.9).max(0.);
+                    let sw = (s10-kf*0.1).max(0.);
+                    ensure!((sw+0.01*kf-s100).abs()<=1e-5*s100.abs()+1e-14*s1.abs(),"{} {} is not white plus 1/f; its colored spectrum needs a different oscillator projection",s.device,s.kind);
+                    (sw,kf)
+                } else { (s.white,s.flicker) };
+                white[i] += projection.powi(2)*sw/steps as f64;
+                flicker_amplitude[i] += projection*kf.sqrt()/steps as f64;
+            }
+        }
+        let total_white = white.iter().sum::<f64>();
+        let total_flicker = flicker_amplitude.iter().map(|a| a*a).sum::<f64>();
+        let f0 = 1.0/orbit.period;
+        let mut names = vec!["l".into()];
+        let mut data = vec![offsets.iter().map(|f| 10.*(0.5*(f0/f).powi(2)*(total_white+total_flicker/f)).log10()).collect()];
+        for (i,s) in sources.iter().enumerate() {
+            names.push(format!("l({}:{})",s.device,s.kind));
+            data.push(offsets.iter().map(|f| 0.5*(f0/f).powi(2)*(white[i]+flicker_amplitude[i].powi(2)/f)).collect());
+        }
+        Ok(crate::run::Table {kind:"phasenoise".into(),sweep_name:"offset".into(),sweep:offsets.to_vec(),names,data,imag:None,
+            meta:serde_json::json!({"period":orbit.period,"time": &orbit.time[..steps],"ppv_names":self.names,"ppv":ppv,
+                "normalization_error":normalization_error,"multipliers":multipliers,"modes":modes,
+                "corner": if total_white>0. {Some(total_flicker/total_white)} else {None},
+                "white_period_jitter":(0.5*orbit.period*total_white).sqrt(),
+                "phase_diffusion":0.25*(std::f64::consts::TAU*f0).powi(2)*total_white}) })
     }
 }

@@ -238,3 +238,56 @@ density at each such frequency and instantaneous bias. This treats each
 reported OSDI source as one modulated process. Noise integrals involving a
 DC flicker singularity need a physical low-frequency cutoff. Refine both
 the orbit mesh and the number of sidebands to check truncation error.
+
+## Oscillator phase noise
+
+Follow a free-running `.pss` with `.phasenoise offset [offset ...]`.
+The offsets are in Hz. The Python result gives `l` in dBc/Hz and
+`l(device:source)` in linear single-sideband power per Hz. For example,
+
+```python
+from electronsim import Circuit
+
+osc = Circuit("""L1 x 0 1n
+C1 x 0 1p
+R1 x 0 3162.27766
+B1 x 0 i=(-1.1*v(x)+0.1333333333*v(x)**3)/3162.27766
+.ic v(x)=1
+.pss 200p osc steps=4096 phase=x""")
+p = osc.phase_noise([1e5, 1e6, 1e7])
+print(p["l"], p.meta["white_period_jitter"], p.meta["corner"])
+print(p.ppv("v(x)"))  # time advance in seconds per coulomb at each instant
+```
+
+The eigenvalues and right modes of the two-history shooting map are
+`multipliers` and `modes` in the result metadata. Algebraic and BDF history
+modes are included. A reverse sweep through the transposed step factors
+propagates the neutral left eigenvector. The simulator scales it once so
+the cycle mean of `uᵀ C dx/dt` is one. `normalization_error` reports the
+largest deviation around the entire cycle. Refine the mesh to check it.
+The full eigendecomposition uses a dense boundary matrix.
+
+For a one-sided white current density S, the contribution to time-derivative
+noise is the cycle mean of `S (u_p-u_n)²`. For a slow flicker generator with
+density K/f, its coefficient is the square of the cycle mean of
+`sqrt(K) (u_p-u_n)`. OSDI source densities are checked for the white-plus-1/f
+form at 1, 10 and 100 Hz. These give the small-phase, far-from-linewidth
+SSB spectrum `(f0/df)² (W + F/df)/2`, corner `F/W`, white period jitter
+`sqrt(T W/2)` in seconds, and angular phase diffusion
+`D = (2π f0)² W/4` under the convention Var[φ(t)] = 2Dt. A flicker jitter
+integral needs an observation bandwidth. [Demir, Mehrotra and Roychowdhury
+(2000)](https://doi.org/10.1109/81.847872), [Demir (2002)](https://doi.org/10.1109/TCSI.2002.805707)
+
+For a sinusoidal parallel tank with peak voltage A, phase is the polar
+angle of voltage and scaled inductor current. Injecting charge dq changes
+voltage by dq/C and angle by −sin(θ) dq/(CA). Squaring and averaging gives
+1/(2C²A²). Multiplying by 4kT/R, dividing by the squared angular offset
+and taking half the one-sided phase PSD gives kT/(RC²A²Δω²).
+
+At a 10 MHz offset the SG13G2 LC card example improves by 18.66 dB from
+300 to 4.2 K, with a fixed tank Q and zero fitted card flicker coefficient.
+Gong et al. measured about 11 dB of normalized improvement at 10 MHz in
+a 40 nm oscillator, and 3.7 dB at 100 kHz after calibration. Their
+measurements and analysis identify weak temperature dependence of flicker
+noise and a shot-noise limit. The SG13G2 card's thermal channel model and
+ideal passive tank omit those limits. [Gong et al., Sec. V](https://doi.org/10.1109/TCSI.2022.3199997)

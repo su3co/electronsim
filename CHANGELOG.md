@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Oscillator Floquet modes, phase projection vectors, SSB phase noise and white period jitter (`.phasenoise`, `Circuit.phase_noise`).
 - Periodic AC, transfer and folded noise about a driven orbit (`.pac`, `.ptf`, `.pnoise`).
 - Periodic steady state by driven or autonomous shooting, including waveforms and Fourier coefficients (`.pss`, `Circuit.pss`).
 - Variable-step second-order Gear integration for circuit transients with `.options method=gear`.

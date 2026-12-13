@@ -1355,6 +1355,12 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
     let num = |i: usize, scope: &mut Scope| -> Result<f64> { value(toks.get(i).ok_or_else(|| anyhow!("{line}: a value is missing"))?, scope).with_context(|| line.to_string()) };
     match head {
         ".param" | ".model" | ".func" | ".global" | ".title" | ".end" | ".endc" | ".osdi" => {}
+        ".phasenoise" => {
+            let opts = ctx.circuit.analyses.iter().rev().find_map(|a| match a {Analysis::Pss(o) => Some(o.clone()), _ => None})
+                .ok_or_else(|| anyhow!(".phasenoise needs a preceding oscillator .pss"))?;
+            if !opts.oscillator { bail!(".phasenoise needs a free-running orbit"); }
+            ctx.circuit.analyses.push(Analysis::PhaseNoise(opts,toks[1..].iter().map(|v| value(v,scope)).collect::<Result<_>>()?));
+        }
         ".pac" | ".ptf" | ".pnoise" => {
             use crate::conversion::{Conversion,Probe};
             let card = toks[0].as_str();

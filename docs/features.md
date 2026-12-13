@@ -58,6 +58,7 @@ except its bipolar transistors, which are VBIC models.
 | Periodic steady state | Shooting for driven and autonomous charge-based lumped circuits |
 | Periodic AC and transfer | driven-orbit sideband gains |
 | Periodic noise | folded per-device spectra on a driven orbit |
+| Oscillator phase noise | neutral Floquet adjoint, white and 1/f sources |
 | Harmonic balance, envelope | no |
 | Monte Carlo | yes, in parallel on CPU cores |
 | Corners and parameter sweeps | through parameters and the Python API |

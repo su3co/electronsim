@@ -346,3 +346,16 @@ def test_periodic_conversion_transfer_and_folded_resistor_noise():
         assert abs(pac[f"v(x)@{k}"][0]) < 1e-12
     exact = c.noise("x","v1","lin",1,1e5,1e5)["onoise"][0]
     assert abs(noise["onoise"][0]/exact-1) < 1e-10
+
+
+def test_phase_noise_of_a_tank_has_the_resistor_level_and_neutral_mode():
+    c = es.Circuit("L1 x 0 1n\nC1 x 0 1p\nR1 x 0 3162.27766\n"
+                   "B1 x 0 i=(-1.1*v(x)+0.1333333333*v(x)**3)/3162.27766\n.ic v(x)=1\n"
+                   ".temp 26.85\n.pss 200p osc steps=512 phase=x\n.phasenoise 1meg")
+    r,p = c.run()
+    amp = np.ptp(r["v(x)"])/2
+    expected = 10*np.log10(1.380649e-23*300/(3162.27766*(1e-12*amp*2*np.pi*1e6)**2))
+    assert abs(p["l"][0]-expected) < .1
+    assert p.meta["normalization_error"] < 1e-6
+    assert len(p.ppv("v(x)")) == 512
+    assert min(abs(complex(*z)-1) for z in p.meta["multipliers"]) < 1e-5

@@ -210,3 +210,8 @@ or `--model card --temperature 4.2`. The 101-stage example uses
 `ring --stages 101`. `periodic_conversion.py ideal`, `sampler` and
 `passive` exercise commutating gain, folded switch noise and the four-FET
 kit mixer.
+
+`oscillator_phase_noise.py tank` checks the absolute resistor phase-noise
+level at three temperatures. Its `lc` and `ring` cases use the SG13G2
+circuits. `--impulses` compares the phase vector with positive and
+negative charge pulses at 16 phases on each of two nodes.
