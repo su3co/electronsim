@@ -417,3 +417,39 @@ def test_compiled_verilog_a_matches_native_current_and_capacitance(tmp_path):
                 x,y = [c.ac("lin",1,1e6,1e6).signals(names) for c in (a,b)]
                 np.testing.assert_allclose(x.real,y.real,rtol=1e-6,atol=1e-18)
                 np.testing.assert_allclose(x.imag,y.imag,rtol=1e-6,atol=1e-18)
+
+
+def test_band_edge_noise_has_its_own_relaxation_time_and_occupancy_variance():
+    layers = [{"material":"oxide","thickness":1e-6},
+              {"material":"silicon","thickness":1e-5,"donors":1e17}]
+    tau,edge_tau = 1e-4,1e-3
+    corner = 1/(2*np.pi*edge_tau)
+    frequencies = np.array([corner/1000,corner,10*corner])
+    # Dilute states leave the electrode partition essentially independent
+    # of frequency, so each charge spectrum measures its own Lorentzian.
+    def sample(edge_time):
+        band = dict(uniform=1e8,edge=1e9,width=.035,level={"depth":.15,"density":1e7})
+        if edge_time is not None:
+            band["edge_time_constant"] = edge_time
+        return device.stack(300,layers,[{"top":-.15}],physics={"incomplete_ionization":False,
+            "recombination":False,"interface_traps":{"acceptor":band,"time_constant":tau}},
+            controls={"frequencies":frequencies.tolist(),"capacitance":True,"noise":{}})
+    result = sample(edge_tau)
+    def charge_psd(r,source):
+        return r.noise("top",source=source)[0].real/(2*np.pi*frequencies)**2
+    edge = charge_psd(result,"band_edge_traps")
+    base = charge_psd(result,"interface_traps")
+    for psd,time in [(edge,edge_tau),(base,tau)]:
+        np.testing.assert_allclose(psd/psd[0],1/(1+(2*np.pi*frequencies*time)**2),rtol=.01)
+    oxide_c = 3.9*8.8541878128e-14/1e-6
+    psi = -.15-result.charge("top")[0]/oxide_c
+    energies = np.linspace(-1.12,0.,20001)
+    f = 1/(1+np.exp((energies-psi)/(.025852)))
+    integrand = 1e9*np.exp(energies/.035)*f*(1-f)
+    variance = np.sum((integrand[1:]+integrand[:-1])*np.diff(energies)/2)
+    plateau = 4*edge_tau*Q**2*variance*(1-result.capacitance("top")[0]/oxide_c)**2
+    assert edge[0] == pytest.approx(plateau,rel=.01,abs=0.)
+    # Identical kinetics recombine to the former single trap spectrum.
+    split,shared = sample(tau),sample(None)
+    np.testing.assert_allclose(charge_psd(split,"band_edge_traps")+charge_psd(split,"interface_traps"),
+                               charge_psd(shared,"interface_traps"),rtol=1e-10,atol=0.)

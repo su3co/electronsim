@@ -54,13 +54,22 @@ struct Population {
     dopant: f64,          // log number of incompletely ionized dopants
     z: f64,               // bound fraction = logistic(z)
     dopant_slope: f64,
-    trap: f64,            // number of occupied electron or hole traps
-    trap_slope: f64,      // log equilibrium derivative
+    // Separate histories for states with the shared and the edge-band time.
+    trap: [f64;2],
+    trap_slope: [f64;2],  // log equilibrium derivatives
 }
 
 impl Population {
     fn scale(&self, rate: f64) -> f64 {
-        self.slope.max(self.dopant_slope).max(self.trap_slope) + rate.ln()
+        self.slope.max(self.dopant_slope).max(self.trap_slope[0]).max(self.trap_slope[1]) + rate.ln()
+    }
+
+    fn trap_response(&self, factors:[Complex;2], scale:f64) -> Complex {
+        (0..2).map(|j| factors[j]*(self.trap_slope[j]-scale).exp()).sum()
+    }
+
+    fn trap_change(&self, old:&Self) -> f64 {
+        (self.trap[0]-old.trap[0])+(self.trap[1]-old.trap[1])
     }
 
     fn derivative(&self, scale: f64) -> f64 {
@@ -90,6 +99,11 @@ impl Simulation {
         Ok(sim)
     }
 
+    fn trap_times(&self) -> [[f64;2];2] {
+        let t=self.material.physics.interface_traps.unwrap_or_default();
+        [t.acceptor,t.donor].map(|b| [t.time_constant,b.edge_time_constant.unwrap_or(t.time_constant)])
+    }
+
     fn populations(&self) -> Populations {
         let m = &self.material;
         (0..self.device.nodes()).map(|i| [0,1].map(|c| {
@@ -104,15 +118,23 @@ impl Simulation {
                 (area * if c == 0 { self.device.donors[i] } else { self.device.acceptors[i] }).ln()
             };
             let z = if dopant.is_finite() { eta+self.level[c][i]+m.ln_degeneracy(kind) } else { 0.0 };
-            let mut trap = Dual::c(0.0);
-            if let Some(traps) = m.physics.interface_traps {
-                if self.geometry.interface_length[i] > 0.0 {
-                    let band = if c == 0 { traps.acceptor } else { traps.donor };
-                    trap = band.occupied(Dual::var(energy,0),m.vt,m.gap)*self.geometry.interface_length[i];
+            let mut trap = [0.;2];
+            let mut trap_slope = [f64::NEG_INFINITY;2];
+            if let Some(traps) = m.physics.interface_traps.filter(|_|self.geometry.interface_length[i]>0.) {
+                let mut band = if c==0 { traps.acceptor } else { traps.donor };
+                let face=self.geometry.interface_length[i];
+                if band.edge_time_constant.is_some() {
+                    let (count,slope)=band.edge_occupation(energy,m.vt,m.gap);
+                    trap[1]=count*face;
+                    trap_slope[1]=slope+face.ln();
+                    band.edge=0.;
                 }
+                let shared=band.occupied(Dual::var(energy,0),m.vt,m.gap)*face;
+                trap[0]=shared.v;
+                trap_slope[0]=shared.d[0].ln();
             }
             Population { free, slope:free+(d/m.vt).ln(), z, dopant,
-                dopant_slope:dopant-softplus(z)-softplus(-z)-m.vt.ln(), trap:trap.v, trap_slope:trap.d[0].ln() }
+                dopant_slope:dopant-softplus(z)-softplus(-z)-m.vt.ln(), trap, trap_slope }
         })).collect()
     }
 
@@ -129,7 +151,7 @@ impl Simulation {
 
     // Terminal particle current and charge exchanged by a held carrier.
     // The coefficients multiply voltage differences, preserving common mode.
-    fn current_tangent(&self, pop:&Populations, iw:Complex, trap_factor:Complex, mut add:impl FnMut(usize,usize,usize,Complex)) {
+    fn current_tangent(&self, pop:&Populations, iw:Complex, trap_factor:[[Complex;2];2], mut add:impl FnMut(usize,usize,usize,Complex)) {
         let unit = Q*self.device.width;
         for e in &self.geometry.edges {
             let (a,b) = (self.contact_of[e.a],self.contact_of[e.b]);
@@ -153,7 +175,7 @@ impl Simulation {
         for (i,p) in pop.iter().enumerate().filter(|(i,_)| self.phi_index[*i]!=NONE) {
             for c in 0..2 {
                 if !self.solved[c] {
-                    add(self.reference[c],self.columns[i][0],self.columns[i][c+1], -iw*unit*(p[c].derivative(0.)+trap_factor*p[c].trap_slope.exp()));
+                    add(self.reference[c],self.columns[i][0],self.columns[i][c+1], -iw*unit*(p[c].derivative(0.)+p[c].trap_response(trap_factor[c],0.)));
                 }
             }
         }
@@ -169,8 +191,7 @@ impl Simulation {
         frequencies.iter().map(|&frequency| {
             let w = TAU*frequency;
             let iw = Complex::new(0.0,w);
-            let tau = sim.material.physics.interface_traps.map_or(0.,|t| t.time_constant);
-            let trap_factor = 1.0/(1.0+iw*tau);
+            let trap_factor = sim.trap_times().map(|times| times.map(|tau| 1.0/(1.0+iw*tau)));
             let mut scales = steady_scale.clone();
             sim.time_scales(&mut scales,&pop,w);
             let mut re = sim.small_signal();
@@ -185,11 +206,11 @@ impl Simulation {
                         im.add(row,cols[0],v.im); im.add(row,cols[c+1],-v.im);
                     };
                     if sim.psi_index[i]!=NONE {
-                        pair(cols[0], Q/sim.diagonal[i]*p[c].trap_slope.exp()*(trap_factor-1.0));
+                        pair(cols[0], Q/sim.diagonal[i]*p[c].trap_response(trap_factor[c].map(|f| f-1.),0.));
                     }
                     if sim.solved[c] {
                         let scale = scales[c][i]-w.ln();
-                        pair(cols[c+1], Complex::i()*sign*(p[c].derivative(scale) + trap_factor*(p[c].trap_slope-scale).exp()));
+                        pair(cols[c+1], Complex::i()*sign*(p[c].derivative(scale) + p[c].trap_response(trap_factor[c],scale)));
                     }
                 }
             }
@@ -315,30 +336,41 @@ impl Simulation {
     }
 
     fn store_charge(&self, b:Bdf, scales:&[Vec<f64>;2], pop:&mut Populations, ac:&mut SmallSignal, r:&mut [f64]) {
-        let tau = self.material.physics.interface_traps.map_or(0.,|t| t.time_constant);
-        let factor = 1.0/(1.0+tau*b.rate);
+        let factor=self.trap_times().map(|times| times.map(|tau| 1./(1.+tau*b.rate)));
         for (i,pair) in pop.iter_mut().enumerate().filter(|(i,_)| self.phi_index[*i]!=NONE) {
             let cols = self.columns[i];
             for (c,p) in pair.iter_mut().enumerate() {
                 let sign = if c==0 {1.0} else {-1.0};
                 let (old,older) = (&b.old.pop[i][c],&b.older.pop[i][c]);
-                let history = old.trap+b.memory*(old.trap-older.trap);
-                let equilibrium = p.trap;
-                p.trap = history+factor*(equilibrium-history);
-                let k = self.psi_index[i];
+                let mut correction=0.;
+                let mut trap_rate=0.;
+                let mut poisson_slope=0.;
+                let mut storage_slope=0.;
+                let scale=if self.solved[c] { scales[c][i]-b.rate.ln() } else { 0. };
+                for j in 0..2 {
+                    let history=old.trap[j]+b.memory*(old.trap[j]-older.trap[j]);
+                    let equilibrium=p.trap[j];
+                    let f=factor[c][j];
+                    let dt=f*(equilibrium-history);
+                    p.trap[j]=history+dt;
+                    correction+=p.trap[j]-equilibrium;
+                    poisson_slope+=(f-1.)*p.trap_slope[j].exp();
+                    if self.solved[c] {
+                        if dt!=0. { trap_rate+=dt.signum()*(dt.abs().ln()-scale).exp(); }
+                        storage_slope+=f*(p.trap_slope[j]-scale).exp();
+                    }
+                }
+                let k=self.psi_index[i];
                 if k!=NONE {
-                    let q = Q/self.diagonal[i];
-                    r[k] += sign*q*(p.trap-equilibrium);
-                    let d = q*(factor-1.0)*p.trap_slope.exp();
+                    let q=Q/self.diagonal[i];
+                    r[k]+=sign*q*correction;
+                    let d=q*poisson_slope;
                     ac.add(k,cols[0],d); ac.add(k,cols[c+1],-d);
                 }
                 if self.solved[c] {
-                    let k = cols[c+1];
-                    let scale = scales[c][i]-b.rate.ln();
-                    let dt = factor*(equilibrium-history);
-                    let trap_rate = if dt==0.0 {0.0} else {dt.signum()*(dt.abs().ln()-scale).exp()};
-                    r[k] += p.change(old,scale)-b.memory*old.change(older,scale)+trap_rate;
-                    let d = sign*(p.derivative(scale)+factor*(p.trap_slope-scale).exp());
+                    let k=cols[c+1];
+                    r[k]+=p.change(old,scale)-b.memory*old.change(older,scale)+trap_rate;
+                    let d=sign*(p.derivative(scale)+storage_slope);
                     ac.add(k,cols[0],d); ac.add(k,cols[c+1],-d);
                 }
             }
@@ -363,12 +395,12 @@ impl Simulation {
             for (c,p) in pair.iter().enumerate() {
                 if !self.solved[c] {
                     let old = &b.old.pop[i][c];
-                    let delta = unit*if c==0 {-1.0} else {1.0}*(p.change(old,0.0)+(p.trap-old.trap));
+                    let delta = unit*if c==0 {-1.0} else {1.0}*(p.change(old,0.0)+p.trap_change(old));
                     // This reservoir exchanges only the change in its carrier population.
                     injection[self.reference[c]] += delta;
                     if b.memory!=0.0 {
                         let older = &b.older.pop[i][c];
-                        injection[self.reference[c]] -= b.memory*unit*if c==0 {-1.0} else {1.0}*(old.change(older,0.0)+(old.trap-older.trap));
+                        injection[self.reference[c]] -= b.memory*unit*if c==0 {-1.0} else {1.0}*(old.change(older,0.0)+old.trap_change(older));
                     }
                 }
             }
@@ -408,8 +440,8 @@ impl Simulation {
                     }
                 }
             }
-            if let Some(t) = sim.material.physics.interface_traps.filter(|t| t.time_constant>0.) {
-                h = h.min(t.time_constant/8.);
+            for tau in sim.trap_times().into_iter().flatten().filter(|&t| t>0.) {
+                h = h.min(tau/8.);
             }
             // At a later event the earliest representable output is one ulp away.
             h = h.max(time.next_up()-time);

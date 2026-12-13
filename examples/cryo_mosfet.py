@@ -37,6 +37,25 @@ def run():
     return rows
 
 
+def edge_noise(temperature):
+    """Input-referred number fluctuations at matched constant-current overdrive."""
+    # Same edge DOS as the swing benchmark. The relaxation time is an
+    # illustrative input shared across temperatures, independent of the data.
+    band = {"edge": 2e14, "width": .0035, "edge_time_constant": 1e-4}
+    physics = {"interface_traps": {"acceptor": band}}
+    sweep = device.mosfet(temperature,device.sweep("gate",GATE,drain=.001),physics=physics)
+    estimate = sweep.threshold(current=1e-7)
+    fine = np.linspace(estimate-.02,estimate+.02,81)
+    threshold = device.mosfet(temperature,device.sweep("gate",fine,drain=.001),
+                              physics=physics).threshold(current=1e-7)
+    oxide = {"density": 1e17, "lambda": 1e-8, "depth": 3e-7, "tau0": 1e-9}
+    result = device.mosfet(temperature,[{"gate": threshold+.1, "drain": .001}],physics=physics,
+                           controls={"frequencies": [10.], "noise": {"oxide_traps": oxide}})
+    gain2 = abs(result.admittance("drain","gate")[0,0])**2
+    spectra = [result.noise("drain",source=k)[0,0].real/gain2 for k in ("band_edge_traps","oxide_traps")]
+    return threshold,*spectra
+
+
 if __name__ == "__main__":
     print("    T (K)  tail (meV)  log10 Id(0 V)  swing (mV/dec)  Id(1.2 V) (uA/um)  time (s)  peak electron mobility (cm²/Vs)")
     for row in run():
@@ -83,6 +102,11 @@ if __name__ == "__main__":
                        controls={"frequencies": [1., 10., 100.], "noise": {"oxide_traps":
                                  {"density": 1e17, "lambda": 1e-8, "depth": 3e-7, "tau0": 1e-9}}})
     print("Gate-referred noise (V²/Hz)", lf.gate_referred_noise()[0])
+    for temperature in (300.,4.2):
+        vt,edge,oxide = edge_noise(temperature)
+        print(f"{temperature:g} K at Vg = Vth ({vt:.5f} V) + 0.1 V, 10 Hz gate-referred "
+              f"edge and oxide noise {edge:.5e}, {oxide:.5e} V²/Hz")
+
     pulse = device.stack(4.2, [{"material": "oxide", "thickness": 5e-7},
                                {"material": "silicon", "thickness": 2e-5, "donors": 1e18}],
                          [{}, {"top": 0.01}], physics={"incomplete_ionization": False, "recombination": False},

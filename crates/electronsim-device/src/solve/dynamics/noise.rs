@@ -144,7 +144,7 @@ impl Simulation {
         let matrix = vec![vec![Complex::default();contacts];contacts];
         let mut noise = Noise { current:matrix.clone(), gate_referred:None,
             nodes:if cfg.spatial { vec![matrix.clone();self.device.nodes()] } else { vec![] },
-            sources:["electron_diffusion","hole_diffusion","bulk_recombination","interface_traps","oxide_traps"]
+            sources:["electron_diffusion","hole_diffusion","bulk_recombination","interface_traps","band_edge_traps","oxide_traps"]
                 .map(|k|(k,matrix.clone())).into() };
         let carrier_field = |k:usize,i:usize,c:usize,log_amp:f64| {
             let row = self.columns[i][c+1];
@@ -169,7 +169,7 @@ impl Simulation {
                 noise.add(if c==0 {"electron_diffusion"} else {"hole_diffusion"},&[e.a,e.b],&h);
             }
         }
-        let tau = self.material.physics.interface_traps.map_or(0.,|t| t.time_constant);
+        let times = self.trap_times();
         for (i,p) in pop.iter().enumerate().filter(|(i,_)| self.phi_index[*i]!=NONE) {
             if self.recombines() {
                 let (a,split) = self.recombination_terms(i);
@@ -182,12 +182,14 @@ impl Simulation {
             for c in 0..2 {
                 // vt times the differential occupied DOS is the sum of
                 // independent f(1-f) variances over the states.
-                let s_interface = (4.*tau*width*self.material.vt).ln()+p[c].trap_slope
-                    -2.*(w*tau).hypot(1.).ln();
+                let interface = |j:usize| {
+                    let tau=times[c][j];
+                    (4.*width*self.material.vt).ln()+tau.ln()+p[c].trap_slope[j]-2.*(w*tau).hypot(1.).ln()
+                };
                 let s_oxide = cfg.oxide_traps.as_ref().filter(|t| c==t.carrier as usize)
                     .map_or(f64::NEG_INFINITY,|t| (t.density*width*face*self.material.vt*t.time_integral(w)).ln());
                 let sign = if c==0 {1.} else {-1.};
-                for (source,log_psd) in [("interface_traps",s_interface),("oxide_traps",s_oxide)] {
+                for (source,log_psd) in [("interface_traps",interface(0)),("band_edge_traps",interface(1)),("oxide_traps",s_oxide)] {
                     if log_psd==f64::NEG_INFINITY { continue; }
                     let amp = 0.5*log_psd;
                     let h:Vec<_> = (0..contacts).map(|k| {
