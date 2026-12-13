@@ -5,6 +5,8 @@
 //! Every function here is plain arithmetic on numbers (no circuit, no
 //! matrix), written so that the same expressions run in the GPU kernels.
 
+pub mod cryo_ekv;
+
 use crate::circuit::{BjtModel, CHARGE, DiodeModel, EPS_OX, K_OVER_Q, MosModel};
 
 /// Largest exponent passed to `exp`.
