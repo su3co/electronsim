@@ -283,6 +283,22 @@ impl DiodeOp {
         let df = -self.m * u / self.vj * t1.powf(self.m / 2.0 - 1.0);
         (r * f, gr * f + r * df)
     }
+    fn breakdown(&self, v:f64, is:f64, vte:f64) -> (f64,f64) {
+        let knee=3.*vte;
+        if self.bvt<knee && self.bv>knee {
+            // A broad breakdown exponential can already exceed the reverse
+            // saturation current at the forward/reverse branch boundary.
+            // Match its offset and amplitude at -3 n Vt and -BV. A jump in
+            // current here would also be a jump in stored diffusion charge.
+            let start=junction(-knee,is,vte).0;
+            let end=-is*((self.bv-self.bvt)/self.vtebrk).min(MAX_EXP).exp();
+            let amplitude=(end-start)/-((knee-self.bv)/self.vtebrk).exp_m1();
+            let exp=((-self.bv-v)/self.vtebrk).min(MAX_EXP).exp();
+            return (start-amplitude*exp*((v+knee)/self.vtebrk).exp_m1(), -amplitude*exp/self.vtebrk);
+        }
+        let exp=(-(self.bvt+v)/self.vtebrk).min(MAX_EXP).exp();
+        (-is*exp,is*exp/self.vtebrk)
+    }
     /// Current and conductance at the junction voltage `v`, gmin included.
     #[inline]
     pub fn current(&self, v: f64, gmin: f64) -> (f64, f64) {
@@ -304,8 +320,7 @@ impl DiodeOp {
             }
         } else {
             if breaks {
-                let e = (-(self.bvt + v) / self.vtebrk).min(MAX_EXP).exp();
-                (i, g) = (-self.is * e, self.is * e / self.vtebrk);
+                (i, g) = self.breakdown(v,self.is,self.vte);
             } else {
                 (i, g) = junction(v, self.is, self.vte);
             }
@@ -319,8 +334,7 @@ impl DiodeOp {
         // its side wall
         if self.isw > 0.0 {
             let (isw, gsw) = if breaks && v < -3.0 * self.vtesw {
-                let e = (-(self.bvt + v) / self.vtebrk).min(MAX_EXP).exp();
-                (-self.isw * e, self.isw * e / self.vtebrk)
+                self.breakdown(v,self.isw,self.vtesw)
             } else {
                 junction(v, self.isw, self.vtesw)
             };
@@ -675,6 +689,20 @@ mod tests {
         // 0.6 V at 27 C: i = is (exp(v / (n vt)) - 1)
         let vt = thermal_voltage(27.0);
         assert!((d.current(0.6, 0.0).0 - 1e-14 * ((0.6 / (1.2 * vt)).exp() - 1.0)).abs() < 1e-18);
+    }
+
+    #[test]
+    fn a_broad_breakdown_tail_preserves_charge_across_the_reverse_junction() {
+        let p=[("is",2e-19),("bv",12.),("ibv",3e-7),("nbv",49.),("tt",7e-7)]
+            .into_iter().map(|(k,v)|(k.to_owned(),v)).collect();
+        let op=DiodeOp::new(&DiodeModel::from_params(&p),1.,27.,27.);
+        let knee=-3.*op.vte;
+        let left=op.current(knee-1e-10,0.);
+        let right=op.current(knee+1e-10,0.);
+        assert!((left.0-right.0).abs()<1e-19);
+        assert!((op.charge(knee,left.0,left.1).0-op.charge(knee,right.0,right.1).0).abs()<1e-25);
+        assert!((op.current(-12.,0.).0/(-3e-7)-1.).abs()<1e-3);
+        assert!((op.current(-1.,0.).1/fd(|v|op.current(v,0.).0,-1.)-1.).abs()<1e-6);
     }
 
     #[test]
