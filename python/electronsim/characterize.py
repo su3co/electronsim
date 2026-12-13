@@ -211,6 +211,7 @@ class Cell:
         self.bench = {"netlist":"\n".join(body)+"\n", "states":[]}
         self.by_state = {}
         self.experiments = {}
+        self.static_points = {}
         self.windows = {}
         self.dest = []
         self.errors = []
@@ -387,13 +388,17 @@ class Cell:
         return result
 
     def static(self,s,q):
+        key=tuple(s[p] for p in self.inputs),q
+        if key in self.static_points:
+            return self.static_points[key]
         wave,time0=self.prepare(s,q)
         signals = ["i(v_supply)"]+["i(v_"+pin+")" for pin,b in s.items() if b]
         if self.seq:
             p=dict(stop=time0+self.settle,step=self.settle/10,measures=[_measure(n,"final_dc") for n in signals])
         else:
             p=dict(measures=[_measure(n,"dc") for n in signals])
-        return self.add(wave,p)
+        self.static_points[key]=self.add(wave,p)
+        return self.static_points[key]
 
     def all_states(self):
         for s in self.states:
@@ -647,7 +652,7 @@ class Cell:
                search=dict(low=0. if width else -bound,high=bound,resolution=self.fast*.005,quiet=quiet),**kw)
         return self.add(w,p)
 
-    def quantities(self,data,ref):
+    def quantities(self,data,ref,supply_dc=None):
         job,start,stop,up,rise,load,ramp_start,ramp_end=ref
         v=self.values(data,job)
         t,mid,lo,hi,es,ps0,ps1,eg,pg0,pg1,pin_charge=v
@@ -656,6 +661,8 @@ class Cell:
             raise ValueError("input threshold was not crossed")
         def charge(integral,first,last):
             return -(integral-(t-start)*first-(stop-t)*last)
+        if supply_dc is not None:
+            ps0,ps1=supply_dc
         supply=charge(es,ps0,ps1)*self.c.vdd
         return dict(delay=None if mid is None else (mid-t)/self.c.time,
                     slew=None if hi is None or lo is None else abs(hi-lo)/self.c.time/self.c.derate,

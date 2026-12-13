@@ -29,12 +29,14 @@ def plan(cell):
         for src in cell.inputs:
             after=dict(state)
             after[src]=1-state[src]
-            final=cell.full(after,cell.successor(state,q,after))
+            following=cell.successor(state,q,after)
+            final=cell.full(after,following)
+            dc=cell.static(state,q),cell.static(after,following)
             toggled=[p for p in cell.outputs if before[p]!=final[p]]
             side={p:bit for p,bit in state.items() if p!=src}
             event=dict(pin=src,rising=bool(after[src]),inputs=state.copy(),stored=int(q),outputs=toggled)
             base=cell.transition(state,q,src,None,cell.slew0,0.)
-            events.append((event,base))
+            events.append((event,base,dc))
             for owner in [src,*toggled]:
                 is_input=owner==src
                 condition=dict(side)
@@ -55,7 +57,7 @@ def plan(cell):
                 edge="rise_power" if (after[src] if is_input else final[owner]) else "fall_power"
                 if is_input and toggled:
                     # All visible outputs together carry this event.
-                    tables[key,edge]["zero"]=True
+                    tables[key,edge]={}
                     continue
                 template=hidden if is_input else visible
                 slews=template.rows("index_1")[0]
@@ -66,7 +68,7 @@ def plan(cell):
                     row=[]
                     for load in loads:
                         measured=base if is_input or load==0. else cell.transition(state,q,src,owner,slew,load)
-                        row.append((measured,base,len(toggled)))
+                        row.append((measured,base,len(toggled),dc))
                     refs.append(row)
                 tables[key,edge].update(template=template.label,refs=refs)
     # If an asynchronous control or a transparent latch fixes the stored
@@ -89,6 +91,11 @@ def plan(cell):
 
 def finish(cell,data,planned):
     groups,tables,events=planned
+    def energy(ref,dc):
+        # A transient voltage-source current includes displacement current,
+        # even at the last timestep. Use each conditioned state's DC solution.
+        supply_dc=tuple(cell.values(data,job)[0] for job in dc)
+        return cell.quantities(data,ref,supply_dc)["power"]
     for (owner,src,when),group in groups.items():
         for edge in ("rise_power","fall_power"):
             table=tables.get(((owner,src,when),edge),{})
@@ -98,18 +105,18 @@ def finish(cell,data,planned):
                 rows=[]
                 for row in table["refs"]:
                     values=[]
-                    for loaded,base,count in row:
-                        energy=cell.quantities(data,loaded)["power"]
+                    for loaded,base,count,dc in row:
+                        value=energy(loaded,dc)
                         # Each output retains its incremental load-dependent
                         # energy. Share the unloaded event among switching pins.
                         if count>1:
-                            energy-=(1.-1./count)*cell.quantities(data,base)["power"]
-                        values.append(energy)
+                            value-=(1.-1./count)*energy(base,dc)
+                        values.append(value)
                     rows.append(values)
                 tab=liberty.Group(edge,[table["template"]],[liberty.Call("values",[])])
                 # A one-dimensional Liberty table is a single row.
                 tab.set_rows([[r[0] for r in rows]] if owner==src else rows)
             group.items.append(tab)
-    for event,base in events:
-        event["unloaded_energy_fj"]=cell.quantities(data,base)["power"]*cell.c.energy*1e15
-    return [event for event,_ in events]
+    for event,base,dc in events:
+        event["unloaded_energy_fj"]=energy(base,dc)*cell.c.energy*1e15
+    return [event for event,_,_ in events]

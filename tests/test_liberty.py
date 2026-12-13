@@ -164,6 +164,33 @@ def test_cold_flip_flop_has_clock_reset_and_data_constraints_at_the_first_table_
         assert energy==pytest.approx(event["unloaded_energy_fj"],abs=.02)
 
 
+def test_cold_latch_hidden_energy_uses_quiescent_supply_current():
+    root=os.environ.get("IHP_PDK")
+    if not root:
+        pytest.skip("set IHP_PDK for the latch fixture")
+    import json
+    from electronsim import _core
+    from electronsim.characterize import Cell,Conditions,_headers,sequential_power
+    folder=Path(root)/"libs.ref/sg13g2_stdcell"
+    netlist=folder/"spice/sg13g2_stdcell.spice"
+    path=folder/"lib/sg13g2_stdcell_slow_1p08V_125C.lib"
+    if not path.is_file() or not netlist.is_file():
+        pytest.skip("slow standard-cell reference files absent")
+    lib=liberty.read(path)
+    cell=lib.group("cell","sg13g2_dlhq_1")
+    for template in lib.groups("power_lut_template"):
+        first_corner(template)
+    model=Path(__file__).resolve().parents[1]/"examples/data/sg13-cryo/ss/sg13_lv.spice"
+    fix=Cell(cell,Conditions(lib),_headers(netlist)[cell.label],f'.include "{model}"',netlist,4.2-273.15)
+    plan=sequential_power.plan(fix)
+    data=json.loads(_core.characterize_batch(json.dumps([fix.bench]),[],1))[0]
+    events=sequential_power.finish(fix,data,plan)
+    e=next(e for e in events if e["pin"]=="D" and e["rising"] and not e["stored"] and not e["inputs"]["GATE"])
+    # The opaque latch draws about 0.925 fJ over this event. Its transient
+    # endpoint still carries displacement current and gives a spurious -22 fJ.
+    assert e["unloaded_energy_fj"]==pytest.approx(.925,abs=.03)
+
+
 @pytest.mark.parametrize("first,last,back,width", [(.5,.5,1.,1.), (.3,.4,2.,1.5)])
 def test_minimum_width_preserves_the_specified_slope_and_full_voltage_swing(first,last,back,width):
     import json
