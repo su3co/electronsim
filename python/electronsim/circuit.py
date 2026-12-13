@@ -78,6 +78,27 @@ class Result:
         return {n: self[n] for n in self.names}
 
 
+class PeriodicResult(Result):
+    """A closed period sampled on a uniform mesh, including both endpoints."""
+
+    @property
+    def period(self):
+        return self.meta["period"]
+
+    @property
+    def frequency(self):
+        return self.meta["frequency"]
+
+    def harmonics(self, name):
+        """Complex Fourier coefficients from DC through floor(N/2)."""
+        a = np.asarray(self.meta["harmonics"][self._row(name)])
+        return a[:, 0] + 1j * a[:, 1]
+
+
+def _result(table):
+    return (PeriodicResult if table["kind"] == "pss" else Result)(table)
+
+
 class Batch:
     """Signals of a Monte Carlo batch: `batch["v(out)"]` has the shape
     (runs, points)."""
@@ -247,12 +268,12 @@ class Circuit:
 
     def _run(self, request, seed=None, device=None):
         tables, _ = _core.simulate(self.netlist, json.dumps([request]), self.params, seed, self.base_dir, self.osdi, device)
-        return Result(tables[0])
+        return _result(tables[0])
 
     def run(self):
         """Run the analyses written in the netlist (`.op`, `.tran`, ...)."""
         tables, _ = _core.simulate(self.netlist, "[]", self.params, None, self.base_dir, self.osdi)
-        return [Result(t) for t in tables]
+        return [_result(t) for t in tables]
 
     def op(self, seed=None):
         """DC operating point."""
@@ -270,6 +291,11 @@ class Circuit:
         a circuit whose equations are not a batch (a transmission line, an
         S-parameter block, a mesh)."""
         return self._run({"type": "ac", "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop}, device=device)
+
+    def pss(self, period=None, steps=256, tstab=0., oscillator=False, phase=None):
+        """Shoot a driven circuit or find an oscillator period from a startup transient."""
+        return self._run(dict(type="pss", period=period, steps=steps, tstab=tstab,
+                              oscillator=oscillator, phase=phase))
 
     def tran(self, tstep, tstop, tstart=0.0, tmax=None, uic=False):
         """Transient analysis. The time points are those the integrator

@@ -319,3 +319,16 @@ def test_gear_integrates_a_capacitor_discharge_to_second_order():
     ckt = es.Circuit("R1 x 0 1\nC1 x 0 1 ic=1\n.options method=gear")
     errors = [abs(ckt.tran(h, 1, tmax=h, uic=True)["v(x)"][-1] - np.exp(-1)) for h in (1/64, 1/128)]
     assert 3.8 < errors[0] / errors[1] < 4.2
+
+
+def test_shooting_period_harmonics_and_netlist_agree():
+    c = es.Circuit("V1 in 0 sin(0 1 1)\nR1 in x 1\nC1 x 0 1\n.pss auto steps=128")
+    a, b = c.pss(steps=128), c.run()[0]
+    assert a.period == b.period == 1
+    assert np.array_equal(a.harmonics("v(x)"), b.harmonics("v(x)"))
+    assert abs(a.harmonics("v(x)")[1]/(-.5j/(1+2j*np.pi))-1) < .001
+    assert a.meta["mismatch"] < 1e-10
+    with pytest.raises(Exception, match="commensurate"):
+        c.pss(.8)
+    with pytest.raises(Exception, match="did not start"):
+        es.Circuit("R1 x 0 1\nC1 x 0 1").pss(1,oscillator=True)

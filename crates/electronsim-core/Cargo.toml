@@ -16,3 +16,5 @@ num-complex.workspace = true
 log.workspace = true
 faer.workspace = true
 libloading.workspace = true
+rustfft = "6"
+faer_gmres = "0.6"

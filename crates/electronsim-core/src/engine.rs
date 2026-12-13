@@ -1267,6 +1267,19 @@ impl Engine {
     /// Times at which a source has a corner, sorted, up to `tstop`.
     /// Whether an element answers with what it was given a delay ago (an
     /// ideal transmission line): its past is read between stored time points.
+    pub(crate) fn check_shooting_devices(&self) -> Result<()> {
+        for (element, device) in self.elems.iter().zip(self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. }))) {
+            let why = match element {
+                Elem::Tline { .. } => "the propagating wave has a delay history outside the lumped state",
+                Elem::Nport(_) => "the Touchstone small-signal table and transient rational fit have different states",
+                Elem::Mos { op, .. } if op.cox != 0.0 => "Meyer gate charge is path dependent and has no terminal charge Jacobian",
+                _ => continue,
+            };
+            anyhow::bail!("PSS cannot shoot {}: {why}", device.name);
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_delays(&self) -> bool {
         self.elems.iter().any(|e| matches!(e, Elem::Tline { .. }))
     }

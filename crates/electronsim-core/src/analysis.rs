@@ -865,6 +865,7 @@ impl Engine {
         let mut out = vec![];
         for a in self.ckt.analyses.clone() {
             out.push(match a {
+                Analysis::Pss(opts) => Outcome::Pss(self.pss(&opts)?),
                 Analysis::Op => Outcome::Op(self.op()?),
                 Analysis::Dc { sweeps } => Outcome::Dc(self.dc_sweep(&sweeps)?),
                 Analysis::Ac { kind, points, fstart, fstop } => Outcome::Ac(self.ac(kind, points, fstart, fstop)?),
@@ -887,6 +888,7 @@ fn at_bp_forced(h: f64, hmin: f64) -> bool {
 /// The result of one analysis.
 #[derive(Clone, Debug)]
 pub enum Outcome {
+    Pss(crate::periodic::PssResult),
     Op(OpPoint),
     Dc(DcResult),
     Ac(AcResult),

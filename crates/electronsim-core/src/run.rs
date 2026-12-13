@@ -40,6 +40,7 @@ impl Table {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
+    Pss { #[serde(flatten)] options: crate::periodic::PssOptions },
     Op,
     Dc { source: String, start: f64, stop: f64, step: f64, #[serde(default)] source2: Option<(String, f64, f64, f64)> },
     Ac { sweep: String, points: usize, fstart: f64, fstop: f64 },
@@ -93,6 +94,7 @@ fn node_of(e: &Engine, name: &str) -> Result<usize> {
 impl Request {
     fn to_analysis(&self, e: &Engine) -> Result<Analysis> {
         Ok(match self {
+            Request::Pss { options } => Analysis::Pss(options.clone()),
             Request::Op => Analysis::Op,
             Request::Dc { source, start, stop, step, source2 } => {
                 let mut sweeps = vec![DcSweep { source: source.to_ascii_lowercase(), start: *start, stop: *stop, step: *step }];
@@ -151,6 +153,9 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
     let names = e.names.clone();
     let n = e.n;
     match o {
+        Outcome::Pss(r) => Table { kind: "pss".into(), sweep_name: "time".into(), sweep: r.time.clone(),
+            names, data: columns(&r.x,n), imag: None, meta: json!({"period": r.period, "frequency": 1.0/r.period,
+            "harmonics": r.harmonics, "iterations": r.iterations, "mismatch": r.mismatch, "matrix_free": r.matrix_free}) },
         Outcome::Op(op) => {
             let devices: Value = e.op_info(&op.x).into_iter().map(|(name, vals)| (name, vals.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>().into())).collect::<serde_json::Map<String, Value>>().into();
             Table { kind: "op".into(), sweep_name: String::new(), sweep: vec![0.0], names, data: op.x.iter().map(|v| vec![*v]).collect(), imag: None, meta: json!({"iterations": op.iterations, "method": op.method, "devices": devices}) }

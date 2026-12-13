@@ -1355,6 +1355,31 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
     let num = |i: usize, scope: &mut Scope| -> Result<f64> { value(toks.get(i).ok_or_else(|| anyhow!("{line}: a value is missing"))?, scope).with_context(|| line.to_string()) };
     match head {
         ".param" | ".model" | ".func" | ".global" | ".title" | ".end" | ".endc" | ".osdi" => {}
+        ".pss" => {
+            let (pos,pairs) = split_pairs(toks);
+            let mut opts = crate::periodic::PssOptions::default();
+            for token in &pos[1..] {
+                match token.as_str() {
+                    "osc" => opts.oscillator = true,
+                    "auto" => {}
+                    _ if opts.period.is_none() => opts.period = Some(value(token,scope)?),
+                    _ => bail!("{line}: expected .pss [period|auto] [osc] [steps=N] [tstab=T] [phase=node]"),
+                }
+            }
+            for (k,v) in pairs {
+                match k.as_str() {
+                    "phase" => opts.phase = Some(v),
+                    "steps" => {
+                        let n = value(&v,scope)?;
+                        if !(n >= 8.0 && n.fract() == 0.0 && n < usize::MAX as f64) { bail!("PSS steps must be an integer of at least eight"); }
+                        opts.steps = n as usize;
+                    }
+                    "tstab" => opts.tstab = value(&v,scope)?,
+                    _ => bail!("unknown PSS option {k}"),
+                }
+            }
+            ctx.circuit.analyses.push(Analysis::Pss(opts));
+        }
         ".op" => ctx.circuit.analyses.push(Analysis::Op),
         ".dc" => {
             let mut sweeps = vec![];

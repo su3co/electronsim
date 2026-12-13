@@ -195,3 +195,11 @@ A resonance of quality factor Q is 1/Q wide, and the trapezoidal rule
 shifts a frequency by `(2 pi / N)^2 / 12` at N steps per period. The
 transient run therefore takes 200 steps per period and a quality factor of
 250 (the quality factors are parameters of the model, `q0` and `q1`).
+
+## Periodic circuits
+
+`periodic_steady_state.py rc --fine` compares sine and square-drive harmonics
+against the RC transfer function as the mesh is refined. `rectifier` compares
+shooting with the ripple of a settled transient and `vdp` compares autonomous
+shooting with a weakly nonlinear series and a tight transient. The reference
+series is given in equations (3.1) and (3.2). [Abbasbandy, López and López-Ruiz](https://zaguan.unizar.es/record/171149/files/texto_completo.pdf)

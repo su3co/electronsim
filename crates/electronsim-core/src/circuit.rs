@@ -552,6 +552,7 @@ pub struct DcSweep {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Analysis {
+    Pss(crate::periodic::PssOptions),
     Op,
     Dc { sweeps: Vec<DcSweep> },
     Ac { kind: SweepKind, points: usize, fstart: f64, fstop: f64 },

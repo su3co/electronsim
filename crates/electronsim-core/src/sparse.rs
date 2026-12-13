@@ -579,7 +579,7 @@ pub struct Solver<T: Num> {
     /// time step only, and comparing the numbers costs far less than
     /// factorising them.
     pub reuse: bool,
-    lu: Option<Lu>,
+    lu: Option<std::sync::Arc<Lu>>,
     factored: Vec<T>,
     /// faer's factorisation, and whether it is by supernodes.
     general: Option<(General<T>, bool)>,
@@ -590,6 +590,32 @@ pub struct Solver<T: Num> {
     pub analyses: usize,
     /// Number of factorisations done (those that `reuse` saved are not counted).
     pub factorisations: usize,
+}
+
+/// A time step keeps its numerical factors while later steps reuse the ordering.
+pub(crate) enum StepFactor {
+    Program(std::sync::Arc<Lu>, Vec<f64>),
+    General(General<f64>),
+}
+
+impl StepFactor {
+    pub fn solve(&self, rhs: &mut [f64]) {
+        match self {
+            Self::Program(lu, values) => lu.solve(values, rhs),
+            Self::General(g) => g.solve(rhs, false),
+        }
+    }
+}
+
+impl Solver<f64> {
+    pub(crate) fn save_factor(&mut self) -> StepFactor {
+        if let Some(lu) = &self.lu {
+            StepFactor::Program(lu.clone(), self.factored.clone())
+        } else {
+            self.last.clear();
+            StepFactor::General(self.general.take().expect("factor before saving").0)
+        }
+    }
 }
 
 impl<T: Num> Solver<T> {
@@ -612,7 +638,7 @@ impl<T: Num> Solver<T> {
     /// The recorded program of the last analysis (none when the general
     /// factorisation is in use).
     pub fn program(&self) -> Option<&Lu> {
-        self.lu.as_ref()
+        self.lu.as_deref()
     }
     /// The factorisation in use: [`Method::Auto`] before the first one.
     pub fn in_use(&self) -> Method {
@@ -663,7 +689,7 @@ impl<T: Num> Solver<T> {
             self.analyses += 1;
             match Lu::analyze_within(&self.pattern, &self.values, &name, budget)? {
                 Some((lu, f)) => {
-                    self.lu = Some(lu);
+                    self.lu = Some(std::sync::Arc::new(lu));
                     self.factored = f;
                     return Ok(());
                 }

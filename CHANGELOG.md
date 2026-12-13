@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Periodic steady state by driven or autonomous shooting, including waveforms and Fourier coefficients (`.pss`, `Circuit.pss`).
 - Variable-step second-order Gear integration for circuit transients with `.options method=gear`.
 
 - Liberty input capacitance can include charge through output settling. The SG13G2 guide compares pin states, the integration window and routed-metal estimates across 199 input pins. [Capacitance controls](docs/guide/device-simulation.md#pin-charge-feedback-and-cell-wiring)

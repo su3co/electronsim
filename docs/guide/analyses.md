@@ -169,3 +169,36 @@ the S-parameters a field solver computed.
 updates, `trtol` (7) scales the accepted time-step error, `gmin` (1e-12 S) is
 the conductance across every junction: the SPICE options, with the SPICE
 defaults.
+
+## Periodic steady state
+
+`.pss [period|auto] [osc] [steps=N] [tstab=T] [phase=node]` shoots a
+uniform BDF2 mesh. The two charge-history points at the start must equal
+the last two points. Each Newton update propagates their perturbations
+through the sparse step factors. Above 200 unknowns GMRES solves the
+boundary equations with one linearised sweep per matrix product.
+
+```python
+from electronsim import Circuit
+
+rc = Circuit("V1 in 0 sin(0 1 1k)\nR1 in out 1k\nC1 out 0 100n")
+r = rc.pss(steps=512)
+print(r.period, 2*abs(r.harmonics("v(out)")[1]))
+```
+
+The result gives one period including its endpoint. Fourier coefficients
+use the samples before that endpoint and the negative-exponent transform
+divided by the sample count. The peak amplitude of an interior positive
+bin is twice its magnitude. `meta["mismatch"]` is the maximum closure
+error scaled by the boundary signal magnitude with floors of 1 V and
+1 mA. Refine `steps` to check waveform accuracy independently of closure.
+Choose enough steps to resolve pulse edges. A time-dependent formula
+requires an explicit drive period.
+
+For a free-running oscillator supply a period estimate, `oscillator=True`,
+and initial energy using `.ic` or an element's `ic=`. A startup transient
+locates rising crossings of the phase node (by default the external node
+with the largest swing). Newton updates the period together with the two
+boundary states. The default startup lasts twenty estimated periods.
+Delay lines, Touchstone blocks and bias-dependent Meyer gate capacitances
+require history beyond the terminal-charge formulation and raise an error.
