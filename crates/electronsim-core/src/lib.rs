@@ -23,3 +23,4 @@ pub mod touchstone;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod periodic;
+pub mod conversion;

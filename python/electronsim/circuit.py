@@ -297,6 +297,22 @@ class Circuit:
         return self._run(dict(type="pss", period=period, steps=steps, tstab=tstab,
                               oscillator=oscillator, phase=phase))
 
+    def pac(self, source, sweep, points, fstart, fstop, sidebands, orbit=None):
+        """Unit-source conversion to each signal at f + k*f0, named signal@k."""
+        return self._run(dict(type="pac", input=source, sweep=sweep, points=points, fstart=fstart,
+                              fstop=fstop, sidebands=sidebands, orbit=orbit))
+
+    def ptf(self, output, sweep, points, fstart, fstop, sidebands, output_band=0, reference=None, orbit=None):
+        """Conversion from every independent source at f to the chosen output band."""
+        return self._run(dict(type="ptf", output=output, reference=reference, sweep=sweep, points=points,
+                              fstart=fstart, fstop=fstop, sidebands=sidebands, output_band=output_band, orbit=orbit))
+
+    def pnoise(self, output, source, sweep, points, fstart, fstop, sidebands, output_band=0, reference=None, orbit=None):
+        """One-sided folded noise and contributions at f + output_band*f0."""
+        return self._run(dict(type="pnoise", input=source, output=output, reference=reference, sweep=sweep,
+                              points=points, fstart=fstart, fstop=fstop, sidebands=sidebands,
+                              output_band=output_band, orbit=orbit))
+
     def tran(self, tstep, tstop, tstart=0.0, tmax=None, uic=False):
         """Transient analysis. The time points are those the integrator
         chose (`tstep` bounds the step); `uic=True` starts from the initial

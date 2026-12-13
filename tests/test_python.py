@@ -332,3 +332,17 @@ def test_shooting_period_harmonics_and_netlist_agree():
         c.pss(.8)
     with pytest.raises(Exception, match="did not start"):
         es.Circuit("R1 x 0 1\nC1 x 0 1").pss(1,oscillator=True)
+
+
+def test_periodic_conversion_transfer_and_folded_resistor_noise():
+    c = es.Circuit("V1 in 0 ac 1\nR1 in x 1k\nC1 x 0 1n\n.pss 1u steps=32\n"
+                   ".pac v1 lin 1 100k 100k 3\n.ptf v(x) lin 1 100k 100k 3\n"
+                   ".pnoise v(x) v1 lin 1 100k 100k 3")
+    _, pac, ptf, noise = c.run()
+    gain = c.ac("lin",1,1e5,1e5)["v(x)"][0]
+    assert pac["v(x)@0"][0] == pytest.approx(gain,rel=1e-10)
+    assert ptf["v1"][0] == pytest.approx(gain,rel=1e-10)
+    for k in (-3,-2,-1,1,2,3):
+        assert abs(pac[f"v(x)@{k}"][0]) < 1e-12
+    exact = c.noise("x","v1","lin",1,1e5,1e5)["onoise"][0]
+    assert abs(noise["onoise"][0]/exact-1) < 1e-10

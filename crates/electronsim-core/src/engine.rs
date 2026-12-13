@@ -1540,6 +1540,7 @@ impl Engine {
                         out.push(NoiseSource { device: name.into(), kind: nb.name.clone(), p: o.glob[nb.p], n: o.glob[nb.n], white: 0.0, flicker: 0.0, model: Some((ei, k)) });
                     }
                 }
+                Elem::Switch { br, model } => thermal(&mut out,name,"thermal",br.p,br.n,switch_g(model,v(br.ctrl[1].cp)-v(br.ctrl[1].cn)).0),
                 Elem::Res { a, b, g, .. } => thermal(&mut out, name, "thermal", *a, *b, *g),
                 Elem::Diode { op, cur, rs, .. } => {
                     let vd = v(cur.p) - v(cur.n);

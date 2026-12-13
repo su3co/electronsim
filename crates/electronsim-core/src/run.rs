@@ -40,6 +40,9 @@ impl Table {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
+    Pac { #[serde(flatten)] rf: RfSweep, input: String },
+    Ptf { #[serde(flatten)] rf: RfSweep, output:String, reference:Option<String> },
+    Pnoise { #[serde(flatten)] rf: RfSweep, input:String, output:String, reference:Option<String> },
     Pss { #[serde(flatten)] options: crate::periodic::PssOptions },
     Op,
     Dc { source: String, start: f64, stop: f64, step: f64, #[serde(default)] source2: Option<(String, f64, f64, f64)> },
@@ -52,6 +55,23 @@ pub enum Request {
     /// S-parameters seen from `ports` (pairs of node names, the second one
     /// often `0`), every port with the reference resistance `z0`.
     Sp { ports: Vec<(String, String)>, #[serde(default = "fifty")] z0: f64, sweep: String, points: usize, fstart: f64, fstop: f64 },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RfSweep {
+    pub orbit: Option<crate::periodic::PssOptions>,
+    pub sweep:String, pub points:usize, pub fstart:f64, pub fstop:f64,
+    pub sidebands:usize, #[serde(default)] pub output_band:isize,
+}
+
+impl RfSweep {
+    fn analysis(&self,e:&Engine,probe:crate::conversion::Probe) -> Result<Analysis> {
+        let opts = self.orbit.clone().or_else(|| e.ckt.analyses.iter().rev().find_map(|a| match a {
+            Analysis::Pss(opts) => Some(opts.clone()), _ => None,
+        })).unwrap_or_default();
+        Ok(Analysis::Conversion(opts,crate::conversion::Conversion { probe, sidebands:self.sidebands,output_band:self.output_band,
+            kind:kind_of(&self.sweep)?,points:self.points,fstart:self.fstart,fstop:self.fstop }))
+    }
 }
 
 fn fifty() -> f64 {
@@ -94,6 +114,11 @@ fn node_of(e: &Engine, name: &str) -> Result<usize> {
 impl Request {
     fn to_analysis(&self, e: &Engine) -> Result<Analysis> {
         Ok(match self {
+            Request::Pac { rf,input } => rf.analysis(e,crate::conversion::Probe::Ac(input.clone()))?,
+            Request::Ptf { rf,output,reference } => rf.analysis(e,crate::conversion::Probe::Transfer {
+                out:node_of(e,output)?,reference:node_of(e,reference.as_deref().unwrap_or("0"))? })?,
+            Request::Pnoise { rf,input,output,reference } => rf.analysis(e,crate::conversion::Probe::Noise {
+                input:input.clone(),out:node_of(e,output)?,reference:node_of(e,reference.as_deref().unwrap_or("0"))? })?,
             Request::Pss { options } => Analysis::Pss(options.clone()),
             Request::Op => Analysis::Op,
             Request::Dc { source, start, stop, step, source2 } => {
@@ -153,6 +178,7 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
     let names = e.names.clone();
     let n = e.n;
     match o {
+        Outcome::Conversion(t) => t.clone(),
         Outcome::Pss(r) => Table { kind: "pss".into(), sweep_name: "time".into(), sweep: r.time.clone(),
             names, data: columns(&r.x,n), imag: None, meta: json!({"period": r.period, "frequency": 1.0/r.period,
             "harmonics": r.harmonics, "iterations": r.iterations, "mismatch": r.mismatch, "matrix_free": r.matrix_free}) },

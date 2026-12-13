@@ -203,3 +203,10 @@ against the RC transfer function as the mesh is refined. `rectifier` compares
 shooting with the ripple of a settled transient and `vdp` compares autonomous
 shooting with a weakly nonlinear series and a tight transient. The reference
 series is given in equations (3.1) and (3.2). [Abbasbandy, López and López-Ruiz](https://zaguan.unizar.es/record/171149/files/texto_completo.pdf)
+
+`periodic_oscillators.py lc` and `ring` compare SG13G2 shooting with a fit
+over the last 100 transient cycles. Set `IHP_PDK` and select `--model psp`
+or `--model card --temperature 4.2`. The 101-stage example uses
+`ring --stages 101`. `periodic_conversion.py ideal`, `sampler` and
+`passive` exercise commutating gain, folded switch noise and the four-FET
+kit mixer.

@@ -202,3 +202,39 @@ with the largest swing). Newton updates the period together with the two
 boundary states. The default startup lasts twenty estimated periods.
 Delay lines, Touchstone blocks and bias-dependent Meyer gate capacitances
 require history beyond the terminal-charge formulation and raise an error.
+
+## Periodic AC, transfer and noise
+
+A driven `.pss` supplies the bias for `.pac source sweep points start stop bands`,
+`.ptf v(out[,ref]) sweep points start stop bands [k]` and
+`.pnoise v(out[,ref]) source sweep points start stop bands [k]`. The input
+frequency is the sweep variable. The observed frequency is `f + k*f0`.
+The signed sideband indices range from `-bands` to `+bands`. PAC drives
+one independent source with unit amplitude. PTF gives the gain from each
+independent source. PNoise returns one-sided output and input-referred
+densities, squared gain and a contribution for each noise source.
+
+```python
+from electronsim import Circuit
+
+ckt = Circuit("""Vrf rf 0 ac 1
+Vlo lo 0 pulse(-1 1 0 5p 5p 495p 1n)
+Bout out 0 v=v(rf)*v(lo)
+.pss auto steps=512""")
+pac = ckt.pac("vrf", "lin", 1, 1.01e9, 1.01e9, sidebands=3)
+print(abs(pac["v(out)@-1"][0]))  # 10 MHz output
+print(ckt.ptf("out", "lin", 1, 1.01e9, 1.01e9, 3, -1)["vrf"])
+print(ckt.pnoise("out", "vrf", "lin", 1, 1.01e9, 1.01e9, 3, -1)["onoise"])
+```
+
+The solver Fourier-transforms conductance and charge derivatives around
+the orbit. Differentiating charge multiplies each harmonic *row* by its
+output angular frequency. A transposed solve gives the sensitivity to every
+noise injection. Independent white and flicker generators have amplitudes
+equal to the square roots of their instantaneous densities. Each amplitude
+modulates a stationary process. For flicker the input power scales as
+`1/abs(f + l*f0)` before folding. A compiled model supplies its own
+density at each such frequency and instantaneous bias. This treats each
+reported OSDI source as one modulated process. Noise integrals involving a
+DC flicker singularity need a physical low-frequency cutoff. Refine both
+the orbit mesh and the number of sidebands to check truncation error.

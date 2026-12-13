@@ -12,7 +12,7 @@ use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PssOptions {
     pub period: Option<f64>,
@@ -28,6 +28,7 @@ impl Default for PssOptions {
 
 #[derive(Clone, Debug)]
 pub struct PssResult {
+    pub start_time: f64,
     pub period: f64,
     pub time: Vec<f64>,
     pub x: Vec<Vec<f64>>,
@@ -294,7 +295,7 @@ impl Engine {
                     z
                 }).collect();
                 let time = (0..=opts.steps).map(|j| period*j as f64/opts.steps as f64).collect();
-                return Ok(PssResult { period, time, x: sweep.wave, harmonics, iterations: iteration, mismatch, matrix_free });
+                return Ok(PssResult { start_time:base, period, time, x: sweep.wave, harmonics, iterations: iteration, mismatch, matrix_free });
             }
             if mismatch < last_error {
                 ensure!(iteration < 20, "shooting failed after {iteration} Newton updates, scaled mismatch {mismatch:.3e}");

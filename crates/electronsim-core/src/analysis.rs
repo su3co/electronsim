@@ -863,9 +863,20 @@ impl Engine {
     /// Run the analyses the netlist asks for.
     pub fn run_all(&mut self) -> Result<Vec<Outcome>> {
         let mut out = vec![];
+        let mut orbit = None;
         for a in self.ckt.analyses.clone() {
+            if !matches!(a,Analysis::Conversion(..) | Analysis::Pss(_)) { orbit = None; }
             out.push(match a {
-                Analysis::Pss(opts) => Outcome::Pss(self.pss(&opts)?),
+                Analysis::Pss(opts) => {
+                    let r = self.pss(&opts)?;
+                    orbit = Some((opts,out.len()));
+                    Outcome::Pss(r)
+                }
+                Analysis::Conversion(opts,spec) => Outcome::Conversion(
+                    if let Some((cached,i)) = &orbit && cached == &opts && let Outcome::Pss(r) = &out[*i] {
+                        self.conversion_at(r,&spec)?
+                    } else { self.conversion(&opts,&spec)? }
+                ),
                 Analysis::Op => Outcome::Op(self.op()?),
                 Analysis::Dc { sweeps } => Outcome::Dc(self.dc_sweep(&sweeps)?),
                 Analysis::Ac { kind, points, fstart, fstop } => Outcome::Ac(self.ac(kind, points, fstart, fstop)?),
@@ -889,6 +900,7 @@ fn at_bp_forced(h: f64, hmin: f64) -> bool {
 #[derive(Clone, Debug)]
 pub enum Outcome {
     Pss(crate::periodic::PssResult),
+    Conversion(crate::run::Table),
     Op(OpPoint),
     Dc(DcResult),
     Ac(AcResult),

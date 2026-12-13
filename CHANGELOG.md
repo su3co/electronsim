@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Periodic AC, transfer and folded noise about a driven orbit (`.pac`, `.ptf`, `.pnoise`).
 - Periodic steady state by driven or autonomous shooting, including waveforms and Fourier coefficients (`.pss`, `Circuit.pss`).
 - Variable-step second-order Gear integration for circuit transients with `.options method=gear`.
 

@@ -56,6 +56,8 @@ except its bipolar transistors, which are VBIC models.
 | Pole-zero | yes, for circuits of lumped elements up to a few thousand unknowns |
 | Sensitivity, distortion | no |
 | Periodic steady state | Shooting for driven and autonomous charge-based lumped circuits |
+| Periodic AC and transfer | driven-orbit sideband gains |
+| Periodic noise | folded per-device spectra on a driven orbit |
 | Harmonic balance, envelope | no |
 | Monte Carlo | yes, in parallel on CPU cores |
 | Corners and parameter sweeps | through parameters and the Python API |

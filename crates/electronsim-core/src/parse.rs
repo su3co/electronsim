@@ -1355,6 +1355,29 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
     let num = |i: usize, scope: &mut Scope| -> Result<f64> { value(toks.get(i).ok_or_else(|| anyhow!("{line}: a value is missing"))?, scope).with_context(|| line.to_string()) };
     match head {
         ".param" | ".model" | ".func" | ".global" | ".title" | ".end" | ".endc" | ".osdi" => {}
+        ".pac" | ".ptf" | ".pnoise" => {
+            use crate::conversion::{Conversion,Probe};
+            let card = toks[0].as_str();
+            let opts = ctx.circuit.analyses.iter().rev().find_map(|a| match a {
+                Analysis::Pss(o) => Some(o.clone()), _ => None,
+            }).ok_or_else(|| anyhow!("{card} needs a preceding .pss card"))?;
+            if opts.oscillator { bail!("{card} requires a driven PSS"); }
+            let (mut args,out,reference) = if card==".pac" { (toks[1..].to_vec(),0,0) } else {
+                let (a,b) = voltage_refs(line).into_iter().next().ok_or_else(|| anyhow!("{card} needs v(out[,ref])"))?;
+                let node = |name:&str| ctx.circuit.find_node(name).ok_or_else(|| anyhow!("unknown node {name}"));
+                (tokens(&line[line.find(')').unwrap()+1..]),node(&a)?,node(&b)?)
+            };
+            let probe = if card==".ptf" { Probe::Transfer {out,reference} } else {
+                if args.is_empty() { bail!("{card} needs an input source"); }
+                let input = args.remove(0);
+                if card==".pac" { Probe::Ac(input) } else { Probe::Noise {out,reference,input} }
+            };
+            if !(5..=6).contains(&args.len()) { bail!("{card} takes a sweep, points, fstart, fstop, sideband count and optional output band"); }
+            let integer = |n:f64| -> Result<isize> { if !n.is_finite() || n.fract()!=0. { bail!("expected an integer, got {n}"); } Ok(n as isize) };
+            let spec = Conversion {probe,kind:sweep_kind(&args[0])?,points:usize::try_from(integer(value(&args[1],scope)?)?)?,fstart:value(&args[2],scope)?,
+                fstop:value(&args[3],scope)?,sidebands:usize::try_from(integer(value(&args[4],scope)?)?)?,output_band:args.get(5).map(|v| integer(value(v,scope)?)).transpose()?.unwrap_or(0)};
+            ctx.circuit.analyses.push(Analysis::Conversion(opts,spec));
+        }
         ".pss" => {
             let (pos,pairs) = split_pairs(toks);
             let mut opts = crate::periodic::PssOptions::default();
