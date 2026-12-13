@@ -91,7 +91,8 @@ def passive(temp,model):
         traces.append(np.interp(ts,tr.time,tr["v(y)"]-tr["v(z)"]))
     measured=abs(np.mean((traces[0]-traces[1])*np.exp(-2j*np.pi*50e6*ts))/amplitude)
     transient_seconds = perf_counter()-start
-    fine=Circuit(mixer(temp,model,8192)[0],osdi=osdi).pnoise(
+    fine_circuit=Circuit(mixer(temp,model,8192)[0],osdi=osdi)
+    fine=fine_circuit.pnoise(
         "y","vrf","lin",1,f,f,output_band=-1,reference="z")
     def compare(first,second):
         changes=[(abs(second[n][0]/first[n][0]-1) if first[n][0] else float(second[n][0]!=0),n)
@@ -102,8 +103,9 @@ def passive(temp,model):
           "seconds PAC, PNoise, two transients",ac_seconds,noise_seconds,transient_seconds)
     print("2048 to 8192 steps, largest fractional contribution change",change,name)
     if model=="card":
-        fourier=c.pnoise("y","vrf","lin",1,f,f,63,output_band=-1,reference="z")
-        print("63 sidebands versus time adjoint",compare(fourier,fine))
+        for count in [63,127]:
+            fourier=fine_circuit.pnoise("y","vrf","lin",1,f,f,count,output_band=-1,reference="z")
+            print(count,"sidebands on the same 8192-step orbit versus time adjoint",compare(fine,fourier))
     if change<.01:
         print("SSB NF dB",10*np.log10(fine["inoise"][0]/(4*K*temp*100)),
               "induced gate noise V²/Hz",sum(fine[n][0] for n in fine.names if ":igig)" in n))

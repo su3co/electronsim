@@ -27,7 +27,7 @@ if __name__=="__main__":
     p.add_argument("--model",choices=("card","psp"),default="card")
     p.add_argument("--temperature",type=float,default=300.)
     p.add_argument("--steps",type=int,default=2048)
-    p.add_argument("--points",type=int,default=6,help="frequency samples per decade")
+    p.add_argument("--points",type=int,default=24,help="frequency samples per decade")
     args=p.parse_args()
     c=chain(args.temperature,args.model,args.steps)
     r=c.edge_jitter("q4",.6,"dec",args.points,1e5,5e8)
@@ -37,3 +37,9 @@ if __name__=="__main__":
     print(args.model,args.temperature,args.steps,"rms fs",r.meta["rms_jitter"]*1e15,
           "crossing ps",r.meta["sample_phase"]*1000,"slope V/ns",r.meta["slope"]*1e-9,
           "source variance fractions",shares[:8])
+
+    devices={}
+    for source,variance in var.items():
+        name=source.rsplit(":",1)[0]
+        devices[name]=devices.get(name,0.)+variance/total
+    print("device fractions of jitter variance",sorted(devices.items(),key=lambda d:-d[1]))

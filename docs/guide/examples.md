@@ -209,8 +209,16 @@ over the last 100 transient cycles. Set `IHP_PDK` and select `--model psp`
 or `--model card --temperature 4.2`. The 101-stage example uses
 `ring --stages 101`. `periodic_conversion.py ideal`, `sampler` and
 `passive` exercise commutating gain, folded switch noise and the four-FET
-kit mixer. `passive` also reports which noise contributions have not settled
-with the number of sidebands (PSP's induced gate noise in this circuit).
+kit mixer. `passive` compares two time meshes and, for the cards, 63 and
+127 Fourier sidebands on the same fine orbit. With the calibrated flicker
+tables the 63-band result misses the 1% per-source target.
+
+`driven_clock_noise.py --model card --temperature 4.2 --steps 4096` measures
+the final rising edge of four fan-out-of-four inverters. It gives the
+integration bandwidth in the example and reports each device's fraction
+of jitter variance. Use `--model psp --temperature 300` for the kit model.
+`cryo_noise_cards.py` extracts terminal white noise and calibrates oxide traps
+after the DC and charge extraction. [Card extraction](device-simulation.md#noise-of-the-130-nm-typical-cards)
 
 `oscillator_phase_noise.py tank` checks the absolute resistor phase-noise
 level at three temperatures. Its `lc` and `ring` cases use the SG13G2
