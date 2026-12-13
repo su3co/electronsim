@@ -324,9 +324,9 @@ class Circuit:
         return self._run(dict(type="pss", period=period, steps=steps, tstab=tstab,
                               oscillator=oscillator, phase=phase))
 
-    def phase_noise(self, offsets, orbit=None):
+    def phase_noise(self, offsets, orbit=None, method="auto"):
         """Oscillator SSB phase noise (dBc/Hz), PPV, Floquet modes and white period jitter."""
-        return self._run(dict(type="phasenoise",offsets=list(offsets),orbit=orbit))
+        return self._run(dict(type="phasenoise",offsets=list(offsets),orbit=orbit,method=method))
 
     def pac(self, source, sweep, points, fstart, fstop, sidebands, orbit=None):
         """Unit-source conversion to each signal at f + k*f0, named signal@k."""

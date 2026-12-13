@@ -356,12 +356,22 @@ mod tests {
     fn an_autonomous_cubic_conductance_sustains_the_van_der_pol_cycle() {
         let mut e = Engine::new(parse("van der Pol\nL1 x 0 1\nC1 x 0 1\nB1 x 0 i=0.1*(v(x)**3/3-v(x))\n.ic v(x)=1\n").unwrap()).unwrap();
         let r = e.pss(&PssOptions { oscillator:true, period:Some(6.3), steps:512, ..Default::default() }).unwrap();
-        let pn = e.phase_noise_at(&r,&[1e-3]).unwrap();
+        let pn = e.phase_noise_at(&r,&[1e-3],PhaseMethod::Auto).unwrap();
+        let iter=e.phase_noise_at(&r,&[1e-3],PhaseMethod::Iterative).unwrap();
+        for (a,b) in pn.meta["ppv"].as_array().unwrap().iter().zip(iter.meta["ppv"].as_array().unwrap()) {
+            for (x,y) in a.as_array().unwrap().iter().zip(b.as_array().unwrap()) {
+                assert!((x.as_f64().unwrap()-y.as_f64().unwrap()).abs()<1e-6);
+            }
+        }
         assert!((pn.meta["normalization_error"].as_f64().unwrap()) < 1e-4);
         assert!((r.period-6.2871).abs() < 0.001,"{}",r.period);
         assert!((r.x.iter().map(|x| x[0]).fold(0.0,f64::max)-2.0001).abs() < 0.001);
     }
 }
+
+#[derive(Clone,Copy,Debug,Default,Serialize,Deserialize)]
+#[serde(rename_all="lowercase")]
+pub enum PhaseMethod { #[default] Auto, Dense, Iterative }
 
 /// Far-from-linewidth single-sideband phase noise. The Floquet matrix is the
 /// monodromy of the two-history BDF map, including its computational modes.
@@ -369,10 +379,10 @@ impl Engine {
     pub fn phase_noise(&mut self, opts:&PssOptions, offsets:&[f64]) -> Result<crate::run::Table> {
         ensure!(opts.oscillator,"phase noise needs a free-running .pss");
         let orbit = self.pss(opts)?;
-        self.phase_noise_at(&orbit,offsets)
+        self.phase_noise_at(&orbit,offsets,PhaseMethod::Auto)
     }
 
-    pub(crate) fn phase_noise_at(&mut self, orbit:&PssResult, offsets:&[f64]) -> Result<crate::run::Table> {
+    pub(crate) fn phase_noise_at(&mut self, orbit:&PssResult, offsets:&[f64], method:PhaseMethod) -> Result<crate::run::Table> {
         ensure!(!offsets.is_empty() && offsets.iter().all(|f| f.is_finite() && *f>0.),"phase-noise offsets must be positive");
         let steps = orbit.x.len()-1;
         let start = [orbit.x[steps-1].as_slice(),orbit.x[0].as_slice()].concat();
@@ -382,22 +392,50 @@ impl Engine {
         let entries = &self.solver.pattern.entries;
         let scale: Vec<_> = (0..m).map(|i| if self.is_voltage[i%n] { 1.0 } else { 1e-3 }).collect();
         let boundary = Boundary { sweep:&sweep, entries, phase:None, scale };
-        let mut monodromy = Mat::<f64>::identity(m,m);
-        let mut v = vec![0.;m];
-        for col in 0..m {
-            v[col]=1.;
-            for (row,z) in boundary.product(&v).iter().enumerate() { monodromy[(row,col)] -= z; }
-            v[col]=0.;
-        }
-        let eigen = monodromy.eigen().map_err(|e| anyhow!("Floquet decomposition: {e:?}"))?;
-        let multipliers:Vec<_> = (0..m).map(|k| eigen.S()[k]).collect();
-        let modes:Vec<Vec<_>> = (0..m).map(|k| (0..m).map(|i| eigen.U()[(i,k)]*boundary.scale[i]).collect()).collect();
-        let left = monodromy.transpose().eigen().map_err(|e| anyhow!("adjoint Floquet decomposition: {e:?}"))?;
-        let k = (0..m).min_by(|&a,&b| (left.S()[a]-1.).norm().total_cmp(&(left.S()[b]-1.).norm())).unwrap();
-        ensure!((left.S()[k]-1.).norm()<1e-4,"no neutral Floquet multiplier (closest {}); refine the PSS mesh",left.S()[k]);
-        // Reverse differentiation of the two-history map. An impulse in
-        // the step equation is current averaged over h, hence u/h below.
-        let mut w:Vec<_> = (0..m).map(|i| left.U()[(i,k)].re/boundary.scale[i]).collect();
+        let iterative=matches!(method,PhaseMethod::Iterative) || matches!(method,PhaseMethod::Auto) && n>200;
+        let (mut w,multipliers,modes,adjoint_periods)=if iterative {
+            // The tangent has a nonzero projection onto the neutral left
+            // vector. Use it as a starting covector in scaled coordinates.
+            let mut w:Vec<_>=(0..m).map(|i| {
+                let j=i/n;
+                (orbit.x[(steps+j)%steps][i%n]-orbit.x[steps+j-2][i%n])/boundary.scale[i].powi(2)
+            }).collect();
+            let norm=|w:&[f64]| w.iter().zip(&boundary.scale).map(|(v,s)| (v*s).powi(2)).sum::<f64>().sqrt();
+            let mut u=vec![0.;n];
+            let mut rounds=0;
+            let multiplier=loop {
+                let size=norm(&w);
+                ensure!(size>0. && size.is_finite(),"degenerate iterative phase vector");
+                for v in &mut w {*v/=size;}
+                let old=w.clone();
+                for i in (0..steps).rev() {sweep.reverse(i,entries,&mut w,&mut u);}
+                rounds+=1;
+                let gain=norm(&w);
+                let error=w.iter().zip(old).zip(&boundary.scale).map(|((a,b),s)| ((a/gain-b)*s).powi(2)).sum::<f64>().sqrt();
+                if error<1e-10 {
+                    ensure!((gain-1.).abs()<1e-4,"dominant adjoint multiplier {gain} is not neutral; refine the orbit or select dense modes");
+                    break gain;
+                }
+                ensure!(rounds<256,"neutral adjoint iteration failed after {rounds} periods, residual {error}");
+            };
+            (w,vec![Complex64::from(multiplier)],vec![],rounds)
+        } else {
+            let mut monodromy = Mat::<f64>::identity(m,m);
+            let mut v = vec![0.;m];
+            for col in 0..m {
+                v[col]=1.;
+                for (row,z) in boundary.product(&v).iter().enumerate() { monodromy[(row,col)] -= z; }
+                v[col]=0.;
+            }
+            let eigen = monodromy.eigen().map_err(|e| anyhow!("Floquet decomposition: {e:?}"))?;
+            let multipliers:Vec<_> = (0..m).map(|k| eigen.S()[k]).collect();
+            let modes:Vec<Vec<_>> = (0..m).map(|k| (0..m).map(|i| eigen.U()[(i,k)]*boundary.scale[i]).collect()).collect();
+            let left = monodromy.transpose().eigen().map_err(|e| anyhow!("adjoint Floquet decomposition: {e:?}"))?;
+            let k = (0..m).min_by(|&a,&b| (left.S()[a]-1.).norm().total_cmp(&(left.S()[b]-1.).norm())).unwrap();
+            ensure!((left.S()[k]-1.).norm()<1e-4,"no neutral Floquet multiplier (closest {}); refine the PSS mesh",left.S()[k]);
+            let w:Vec<_> = (0..m).map(|i| left.U()[(i,k)].re/boundary.scale[i]).collect();
+            (w,multipliers,modes,0)
+        };
         let mut ppv = vec![vec![];steps];
         let mut products = vec![0.;steps];
         for i in (0..steps).rev() {
@@ -453,6 +491,7 @@ impl Engine {
         }
         Ok(crate::run::Table {kind:"phasenoise".into(),sweep_name:"offset".into(),sweep:offsets.to_vec(),names,data,imag:None,
             meta:serde_json::json!({"period":orbit.period,"time": &orbit.time[..steps],"ppv_names":self.names,"ppv":ppv,
+                "adjoint_periods":adjoint_periods,"phase_method":if iterative {"iterative"} else {"dense"},
                 "normalization_error":normalization_error,"multipliers":multipliers,"modes":modes,
                 "corner": if total_white>0. {Some(total_flicker/total_white)} else {None},
                 "white_period_jitter":(0.5*orbit.period*total_white).sqrt(),

@@ -1364,7 +1364,13 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             let opts = ctx.circuit.analyses.iter().rev().find_map(|a| match a {Analysis::Pss(o) => Some(o.clone()), _ => None})
                 .ok_or_else(|| anyhow!(".phasenoise needs a preceding oscillator .pss"))?;
             if !opts.oscillator { bail!(".phasenoise needs a free-running orbit"); }
-            ctx.circuit.analyses.push(Analysis::PhaseNoise(opts,toks[1..].iter().map(|v| value(v,scope)).collect::<Result<_>>()?));
+            use crate::periodic::PhaseMethod;
+            let (offsets,method)=match toks.last().map(String::as_str) {
+                Some("dense") => (&toks[1..toks.len()-1],PhaseMethod::Dense),
+                Some("iterative") => (&toks[1..toks.len()-1],PhaseMethod::Iterative),
+                _ => (&toks[1..],PhaseMethod::Auto),
+            };
+            ctx.circuit.analyses.push(Analysis::PhaseNoise(opts,offsets.iter().map(|v| value(v,scope)).collect::<Result<_>>()?,method));
         }
         ".pac" | ".ptf" | ".pnoise" => {
             use crate::conversion::{Conversion,Probe};

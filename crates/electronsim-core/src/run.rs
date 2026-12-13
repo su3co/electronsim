@@ -41,7 +41,7 @@ impl Table {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     TranNoise { #[serde(flatten)] options:crate::transient_noise::TransientNoise },
-    Phasenoise { orbit:Option<crate::periodic::PssOptions>, offsets:Vec<f64> },
+    Phasenoise { orbit:Option<crate::periodic::PssOptions>, offsets:Vec<f64>, #[serde(default)] method:crate::periodic::PhaseMethod },
     Pac { #[serde(flatten)] rf: RfSweep, input: String },
     Ptf { #[serde(flatten)] rf: RfSweep, output:String, reference:Option<String> },
     Pnoise { #[serde(flatten)] rf: RfSweep, #[serde(default)] method:crate::conversion::NoiseMethod, sample:Option<crate::conversion::Sample>, input:String, output:String, reference:Option<String> },
@@ -117,10 +117,10 @@ fn node_of(e: &Engine, name: &str) -> Result<usize> {
 impl Request {
     fn to_analysis(&self, e: &Engine) -> Result<Analysis> {
         Ok(match self {
-            Request::Phasenoise { orbit,offsets } => {
+            Request::Phasenoise { orbit,offsets,method } => {
                 let opts=orbit.clone().or_else(|| e.ckt.analyses.iter().rev().find_map(|a| match a {
                     Analysis::Pss(o) => Some(o.clone()), _ => None })).ok_or_else(|| anyhow!("phase noise needs oscillator PSS options"))?;
-                Analysis::PhaseNoise(opts,offsets.clone())
+                Analysis::PhaseNoise(opts,offsets.clone(),*method)
             }
             Request::Pac { rf,input } => rf.analysis(e,crate::conversion::Probe::Ac(input.clone()))?,
             Request::Ptf { rf,output,reference } => rf.analysis(e,crate::conversion::Probe::Transfer {

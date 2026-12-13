@@ -878,11 +878,15 @@ impl Engine {
                     orbit = Some((opts,out.len()));
                     Outcome::Pss(r)
                 }
-                Analysis::PhaseNoise(opts,offsets) => Outcome::Conversion(
+                Analysis::PhaseNoise(opts,offsets,method) => Outcome::Conversion(
                     if let Some((cached,i)) = &orbit && cached == &opts && let Outcome::Pss(r) = &out[*i] {
                         if !opts.oscillator { bail!("phase noise requires an oscillator"); }
-                        self.phase_noise_at(r,&offsets)?
-                    } else { self.phase_noise(&opts,&offsets)? }
+                        self.phase_noise_at(r,&offsets,method)?
+                    } else {
+                        anyhow::ensure!(opts.oscillator,"phase noise requires an oscillator");
+                        let r=self.pss(&opts)?;
+                        self.phase_noise_at(&r,&offsets,method)?
+                    }
                 ),
                 Analysis::Conversion(opts,spec) => Outcome::Conversion(
                     if let Some((cached,i)) = &orbit && cached == &opts && let Outcome::Pss(r) = &out[*i] {

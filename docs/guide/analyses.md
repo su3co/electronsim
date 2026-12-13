@@ -318,7 +318,13 @@ modes are included. A reverse sweep through the transposed step factors
 propagates the neutral left eigenvector. The simulator scales it once so
 the cycle mean of `uᵀ C dx/dt` is one. `normalization_error` reports the
 largest deviation around the entire cycle. Refine the mesh to check it.
-The full eigendecomposition uses a dense boundary matrix.
+The full eigendecomposition uses a dense boundary matrix. Above 200 circuit
+unknowns the default instead iterates the transposed period map until the
+scaled vector changes by less than 1e-10. This requires a stable cycle with a
+simple dominant neutral multiplier. It returns that multiplier, the number
+of sweeps in `adjoint_periods`, and an empty right-mode list. Select either
+method explicitly with `.phasenoise 100k 1meg iterative` or Python
+`phase_noise(offsets, method="dense")`.
 
 For a one-sided white current density S, the contribution to time-derivative
 noise is the cycle mean of `S (u_p-u_n)²`. For a slow flicker generator with
