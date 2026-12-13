@@ -27,10 +27,10 @@ def test_mdm_uses_recorded_voltages_and_preserves_signed_terminal_current(tmp_pa
 
 @pytest.fixture
 def pdk():
-    root = Path(os.environ.get("IHP_PDK", ".work/pdk/ihp-sg13g2")).resolve()
-    if not (root/"libs.doc/meas/MOS").is_dir():
+    root = os.environ.get("IHP_PDK")
+    if not root or not (Path(root)/"libs.doc/meas/MOS").is_dir():
         pytest.skip("set IHP_PDK to the SG13G2 kit with MOS measurements")
-    return root
+    return Path(root).resolve()
 
 
 @pytest.mark.parametrize("polarity,code", [("n", "S540_2"), ("p", "S548_2")])
