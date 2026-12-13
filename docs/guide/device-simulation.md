@@ -267,11 +267,37 @@ also an extrapolation. A finite boundary conductance couples the two material te
 [Vitreous SiO₂](https://doi.org/10.1103/PhysRevB.4.2029) ·
 [Thin-film silicon, Eq. 6](https://arxiv.org/abs/2309.04199)
 
+## Compact MOSFET extraction
+
+One geometry-specific card fits transfer current, output current and quasi-static gate capacitance across temperatures. The evaluator in `electronsim_core::models::cryo_ekv` uses the EKV inversion-charge relation, a band-tail voltage floor and Ward–Dutton charge partition. Threshold and mobility coefficients describe the supplied geometry. The band-tail interpolation and scattering coefficients are approximations used by this implementation. [Enz, Krummenacher and Vittoz](https://doi.org/10.1007/BF01239381) · [Sallese et al.](https://doi.org/10.1016/S0038-1101(02)00336-2) · [Ghibaudo et al.](https://doi.org/10.1016/j.sse.2020.107820)
+
+| Python API | Inputs and results |
+|---|---|
+| `result.extraction_curve(current=True, capacitance=False)` | Exports the run temperature in K, terminal voltage rows in drain, gate, source, body order and the requested measurements. The SOI back gate occupies the body column. Request `controls.capacitance` in the simulation to export Cgg. |
+| `device.extract_ekv(curves, initial=..., width_um=...)` | Accepts measured arrays in the same format. Each curve has `temperature`, `volts`, and one or both of signed `id` in A and `cgg` in F. Set `initial={"polarity": "p"}` for a p-channel device. Width defaults to 1 µm and sets the current classification in A/µm. |
+| `floor_current`, `weak_current` | By default, the fit uses weak-current data from 1e−15 through 1e−7 A/µm and strong-current data above that. Positive and negative drain biases use the same magnitude thresholds. |
+| `weak_scale`, `relative_scale`, `fit_gm_over_id` | MPFIT minimizes scaled residuals. Default scales are 0.3 decade for weak current and 0.1 for fractional errors in strong current and Cgg. Optionally include fractional error in interval gm/Id from adjacent transfer points. |
+| Fit result | `card` is serializable as JSON. Each `residuals` entry gives the curve, point, quantity, measured value, prediction and unscaled error. `standard_errors` reports local one-sigma estimates from the linearized covariance and residual scatter. An active bound or drop in numerical rank can yield `None`. Also inspect `converged`, `termination` and `iterations`. |
+| `device.evaluate_ekv(card, temperature, volts)` | Returns signed drain current, natural logarithm of its magnitude, four charges, `did_dv` in S and `dq_dv` in F for each bias row. All terminal arrays use D, G, S, B order. Exactly zero drain bias gives `ln_abs_id=None`. |
+
+Supply several drain biases, a range of gate voltages, and multiple temperatures to distinguish the temperature and field coefficients. Derived gm/Id samples share current measurements, so formal errors can understate uncertainty in a measured data set. The example generates the default bulk nMOS, bulk pMOS and SOI nMOS cards. It refines gate spacing in weak inversion before fitting to resolve current decades at 4.2 K. Run `python examples/cryo_extract.py OUTPUT_DIR`. [Extraction example](../../examples/cryo_extract.py) · [Fitted cards](../../examples/data/cryo-ekv)
+
+For each shipped card, the table gives the largest error across the 300, 77 and 4.2 K extraction curves. RMS values are calculated separately at each temperature.
+
+| Card | Strong-current RMS | Weak-current maximum (decade) | gm/Id RMS | gm/Id maximum | Cgg RMS |
+|---|---:|---:|---:|---:|---:|
+| Bulk nMOS | 7.96% | 0.204 | 7.17% | 20.46% | 12.56% |
+| Bulk pMOS | 9.72% | 0.227 | 7.55% | 23.02% | 14.68% |
+| SOI nMOS | 8.63% | 0.205 | 7.64% | 18.72% | 15.96% |
+
 ## What was checked
 
-`cargo test --release -p electronsim-device` checks the following cases.
+The Rust device and core tests, Python tests and extraction example cover the following cases.
 
-- Noise checks cover 4kT/R at 300 and 4.2 K, zero-drain-bias transistor noise, a long-channel saturation factor of 0.686 at 300 K and ideal forward diode shot noise. A discrete trap reproduces its Lorentzian charge plateau and corner. Uniform oxide traps in a 1 µm channel give a gate-referred PSD within 1% of the number-fluctuation expression from 1 Hz to 10 kHz at 300 K.
+- Synthetic multi-temperature I–V and C–V recover all 17 compact parameters within 1%. Each card meets the strong- and weak-current targets on its extraction curves down to 1e−15 A/µm. Only bulk nMOS and SOI nMOS at 300 K stay within 10% gm/Id on every gate interval. The largest interval error occurs near Vg = −0.87 V and Vd = −0.5 V in 4.2 K bulk pMOS. On independent 150 K transfer sweeps at |Vds| = 30 mV, the three cards give 2.13–3.03% strong-current RMS error and at most 0.236 decade of weak-current error.
+- The 24 example sweeps took zero retried steps. The 0.1 K SOI sweep with a 3.5 meV tail went from 1,222 factorisations to 420. Median elapsed time over three pinned runs went from 13.61 s to 2.29 s.
+
+- Noise checks cover 4kT/R at 300 and 4.2 K, zero-drain-bias transistor noise, a long-channel saturation factor of 0.686 at 300 K and ideal forward diode shot noise. A discrete trap reproduces its Lorentzian charge plateau and corner. Uniform oxide traps in a 1 µm channel give a gate-referred PSD within 1% of the number-fluctuation expression from 1 Hz to 10 kHz at 300 K. With the same bias and oxide parameters, the predicted gate-referred flicker PSD falls by a factor of eleven at 4.2 K. Measurements of 40 nm bulk NMOS showed much less change at matched overdrive. [Kiene et al.](https://arxiv.org/abs/2405.17685)
 - A constant-mobility resistor obeys Ohm's law to 1e-9. A junction diode follows the ideal law within 5%.
 - Classical MOS charge satisfies the first integral of Poisson's equation within 1% from 300 K down to 0.1 K.
 - Room-temperature electron mobility agrees within 14.0% at ten measured fields spanning 0.1–1 MV/cm. The comparison uses sheet charge to determine effective field. [Takagi et al. (1994)](https://doi.org/10.1109/16.337449), [measurements reproduced in Sano, Fig. 4(b)](https://arxiv.org/abs/2604.22155).
@@ -291,6 +317,8 @@ also an extrapolation. A finite boundary conductance couples the two material te
 
 The device solver covers silicon in two dimensions on the CPU. Open areas
 include raised source/drain and metal interconnect thermal meshes, process-specific calibration, multiband quantum wells, thermoelectric transport, tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.
+
+The compact card is calibrated at one geometry and fixed body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. Circuit-engine and netlist integration are future work.
 
 From Rust the same simulator is the crate `electronsim-device`. Use
 `electronsim_device::spec::run` for a typed specification or `run_json`

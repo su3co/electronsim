@@ -1,6 +1,8 @@
 """`electronsim.device`: the device simulator from Python."""
 
+import json
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -281,3 +283,16 @@ def test_an_soi_result_exports_the_back_contact_as_the_fourth_terminal():
     assert curve["volts"] == [[0.02, 0.6, 0., -0.1]]
     assert curve["temperature"] == 77 and curve["id"] == list(r.current("drain"))
     assert curve["cgg"] == list(r.capacitance("gate"))
+
+
+def test_the_example_cards_reproduce_the_default_on_currents_across_temperatures():
+    # Signed µA at |Vgs| = 1.2 V and |Vds| = 50 mV from the grid-solver example.
+    references = {"bulk-n": [58.61, 89.96, 108.67], "bulk-p": [-14.42, -29.33, -45.58],
+                  "soi-n": [54.08, 83.99, 99.85]}
+    cards = Path(__file__).resolve().parents[1] / "examples/data/cryo-ekv"
+    for name, currents in references.items():
+        card = json.loads((cards / f"{name}.json").read_text())
+        sign = -1 if name == "bulk-p" else 1
+        for t, expected in zip([300, 77, 4.2], currents):
+            point = device.evaluate_ekv(card, t, [[0.05*sign, 1.2*sign, 0., 0.]])[0]
+            assert point["id"]*1e6 == pytest.approx(expected, rel=0.1)

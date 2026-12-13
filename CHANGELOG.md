@@ -24,6 +24,11 @@
   Optional self-consistent DC lattice heating reports the temperature field,
   electrical dissipation and heat delivered to each thermal contact. An optional
   area-specific Si/oxide thermal resistance resolves the interface temperature jump.
+  The coupled sweep predictor reduces cold SOI factorisations. A charge-based
+  cryogenic compact evaluator returns four-terminal charges and derivatives.
+  A joint Rust and Python extractor fits geometry-specific JSON cards to
+  multi-temperature I–V and gate C–V and reports covariance estimates and
+  pointwise residuals. The extraction example includes bulk nMOS, pMOS and SOI.
   Constant mobility remains selectable. Optional donor and acceptor
   interface states contribute sheet charge, and a normal subband solver
   adds quantum confinement. Results include effective mobility, contact

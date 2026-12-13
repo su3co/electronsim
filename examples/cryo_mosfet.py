@@ -9,6 +9,8 @@ the band tails stop it: with tails 3.5 meV wide it stays near 9 mV per decade
 below about 40 K, as measured transistors do.
 """
 
+import json
+from pathlib import Path
 import time
 
 import numpy as np
@@ -51,6 +53,12 @@ if __name__ == "__main__":
 
     p = curve(4.2, 0.0035, "p")
     print(f"4.2 K pMOS on-current {p.current('drain')[-1]*1e6:.2f} µA")
+
+    card = json.loads((Path(__file__).parent / "data/cryo-ekv/bulk-p.json").read_text())
+    point = device.evaluate_ekv(card, 4.2, [[-0.05, -1.2, 0., 0.]])[0]
+    dc = device.mosfet(4.2, [{"gate": -1.2, "drain": -0.05}], polarity="p")
+    print(f"4.2 K pMOS without band tails at Vds = −50 mV and Vgs = −1.2 V "
+          f"gives {dc.current('drain')[0]*1e6:.2f} µA from the grid and {point['id']*1e6:.2f} µA from the card")
 
     print(f"pMOS constant-current threshold {p.threshold():.3f} V")
     film = device.soi(4.2, device.sweep("back", [-0.1, 0.0, 0.1], gate=0.6, drain=0.01))
