@@ -53,3 +53,11 @@ def test_accumulator_maps_and_times_with_the_kit_and_installed_tools(tmp_path,mo
     row=measure(str(Path(sta).resolve()),tmp_path,ref,"accumulator","clk",.1)
     assert row["setup_period_ps"]>0 and row["endpoint"].endswith("/D")
     assert row["power_w"]["switching"]>0 and row["power_w"]["leakage"]>0
+    pdk=Path(root).resolve()
+    osdi=pdk/"libs.tech/ngspice/osdi/psp103.osdi"
+    if osdi.is_file() and (pdk/"libs.ref/sg13g2_stdcell/spice/sg13g2_stdcell.spice").is_file():
+        from cryo_design_path import transient_path
+        models=pdk/"libs.tech/ngspice/models/cornerMOSlv.lib"
+        path=transient_path(tmp_path,ref,pdk,"accumulator",model=f'.lib "{models}" mos_tt',osdi=[osdi])
+        assert path["cells"]>1 and path["fanout_loads_f"]
+        assert path["transistor_ps"]==pytest.approx(path["sta_ps"],rel=.10)
