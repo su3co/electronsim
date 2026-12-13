@@ -1,0 +1,132 @@
+"""Extract SG13G2 130 nm channel and oxide-trap spectra from a calibrated section."""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+from electronsim import Circuit, device
+
+K=1.380649e-23
+Q=1.602176634e-19
+GATES=np.array([.4,.6,.8,1.,1.2])
+DRAINS=np.array([0.,.05,.6,1.2])
+TEMPERATURES=[4.2,77.,300.]
+FREQ=np.logspace(0,5,6)
+CARDS=Path(__file__).resolve().parent/"data"/"sg13-cryo"
+
+
+def grid(section,pol,t,vd):
+    sign=1 if pol=="n" else -1
+    v=np.zeros((len(GATES),4))
+    v[:,0]=sign*vd; v[:,1]=sign*GATES
+    resistance=section["access_ohm_um"]/(section["structure"]["width"]*1e4)
+    current=device.grid_current(section,t,v)
+    drop=resistance*current
+    bias=[dict(drain=d-shift,gate=g-section["barrier_shift"],source=shift,body=0.)
+          for (d,g,_,_),shift in zip(v,drop)]
+    # The broad constant DOS is a unit response. Its density multiplies
+    # each local spectrum linearly, so calibration needs no new DC solve.
+    oxide=dict(density=1e17,depth=3e-7,tau0=1e-10,**{"lambda":1e-8},
+               carrier="electron" if pol=="n" else "hole")
+    r=device.mosfet(t,bias,physics=section["physics"],**section["structure"],
+                    controls=dict(noise=dict(oxide_traps=oxide),frequencies=FREQ.tolist()))
+    # Embed the contact resistances at their physical biases. Both the
+    # transfer admittance and the intrinsic current sources see I + Y R.
+    y=r.admittance()
+    drain=r.contacts.index("drain")
+    gate=r.contacts.index("gate")
+    series=np.zeros(y.shape[-1]);series[[drain,r.contacts.index("source")]]=resistance
+    embed=np.linalg.inv(np.eye(len(series))+y*series)
+    yext=embed@y
+    row=embed[:,:,drain,:]
+    def project(source):
+        matrix=r.noise(source=source)
+        return np.einsum("...i,...ij,...j->...",row,matrix,row.conj()).real
+    white=project("electron_diffusion")+project("hole_diffusion")
+    white+=4*K*t*np.sum(abs(yext[:,:,drain,:])**2*series,axis=-1)
+    psd=project("oxide_traps")
+    gm=yext[:,:,drain,gate]
+    kf=np.divide(psd,abs(gm)**2,out=np.zeros_like(psd),where=abs(gm)>0)*FREQ
+    return dict(gate=GATES.tolist(),current=current.tolist(),white=white[:,0].tolist(),
+                gd=yext[:,0,drain,drain].real.tolist(),oxide=kf.tolist())
+
+
+def psp(pdk,pol,vd):
+    sign=1 if pol=="n" else -1
+    rows=[]
+    for vg in GATES:
+        # A current-controlled voltage source reads the short-circuit drain
+        # current. Dividing its flicker contribution by gain² refers it to the gate.
+        c=Circuit(f'''.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt
+.temp 26.85
+Vd d 0 {sign*vd}
+Vg g 0 {sign*vg} ac 1
+X1 d g 0 0 sg13_lv_{pol}mos w=10u l=.13u
+Hout out 0 Vd 1''',osdi=[pdk/"libs.tech/ngspice/osdi/psp103.osdi"])
+        r=c.noise("out","vg","dec",1,1.,1e5)
+        fl=sum(r[k] for k in r.names if ":flicker)" in k)
+        rows.append((fl*FREQ/r["gain2"]).tolist())
+    return rows
+
+
+def extract(out, cards, pol, pdk):
+    def read(t,d):
+        return json.loads((out/f"{pol}-{t:g}-{d:g}.json").read_text())
+    # Use one effective density at each gate bias across every drain bias
+    # and frequency. Log minimax gives equal ripple at the two extremes.
+    warm=[read(300,d) for d in DRAINS[1:]]
+    log_ratio=np.log([np.array(r["psp"])/np.array(r["oxide"]) for r in warm])
+    dose=np.exp(.5*(log_ratio.min(axis=(0,2))+log_ratio.max(axis=(0,2))))
+    print(pol,"effective oxide DOS (cm^-3 eV^-1)",dose*1e17,
+          "maximum calibration residual dB",np.max(abs(10/np.log(10)*(log_ratio-np.log(dose)[None,:,None]))))
+    path=cards/f"{pol}mos.json"
+    card=json.loads(path.read_text())
+    table=dict(temperature=TEMPERATURES,drain=DRAINS.tolist(),gate=GATES.tolist(),white_ratio=[],gate_flicker=[])
+    sign=1 if pol=="n" else -1
+    for t in TEMPERATURES:
+        gd0=np.array(read(t,0)["gd"])
+        for d in DRAINS:
+            r=read(t,d)
+            v=sign*np.array([[d,g,0,0] for g in GATES])
+            thermal=4*K*t*np.array([op["noise_conductance"] for op in device.evaluate_ekv(card,t,v)])
+            white=np.array(r["white"])
+            # At exact equilibrium the compact model must obey its own
+            # fluctuation-dissipation relation even if its DC fit has a residual.
+            ratio=white/thermal if d>0 else np.ones_like(white)
+            table["white_ratio"].extend(ratio.tolist())
+            # At zero Vds, DC gm vanishes. Use the nearest finite-drain
+            # gate-referred coefficient; its drain-current coupling is zero.
+            kf=dose*np.array(read(t,max(d,DRAINS[1]))["oxide"])[:,0]
+            table["gate_flicker"].extend(kf.tolist())
+            print(pol,t,d,"S/(4kT gd0)",white/(4*K*t*gd0),"S/2qI",
+                  white/(2*Q*np.abs(r["current"])) if d else "equilibrium")
+    card["noise"]=table
+    path.write_text(json.dumps(card,indent=2,allow_nan=False)+"\n")
+    from cryo_recenter import CELL_LENGTHS, card_filename, substitution
+    family={p:{n:json.loads((cards/card_filename(p,n)).read_text()) for n in lengths}
+            for p,lengths in CELL_LENGTHS.items()}
+    (cards/"sg13_lv.spice").write_text(substitution(pdk,family))
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--sections",type=Path)
+    p.add_argument("--pdk",type=Path,required=True)
+    p.add_argument("--out",type=Path,required=True)
+    p.add_argument("--pol",choices=("n","p"),required=True)
+    p.add_argument("--temperature",type=float)
+    p.add_argument("--apply-to",type=Path,help="assemble the completed grid runs into an existing card directory")
+    a=p.parse_args()
+    if a.apply_to:
+        extract(a.out,a.apply_to,a.pol,a.pdk.resolve())
+        raise SystemExit
+    if a.sections is None or a.pdk is None or a.temperature is None:
+        p.error("grid extraction requires --sections, --pdk and --temperature")
+    section=json.loads((a.sections/f"section-{a.pol}.json").read_text())["short"]
+    a.out.mkdir(parents=True,exist_ok=True)
+    for vd in DRAINS:
+        row=grid(section,a.pol,a.temperature,vd)
+        if a.temperature==300 and vd>0:
+            row["psp"]=psp(a.pdk.resolve(),a.pol,vd)
+        (a.out/f"{a.pol}-{a.temperature:g}-{vd:g}.json").write_text(json.dumps(row,indent=2,allow_nan=False)+"\n")
+        print(a.pol,a.temperature,vd,"white",row["white"],flush=True)

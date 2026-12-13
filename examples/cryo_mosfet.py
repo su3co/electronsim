@@ -79,6 +79,10 @@ if __name__ == "__main__":
 
     card = json.loads((Path(__file__).parent / "data/cryo-ekv/bulk-p.json").read_text())
     point = device.evaluate_ekv(card, 4.2, [[-0.05, -1.2, 0., 0.]])[0]
+    noise_card=json.loads((Path(__file__).parent/"data/sg13-cryo/pmos.json").read_text())
+    spectra=device.evaluate_ekv(noise_card,4.2,[[-1.2,-.8,0.,0.]])[0]
+    print("130 nm pMOS white A²/Hz and flicker A²/Hz at 1 Hz",
+          spectra["white_drain_noise"],spectra["flicker_drain_noise_1hz"])
     dc = device.mosfet(4.2, [{"gate": -1.2, "drain": -0.05}], polarity="p")
     print(f"4.2 K pMOS without band tails at Vds = −50 mV and Vgs = −1.2 V "
           f"gives {dc.current('drain')[0]*1e6:.2f} µA from the grid and {point['id']*1e6:.2f} µA from the card")

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Typical 130 nm SG13G2 cards carry bias- and temperature-dependent device-grid noise, with room-temperature flicker calibration against PSP.
+
 - Sampled voltage spectra, driven edge jitter and fixed-step transient noise with seeded ensembles.
 
 - Driven periodic noise by time-domain adjoint with per-source spectra. The Fourier sideband solver remains available.

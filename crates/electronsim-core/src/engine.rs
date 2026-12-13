@@ -589,6 +589,9 @@ impl Engine {
                     card.cox_wl*=scale;
                     card.overlap*=scale;
                     card.kf/=scale;
+                    if let Some(table)=&mut card.noise {
+                        for k in &mut table.gate_flicker { *k/=scale; }
+                    }
                     card.validate()?;
                     let mut mk=|p,n,charge| Branch { p,n,charge,ctrl:nodes[..3].iter().map(|&cp| Ctrl { cp,cn:nodes[3],s:quad(&mut pat,p,n,cp,nodes[3]) }).collect() };
                     let current=mk(nodes[0],nodes[2],None);
@@ -1665,10 +1668,11 @@ impl Engine {
                 }
                 Elem::Cryo(m) => {
                     let op=m.at(x);
-                    thermal(&mut out,name,"channel",m.current.p,m.current.n,op.noise_conductance);
-                    if m.card.kf>0. {
+                    let (white,flicker)=m.card.drain_noise(m.temperature,m.volts(x),&op);
+                    out.push(NoiseSource {device:name.into(),kind:"channel".into(),p:m.current.p,n:m.current.n,white,flicker:0.,model:None});
+                    if m.card.kf>0. || m.card.noise.is_some() {
                         out.push(NoiseSource { device:name.into(),kind:"flicker".into(),p:m.current.p,n:m.current.n,
-                            white:0.,flicker:m.card.kf*op.did_dv[1].powi(2),model:None });
+                            white:0.,flicker,model:None });
                     }
                 }
                 Elem::Mos { op, br, .. } => {

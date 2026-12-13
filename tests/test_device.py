@@ -564,3 +564,18 @@ def test_joint_calibration_uses_a_separate_grid_at_each_drawn_length():
     assert result["converged"] and result["section"]["barrier_shift"]==pytest.approx(.02,abs=1e-5)
     with pytest.raises(RuntimeError,match="length offsets"):
         device.calibrate_mosfet(*data,length_offsets_cm=[0.])
+
+def test_extracted_channel_spectra_scale_with_width_and_reverse_with_the_drain():
+    from electronsim import Circuit
+    data=Path(__file__).resolve().parents[1]/"examples/data/sg13-cryo"
+    for polarity,sign in [("n",1),("p",-1)]:
+        card=json.loads((data/f"{polarity}mos.json").read_text())
+        voltage=np.array([.6,.8,0.,0.])*sign
+        a,b=device.evaluate_ekv(card,77,[voltage,voltage[[2,1,0,3]]])
+        for key in ("white_drain_noise","flicker_drain_noise_1hz"):
+            assert a[key]>0 and b[key]==pytest.approx(a[key],rel=1e-12,abs=0)
+        c=Circuit(device.ekv_model("dut",card)+f"\n.temp {77-273.15}\nVg g 0 {sign*.8} ac 1\n"
+                  f"Vd d 0 {sign*.6}\nM1 d g 0 0 dut w=20u l=.13u\nHo out 0 Vd 1")
+        r=c.noise("out","vg","lin",1,100.,100.)
+        assert r["onoise(m1:channel)"][0] == pytest.approx(2*a["white_drain_noise"],rel=1e-9,abs=0)
+        assert r["onoise(m1:flicker)"][0] == pytest.approx(2*a["flicker_drain_noise_1hz"]/100,rel=1e-9,abs=0)

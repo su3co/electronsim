@@ -207,7 +207,14 @@ fn device_evaluate_ekv(py:Python<'_>, card:&str, t:f64, volts:Vec<[f64;4]>) -> P
     py.detach(|| -> anyhow::Result<_> {
         let card:electronsim_core::models::cryo_ekv::Card = serde_json::from_str(card)?;
         card.validate()?;
-        let points = volts.into_iter().map(|v| card.evaluate(t,v)).collect::<anyhow::Result<Vec<_>>>()?;
+        let points = volts.into_iter().map(|v| -> anyhow::Result<_> {
+            let op=card.evaluate(t,v)?;
+            let (white,flicker)=card.drain_noise(t,v,&op);
+            let mut point=serde_json::to_value(op)?;
+            point["white_drain_noise"]=serde_json::json!(white);
+            point["flicker_drain_noise_1hz"]=serde_json::json!(flicker);
+            Ok(point)
+        }).collect::<anyhow::Result<Vec<_>>>()?;
         Ok(serde_json::to_string(&points)?)
     }).map_err(err)
 }

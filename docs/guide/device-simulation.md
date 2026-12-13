@@ -283,7 +283,7 @@ One geometry-specific card fits transfer current, output current and quasi-stati
 | `weak_scale`, `relative_scale`, `fit_gm_over_id` | MPFIT minimizes scaled residuals. Default scales are 0.3 decade for weak current and 0.1 for fractional errors in strong current and Cgg. Optionally include fractional error in interval gm/Id from adjacent transfer points. |
 | `fit_gds`, `gds_scale` | Fit channel-length modulation to adjacent output samples above the current floor where the positive secant conductance is below 10% of the DC chord conductance. The default residual scale is 0.2. The fit needs saturation data at multiple drain and gate voltages. |
 | Fit result | `card` is serializable as JSON. Each `residuals` entry gives the curve, point, quantity, measured value, prediction and unscaled error. `standard_errors` reports local one-sigma estimates from the linearized covariance and residual scatter. An active bound or drop in numerical rank can yield `None`. Also inspect `converged`, `termination` and `iterations`. |
-| `device.evaluate_ekv(card, temperature, volts)` | Returns signed drain current, natural logarithm of its magnitude, four charges, `did_dv` in S, `dq_dv` in F and `noise_conductance` in S for each bias row. All terminal arrays use D, G, S, B order. Exactly zero drain bias gives `ln_abs_id=None`. |
+| `device.evaluate_ekv(card, temperature, volts)` | Returns signed drain current, natural logarithm of its magnitude, four charges, `did_dv` in S, `dq_dv` in F , `noise_conductance` in S, `white_drain_noise` in A²/Hz and `flicker_drain_noise_1hz` in A²/Hz at 1 Hz for each bias row. All terminal arrays use D, G, S, B order. Exactly zero drain bias gives `ln_abs_id=None`. |
 
 Supply several drain biases, a range of gate voltages, and multiple temperatures to distinguish the temperature and field coefficients. Derived gm/Id samples share current measurements, so formal errors can understate uncertainty in a measured data set. The example generates the default bulk nMOS, bulk pMOS and SOI nMOS cards. It refines gate spacing in weak inversion before fitting to resolve current decades at 4.2 K. Run `python examples/cryo_extract.py OUTPUT_DIR`. [Extraction example](../../examples/cryo_extract.py) · [Fitted cards](../../examples/data/cryo-ekv)
 
@@ -302,6 +302,42 @@ At |Vgs| = |Vds| = 0.8 V, independent centered 0.1 mV grid perturbations and com
 | Bulk nMOS | 12.7% | 31.0% | 62.1% |
 | Bulk pMOS | 9.1% | 16.9% | 21.6% |
 | SOI nMOS | 41.4% | 34.8% | 36.8% |
+
+### Noise of the 130 nm typical cards
+
+The optional JSON `noise` table has temperature (K), drain magnitude (V) and
+gate-to-source voltage (V, polarity normalised) axes. The last axis varies
+fastest. `white_ratio` scales the EKV thermal spectrum and `gate_flicker` is
+the 1 Hz input-referred density in V²/Hz at the reference width. Evaluation
+uses log-density interpolation, clamps at the end knots and exchanges source
+and drain when the bias reverses. At zero drain bias the white ratio is one.
+Tables without a measured body-bias dimension use the zero-body-bias correction.
+Cards without a table use their original thermal source and scalar `kf`.
+
+The example runs the calibrated 10 µm wide sections at 4.2, 77 and 300 K,
+embeds both access resistors through the complex terminal admittance and
+adds their thermal noise. White channel noise comes from electron and hole
+diffusion on the grid. The oxide-trap calibration uses one effective density
+per gate bias, shared across drain biases and temperatures. It absorbs the
+bias dependence of the PSP noise into an effective trap population. It is
+not an independent determination of the oxide DOS. The input-referred card
+spectra differ from PSP by up to 2.03 dB (n) and 2.78 dB (p) at 300 K,
+at the five gate voltages from 0.4 to 1.2 V, three drain voltages from 0.05
+to 1.2 V and six frequencies from 1 Hz to 100 kHz. Use
+`examples/cryo_noise_cards.py --sections DIR --pdk KIT --out GRID --pol n --temperature 300`
+for each polarity and temperature, then `--apply-to CARD_DIR --pdk KIT --out GRID --pol n`
+for each polarity.
+
+At 4.2 K and 0.8 V gate, 1.2 V drain, the typical nMOS grid gives only
+0.0050 times full shot noise. Its diffusion sources omit injection partition
+noise and hot-carrier transport in short saturated channels. The cold flicker
+coefficient carries the room-temperature trap population and Fermi occupancy
+to low temperature. The 1/f approximation uses the low-frequency level.
+Cold minority-carrier and displacement responses can depart from it near
+cutoff. Spatial refinement also changes some strong-inversion cold source
+densities appreciably. Cold circuit tables quantify the model response.
+Broadband measurements find a shot-noise floor, and measured low-frequency
+noise depends on geometry and polarity. [Ohmori and Amakawa](https://doi.org/10.1109/EDTM55494.2023.10103124), [Kiene et al.](https://arxiv.org/abs/2405.17685)
 
 ## Re-centring the SG13G2 low-voltage MOSFETs
 
@@ -768,7 +804,7 @@ The example uses a 0.8 V supply, 1 µm-wide devices and 5 fF of external load on
 | 4.2 | 0.37311 | 0.37131 | −181.8 | 14.99 | 2.797 | 3.67 |
 | 1 | 0.37299 | — | −179.9 | 15.58 | 2.832 | 3.67 |
 
-The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.998 and input noise 1.54e−25 A²/Hz. A 20 µA differential pair with two 20 kΩ loads gives 0.600 V at both drains, differential gain 7.34 and input noise 1.19e−18 V²/Hz. Both spectra are at 1 kHz with the cards’ default thermal noise. Circuit gain, delay and noise are predictions of the fitted cards. The two grids give inverter gains of −81.3, −187.5 and −224.1 at their unity crossings.
+The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.998 and input noise 1.54e−25 A²/Hz. A 20 µA differential pair with two 20 kΩ loads gives 0.600 V at both drains, differential gain 7.34 and input noise 1.19e−18 V²/Hz. Both spectra are historical 1 kHz values from the earlier thermal-only cards. Circuit gain, delay and noise are predictions of the fitted cards. The two grids give inverter gains of −81.3, −187.5 and −224.1 at their unity crossings.
 
 ## What was checked
 
@@ -787,6 +823,7 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 - With the example exponential edge band and a 100 µs relaxation time, the 10 Hz edge-plus-oxide gate-voltage spectrum is 3.77e−10 V²/Hz at 300 K and 2.19e−13 V²/Hz at 4.2 K, both at 0.1 V above the constant-current threshold. The cold/warm ratio is 0.000581. Most of the edge states are filled at the cold bias. The measured bulk NMOS shows comparable levels at matched overdrive. Trap kinetics and densities in the example are illustrative. [Kiene et al., Figs. 7–8](https://arxiv.org/abs/2405.17685)
 - The 24 example sweeps took zero retried steps. The 0.1 K SOI sweep with a 3.5 meV tail went from 1,222 factorisations to 420. Median elapsed time over three pinned runs went from 13.61 s to 2.29 s.
 
+- At 300 K the extracted 130 nm gate-referred 1/f spectra are within 2.78 dB of the kit PSP spectra at the calibration biases. No cold noise floor has been fitted.
 - Noise checks cover 4kT/R at 300 and 4.2 K, zero-drain-bias transistor noise, a long-channel saturation factor of 0.686 at 300 K and ideal forward diode shot noise. A discrete trap reproduces its Lorentzian charge plateau and corner. Uniform oxide traps in a 1 µm channel give a gate-referred PSD within 1% of the number-fluctuation expression from 1 Hz to 10 kHz at 300 K. With the same bias and oxide parameters, the predicted gate-referred flicker PSD falls by a factor of eleven at 4.2 K. Measurements of 40 nm bulk NMOS showed much less change at matched overdrive. [Kiene et al.](https://arxiv.org/abs/2405.17685)
 - A constant-mobility resistor obeys Ohm's law to 1e-9. A junction diode follows the ideal law within 5%.
 - Classical MOS charge satisfies the first integral of Poisson's equation within 1% from 300 K down to 0.1 K.

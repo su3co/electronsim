@@ -14,6 +14,51 @@ use serde::{Deserialize,Serialize};
 #[serde(rename_all="lowercase")]
 pub enum Polarity { N, P }
 
+/// Noise extraction at the reference width. Flat arrays are ordered by
+/// increasing temperature, |Vds|, then |Vgs| (gate index varies fastest).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoiseTable {
+    pub temperature:Vec<f64>,
+    pub drain:Vec<f64>,
+    pub gate:Vec<f64>,
+    pub white_ratio:Vec<f64>,
+    pub gate_flicker:Vec<f64>,
+}
+
+impl NoiseTable {
+    fn validate(&self) -> Result<()> {
+        let axes=[&self.temperature,&self.drain,&self.gate];
+        ensure!(axes.iter().all(|a| !a.is_empty() && a.iter().all(|v| v.is_finite()) && a.windows(2).all(|p| p[1]>p[0])),
+            "EKV noise axes must be finite and strictly increasing");
+        ensure!(self.temperature[0]>0. && self.drain[0]>=0.,"invalid EKV noise temperature or drain magnitude");
+        let count=axes.iter().try_fold(1usize,|n,a| n.checked_mul(a.len()));
+        ensure!([&self.white_ratio,&self.gate_flicker].iter().all(|v| Some(v.len())==count && v.iter().all(|x| *x>0. && x.is_finite())),
+            "EKV noise tables need one positive density factor per bias and temperature");
+        Ok(())
+    }
+
+    fn interpolate(&self, t:f64, vd:f64, vg:f64) -> (f64,f64) {
+        fn weights(axis:&[f64],v:f64) -> [(usize,f64);2] {
+            let hi=axis.partition_point(|x| *x<v).min(axis.len()-1);
+            let lo=hi.saturating_sub(1);
+            let b=if hi==lo {0.} else {((v-axis[lo])/(axis[hi]-axis[lo])).clamp(0.,1.)};
+            [(lo,1.-b),(hi,b)]
+        }
+        let (mut w,mut k)=(0.,0.);
+        for (i,a) in weights(&self.temperature,t) {
+            for (j,b) in weights(&self.drain,vd) {
+                for (l,c) in weights(&self.gate,vg) {
+                    let n=(i*self.drain.len()+j)*self.gate.len()+l;
+                    w+=a*b*c*self.white_ratio[n].ln();
+                    k+=a*b*c*self.gate_flicker[n].ln();
+                }
+            }
+        }
+        (w.exp(),k.exp())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct Card {
@@ -23,6 +68,8 @@ pub struct Card {
     pub length_um:Option<f64>,
     /// Input-referred flicker PSD at 1 Hz, V²/Hz at the reference width.
     pub kf:f64,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub noise:Option<NoiseTable>,
     /// Cold threshold and its linear and band-gap temperature shifts, in V.
     pub vth0:f64,
     pub vth_linear:f64,
@@ -63,7 +110,7 @@ pub struct Card {
 
 impl Default for Card {
     fn default() -> Self {
-        Self { polarity:Polarity::N,width_um:1.,length_um:None,kf:0.,vth0:0.45,vth_linear:-0.12,vth_gap:-0.05,slope:1.15,tail_ev:0.002,
+        Self { polarity:Polarity::N,width_um:1.,length_um:None,kf:0.,noise:None,vth0:0.45,vth_linear:-0.12,vth_gap:-0.05,slope:1.15,tail_ev:0.002,
             beta0:0.004,phonon:1.,phonon_power:1.5,slope_room:1.15,coulomb:0.5,theta:0.5,theta_phonon:0.5,roughness:1.,velocity:1.,dibl:0.02,clm:0.,clm_thermal:0.,clm_voltage:0.2,cox_wl:3.5e-15,overlap:1e-16 }
     }
 }
@@ -94,6 +141,7 @@ fn log_charge(x:Dual<4>) -> Dual<4> {
 
 impl Card {
     pub fn validate(&self) -> Result<()> {
+        if let Some(table)=&self.noise {table.validate()?;}
         ensure!(self.width_um.is_finite() && self.width_um>0.
             && self.length_um.is_none_or(|l|l.is_finite() && l>0.) && self.kf.is_finite() && self.kf>=0., "invalid EKV reference geometry or flicker coefficient");
         ensure!([self.vth0,self.vth_linear,self.vth_gap].iter().all(|v| v.is_finite())
@@ -102,6 +150,14 @@ impl Card {
             && self.slope.is_finite() && self.slope>=1. && self.beta0.is_finite() && self.beta0>0.
             && self.cox_wl.is_finite() && self.cox_wl>0., "invalid cryogenic EKV card");
         Ok(())
+    }
+
+    /// Return white drain current PSD and its 1/f coefficient (A²/Hz at 1 Hz).
+    pub fn drain_noise(&self, t:f64, volts:[f64;4], op:&OperatingPoint) -> (f64,f64) {
+        let sign=if self.polarity==Polarity::N {1.} else {-1.};
+        let [d,g,s,_]=volts.map(|v| sign*v);
+        let (ratio,kf)=self.noise.as_ref().map_or((1.,self.kf),|table| table.interpolate(t,(d-s).abs(),g-d.min(s)));
+        (4.*crate::circuit::BOLTZMANN*t*op.noise_conductance*ratio,kf*op.did_dv[1].powi(2))
     }
 
     pub fn evaluate(&self, temperature:f64, volts:[f64;4]) -> Result<OperatingPoint> {

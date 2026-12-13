@@ -11,16 +11,24 @@ from periodic_steady_state import crossings
 CARDS = Path(__file__).resolve().parent / "data" / "sg13-cryo"
 
 
+def tank_q(temp):
+    # Patra et al., JEDS 8, 448 (2020), Fig. 4: top copper has five
+    # times the conductivity at 4 K. In the skin-effect limit its series
+    # resistance varies as sqrt(rho). Interpolate resistivity at 77 K.
+    rho_ratio=np.interp(temp,[4.2,300.],[.2,1.])
+    return 20./np.sqrt(rho_ratio)
+
+
 def oscillator(pdk, model, temp, kind, stages=5):
     models = (f'.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt'
               if model=="psp" else f'.include "{CARDS}/sg13_lv.spice"')
     osdi = [pdk/"libs.tech/ngspice/osdi/psp103.osdi"] if model=="psp" else []
     body = [models, f".temp {temp-273.15:.12g}", "Vdd dd 0 1.2"]
     if kind=="lc":
-        # Per half tank, Q = R sqrt(C/L) = 20 before transistor loading.
+        # Parallel equivalent of winding loss at resonance, R = Q sqrt(L/C).
         for node,other in (("a","b"),("b","a")):
             body += [f"L{node} dd {node} 1n", f"C{node} {node} dd 1p",
-                     f"R{node} dd {node} 632.455532",
+                     f"R{node} dd {node} {tank_q(temp)*np.sqrt(1e3):.12g}",
                      f"X{node} {node} {other} tail 0 sg13_lv_nmos w=10u l=0.13u"]
         body += ["Itail tail 0 1m",".ic v(dd)=1.2 v(a)=1.23 v(b)=1.17 v(tail)=0.6"]
         estimate, node = 2e-10, "a"

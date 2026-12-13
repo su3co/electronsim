@@ -337,13 +337,19 @@ voltage by dq/C and angle by −sin(θ) dq/(CA). Squaring and averaging gives
 1/(2C²A²). Multiplying by 4kT/R, dividing by the squared angular offset
 and taking half the one-sided phase PSD gives kT/(RC²A²Δω²).
 
-At a 10 MHz offset the SG13G2 LC card example improves by 18.66 dB from
-300 to 4.2 K, with a fixed tank Q and zero fitted card flicker coefficient.
-Gong et al. measured about 11 dB of normalized improvement at 10 MHz in
-a 40 nm oscillator, and 3.7 dB at 100 kHz after calibration. Their
-measurements and analysis identify weak temperature dependence of flicker
-noise and a shot-noise limit. The SG13G2 card's thermal channel model and
-ideal passive tank omit those limits. [Gong et al., Sec. V](https://doi.org/10.1109/TCSI.2022.3199997)
+The LC example uses a winding resistivity ratio ρ(300 K)/ρ(4.2 K) of 5,
+with linear interpolation of resistivity at 77 K. Using the skin-effect
+dependence Rseries ∝ √ρ gives unloaded Q of 20, 31.7 and 44.7. This is
+a winding-loss scenario for the 5 GHz tank. Patra et al. measured a
+fivefold change of low-frequency winding resistance in a different stack,
+with square-root loss scaling above 10 GHz. [Patra et al., Fig. 4](https://doi.org/10.1109/JEDS.2020.2986722)
+
+With the typical cards, the mesh-refined circuit model gives a 27.61 dB
+reduction at 10 MHz and 22.34 dB at 100 kHz on cooling from 300 to 4.2 K.
+Gong et al. measured about 11 and 3.7 dB respectively in a 40 nm oscillator.
+The simulated improvement is much larger. The short-channel grid lacks
+the measured shot-noise floor, and the room-temperature oxide calibration
+does not establish the cryogenic flicker level. [Gong et al., Sec. V](https://doi.org/10.1109/TCSI.2022.3199997)
 
 ## Harmonic balance
 

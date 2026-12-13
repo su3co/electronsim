@@ -361,6 +361,12 @@ def ekv_model(name, card):
     for key, value in card.items():
         if not key.isidentifier():
             raise ValueError("invalid EKV parameter name")
+        if key == "noise":
+            for axis, array in value.items():
+                if axis not in ("temperature","drain","gate","white_ratio","gate_flicker"):
+                    raise ValueError(f"unknown noise table field {axis}")
+                fields.append(f"noise_{axis}=" + ":".join(repr(float(x)) for x in array))
+            continue
         if key == "polarity":
             if value not in ("n", "p"):
                 raise ValueError("polarity must be n or p")
