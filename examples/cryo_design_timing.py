@@ -60,10 +60,14 @@ def timing_tables(cell):
 
 def synthesis(out, yosys, design, top, paths):
     reference=liberty.read(paths[0])
+    from cryo_design_buffer import LoadLimits,repair
+    limits=LoadLimits()
+    limits.include(reference)
     expected={c.label:timing_tables(c) for c in reference.groups("cell")}
     common={c.label for c in reference.groups("cell") if c.attr("dont_use","false").lower()!="true"}
     for path in paths[1:]:
         lib=liberty.read(path)
+        limits.include(lib)
         common.intersection_update(c.label for c in lib.groups("cell") if c.label in expected and
                                    c.attr("dont_use","false").lower()!="true" and expected[c.label]<=timing_tables(c))
     reference.items=[g for g in reference.items if g.name!="cell" or g.label in common]
@@ -86,12 +90,48 @@ yosys write_json mapped.json
         proc=subprocess.run([yosys,"-c","synth.tcl"],cwd=out,env=env,stdout=log,stderr=subprocess.STDOUT)
     if proc.returncode:
         raise RuntimeError(f"Yosys failed. See {out/'synthesis.log'}")
-    module=json.loads((out/"mapped.json").read_text())["modules"][top]
+    netlist=json.loads((out/"mapped.json").read_text())
+    module=netlist["modules"][top]
+    if repair(module,limits,area):
+        (out/"mapped.json").write_text(json.dumps(netlist))
+        with (out/"synthesis.log").open("a") as log:
+            subprocess.run([yosys,"-p","read_json mapped.json; write_verilog -noattr -noexpr mapped.v"],
+                           cwd=out,stdout=log,stderr=subprocess.STDOUT,check=True)
     cells=Counter(c["type"] for c in module["cells"].values())
     missing=cells.keys()-common
     if missing:
         raise ValueError(f"Mapped cells absent from timing libraries: {sorted(missing)}")
     return sum(cells.values()),sum(area[name]*n for name,n in cells.items()),dict(cells)
+
+
+def path_excursions(lib, cfg, path, clock_slew):
+    """Check propagation and capture axes on the path that sets the period."""
+    points=path["source_path"]
+    excursions=[]
+    def check(src,dst,tables,values):
+        ranges=set()
+        pin=lib.group("cell",dst["cell"]).group("pin",dst["pin"].split("/")[-1])
+        for arc in pin.groups("timing"):
+            if arc.attr("related_pin")!=src["pin"].split("/")[-1]:
+                continue
+            for name in tables:
+                for tab in arc.groups(name):
+                    for var,axis in cfg.axes(tab):
+                        ranges.add((var,axis[0],axis[-1]))
+        for var,lo,hi in sorted(ranges):
+            x=values[var]
+            if x<lo or x>hi:
+                excursions.append(dict(pin=dst["pin"],axis=var,value=x,lower=lo,upper=hi))
+    clk=path["source_clock_path"][-1]
+    for i,dst in enumerate(points[::2]):
+        src=points[2*i-1] if i else clk
+        slew=src["slew"]/cfg.time if i else float(clock_slew[path["source_clock_edge"]])
+        check(src,dst,("cell_rise","cell_fall","rise_transition","fall_transition"),
+              dict(input_net_transition=slew,total_output_net_capacitance=dst["capacitance"]/cfg.cap))
+    check(path["target_clock_path"][-1],points[-1],("rise_constraint","fall_constraint"),
+          dict(constrained_pin_transition=points[-1]["slew"]/cfg.time,
+               related_pin_transition=float(clock_slew[path["target_clock_edge"]])))
+    return excursions
 
 
 def measure(sta, out, path, top, clk, activity):
@@ -120,8 +160,12 @@ set hold [lindex [find_timing_paths {*}$regpath -path_delay min] 0]
 if {$hold eq ""} {error "No register-to-register hold path"}
 puts "PERIOD_SECONDS $period"
 puts "HOLD_SLACK_SECONDS [$hold slack]"
-report_checks {*}$regpath -path_delay max -format json -fields {slew capacitance input_pin net} > path.json
-report_checks {*}$regpath -path_delay max -fields {input_pin} -digits 9 -no_line_splits > path.txt
+set ranks [list -group_path_count 5 -endpoint_path_count 1 -sort_by_slack]
+report_checks {*}$regpath {*}$ranks -path_delay max -format json -fields {slew capacitance input_pin net} > path.json
+report_checks {*}$regpath {*}$ranks -path_delay max -fields {input_pin} -digits 9 -no_line_splits > path.txt
+foreach rule {max_capacitance max_slew} {
+  report_check_types -$rule -violators -digits 9 -no_line_splits > ${rule}.txt
+}
 set_power_activity -input_ports [all_inputs -no_clocks] -activity $::env(ES_ACTIVITY) -duty 0.5 -clock design_clock
 report_power -digits 9
 """)
@@ -139,10 +183,13 @@ report_power -digits 9
         raise ValueError(f"Missing power result in {work/'sta.log'}")
     def seconds(label):
         return float(re.search(rf"^{label} (\S+)",log,re.M)[1])
+    violations={name:sum("(VIOLATED)" in line for line in (work/(name+".txt")).read_text().splitlines())
+                for name in ("max_capacitance","max_slew")}
     path_info=json.loads((work/"path.json").read_text())["checks"][0]
     return dict(library=lib.label,voltage=cfg.vdd,temperature_k=float(lib.attr("nom_temperature"))+273.15,
                 setup_period_ps=1e12*seconds("PERIOD_SECONDS"),hold_slack_ps=1e12*seconds("HOLD_SLACK_SECONDS"),
                 power_w=dict(zip(("internal","switching","leakage","total"),map(float,powers.groups()))),
+                violations=violations,table_excursions=path_excursions(lib,cfg,path_info,slew),
                 startpoint=path_info["startpoint"],endpoint=path_info["endpoint"])
 
 
@@ -192,14 +239,27 @@ def main():
         row=measure(str(Path(sta).resolve()),out,path,args.top,args.clock,args.activity)
         report["corners"].append(row)
         print(f"{row['library']} period {row['setup_period_ps']:.2f} ps, hold {row['hold_slack_ps']:.2f} ps",flush=True)
+        counts=row["violations"]
+        print(f"  OpenSTA: {counts['max_capacitance']} max capacitance, {counts['max_slew']} max slew violations")
+        print("  Period uses a lookup outside the tables" if row["table_excursions"] else "  Period lies inside the timing tables")
         process=next((c for c in REFERENCE if path.stem==library_name("card",c,4.2)),None)
         if process:
             from cryo_design_path import transient_path
             card_dir=args.card_root if process=="tt" else args.card_root/process
             card=card_dir.resolve()/"sg13_lv.spice"
-            row["critical_path"]=transient_path(out,path,pdk,args.top,model=f'.include "{card}"')
-            delay=row["critical_path"]
-            print(f"  {process.upper()} 4.2 K critical path: STA {delay['sta_ps']:.2f} ps, transient {delay['transistor_ps']:.2f} ps",flush=True)
+            checks=json.loads((out/row["library"]/"path.json").read_text())["checks"]
+            paths_checked=[]
+            for rank,check in enumerate(checks):
+                try:
+                    delay=transient_path(out,path,pdk,args.top,model=f'.include "{card}"',rank=rank)
+                    print(f"  {process.upper()} path {rank+1} to {delay['endpoint']}: STA {delay['sta_ps']:.2f} ps, "
+                          f"transient {delay['transistor_ps']:.2f} ps",flush=True)
+                except (ValueError,RuntimeError) as error:
+                    delay=dict(startpoint=check["startpoint"],endpoint=check["endpoint"],error=str(error))
+                    print(f"  {process.upper()} path {rank+1} to {delay['endpoint']}: {error}",flush=True)
+                paths_checked.append(delay)
+            row["critical_paths"]=paths_checked
+            row["critical_path"]=paths_checked[0]
     (out/"design.json").write_text(json.dumps(report,indent=2)+"\n")
 
 

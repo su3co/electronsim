@@ -35,15 +35,15 @@ def compatible_states(options):
     return choose(0,{"0":0,"1":1})
 
 
-def transient_path(out, libfile, pdk, top, *, model, osdi=()):
+def transient_path(out, libfile, pdk, top, *, model, osdi=(), rank=0):
     lib=liberty.read(libfile)
     cfg=Conditions(lib)
     work=out/lib.label
-    check=json.loads((work/"path.json").read_text())["checks"][0]
+    check=json.loads((work/"path.json").read_text())["checks"][rank]
     points=check["source_path"]
     # OpenSTA's JSON gives pin identity and SI timing. Its full text also
     # supplies the transition sense at each pin, essential for XOR paths.
-    full=(work/"path.txt").read_text().split("data arrival time",1)[0]
+    full=(work/"path.txt").read_text().split("Startpoint:")[rank+1].split("data arrival time",1)[0]
     edges={pin:int(edge=="^") for edge,pin in re.findall(r" ([\^v]) (\S+) \(",full)}
     module=json.loads((out/"mapped.json").read_text())["modules"][top]
     cells=module["cells"]
@@ -65,24 +65,41 @@ def transient_path(out, libfile, pdk, top, *, model, osdi=()):
         bit=net(instance,terminal(point))
         path_nets[bit]=(f"n{len(path_nets)}",edges[point["pin"]])
     options=[]
+    available={next(iter(path_nets))}
     for before,after in zip(points[1:-1:2],points[2::2]):
         instance=before["instance"]
         if after["instance"]!=instance:
             raise ValueError("OpenSTA path does not alternate cell inputs and outputs")
         a,b=terminal(before),terminal(after)
         cell=types[before["cell"]]
+        possible=list(side_states(cell,a,b,edges[before["pin"]],edges[after["pin"]]))
         states=[]
-        for state in side_states(cell,a,b,edges[before["pin"]],edges[after["pin"]]):
+        for state in possible:
             by_net={}
+            live={}
             for pin,v in state.items():
                 bit=net(instance,pin)
-                if bit in path_nets or (bit in by_net and by_net[bit]!=v):
+                if bit in available:
+                    live[pin]=bit
+                elif bit in path_nets or (bit in by_net and by_net[bit]!=v):
                     break
-                by_net[bit]=v
+                else:
+                    by_net[bit]=v
             else:
-                states.append(by_net)
+                # A reconvergent side net is free to switch. Require the
+                # selected arc to propagate for every value it can take.
+                bits=list(set(live.values()))
+                for values in product((0,1),repeat=len(bits)):
+                    assignment=dict(zip(bits,values))
+                    if state|{p:assignment[n] for p,n in live.items()} not in possible:
+                        break
+                else:
+                    if by_net not in states:
+                        states.append(by_net)
         options.append(states)
-        physical_inputs.add((instance,a))
+        physical_inputs.update((instance,p.label) for p in cell.groups("pin")
+                               if p.attr("direction")=="input" and net(instance,p.label) in available)
+        available.add(net(instance,b))
         stages.append((instance,cell,a,b))
     fixed=compatible_states(options)
     if fixed is None:
@@ -143,7 +160,8 @@ def transient_path(out, libfile, pdk, top, *, model, osdi=()):
         nodes={p:path_nets[net(instance,p)][0] for p in (a,b)}
         for pin in cell.groups("pin"):
             if pin.attr("direction")=="input" and pin.label!=a:
-                nodes[pin.label]=rail(fixed[net(instance,pin.label)])
+                bit=net(instance,pin.label)
+                nodes[pin.label]=path_nets[bit][0] if bit in path_nets else rail(fixed[bit])
         add_cell(i,cell,nodes)
     # The explicitly simulated next input already supplies its own charge.
     # Remaining fanout pins, including the capture register's D, load the net.
@@ -164,8 +182,19 @@ def transient_path(out, libfile, pdk, top, *, model, osdi=()):
         if total:
             lines.append(f"Cload{node} {node} 0 {total:.12g}")
     deck="\n".join(lines)+"\n"
-    (work/"critical-path.spice").write_text(deck)
-    result=Circuit(deck,osdi=osdi).tran(4e-12,trigger+window,tmax=4e-12)
+    deck_file=work/("critical-path.spice" if rank==0 else f"critical-path-{rank+1}.spice")
+    deck_file.write_text(deck)
+    try:
+        result=Circuit(deck,osdi=osdi).tran(4e-12,trigger+window,tmax=4e-12)
+    except RuntimeError as error:
+        if "operating point did not converge" not in str(error):
+            raise
+        # A long CMOS chain can fail the initial simultaneous DC solve.
+        # Power up together before either conditioning clock edge.
+        deck=deck.replace(f"Vdd vdd 0 {vdd:g}",f"Vdd vdd 0 PWL(0 0 300p {vdd:g})")
+        deck=re.sub(r"(V(?:data|clk) .*?PWL\()0 (\S+)",r"\g<1>0 0 300p \2",deck)
+        deck_file.write_text(deck)
+        result=Circuit(deck,osdi=osdi).tran(4e-12,trigger+window,tmax=4e-12)
     last=points[-1]
     node,up=path_nets[net(last["instance"],terminal(last))]
     def transition(signal,edge,level,start):
@@ -178,5 +207,5 @@ def transient_path(out, libfile, pdk, top, *, model, osdi=()):
     arrival=transition(node,up,cfg.levels["rise" if up else "fall"][1],t0)
     measured=(arrival-t0)*1e12
     sta=check["data_arrival_time"]*1e12
-    return dict(sta_ps=sta,transistor_ps=measured,error_pct=100*(measured/sta-1),cells=len(stages)+1,
+    return dict(startpoint=check["startpoint"],endpoint=check["endpoint"],sta_ps=sta,transistor_ps=measured,error_pct=100*(measured/sta-1),cells=len(stages)+1,
                 side_net_values={str(k):v for k,v in fixed.items()},fanout_loads_f=dict(loads))

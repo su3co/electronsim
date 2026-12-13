@@ -73,3 +73,29 @@ def test_missing_rise_table_excludes_a_partly_characterised_cell(monkeypatch):
     arc=cell.group("pin","Y").groups("timing")[0]
     arc.items=[item for item in arc.items if item.name!="cell_rise"]
     assert not required<=timing_tables(cell)
+
+
+def test_register_fanout_is_buffered_until_opensta_reports_no_violations(tmp_path,monkeypatch):
+    root=os.environ.get("IHP_PDK")
+    yosys=shutil.which(os.environ.get("YOSYS","yosys"))
+    sta=shutil.which(os.environ.get("STA","sta"))
+    if not root or not yosys or not sta:
+        pytest.skip("SG13G2, Yosys and OpenSTA are required")
+    ref=Path(root).resolve()/"libs.ref/sg13g2_stdcell/lib/sg13g2_stdcell_typ_1p20V_25C.lib"
+    monkeypatch.syspath_prepend(str(EXAMPLES))
+    from cryo_design_timing import measure,synthesis
+    import cryo_design_buffer
+    args=tmp_path,str(Path(yosys).resolve()),EXAMPLES/"data/sg13-cryo/fanout.v","fanout",[ref]
+    sta_args=str(Path(sta).resolve()),tmp_path,ref,"fanout","clk",.1
+    with monkeypatch.context() as control:
+        control.setattr(cryo_design_buffer,"repair",lambda *args: False)
+        synthesis(*args)
+        before=measure(*sta_args)
+    assert before["violations"]["max_capacitance"]>0 and before["table_excursions"]
+    _,_,cells=synthesis(*args)
+    assert any("sg13g2_buf_" in name for name in cells)
+    after=measure(*sta_args)
+    assert after["violations"]==dict(max_capacitance=0,max_slew=0)
+    import json
+    paths=json.loads((tmp_path/after["library"]/"path.json").read_text())["checks"]
+    assert len({p["endpoint"] for p in paths})==len(paths)==5
