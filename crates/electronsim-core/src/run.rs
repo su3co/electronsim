@@ -40,6 +40,7 @@ impl Table {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
+    TranNoise { #[serde(flatten)] options:crate::transient_noise::TransientNoise },
     Phasenoise { orbit:Option<crate::periodic::PssOptions>, offsets:Vec<f64> },
     Pac { #[serde(flatten)] rf: RfSweep, input: String },
     Ptf { #[serde(flatten)] rf: RfSweep, output:String, reference:Option<String> },
@@ -126,6 +127,7 @@ impl Request {
                 out:node_of(e,output)?,reference:node_of(e,reference.as_deref().unwrap_or("0"))? })?,
             Request::Pnoise { rf,input,output,reference,method,sample } => rf.analysis(e,crate::conversion::Probe::Noise {
                 sample:*sample,method:*method,input:input.clone(),out:node_of(e,output)?,reference:node_of(e,reference.as_deref().unwrap_or("0"))? })?,
+            Request::TranNoise { options } => Analysis::TranNoise(options.clone()),
             Request::Hb { options } => Analysis::Hb(options.clone()),
             Request::Pss { options } => Analysis::Pss(options.clone()),
             Request::Op => Analysis::Op,
@@ -311,7 +313,7 @@ fn monte_carlo_ac(netlist: &str, request: &Request, runs: usize, seed: u64, want
         .into_par_iter()
         .map(|i| {
             let run = || -> Result<Option<Sample>> {
-                let mut e = Engine::new(parse_with(netlist, &ParseOptions { seed: Some(seed + i), ..opts.clone() })?)?;
+                let mut e = Engine::new(parse_with(netlist, &ParseOptions { seed: Some(seed.wrapping_add(i)), ..opts.clone() })?)?;
                 let op = e.op()?;
                 if e.solver.pattern.long == Some(true) {
                     return Ok(None);
@@ -350,7 +352,7 @@ fn monte_carlo_ac(netlist: &str, request: &Request, runs: usize, seed: u64, want
                 }
             }
             Err(msg) => {
-                failed.push((seed + i as u64, msg.clone()));
+                failed.push((seed.wrapping_add(i as u64), msg.clone()));
                 for s in 0..wanted.len() {
                     data[s].push(vec![f64::NAN; np]);
                     imag[s].push(vec![f64::NAN; np]);
@@ -392,8 +394,16 @@ pub fn monte_carlo_on(netlist: &str, request: &Request, runs: usize, seed: u64, 
     let results: Vec<Result<(Vec<Vec<f64>>, Option<Vec<Vec<f64>>>), String>> = (0..runs as u64)
         .into_par_iter()
         .map(|i| {
-            let o = ParseOptions { seed: Some(seed + i), ..opts.clone() };
-            match simulate(netlist, std::slice::from_ref(request), &o) {
+            let o = ParseOptions { seed: Some(seed.wrapping_add(i)), ..opts.clone() };
+            // Noise ensembles vary the generator seed at a fixed circuit.
+            let sample;
+            let (req,parse)=if let Request::TranNoise {options}=request {
+                let mut t=options.clone();
+                t.seed=seed.wrapping_add(i);
+                sample=Request::TranNoise {options:t};
+                (&sample,opts)
+            } else {(request,&o)};
+            match simulate(netlist, std::slice::from_ref(req), parse) {
                 Ok((t, _)) => {
                     let (s, d, im) = grid(&t[0]);
                     if s.len() != sweep.len() {
@@ -421,7 +431,7 @@ pub fn monte_carlo_on(netlist: &str, request: &Request, runs: usize, seed: u64, 
                 }
             }
             Err(msg) => {
-                failed.push((seed + i as u64, msg));
+                failed.push((seed.wrapping_add(i as u64), msg));
                 for s in 0..wanted.len() {
                     data[s].push(vec![f64::NAN; np]);
                     if has_imag {

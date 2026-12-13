@@ -264,6 +264,34 @@ s² per independent source. The variances add. Refine both the orbit and the
 frequency integral. `examples/driven_clock_noise.py` constructs the four-stage
 fan-out-of-four buffer, including receiver transistor loads at every stage.
 
+## Transient noise
+
+`.trannoise step stop [uic] [seed=N] [tstart=s] [fmin=Hz] [fmax=Hz]`
+runs a fixed-step transient. Each independent one-sided white current density
+S gives a Gaussian draw of variance S/(2 step). The sampled bandwidth is DC to
+1/(2 step). Resolve waveform transitions and the circuit poles that contribute
+to the measured noise. A deterministic implicit step from the noisy charge
+history predicts the bias. A second implicit solve applies the same noise draw
+through every Newton iteration. The first step uses backward Euler, followed
+by BDF2. The stop time must be an integer multiple of the step.
+
+For a flicker coefficient K in A², six independent Lorentzian processes per
+decade have stationary variances K Δln(fc) and pole frequencies fc spaced
+logarithmically between fmin and fmax. The exact sampled OU updates reproduce
+K/f well inside that interval. The spectrum rounds off near its ends. The
+defaults use the inverse record length for the lowest corner (capped at one
+tenth of Nyquist for short records) and Nyquist for the highest. Compiled
+sources are checked for white plus 1/f dependence. Delayed lines are unsupported.
+
+```python
+r = ckt.transient_noise(1e-12, 2e-9, seed=81, fmin=1e5)
+b = ckt.noise_ensemble(32, 1e-12, 2e-9, signals=["v(out)"], seed=81)
+```
+
+The ensemble uses the CPU batch executor and consecutive generator seeds on a
+fixed circuit. Each retained signal has shape (runs, points). Its `failed`
+list identifies unsuccessful draws.
+
 ## Oscillator phase noise
 
 Follow a free-running `.pss` with `.phasenoise offset [offset ...]`.

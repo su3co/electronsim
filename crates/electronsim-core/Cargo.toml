@@ -18,3 +18,5 @@ faer.workspace = true
 libloading.workspace = true
 rustfft = "6"
 faer_gmres = "0.6"
+rand = { version = "0.9", default-features = false, features = ["std_rng"] }
+rand_distr = "0.5"

@@ -552,6 +552,7 @@ pub struct DcSweep {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Analysis {
+    TranNoise(crate::transient_noise::TransientNoise),
     PhaseNoise(crate::periodic::PssOptions,Vec<f64>),
     Conversion(crate::periodic::PssOptions,crate::conversion::Conversion),
     Pss(crate::periodic::PssOptions),

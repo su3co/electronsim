@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sampled voltage spectra, driven edge jitter and fixed-step transient noise with seeded ensembles.
+
 - Driven periodic noise by time-domain adjoint with per-source spectra. The Fourier sideband solver remains available.
 
 - Driven one- and two-tone harmonic balance with Fourier coefficients, signed mixing indices and optional guard harmonics (`.hb`, `Circuit.hb`).

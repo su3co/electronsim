@@ -374,6 +374,20 @@ def test_sampled_edge_jitter_refers_voltage_noise_to_the_crossing_slope():
         c.edge_jitter("x",3,"lin",8,100.,5e5)
 
 
+def test_seeded_transient_noise_replays_each_draw_through_the_batch_and_netlist():
+    c=es.Circuit(".temp 26.85\nR1 x 0 1k\n.trannoise 1u 4m seed=17")
+    net=c.run()[0]["v(x)"]
+    direct=c.transient_noise(1e-6,.004,seed=17)["v(x)"]
+    batch=c.noise_ensemble(2,1e-6,.004,signals=["v(x)"],seed=17)
+    assert not batch.failed
+    np.testing.assert_array_equal(net,direct)
+    np.testing.assert_array_equal(batch["v(x)"][0],direct)
+    assert not np.array_equal(batch["v(x)"][1],direct)
+    assert np.var(direct)/(4*1.380649e-23*300*1e3/2e-6) == pytest.approx(1.,rel=.08)
+    with pytest.raises(Exception,match="integer number of steps"):
+        c.transient_noise(3e-6,10e-6)
+
+
 def test_phase_noise_of_a_tank_has_the_resistor_level_and_neutral_mode():
     c = es.Circuit("L1 x 0 1n\nC1 x 0 1p\nR1 x 0 3162.27766\n"
                    "B1 x 0 i=(-1.1*v(x)+0.1333333333*v(x)**3)/3162.27766\n.ic v(x)=1\n"

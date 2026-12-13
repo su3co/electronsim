@@ -1455,6 +1455,21 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             }
             ctx.circuit.analyses.push(Analysis::Ac { kind: sweep_kind(&toks[1])?, points: num(2, scope)? as usize, fstart: num(3, scope)?, fstop: num(4, scope)? });
         }
+        ".trannoise" => {
+            let (pos,pairs)=split_pairs(toks);
+            let uic=pos.last().is_some_and(|s| s=="uic");
+            anyhow::ensure!(pos.len()==3+usize::from(uic),".trannoise step stop [uic] [seed=N] [fmin=Hz] [fmax=Hz] [tstart=s]");
+            let mut o=crate::transient_noise::TransientNoise {tstep:value(&pos[1],scope)?,tstop:value(&pos[2],scope)?,
+                tstart:0.,uic,seed:1,fmin:None,fmax:None};
+            for (k,v) in pairs {
+                match k.as_str() {
+                    "seed" => o.seed=v.parse().context("noise seed must be an unsigned integer")?,
+                    "fmin" => o.fmin=Some(value(&v,scope)?), "fmax" => o.fmax=Some(value(&v,scope)?),
+                    "tstart" => o.tstart=value(&v,scope)?, _ => bail!("unknown transient-noise option {k}"),
+                }
+            }
+            ctx.circuit.analyses.push(Analysis::TranNoise(o));
+        }
         ".tran" => {
             let uic = toks.iter().any(|t| t == "uic");
             let nums: Vec<f64> = toks[1..].iter().filter(|t| *t != "uic").map(|t| value(t, scope)).collect::<Result<_>>().with_context(|| line.to_string())?;

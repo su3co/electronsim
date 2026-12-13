@@ -185,6 +185,10 @@ pub fn sweep_points(kind: SweepKind, points: usize, start: f64, stop: f64) -> Re
 impl Engine {
     /// Newton iteration from `x`. Returns the iteration count.
     pub(crate) fn newton(&mut self, x: &mut Vec<f64>, ld: Load, maxit: usize) -> Result<usize> {
+        self.newton_with_current(x,ld,maxit,&[])
+    }
+
+    pub(crate) fn newton_with_current(&mut self, x:&mut Vec<f64>, ld:Load, maxit:usize, current:&[f64]) -> Result<usize> {
         let o = self.ckt.options.clone();
         let mut ld = ld;
         // linear equations are solved by their first solution: no second one to confirm it
@@ -197,6 +201,7 @@ impl Engine {
             ld.init = false;
             self.solver.factor()?;
             let mut xn = self.rhs.clone();
+            for (v,b) in xn.iter_mut().zip(current) { *v+=b; }
             self.solver.solve(&mut xn);
             if xn.iter().any(|v| !v.is_finite()) {
                 bail!("the iteration diverged (non-finite solution)");
@@ -887,6 +892,7 @@ impl Engine {
                 Analysis::Op => Outcome::Op(self.op()?),
                 Analysis::Dc { sweeps } => Outcome::Dc(self.dc_sweep(&sweeps)?),
                 Analysis::Ac { kind, points, fstart, fstop } => Outcome::Ac(self.ac(kind, points, fstart, fstop)?),
+                Analysis::TranNoise(options) => Outcome::Tran(self.transient_noise(&options)?),
                 Analysis::Tran { tstep, tstop, tstart, tmax, uic } => Outcome::Tran(self.tran(tstep, tstop, tstart, tmax, uic)?),
                 Analysis::Noise { out: o, reference, input, kind, points, fstart, fstop } => Outcome::Noise(self.noise(o, reference, &input, kind, points, fstart, fstop)?),
                 Analysis::Tf { out: o, reference, input } => Outcome::Tf(self.tf(o, reference, &input)?),

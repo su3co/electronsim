@@ -26,3 +26,4 @@ pub mod periodic;
 pub mod harmonic;
 pub mod conversion;
 mod driven_noise;
+pub mod transient_noise;

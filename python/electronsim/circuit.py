@@ -360,6 +360,16 @@ class Circuit:
         return self._run(dict(type="pnoise", input="", output=output, reference=reference, sweep=sweep,
                               points=points, fstart=fstart, fstop=fstop, sample={edge:threshold}, orbit=orbit))
 
+    def transient_noise(self, tstep, tstop, seed=1, tstart=0., uic=False, fmin=None, fmax=None):
+        """Fixed-step transient with independent white and finite-band flicker generators."""
+        return self._run(dict(type="tran_noise", tstep=tstep, tstop=tstop, seed=seed, tstart=tstart,
+                              uic=uic, fmin=fmin, fmax=fmax))
+
+    def noise_ensemble(self, runs, tstep, tstop, signals=(), seed=1, **options):
+        """Run consecutive independent noise seeds on one circuit using the CPU batch executor."""
+        return self.monte_carlo(runs, analysis="tran_noise", signals=signals, seed=seed,
+                                tstep=tstep, tstop=tstop, **options)
+
     def tran(self, tstep, tstop, tstart=0.0, tmax=None, uic=False):
         """Transient analysis. The time points are those the integrator
         chose (`tstep` bounds the step); `uic=True` starts from the initial

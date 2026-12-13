@@ -189,6 +189,7 @@ fn mc(args: &[String]) -> Result<()> {
     let ckt = parse_file(&path, &o)?;
     let request = match ckt.analyses.first() {
         None | Some(electronsim_core::circuit::Analysis::Op) => Request::Op,
+        Some(electronsim_core::circuit::Analysis::TranNoise(o)) => Request::TranNoise {options:o.clone()},
         Some(electronsim_core::circuit::Analysis::Tran { tstep, tstop, tstart, tmax, uic }) => Request::Tran { tstep: *tstep, tstop: *tstop, tstart: *tstart, tmax: *tmax, uic: *uic },
         Some(electronsim_core::circuit::Analysis::Dc { sweeps }) => Request::Dc { source: sweeps[0].source.clone(), start: sweeps[0].start, stop: sweeps[0].stop, step: sweeps[0].step, source2: None },
         Some(electronsim_core::circuit::Analysis::Ac { kind, points, fstart, fstop }) => Request::Ac { sweep: format!("{kind:?}").to_ascii_lowercase(), points: *points, fstart: *fstart, fstop: *fstop },
