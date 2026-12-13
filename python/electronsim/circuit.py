@@ -338,10 +338,14 @@ class Circuit:
         return self._run(dict(type="ptf", output=output, reference=reference, sweep=sweep, points=points,
                               fstart=fstart, fstop=fstop, sidebands=sidebands, output_band=output_band, orbit=orbit))
 
-    def pnoise(self, output, source, sweep, points, fstart, fstop, sidebands, output_band=0, reference=None, orbit=None):
+    def pnoise(self, output, source, sweep, points, fstart, fstop, sidebands=None, output_band=0, reference=None, orbit=None, method=None):
         """One-sided folded noise and contributions at f + output_band*f0."""
-        return self._run(dict(type="pnoise", input=source, output=output, reference=reference, sweep=sweep,
-                              points=points, fstart=fstart, fstop=fstop, sidebands=sidebands,
+        if method is None:
+            method = "time" if sidebands is None else "fourier"
+        if method == "fourier" and sidebands is None:
+            raise ValueError("Fourier periodic noise requires a sideband count")
+        return self._run(dict(type="pnoise", method=method, input=source, output=output, reference=reference, sweep=sweep,
+                              points=points, fstart=fstart, fstop=fstop, sidebands=sidebands or 0,
                               output_band=output_band, orbit=orbit))
 
     def tran(self, tstep, tstop, tstart=0.0, tmax=None, uic=False):

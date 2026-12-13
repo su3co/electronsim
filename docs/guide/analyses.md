@@ -207,7 +207,7 @@ require history beyond the terminal-charge formulation and raise an error.
 
 A driven `.pss` supplies the bias for `.pac source sweep points start stop bands`,
 `.ptf v(out[,ref]) sweep points start stop bands [k]` and
-`.pnoise v(out[,ref]) source sweep points start stop bands [k]`. The input
+`.pnoise v(out[,ref]) source sweep points start stop [bands [k]] [time|fourier]`. The input
 frequency is the sweep variable. The observed frequency is `f + k*f0`.
 The signed sideband indices range from `-bands` to `+bands`. PAC drives
 one independent source with unit amplitude. PTF gives the gain from each
@@ -227,32 +227,31 @@ print(ckt.ptf("out", "lin", 1, 1.01e9, 1.01e9, 3, -1)["vrf"])
 print(ckt.pnoise("out", "vrf", "lin", 1, 1.01e9, 1.01e9, 3, -1)["onoise"])
 ```
 
-The solver Fourier-transforms conductance and charge derivatives around
-the orbit. Differentiating charge multiplies each harmonic *row* by its
-output angular frequency. A transposed solve gives the sensitivity to every
-noise injection. Independent white and flicker generators have amplitudes
-equal to the square roots of their instantaneous densities. Each amplitude
-modulates a stationary process. For flicker the input power scales as
-`1/abs(f + l*f0)` before folding. A compiled model supplies its own
-density at each such frequency and instantaneous bias. This treats each
-reported OSDI source as one modulated process. Noise integrals involving a
-DC flicker singularity need a physical low-frequency cutoff. Refine both
-the orbit mesh and the number of sidebands to check truncation error.
+With no sideband count, PNoise propagates the output sensitivity backwards through
+the shooting step factors. A complex boundary condition relates successive periods
+by the phase advance at the analysis frequency. A third-order charge-derivative
+defect correction reduces Gear discretisation error on steep switching edges.
+White sources contribute the cycle mean of their instantaneous density times
+squared sensitivity. Flicker amplitude modulates a stationary process. Its FFT
+weights that process at each physical frequency up to the orbit grid's Nyquist
+limit. Compiled spectra that follow a common power law across bias use the same
+transform. The solver checks that law at the lower, geometric-mean and upper
+frequencies and evaluates other spectra by direct summation. A folded flicker
+singularity at zero frequency requires a physical low-frequency cutoff.
 
-Check each contribution, not only the total. In the hard-switched
-four-transistor mixer of `examples/periodic_conversion.py passive`, resistor
-and channel noise settle within 3% between 15 and 31 sidebands. With the
-kit's PSP model the `igig` source does not: from 1 to 63 sidebands its share
-of the output moves between 1.3e-17 and 6.6e-17 V²/Hz without settling. PSP
-builds induced gate noise on an internal node whose conductance and source
-density change by tens of orders of magnitude as the transistor turns off,
-and a truncated Fourier series cannot represent that network. The noise
-figure including that term (16.5 to 22.6 dB) is therefore not a result. The
-settled terms give 10.2 dB. The cards have no such source and give 10.3 dB at
-300 K and 8.5 dB at 4.2 K with 63 sidebands. The example repeats the analysis
-with twice the sidebands and names the contributions that moved by more
-than 10%. Oscillator phase noise projects every source in the time domain and
-does not have this limit.
+PAC, PTF and Fourier PNoise transform the conductance and charge derivatives.
+The charge derivative multiplies each harmonic row by its output angular
+frequency. Supplying a sideband count selects Fourier PNoise for compatibility.
+In Python, use `method="time", output_band=k` for time-domain frequency
+conversion. Refine the orbit mesh and, for Fourier noise, the sideband count.
+
+In the 1 GHz four-transistor mixer, the time-domain PSP noise figure is
+10.248 dB at 300 K. The four induced gate sources together contribute
+2.70e−23 V²/Hz of 4.14e−18 V²/Hz. The largest change in an individual
+contribution from 2,048 to 8,192 steps is 0.997%. The Fourier calculation of
+PSP induced gate noise remains unresolved through 63 sidebands because its
+internal conductance switches by many orders of magnitude. The example
+checks mesh convergence before reporting a noise figure.
 
 ## Oscillator phase noise
 

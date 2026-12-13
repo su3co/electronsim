@@ -348,6 +348,20 @@ def test_periodic_conversion_transfer_and_folded_resistor_noise():
     assert abs(noise["onoise"][0]/exact-1) < 1e-10
 
 
+def test_driven_noise_uses_the_step_adjoint_and_preserves_the_fourier_solver():
+    c = es.Circuit("Vin in 0 ac 1\nVlo lo 0 sin(0 1 1meg)\n"
+                   "R1 in x 100\nB2 y 0 v=v(lo)*v(x)\n"
+                   ".pss auto steps=64\n.pnoise v(y) vin lin 1 110k 110k")
+    noise = c.run()[-1]
+    assert noise.meta["method"] == "time"
+    fourier = c.pnoise("y","vin","lin",1,110e3,110e3,3)
+    assert noise["onoise(r1:thermal)"][0] > 0
+    assert noise["onoise"][0] == pytest.approx(fourier["onoise"][0],rel=1e-10,abs=0)
+    for k in (-1,1):
+        shifted = c.pnoise("y","vin","lin",1,110e3,110e3,output_band=k)
+        assert shifted["gain2"][0] == pytest.approx(.25)
+
+
 def test_phase_noise_of_a_tank_has_the_resistor_level_and_neutral_mode():
     c = es.Circuit("L1 x 0 1n\nC1 x 0 1p\nR1 x 0 3162.27766\n"
                    "B1 x 0 i=(-1.1*v(x)+0.1333333333*v(x)**3)/3162.27766\n.ic v(x)=1\n"

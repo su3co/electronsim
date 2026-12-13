@@ -1373,15 +1373,22 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                 let node = |name:&str| ctx.circuit.find_node(name).ok_or_else(|| anyhow!("unknown node {name}"));
                 (tokens(&line[line.find(')').unwrap()+1..]),node(&a)?,node(&b)?)
             };
+            let mut method = crate::conversion::NoiseMethod::Time;
+            if card==".pnoise" && args.last().is_some_and(|a| a=="fourier" || a=="time") {
+                if args.pop().unwrap()=="fourier" { method=crate::conversion::NoiseMethod::Fourier; }
+            } else if card==".pnoise" && args.len()>=6 {
+                // Existing netlists explicitly requesting a sideband truncation.
+                method=crate::conversion::NoiseMethod::Fourier;
+            }
             let probe = if card==".ptf" { Probe::Transfer {out,reference} } else {
                 if args.is_empty() { bail!("{card} needs an input source"); }
                 let input = args.remove(0);
-                if card==".pac" { Probe::Ac(input) } else { Probe::Noise {out,reference,input} }
+                if card==".pac" { Probe::Ac(input) } else { Probe::Noise {out,reference,input,method} }
             };
-            if !(5..=6).contains(&args.len()) { bail!("{card} takes a sweep, points, fstart, fstop, sideband count and optional output band"); }
+            if !(5..=6).contains(&args.len()) && !(card==".pnoise" && method==crate::conversion::NoiseMethod::Time && args.len()==4) { bail!("{card} takes a sweep, points, fstart, fstop, sideband count and optional output band"); }
             let integer = |n:f64| -> Result<isize> { if !n.is_finite() || n.fract()!=0. { bail!("expected an integer, got {n}"); } Ok(n as isize) };
             let spec = Conversion {probe,kind:sweep_kind(&args[0])?,points:usize::try_from(integer(value(&args[1],scope)?)?)?,fstart:value(&args[2],scope)?,
-                fstop:value(&args[3],scope)?,sidebands:usize::try_from(integer(value(&args[4],scope)?)?)?,output_band:args.get(5).map(|v| integer(value(v,scope)?)).transpose()?.unwrap_or(0)};
+                fstop:value(&args[3],scope)?,sidebands:args.get(4).map(|v| -> Result<usize> { Ok(usize::try_from(integer(value(v,scope)?)?)?) }).transpose()?.unwrap_or(0),output_band:args.get(5).map(|v| integer(value(v,scope)?)).transpose()?.unwrap_or(0)};
             ctx.circuit.analyses.push(Analysis::Conversion(opts,spec));
         }
         ".hb" => {

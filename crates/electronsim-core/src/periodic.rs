@@ -46,11 +46,32 @@ struct Step {
     period_rhs: Vec<f64>,
 }
 
-struct Sweep {
+pub(crate) struct Sweep {
     wave: Vec<Vec<f64>>,
     initial_c: [Vec<f64>; 2],
     steps: Vec<Step>,
     h: f64,
+}
+
+impl Sweep {
+    pub(crate) fn charge_at(&self, i:usize) -> &[f64] { &self.steps[i].charge }
+
+    /// Propagate a cost on the two final history states back by one step.
+    /// u is its derivative with respect to a current on the step RHS.
+    pub(crate) fn reverse(&self, i:usize, entries:&[(u32,u32)], w:&mut [f64], u:&mut [f64]) {
+        let n = u.len();
+        u.copy_from_slice(&w[n..]);
+        self.steps[i].factor.transpose(u);
+        let c1 = if i>=1 { &self.steps[i-1].charge } else { &self.initial_c[1] };
+        let c2 = if i>=2 { &self.steps[i-2].charge } else { &self.initial_c[i] };
+        w.copy_within(0..n,n);
+        w[..n].fill(0.0);
+        for (slot,&(r,c)) in entries.iter().enumerate() {
+            let a = u[r as usize]/self.h;
+            w[c as usize] -= 0.5*c2[slot]*a;
+            w[n+c as usize] += 2.0*c1[slot]*a;
+        }
+    }
 }
 
 struct Boundary<'a> {
@@ -191,7 +212,7 @@ impl Engine {
         Ok((p,delay))
     }
 
-    fn shoot(&mut self, start: &[f64], period: f64, base: f64, steps: usize, autonomous: bool) -> Result<Sweep> {
+    pub(crate) fn shoot(&mut self, start: &[f64], period: f64, base: f64, steps: usize, autonomous: bool) -> Result<Sweep> {
         let n = self.n;
         let h = period / steps as f64;
         let gmin = self.ckt.options.gmin;
@@ -380,12 +401,8 @@ impl Engine {
         let mut ppv = vec![vec![];steps];
         let mut products = vec![0.;steps];
         for i in (0..steps).rev() {
-            let mut u = w[n..].to_vec();
-            sweep.steps[i].factor.transpose(&mut u);
-            let c1 = if i>=1 { &sweep.steps[i-1].charge } else { &sweep.initial_c[1] };
-            let c2 = if i>=2 { &sweep.steps[i-2].charge } else { &sweep.initial_c[i] };
-            w.copy_within(0..n,n);
-            w[..n].fill(0.0);
+            let mut u = vec![0.;n];
+            sweep.reverse(i,entries,&mut w,&mut u);
             for z in &mut u { *z /= sweep.h; }
             let j = (i+1)%steps;
             let velocity:Vec<_> = (0..n).map(|k| {
@@ -393,8 +410,6 @@ impl Engine {
                     +8.*orbit.x[(j+1)%steps][k]-orbit.x[(j+2)%steps][k])/(12.*sweep.h)
             }).collect();
             for (slot,&(r,c)) in entries.iter().enumerate() {
-                w[c as usize] -= 0.5*c2[slot]*u[r as usize];
-                w[n+c as usize] += 2.0*c1[slot]*u[r as usize];
                 products[j] += u[r as usize]*sweep.steps[i].charge[slot]*velocity[c as usize];
             }
             ppv[j] = u;

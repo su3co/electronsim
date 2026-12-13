@@ -1,0 +1,227 @@
+//! Adjoint of the driven two-history shooting equations. Only the boundary
+//! has complex coefficients. The step solves use the real circuit factors.
+
+use crate::analysis::sweep_points;
+use crate::circuit::Kind;
+use crate::conversion::Conversion;
+use crate::engine::{Engine,NoiseSource};
+use crate::periodic::{PssResult,Sweep};
+use crate::run::Table;
+use anyhow::{Context,Result,ensure};
+use faer::{Mat,linalg::solvers::Solve};
+use num_complex::Complex64 as Z;
+use serde_json::json;
+use std::f64::consts::TAU;
+
+struct Adjoint<'a> {
+    sweep:&'a Sweep,
+    entries:&'a [(u32,u32)],
+    steps:usize,
+    nodes:usize,
+}
+
+impl Adjoint<'_> {
+    fn monodromy(&self) -> Mat<f64> {
+        let m=2*self.nodes;
+        let mut a=Mat::zeros(m,m);
+        let mut u=vec![0.;self.nodes];
+        for col in 0..m {
+            let mut w=vec![0.;m];
+            w[col]=1.;
+            for i in (0..self.steps).rev() { self.sweep.reverse(i,self.entries,&mut w,&mut u); }
+            for row in 0..m { a[(row,col)]=w[row]; }
+        }
+        a
+    }
+
+    fn backwards(&self, w:&mut [f64], forcing:&[f64], out:usize, reference:usize, correction:&[Vec<Z>], imag:bool, save:bool) -> Vec<Vec<f64>> {
+        let mut response=if save {vec![vec![];self.steps]} else {vec![]};
+        let mut u=vec![0.;self.nodes];
+        for i in (0..self.steps).rev() {
+            if out>0 { w[self.nodes+out-1]+=forcing[i]; }
+            if reference>0 { w[self.nodes+reference-1]-=forcing[i]; }
+            if !correction.is_empty() {
+                for (v,d) in w[self.nodes..].iter_mut().zip(&correction[i]) { *v+=if imag {d.im} else {d.re}; }
+            }
+            self.sweep.reverse(i,self.entries,w,&mut u);
+            if save { response[i].clone_from(&u); }
+        }
+        response
+    }
+
+    fn sensitivity(&self, matrix:&Mat<f64>, turn:f64, forcing:&[Z], out:usize, reference:usize, correction:&[Vec<Z>]) -> Result<Vec<Vec<Z>>> {
+        let m=matrix.nrows();
+        let mut end=[vec![0.;m],vec![0.;m]];
+        let drive=[forcing.iter().map(|v| v.re).collect::<Vec<_>>(),forcing.iter().map(|v| v.im).collect()];
+        for (k,(w,b)) in end.iter_mut().zip(&drive).enumerate() { self.backwards(w,b,out,reference,correction,k==1,false); }
+        // Rotating the terminal adjoint forward through the seam gives the
+        // initial adjoint. Include both BDF history states in this equation.
+        let z=Z::from_polar(1.,TAU*turn);
+        let a=Mat::from_fn(m,m,|r,c| if r==c { z-matrix[(r,c)] } else { Z::from(-matrix[(r,c)]) });
+        let b=Mat::from_fn(m,1,|r,_| Z::new(end[0][r],end[1][r]));
+        let x=a.partial_piv_lu().solve(&b);
+        for i in 0..m {
+            ensure!(x[(i,0)].is_finite(),"singular driven-noise boundary");
+            end[0][i]=x[(i,0)].re; end[1][i]=x[(i,0)].im;
+        }
+        let re=self.backwards(&mut end[0],&drive[0],out,reference,correction,false,true);
+        let im=self.backwards(&mut end[1],&drive[1],out,reference,correction,true,true);
+        Ok(re.into_iter().zip(im).map(|(r,i)| r.into_iter().zip(i).map(|(a,b)| Z::new(a,b)).collect()).collect())
+    }
+}
+
+// A compiled source may have any spectrum. Most are a single modulated
+// power law. Check the exponent at each bias and across the resolved band.
+// For nonseparable spectra ask the model for each actual frequency.
+struct Spectrum {
+    source:NoiseSource,
+    white:Vec<f64>,
+    colored:Vec<f64>,
+    exponent:Option<f64>,
+    direct:bool,
+}
+
+fn density(values:&[(usize,Vec<f64>)], id:(usize,usize)) -> f64 {
+    values.iter().find(|(e,_)| *e==id.0).unwrap().1[id.1]
+}
+
+impl Engine {
+    fn orbit_spectra(&self, orbit:&PssResult, low:f64, high:f64) -> Result<Vec<Spectrum>> {
+        let steps=orbit.time.len()-1;
+        let mut spectra:Vec<_>=self.noise_sources(&orbit.x[1]).into_iter().map(|source| Spectrum {
+            source,white:Vec::with_capacity(steps),colored:Vec::with_capacity(steps),exponent:None,direct:false,
+        }).collect();
+        let has_model=spectra.iter().any(|s| s.source.model.is_some());
+        for x in &orbit.x[1..] {
+            let local=self.noise_sources(x);
+            let probes=if has_model {[low,(low*high).sqrt(),high].map(|f| self.model_noise(f))} else {Default::default()};
+            for (p,s) in spectra.iter_mut().zip(local) {
+                let (white,colored)=if let Some(id)=s.model {
+                    let [a,b,c]=probes.each_ref().map(|v| density(v,id));
+                    ensure!([a,b,c].iter().all(|v| v.is_finite() && *v>=0.),"invalid {} {} noise density",s.device,s.kind);
+                    if a==c && a==b {
+                        if a>0. && p.exponent.get_or_insert(0.).abs()>1e-10 {p.direct=true;}
+                        (a,0.)
+                    } else if a>0. && b>0. && c>0. {
+                        let exponent=(c.ln()-a.ln())/(high/low).ln();
+                        if ((a.ln()+c.ln())*0.5-b.ln()).abs()>1e-9 ||
+                            (*p.exponent.get_or_insert(exponent)-exponent).abs()>1e-10 {p.direct=true;}
+                        (0.,a/low.powf(exponent))
+                    } else {p.direct=true; (0.,0.)}
+                } else {
+                    p.exponent=Some(-1.);
+                    (s.white,s.flicker)
+                };
+                p.white.push(white.sqrt()); p.colored.push(colored.sqrt());
+            }
+        }
+        Ok(spectra)
+    }
+
+    pub(crate) fn time_noise(&mut self, orbit:&PssResult, s:&Conversion, out:usize, reference:usize, input:&str) -> Result<Table> {
+        let ns=orbit.time.len()-1;
+        let n=self.n;
+        ensure!(out<=n && reference<=n,"invalid periodic-noise output");
+        let f0=1./orbit.period;
+        let fs=ns as f64*f0;
+        let freqs=sweep_points(s.kind,s.points,s.fstart,s.fstop)?;
+        let src=self.independent_sources().into_iter().find(|s| s.name.eq_ignore_ascii_case(input)).context("unknown periodic-noise input source")?;
+        let stationary=orbit.x.iter().all(|x| *x==orbit.x[0]) &&
+            !self.ckt.devices.iter().any(|d| matches!(&d.kind,Kind::Behav {prog,..} if prog.uses_time()));
+        let start=[orbit.x[ns-1].as_slice(),orbit.x[0].as_slice()].concat();
+        let sweep=self.shoot(&start,orbit.period,orbit.start_time,ns,false)?;
+        let entries=self.solver.pattern.entries.clone();
+        let adj=Adjoint {sweep:&sweep,entries:&entries,steps:ns,nodes:n};
+        let matrix=if stationary {Mat::zeros(0,0)} else {adj.monodromy()};
+        let lowest=freqs.iter().map(|f| ((f/f0).round()*f0-f).abs()).filter(|f| *f>0.).fold(f0,f64::min);
+        let spectra=self.orbit_spectra(orbit,lowest,fs)?;
+        let names:Vec<_>=["onoise","inoise","gain2"].map(String::from).into_iter()
+            .chain(spectra.iter().map(|s| format!("onoise({}:{})",s.source.device,s.source.kind))).collect();
+        let mut data=vec![vec![];names.len()];
+        let fft=rustfft::FftPlanner::new().plan_fft_inverse(ns);
+        let mut ac=self.complex_solver_for_batch();
+        for &f in &freqs {
+            let fo=f+s.output_band as f64*f0;
+            let (gain2,psd)=if stationary {
+                // A constant linearization has an analytic time derivative
+                // at the single observed frequency, including above mesh Nyquist.
+                self.load_ac(&orbit.x[0],TAU*fo,&mut ac);
+                ac.factor()?;
+                let mut u=vec![Z::default();n];
+                if out>0 {u[out-1]+=1.;} if reference>0 {u[reference-1]-=1.;}
+                ac.solve_transposed(&mut u);
+                let gain:Z=src.injection.iter().map(|&(k,b)| u[k]*b).sum();
+                let local=self.noise_sources(&orbit.x[0]);
+                let model=self.model_noise(fo.abs());
+                let mut psd=vec![];
+                for s in local {
+                    let d=if let Some(id)=s.model {density(&model,id)} else {s.white+if s.flicker>0. {s.flicker/fo.abs()} else {0.}};
+                    let at=|k:i32| if k<0 {Z::default()} else {u[k as usize]};
+                    psd.push((at(s.p)-at(s.n)).norm_sqr()*d);
+                }
+                (if s.output_band==0 {gain.norm_sqr()} else {0.},psd)
+            } else {
+                ensure!(fo.abs()<fs/2. && f.abs()<fs/2.,"refine the orbit to resolve the input and output frequencies");
+                let angle=|hz:f64,i:usize| TAU*(hz/f0)*((i+1) as f64/ns as f64);
+                let forcing=(0..ns).map(|i| Z::from_polar(1.,-angle(fo,i))).collect::<Vec<_>>();
+                let first=adj.sensitivity(&matrix,f/f0,&forcing,out,reference,&[])?;
+                // Deferred correction from BDF2 to BDF3. The difference
+                // of their charge derivatives is the third backward
+                // difference divided by 3h. Its transpose samples ahead.
+                let twist=Z::from_polar(1.,-TAU*f/f0);
+                let mut defect=vec![vec![Z::default();n];ns];
+                for i in 0..ns {
+                    let v:Vec<_>=(0..n).map(|k| {
+                        let at=|j:usize| first[j%ns][k]*if j>=ns {twist} else {Z::from(1.)};
+                        -(at(i)-3.*at(i+1)+3.*at(i+2)-at(i+3))*(fs/3.)
+                    }).collect();
+                    for (&(r,c),cap) in entries.iter().zip(sweep.charge_at(i)) {
+                        defect[i][c as usize]+=cap*v[r as usize];
+                    }
+                }
+                let u=adj.sensitivity(&matrix,f/f0,&forcing,out,reference,&defect)?;
+                let gain:Z=u.iter().enumerate().map(|(i,row)| src.injection.iter().map(|&(k,b)| row[k]*b).sum::<Z>()*
+                    Z::from_polar(1.,angle(f,i))).sum::<Z>()/ns as f64;
+                let base=f-(f/f0).round()*f0;
+                let phase:Vec<_>=(0..ns).map(|i| Z::from_polar(1.,angle(base,i))).collect();
+                let bins:Vec<_>=(0..ns).map(|k| {
+                    let band=if k as f64+base/f0>=ns as f64/2. {k as isize-ns as isize} else {k as isize};
+                    (base+band as f64*f0).abs()
+                }).collect();
+                let mut psd=vec![];
+                for s in &spectra {
+                    let a:Vec<_>=u.iter().zip(&phase).map(|(row,p)| {
+                        let at=|k:i32| if k<0 {Z::default()} else {row[k as usize]};
+                        (at(s.source.p)-at(s.source.n))*p
+                    }).collect();
+                    let mut power=a.iter().zip(&s.white).map(|(z,d)| (z*d).norm_sqr()).sum::<f64>()/ns as f64;
+                    if s.direct {
+                        power=0.;
+                        for (k,&hz) in bins.iter().enumerate() {
+                            let mut coef=Z::default();
+                            for (i,&z) in a.iter().enumerate() {
+                                self.noise_sources(&orbit.x[i+1]);
+                                let d=density(&self.model_noise(hz),s.source.model.unwrap());
+                                ensure!(d.is_finite() && d>=0.,"invalid model spectrum at {hz} Hz");
+                                coef+=z*Z::from_polar(d.sqrt(),TAU*(k*i) as f64/ns as f64);
+                            }
+                            power+=(coef/ns as f64).norm_sqr();
+                        }
+                    } else if s.colored.iter().any(|v| *v>0.) {
+                        let mut coeff:Vec<_>=a.iter().zip(&s.colored).map(|(v,d)| v*d).collect();
+                        fft.process(&mut coeff);
+                        for (z,hz) in coeff.iter().zip(&bins) {
+                            if z.norm_sqr()>0. { power+=(z/ns as f64).norm_sqr()*hz.powf(s.exponent.unwrap()); }
+                        }
+                    }
+                    psd.push(power);
+                }
+                (gain.norm_sqr(),psd)
+            };
+            let total=psd.iter().sum::<f64>();
+            for (row,v) in data.iter_mut().zip([total,total/gain2,gain2].into_iter().chain(psd)) {row.push(v);}
+        }
+        Ok(Table {kind:"pnoise".into(),sweep_name:"frequency".into(),sweep:freqs,names,data,imag:None,
+            meta:json!({"method":"time","steps":ns,"fundamental":f0,"output_band":s.output_band})})
+    }
+}

@@ -17,8 +17,12 @@ use std::f64::consts::TAU;
 pub enum Probe {
     Ac(String),
     Transfer { out: usize, reference: usize },
-    Noise { out: usize, reference: usize, input: String },
+    Noise { out: usize, reference: usize, input: String, #[serde(default)] method: NoiseMethod },
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all="lowercase")]
+pub enum NoiseMethod { #[default] Time, Fourier }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Conversion {
@@ -36,10 +40,10 @@ pub(crate) fn samples(e: &mut Engine, orbit: &PssResult, j: usize, offset: f64) 
     e.load(&orbit.x[j],&Load { tran_op:true, time:offset+orbit.time[j], ..Load::dc(e.ckt.options.gmin) });
 }
 
-struct Source { name: String, injection: Vec<(usize,f64)> }
+pub(crate) struct Source { pub(crate) name: String, pub(crate) injection: Vec<(usize,f64)> }
 
 impl Engine {
-    fn independent_sources(&self) -> Vec<Source> {
+    pub(crate) fn independent_sources(&self) -> Vec<Source> {
         self.ckt.devices.iter().filter_map(|d| {
             let injection = match &d.kind {
                 Kind::Vsource {..} => vec![(self.unknown(&format!("i({})",d.name))?,1.0)],
@@ -57,6 +61,9 @@ impl Engine {
     }
 
     pub(crate) fn conversion_at(&mut self, orbit:&PssResult, s:&Conversion) -> Result<Table> {
+        if let Probe::Noise {out,reference,input,method:NoiseMethod::Time} = &s.probe {
+            return self.time_noise(orbit,s,*out,*reference,input);
+        }
         let ns = orbit.time.len()-1;
         ensure!(s.sidebands <= (ns-1)/4,"use at least 4*sidebands+1 orbit steps to resolve the conversion matrix");
         let m = s.sidebands;
@@ -189,7 +196,7 @@ mod tests {
         let row=t.names.iter().position(|s| s=="v(x)@0").unwrap();
         assert!((Z::new(t.data[row][0],t.imag.as_ref().unwrap()[row][0])/expected-1.).norm()<1e-12);
         assert!(t.signal("v(x)@1").unwrap()[0].abs()<1e-15);
-        s.probe=Probe::Noise {out:k+1,reference:0,input:"v1".into()};
+        s.probe=Probe::Noise {out:k+1,reference:0,input:"v1".into(),method:NoiseMethod::Fourier};
         let periodic=e.conversion(&opts,&s).unwrap();
         let stationary=e.noise(k+1,0,"v1",SweepKind::Lin,1,f,f).unwrap();
         assert!((periodic.data[0][0]/stationary.output[0]-1.).abs()<1e-10);
