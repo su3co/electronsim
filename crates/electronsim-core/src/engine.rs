@@ -1264,9 +1264,7 @@ impl Engine {
         std::mem::take(&mut self.bp_req)
     }
 
-    /// Times at which a source has a corner, sorted, up to `tstop`.
-    /// Whether an element answers with what it was given a delay ago (an
-    /// ideal transmission line): its past is read between stored time points.
+    /// Check a time-dependent residual and its state derivatives one period apart.
     pub(crate) fn check_formula_period(&self, period: f64) -> Result<()> {
         for e in &self.elems {
             if let Elem::Behav { prog,xv,grad,.. } = e && prog.uses_time() {
@@ -1296,10 +1294,12 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether an element reads its past between stored time points.
     pub(crate) fn has_delays(&self) -> bool {
         self.elems.iter().any(|e| matches!(e, Elem::Tline { .. }))
     }
 
+    /// Times at which a source has a corner, sorted, up to `tstop`.
     pub fn breakpoints(&self, tstop: f64) -> Vec<f64> {
         let mut b = vec![];
         for e in &self.elems {

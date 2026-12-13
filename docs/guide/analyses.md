@@ -186,7 +186,7 @@ r = rc.pss(steps=512)
 print(r.period, 2*abs(r.harmonics("v(out)")[1]))
 ```
 
-The result gives one period including its endpoint. Fourier coefficients
+The result gives one period including its endpoint. Time and Fourier phase are relative to the beginning of the orbit, recorded in seconds in `meta["start_time"]` for driven circuits. Fourier coefficients
 use the samples before that endpoint and the negative-exponent transform
 divided by the sample count. The peak amplitude of an interior positive
 bin is twice its magnitude. `meta["mismatch"]` is the maximum closure

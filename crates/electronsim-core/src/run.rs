@@ -186,7 +186,7 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
     match o {
         Outcome::Conversion(t) => t.clone(),
         Outcome::Pss(r) => Table { kind: "pss".into(), sweep_name: "time".into(), sweep: r.time.clone(),
-            names, data: columns(&r.x,n), imag: None, meta: json!({"period": r.period, "frequency": 1.0/r.period,
+            names, data: columns(&r.x,n), imag: None, meta: json!({"period": r.period, "frequency": 1.0/r.period, "start_time":r.start_time,
             "harmonics": r.harmonics, "iterations": r.iterations, "mismatch": r.mismatch, "matrix_free": r.matrix_free}) },
         Outcome::Op(op) => {
             let devices: Value = e.op_info(&op.x).into_iter().map(|(name, vals)| (name, vals.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>().into())).collect::<serde_json::Map<String, Value>>().into();
