@@ -213,6 +213,7 @@ class Cell:
         self.experiments = {}
         self.static_points = {}
         self.windows = {}
+        self.condition_loaded_output = self.clock_gate
         self.dest = []
         self.errors = []
         self.records = []
@@ -363,7 +364,7 @@ class Cell:
         else:
             external_load=load
         scale=self.window(slew,load)
-        wave,start=self.prepare(s,q,3*scale if self.clock_gate else 0.)
+        wave,start=self.prepare(s,q,3*scale if self.condition_loaded_output else 0.)
         ramp=self.c.ramp(slew,direction)
         center=start+ramp
         wave.edge(src,after[src],center,ramp,fraction=self.c.levels[direction][0]/self.c.vdd)
@@ -493,20 +494,21 @@ class Cell:
         for i,j in itertools.product(range(shape[0]),range(shape[1])):
             coords=(j if shape[0]==1 and len(axes)==1 else i,j)
             point={a[0]:a[1][k] for a,k in zip(axes,coords)}
-            if tab.name.endswith("_constraint"):
-                refs.append(self.constraint(pin.label,src,kind,direction,point,when))
-                continue
-            slew=point.get("input_net_transition",point.get("input_transition_time",self.slew0))
-            load=point.get("total_output_net_capacitance",self.load0)
-            states=list(self.matching(src,out,direction,when,"power" if arc.name=="internal_power" else kind))
-            if not states and tab.label=="scalar" and out and arc.name=="internal_power":
-                # A constant zero in the reference denotes a transition the
-                # cell's logic cannot make (e.g. reset raising Q).
-                if tab.rows()==[[0.]]:
-                    self.dest.append((pin,arc,tab,"unreachable",shape))
-                    return
-            refs.append([self.transition(s,q,src,out,slew,load) for s,q in states])
+            jobs=self.table_point(pin,arc,tab,src,kind,when,direction,out,point)
+            if not jobs and tab.label=="scalar" and out and arc.name=="internal_power" and tab.rows()==[[0.]]:
+                # A scalar zero can mark an unreachable event, e.g. reset raising Q.
+                self.dest.append((pin,arc,tab,"unreachable",shape))
+                return
+            refs.append(jobs)
         self.dest.append((pin,arc,tab,refs,shape))
+
+    def table_point(self,pin,arc,tab,src,kind,when,direction,out,point):
+        if tab.name.endswith("_constraint"):
+            return self.constraint(pin.label,src,kind,direction,point,when)
+        slew=point.get("input_net_transition",point.get("input_transition_time",self.slew0))
+        load=point.get("total_output_net_capacitance",self.load0)
+        states=self.matching(src,out,direction,when,"power" if arc.name=="internal_power" else kind)
+        return [self.transition(s,q,src,out,slew,load) for s,q in states]
 
     def constraint(self,pin,src,kind,direction,point,when):
         if not self.seq:
@@ -779,7 +781,99 @@ class Cell:
             self.cell.items=[v for v in self.cell.items if v.name!="cell_leakage_power"]
 
 
-def characterize(reference, cell_file, model_include, temperature, *, osdi=(), cells=None, threads=1, name=None, pin_charge_window="ramp"):
+def _timing_tables(lib):
+    for cell in lib.groups("cell"):
+        for pin in cell.groups("pin"):
+            for arc in pin.groups("timing"):
+                for tab in arc.items:
+                    if isinstance(tab,liberty.Group) and tab.label!="scalar":
+                        yield cell,pin,arc,tab
+
+
+def extend_timing_axes(measured, cell_file, model_include, *, osdi=(), threads=1):
+    """Measure missing fast-slew and light-load rows on an already characterised library."""
+    if not 1<=threads<=32:
+        raise ValueError("one to 32 threads required")
+    lib=copy.deepcopy(measured)
+    cfg=Conditions(lib)
+    cell_file=Path(cell_file).resolve()
+    ports=_headers(cell_file)
+    celsius=float(lib.attr("nom_temperature"))
+    # The lightest receiver and the fastest driver, measured at this corner,
+    # determine the new coordinates in this library's own units.
+    receivers=[float(pin.attr(key)) for cell in lib.groups("cell") for pin in cell.groups("pin")
+               if pin.attr("direction")=="input" for key in ("capacitance","rise_capacitance","fall_capacitance")
+               if pin.attr(key) and float(pin.attr(key))>0]
+    load=min(receivers,default=math.inf)
+    runs=0
+    for attempt in range(4):
+        fastest=min((row[0] for _,_,_,t in _timing_tables(lib) if t.name in ("rise_transition","fall_transition")
+                     and len(cfg.axes(t))==2 and cfg.axes(t)[1][0]=="total_output_net_capacitance"
+                     for row in t.rows() if row[0]>0),default=math.inf)
+        if not math.isfinite(fastest):
+            raise ValueError("no measured output transition at minimum load")
+        plans={}
+        changes=[]
+        for cell,pin,arc,tab in _timing_tables(lib):
+            axes=cfg.axes(tab)
+            old=[a for _,a in axes]
+            new=[]
+            for var,axis in axes:
+                if var=="total_output_net_capacitance":
+                    floor=load
+                elif var in ("input_net_transition","related_pin_transition","constrained_pin_transition"):
+                    # Headroom for the change of output slew when driven at the new fast coordinate.
+                    floor=fastest/2 if fastest<axis[0] else axis[0]
+                else:
+                    floor=axis[0]
+                new.append([floor,*axis] if floor<axis[0]*(1-1e-10) else axis)
+            if new==old:
+                continue
+            if cell.label not in plans:
+                plans[cell.label]=Cell(cell,cfg,ports[cell.label.lower()],model_include,cell_file,celsius)
+            plan=plans[cell.label]
+            # A heavily loaded latch must reach its rail before a fast input
+            # edge or its first output threshold may already be behind it.
+            plan.condition_loaded_output = bool(plan.seq)
+            src=arc.attr("related_pin",pin.label)
+            kind=arc.attr("timing_type","combinational")
+            edge="rise" if "rise" in tab.name else "fall"
+            out=pin.label if pin.label in plan.outputs else None
+            added=[]
+            original=tab.rows()
+            for coords in itertools.product(*new):
+                if all(x in axis for x,axis in zip(coords,old)):
+                    continue
+                point={a[0]:x for a,x in zip(axes,coords)}
+                refs=plan.table_point(pin,arc,tab,src,kind,arc.attr("when",""),edge,out,point)
+                added.append((coords,refs))
+            changes.append((cell.label,tab,old,new,original,added))
+        if not changes:
+            return lib,dict(runs=runs,fastest_output_slew=fastest,minimum_receiver_load=load if receivers else None,passes=attempt)
+        raw=_core.characterize_batch(json.dumps([p.bench for p in plans.values()],allow_nan=False),list(map(str,osdi)),threads)
+        results=dict(zip(plans,json.loads(raw),strict=True))
+        runs+=sum(len(cell)+sum(job.get("runs",0) for state in cell for job in state) for cell in results.values())
+        for label,tab,old,new,original,added in changes:
+            plan=plans[label]
+            try:
+                extra=plan.measured_table(results[label],tab,[refs for _,refs in added],(1,len(added)))[0]
+            except ValueError as e:
+                raise ValueError(f"{label} {tab.name} extended timing table: {e}") from e
+            values=dict(zip(itertools.product(*old),np.asarray(original).flat,strict=True))
+            values.update((coords,v) for (coords,_),v in zip(added,extra))
+            for j,axis in enumerate(new,1):
+                key=f"index_{j}"
+                if not any(i.name==key for i in tab.items):
+                    tab.items.insert(j-1,liberty.Call(key,[]))
+                tab.set_rows([axis],key)
+            shape=tuple(map(len,new))
+            if len(shape)==1:
+                shape=(1,shape[0]) if len(original)==1 else (shape[0],1)
+            tab.set_rows(np.asarray([values[c] for c in itertools.product(*new)]).reshape(shape))
+    raise ValueError("fastest measured transition still lies below the extended timing axis")
+
+
+def characterize(reference, cell_file, model_include, temperature, *, osdi=(), cells=None, threads=1, name=None, pin_charge_window="ramp", extend_slews=False):
     """Return a Liberty group and measurement report. Temperature is in K."""
     if not (1 <= threads <= 32 and math.isfinite(temperature) and temperature>0):
         raise ValueError("positive temperature and 1 to 32 threads required")
@@ -824,8 +918,13 @@ def characterize(reference, cell_file, model_include, temperature, *, osdi=(), c
             errors[plan.cell.label]=plan.errors
             if not plan.records:
                 lib.items=[v for v in lib.items if v is not plan.cell]
+    extension={}
+    if extend_slews:
+        lib,info=extend_timing_axes(lib,cell_file,model_include,osdi=osdi,threads=threads)
+        extension["timing_extension"]=info
+        runs+=info["runs"]
     elapsed=time.perf_counter()-start
-    return lib,dict(runs=runs,seconds=elapsed,planning_seconds=prepared-start,
+    return lib,dict(**extension,runs=runs,seconds=elapsed,planning_seconds=prepared-start,
                     native_seconds=solved-prepared,reduction_seconds=elapsed-(solved-start),
                     records=records,errors=errors,
                     pin_charge_window=pin_charge_window,sequential_events={p.cell.label:p.event_report for p in active if p.power_events is not None})

@@ -454,6 +454,8 @@ The native batch releases the Python interpreter lock, parses each circuit once,
 
 ### Comparison with the typical library
 
+Pass `--extend-slews` to characterise the fast edges produced by the library itself. After measuring the reference grid, the generator adds a slew point at half the fastest measured positive output transition at minimum load when that transition falls below the first knot. It also adds the lightest measured positive receiver capacitance when needed. A second transistor sweep measures the new propagation and constraint coordinates, then checks coverage again. The CSV comparison retains the kit's original row and column indices. The extended points and their coordinates are in the Liberty tables.
+
 At 1.20 V and 25 °C, all 84 reference cells produced measurements. The original run using the kit’s sequential power groups made 117,734 initial-state and transient solves in 466.49 s on 24 threads (252/s), including constraint bisections. Planning and dispatch took 9.50 s, the native batch took 456.39 s and result reduction took 0.60 s. This timing ends before writing the output files. Relative errors below use absolute differences from the kit's nonzero reference values. The distribution pools points, so cells with more arcs contribute more observations. The JSON also reports each cell separately.
 
 | Quantity | Compared points | Median absolute error | 95th percentile |

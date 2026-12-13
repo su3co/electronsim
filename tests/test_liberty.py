@@ -84,6 +84,19 @@ def test_batched_slew_and_load_measurements_use_the_reference_units(tmp_path):
     import math
     assert (a,b)==pytest.approx((8*math.log(4),16*math.log(4)),rel=.02)
     assert len(report["records"])>=8
+    # Large template slew and load minima force new measurements on both
+    # axes. The original table coordinates still have their original values.
+    ref.group("lu_table_template","t").set_rows([[40]],"index_1")
+    original,_=characterize(ref,spice,"",77.)
+    extended,details=characterize(ref,spice,"",77.,extend_slews=True)
+    def table(lib):
+        return lib.group("cell","inv").group("pin","Y").groups("timing")[0].group("rise_transition","t")
+    t=table(extended)
+    assert t.rows("index_1")[0][0] <= t.rows()[0][0]
+    assert t.rows("index_2")[0][0] == pytest.approx(2.,rel=.01)
+    assert t.rows()[-1][-2:] == table(original).rows()[0]
+    assert details["timing_extension"]["runs"] > 0
+    ref.group("lu_table_template","t").set_rows([[2]],"index_1")
     # A feedback capacitor sees twice the rail swing after the inverter settles.
     spice.write_text(spice.read_text().replace("Cin A VSS 2f","Cin A VSS 2f\nCfeedback A Y 1f"))
     ramp,_=characterize(ref,spice,"",77.)

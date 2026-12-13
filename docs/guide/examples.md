@@ -27,7 +27,7 @@ curve and its switching into a second inverter.
 
 ## Standard-cell timing libraries
 
-Add `--pin-charge-window settled` to `cryo_liberty.py` to measure charge through output settling. [Pin-capacitance controls](device-simulation.md#pin-charge-feedback-and-cell-wiring)
+Add `--extend-slews` to measure timing down to the fastest produced output edges and smallest receiver loads. Add `--pin-charge-window settled` to `cryo_liberty.py` to measure charge through output settling. [Pin-capacitance controls](device-simulation.md#pin-charge-feedback-and-cell-wiring)
 
 `cryo_design_power.py --pdk DIR --library FILE --out DIR` compares sequential-cell power with a seeded transistor trace. Pass `--cell NAME` for one cell or `--accumulator DESIGN` for the mapped 12-bit accumulator. [Power measurements](device-simulation.md#counter-power-from-measured-switching-activity)
 

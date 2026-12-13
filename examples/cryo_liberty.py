@@ -129,6 +129,7 @@ def main():
     ap.add_argument("--pin-charge-window",choices=("ramp","settled"),default="ramp",
                     help="integrate input charge over the ramp or through output settling")
     ap.add_argument("--counter",action="store_true",help="compare counter STA and transistor timing")
+    ap.add_argument("--extend-slews",action="store_true",help="measure timing down to the fastest output edge and lightest receiver")
     args=ap.parse_args()
     pdk=args.pdk.resolve()
     folder=pdk/"libs.ref/sg13g2_stdcell"
@@ -153,7 +154,7 @@ def main():
         print("Skipping timing-tool checks. OpenSTA was not found.")
     for model,t,include,osdi in corners(pdk,args.model,temps,reference_k,counter=args.counter,process=args.process,card_dir=args.card_dir):
         name=library_name(model,args.process,t)
-        lib,report=characterize(reference,spice,include,t,osdi=osdi,cells=cells,threads=args.threads,name=name,pin_charge_window=args.pin_charge_window)
+        lib,report=characterize(reference,spice,include,t,osdi=osdi,cells=cells,threads=args.threads,name=name,pin_charge_window=args.pin_charge_window,extend_slews=args.extend_slews)
         warm_name = library_name("psp",args.process,t)
         if args.process=="tt" and not (args.out/(warm_name+".csv.gz")).is_file():
             warm_name = library_name("psp",args.process,reference_k)

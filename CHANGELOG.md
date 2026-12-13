@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Liberty characterisation can measure additional slew and load points for cold logic, including setup and hold tables (`--extend-slews`).
+
 - Oscillator Floquet modes, phase projection vectors, SSB phase noise and white period jitter (`.phasenoise`, `Circuit.phase_noise`).
 - Periodic AC, transfer and folded noise about a driven orbit (`.pac`, `.ptf`, `.pnoise`).
 - Periodic steady state by driven or autonomous shooting, including waveforms and Fourier coefficients (`.pss`, `Circuit.pss`).
