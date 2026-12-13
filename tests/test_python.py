@@ -368,3 +368,14 @@ def test_shooting_checks_time_formulas_and_supports_a_committed_cold_card():
     c = es.Circuit('Vg g 0 sin(.45 .02 1meg)\nVdd s 0 .8\nR1 s d 10k\n'
                    'M1 d g 0 0 nch\n.model nch cryoekv file="bulk-n.json"\n.temp -268.95',base_dir=cards)
     assert abs(c.pss(steps=64).harmonics("v(d)")[1]) > 1e-7
+
+
+@pytest.mark.skipif(not os.environ.get("IHP_PDK"),reason="set IHP_PDK for SG13G2 periodic oscillator checks")
+def test_kit_ring_shoots_with_warm_psp_and_the_cold_card():
+    from periodic_oscillators import oscillator
+    pdk = Path(os.environ["IHP_PDK"]).resolve()
+    for model,temp in (("psp",300),("card",4.2)):
+        c,estimate,node = oscillator(pdk,model,temp,"ring")
+        r = c.pss(estimate,steps=128,oscillator=True,phase=node,tstab=16*estimate)
+        assert r.meta["mismatch"] < 1e-10
+        assert np.ptp(r[f"v({node})"]) > 1
