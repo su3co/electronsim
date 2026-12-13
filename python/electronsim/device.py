@@ -29,7 +29,7 @@ import numpy as np
 
 from . import _core
 
-__all__ = ["run", "mosfet", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "Result"]
+__all__ = ["run", "mosfet", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "Result"]
 
 
 class Result:
@@ -370,3 +370,19 @@ def ekv_model(name, card):
             value = repr(float(value))
         fields.append(f"{key}={value}")
     return f".model {name} cryoekv ({' '.join(fields)})"
+
+
+def calibrate_mosfet(section, temperature, volts, current, knobs):
+    """Fit bounded physical parameters to signed currents at one temperature.
+    section contains a MOSFET structure and optionally physics, barrier_shift
+    (V) and access_ohm_um (per contact). Each knob gives parameter, initial,
+    min, max and the finite-difference step, all in physical units.
+    """
+    data = dict(section=section, temperature=temperature, volts=np.asarray(volts).tolist(),
+                id=np.asarray(current).tolist(), knobs=knobs)
+    return json.loads(_core.device_calibrate(json.dumps(data)))
+
+
+def grid_current(section, temperature, volts):
+    """DC current (A) at external D,G,S,B voltages, including both contact drops."""
+    return np.asarray(_core.device_grid_current(json.dumps(section), temperature, np.asarray(volts).tolist()))

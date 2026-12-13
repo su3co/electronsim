@@ -21,6 +21,21 @@ class Measurement:
     instance: dict
     curves: list
 
+    def extraction_curves(self, floor_a=1e-11):
+        """I–V input for extract_ekv, retaining the original sampling grid.
+        Mark offsets below the instrument floor and currents opposed to Vds
+        with zero so the fitter skips them, including adjoining slope pairs.
+        The raw observations remain available in curves.
+        """
+        if not math.isfinite(floor_a) or floor_a < 0:
+            raise ValueError("current floor must be finite and nonnegative")
+        result = []
+        for curve in self.curves:
+            v, ids = curve["volts"], curve["id"]
+            channel = (abs(ids) >= floor_a) & (ids*(v[:, 0]-v[:, 2]) > 0)
+            result.append(dict(curve, id=np.where(channel, ids, 0.)))
+        return result
+
     @property
     def width_um(self):
         return self.instance["w"] * 1e6

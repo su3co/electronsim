@@ -18,6 +18,8 @@ def test_mdm_uses_recorded_voltages_and_preserves_signed_terminal_current(tmp_pa
     assert (m.temperature, m.width_um, m.length_um) == pytest.approx((233.15, 2., .13))
     np.testing.assert_equal(m.curves[0]["volts"], [[0., -.7, 0., .2], [-.3, -.7, 0., .2]])
     np.testing.assert_equal(m.curves[0]["id"], [1e-12, -2e-5])
+    np.testing.assert_equal(m.extraction_curves()[0]["id"], [0., -2e-5])
+    assert m.curves[0]["id"][0] == 1e-12
     path.write_text(path.read_text().replace("END_DB", ""))
     with pytest.raises(ValueError, match="incomplete"):
         read_mdm(path)
@@ -67,3 +69,40 @@ Xd d g s b sg13_lv_pmos w=10u l=130n ng=1 ad={m.instance["ad"]} as={m.instance["
     simulated = example["psp_current"](pdk, library, m, curve)
     assert simulated[-1] < 0
     assert simulated[-1] == pytest.approx(-point["i(vd)"], rel=1e-6)
+
+
+def test_fitting_a_gate_barrier_and_forward_solving_the_contact_drops():
+    from electronsim import device
+    section = dict(structure=dict(gate_length=2e-5, surface_spacing=1e-7,
+                                  junction_spacing=4e-7, growth=1.5),
+                   barrier_shift=.03, access_ohm_um=60.)
+    v = np.array([[.15, vg, 0., 0.] for vg in (.18, .22, .3, .45, .65, .9)])
+    ids = device.grid_current(section, 300., v)
+    internal = v.copy()
+    internal[:, 0] -= ids*60.
+    internal[:, 2] += ids*60.
+    intrinsic = device.grid_current(dict(section, access_ohm_um=0.), 300., internal)
+    np.testing.assert_allclose(ids, intrinsic, rtol=1e-6)
+    knobs = [dict(parameter="barrier_shift", initial=0., min=-.1, max=.1, step=1e-4),
+             dict(parameter="access_ohm_um", initial=20., min=0., max=120., step=.1)]
+    fit = device.calibrate_mosfet(section, 300., v, ids, knobs)
+    assert fit["converged"]
+    assert fit["section"]["barrier_shift"] == pytest.approx(.03, abs=1e-6)
+    assert fit["section"]["access_ohm_um"] == pytest.approx(60., rel=2e-4)
+
+
+def test_width_scales_the_current_and_contact_resistance_together_for_both_polarities():
+    from electronsim import device
+    from copy import deepcopy
+    # Changing width scales the two-dimensional current and the reciprocal
+    # access resistance together. Use a nonuniform channel in both devices.
+    for pol, sign in [("n", 1.), ("p", -1.)]:
+        section = dict(structure=dict(polarity=pol, width=1e-4, channel_doping=8e17,
+                                      implant_depth=3e-6, surface_spacing=1e-7,
+                                      junction_spacing=4e-7, growth=1.5), access_ohm_um=45.)
+        wide = deepcopy(section)
+        wide["structure"]["width"] *= 3
+        bias = sign*np.asarray([[.1,.65,0,0], [0.,.7,0.,0.]])
+        narrow = device.grid_current(section, 300., bias)
+        assert sign*narrow[0] > 0
+        np.testing.assert_allclose(device.grid_current(wide, 300., bias), 3*narrow, rtol=2e-8, atol=1e-15)

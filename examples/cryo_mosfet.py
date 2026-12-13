@@ -83,6 +83,10 @@ if __name__ == "__main__":
     film = device.soi(4.2, device.sweep("back", [-0.1, 0.0, 0.1], gate=0.6, drain=0.01))
     print("SOI drain current (µA) at back biases −0.1, 0, +0.1 V", film.current("drain")*1e6)
 
+    implant = dict(structure=dict(channel_doping=8e17, implant_depth=3e-6), access_ohm_um=50.)
+    print("Implanted 1 µm-wide nMOS at 300 K, external Vds=0.5 V, Vgs=0.8 V (µA)",
+          device.grid_current(implant, 300., [[.5, .8, 0., 0.]])[0]*1e6)
+
     # Quasi-static C-V of a frozen-out substrate, including the movement
     # of occupied inversion subbands with gate bias.
     cv = device.stack(4.2, [{"material": "oxide", "thickness": 2.5e-7},

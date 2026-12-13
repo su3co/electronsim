@@ -21,6 +21,7 @@
 //! [`spec::run`], or [`spec::run_json`] from and to JSON. Lengths are in cm,
 //! densities in cm^-3, potentials in volts.
 
+pub mod calibrate;
 pub mod device;
 pub mod dual;
 pub mod extract;

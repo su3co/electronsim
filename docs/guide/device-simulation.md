@@ -71,6 +71,7 @@ the contacts `source`, `drain`, `gate` and `body`:
 | `gate_length` | distance between the junctions at the surface | 250e-7 |
 | `oxide_thickness`, `oxide_permittivity` | the gate insulator | 2.5e-7, 3.9 |
 | `substrate_doping` | doping of the substrate | 5e17 |
+| `channel_doping`, `implant_depth` | Optional surface channel doping in cm⁻³; its difference from the substrate decays as exp(−(depth/implant_depth)²). The 1/e depth is in cm. | uniform substrate, 30e−7 |
 | `well_doping`, `junction_depth`, `lateral_spread` | source and drain | 1e20, 50e-7, 0.7 |
 | `gate_barrier` | work function of the gate above the electron affinity of silicon (V) | doped polysilicon |
 | `width` | width of the transistor | 1e-4 |
@@ -291,6 +292,14 @@ For each shipped card, the table gives the largest error across the 300, 77 and 
 | Bulk nMOS | 8.20% | 0.146 | 7.64% | 21.33% | 11.59% |
 | Bulk pMOS | 9.73% | 0.215 | 7.40% | 20.78% | 14.49% |
 | SOI nMOS | 8.78% | 0.280 | 8.59% | 21.06% | 12.58% |
+
+## Re-centring the SG13G2 low-voltage MOSFETs
+
+The example reads the signed drain currents and recorded terminal biases in the kit's IC-CAP MDM files. The nominal 233, 300 and 398 K filenames correspond to −40, 27 and 125 °C in their headers. The typical PSP comparison includes each DUT's layout dimensions, finger count, junction areas and perimeters. Errors use fractional current above 100 nA/µm and decades below that. Measured currents below 10 pA per DUT or opposite to the applied drain bias are excluded and counted.
+
+Run `python examples/cryo_recenter.py --pdk DIR --calibrate OUTPUT` for the physical calibration. At 27 °C, the 10 µm long DUT sets substrate doping, a gate-work-function offset and surface-scatterer density. The 130 nm DUT adds a Gaussian channel implant 30 nm deep, effective length, junction depth, gate overlap and equal source/drain access resistances. The long-device doping and work function are shared with the short device. The oxide thicknesses are 2.65 nm (n) and 2.45 nm (p), from TGOXPW and TGOXNW in the process specification. The mobility law uses its published coefficients. Only room-temperature transfers at 50 mV and 1.2 V drain bias and zero and 0.6 V reverse body bias enter the fit. The validation includes every recorded transfer and output sweep on the same two DUTs at all three temperatures.
+
+`device.calibrate_mosfet(section, kelvin, volts, currents, knobs)` fits the bounded physical parameters with rmpfit. A section contains a MOSFET `structure`, `physics`, a gate `barrier_shift` (V) and `access_ohm_um` per terminal. Each knob specifies a name (`parameter`), initial value, bounds (`min`, `max`) and an absolute finite-difference `step`. During fitting the measured current sets the voltage drop at each contact. `device.grid_current(section, kelvin, volts)` independently solves both contact drops at each external D,G,S,B voltage row.
 
 ## Circuits with an extracted card
 

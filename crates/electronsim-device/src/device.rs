@@ -350,6 +350,9 @@ pub struct Mosfet {
     pub oxide_permittivity: f64,
     /// The doping of the substrate (of the kind opposite to the channel).
     pub substrate_doping: f64,
+    /// Optional total surface channel doping and Gaussian 1/e depth, in cm.
+    pub channel_doping: Option<f64>,
+    pub implant_depth: f64,
     /// The peak doping of the source and drain, and the depth at which it
     /// has fallen to the substrate's.
     pub well_doping: f64,
@@ -388,7 +391,7 @@ impl Default for Mosfet {
             gate_length: 250e-7,
             oxide_thickness: 2.5e-7,
             oxide_permittivity: 3.9,
-            substrate_doping: 5e17,
+            substrate_doping: 5e17, channel_doping: None, implant_depth: 30e-7,
             well_doping: 1e20,
             junction_depth: 50e-7,
             lateral_spread: 0.7,
@@ -442,6 +445,10 @@ impl Mosfet {
             "p" => false,
             other => bail!("channel {other:?}: use n or p"),
         };
+        let surface_doping=self.channel_doping.unwrap_or(self.substrate_doping);
+        if self.channel_doping.is_some() && !(surface_doping>0. && surface_doping<self.well_doping && self.implant_depth>0. && self.implant_depth.is_finite()) {
+            bail!("channel doping must lie between zero and the well doping and the implant depth must be positive");
+        }
         if self.overlap + self.spacer >= self.well_length {
             bail!("the wells ({} cm) are shorter than the overlap of the gate plus the spacer", self.well_length);
         }
@@ -476,7 +483,7 @@ impl Mosfet {
         }
         // each well: flat to its edge, then a Gaussian that meets the substrate doping at the junction
         let sy = self.junction_depth / (self.well_doping / self.substrate_doping).ln().sqrt();
-        let sx = self.lateral_spread * sy;
+        let sx = self.lateral_spread * if self.channel_doping.is_some() { self.junction_depth / (self.well_doping/surface_doping).ln().sqrt() } else { sy };
         let reach = self.lateral_spread * self.junction_depth;
         let well = |px: f64, py: f64| {
             let fall = |d: f64, s: f64| (-(d / s).powi(2)).exp();
@@ -486,9 +493,11 @@ impl Mosfet {
         };
         let (mut wells, mut substrate) = (vec![0.0; nx * ny], vec![0.0; nx * ny]);
         for iy in no..=film_end {
+            let doping=self.channel_doping.map_or(self.substrate_doping,|peak|
+                self.substrate_doping+(peak-self.substrate_doping)*(-(y[iy]/self.implant_depth).powi(2)).exp());
             for ix in 0..nx {
                 wells[ix + nx * iy] = well(x[ix], y[iy]);
-                substrate[ix + nx * iy] = self.substrate_doping;
+                substrate[ix + nx * iy] = doping;
             }
         }
         let (donors, acceptors) = if n_channel { (wells, substrate) } else { (substrate, wells) };

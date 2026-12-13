@@ -191,6 +191,18 @@ fn device_extract_ekv(py:Python<'_>, curves:&str, settings:&str) -> PyResult<Str
 }
 
 #[pyfunction]
+fn device_calibrate(py:Python<'_>, data:&str) -> PyResult<String> {
+    py.detach(|| -> anyhow::Result<_> {
+        Ok(electronsim_device::calibrate::calibrate(&serde_json::from_str(data)?)?.to_string())
+    }).map_err(err)
+}
+
+#[pyfunction]
+fn device_grid_current(py:Python<'_>, section:&str, temperature:f64, volts:Vec<[f64;4]>) -> PyResult<Vec<f64>> {
+    py.detach(|| electronsim_device::calibrate::currents(&serde_json::from_str(section)?,temperature,&volts)).map_err(err)
+}
+
+#[pyfunction]
 fn device_evaluate_ekv(py:Python<'_>, card:&str, t:f64, volts:Vec<[f64;4]>) -> PyResult<String> {
     py.detach(|| -> anyhow::Result<_> {
         let card:electronsim_core::models::cryo_ekv::Card = serde_json::from_str(card)?;
@@ -215,6 +227,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(device_temperature_sweep, m)?)?;
     m.add_function(wrap_pyfunction!(device_extract_ekv, m)?)?;
     m.add_function(wrap_pyfunction!(device_evaluate_ekv, m)?)?;
+    m.add_function(wrap_pyfunction!(device_calibrate, m)?)?;
+    m.add_function(wrap_pyfunction!(device_grid_current, m)?)?;
     m.add_function(wrap_pyfunction!(device_run, m)?)?;
     Ok(())
 }

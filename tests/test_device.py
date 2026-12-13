@@ -493,3 +493,12 @@ def test_slow_edge_states_delay_the_gate_charge_and_preserve_terminal_balance():
         np.testing.assert_allclose(trace["transferred"].sum(axis=1),0.,atol=1e-19)
         assert q[-1] == pytest.approx(result.charge("top")[-1],rel=1e-5,abs=0.)
     assert early[0]-early[1]>1e-11
+
+
+def test_surface_implant_equal_to_substrate_preserves_the_uniform_channel():
+    biases = [{"drain": .05, "gate": .65}]
+    uniform = device.mosfet(300., biases)
+    same = device.mosfet(300., biases, channel_doping=5e17)
+    np.testing.assert_allclose(same.current("drain"), uniform.current("drain"), rtol=1e-10)
+    with pytest.raises(RuntimeError, match="implant depth"):
+        device.mosfet(300., biases, channel_doping=8e17, implant_depth=-1.)
