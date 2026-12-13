@@ -123,6 +123,11 @@ def test_cold_flip_flop_has_clock_reset_and_data_constraints_at_the_first_table_
     first_corner(cell)
     for template in ref.groups("lu_table_template") + ref.groups("power_lut_template"):
         first_corner(template)
+    # With zero external load the sum of the selected input and output
+    # groups must recover the independently measured unloaded event.
+    for template in ref.groups("power_lut_template"):
+        if template.attr("variable_2")=="total_output_net_capacitance":
+            template.set_rows([[0.]],"index_2")
     model = Path(__file__).resolve().parents[1]/"examples/data/sg13-cryo/sg13_lv.spice"
     lib, report = characterize(ref, netlist, f'.include "{model}"', 77, cells=[cell.label], threads=2)
     result = lib.group("cell", cell.label)
@@ -130,6 +135,24 @@ def test_cold_flip_flop_has_clock_reset_and_data_constraints_at_the_first_table_
     constraints = {r.timing_type for r in report["records"] if r.quantity.endswith("_constraint")}
     assert constraints == {"setup_rising", "hold_rising", "min_pulse_width", "recovery_rising", "removal_rising"}
     assert any(r.value > 0 for r in report["records"] if r.quantity == "cell_rise" and r.arc == "CLK")
+
+    from electronsim.characterize import Conditions,logic
+    events=report["sequential_events"][cell.label]
+    assert len(events)==36
+    for event in events:
+        src=event["pin"]
+        state=event["inputs"]|{"Q":event["stored"],"Q_N":1-event["stored"]}
+        energy=0.
+        for owner in [src,*event["outputs"]]:
+            arcs=[a for a in result.group("pin",owner).groups("internal_power")
+                  if a.attr("related_pin",owner)==src and logic(a.attr("when","1"),state)]
+            assert len(arcs)==1
+            edge="fall_power" if state[owner] else "rise_power"
+            amount=arcs[0].groups(edge)[0].rows()[0][0]
+            if owner==src and event["outputs"]:
+                assert amount==0
+            energy+=amount*Conditions(ref).energy*1e15
+        assert energy==pytest.approx(event["unloaded_energy_fj"],abs=.02)
 
 
 @pytest.mark.parametrize("first,last,back,width", [(.5,.5,1.,1.), (.3,.4,2.,1.5)])

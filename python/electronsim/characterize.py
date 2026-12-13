@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import _core, liberty
+from . import _core, liberty, sequential_power
 
 
 @lru_cache(maxsize=512)
@@ -429,9 +429,12 @@ class Cell:
             yield s,q
 
     def plan(self):
+        self.power_events=None
+        if self.seq and any(p.groups("internal_power") for p in self.cell.groups("pin")):
+            self.power_events=sequential_power.plan(self)
         for pin in self.cell.groups("pin"):
             name=pin.label
-            for arc in pin.groups("timing")+pin.groups("internal_power"):
+            for arc in pin.groups("timing")+(pin.groups("internal_power") if self.power_events is None else []):
                 src=arc.attr("related_pin",name)
                 kind=arc.attr("timing_type","combinational")
                 when=arc.attr("when","")
@@ -698,6 +701,8 @@ class Cell:
         return np.reshape(values, shape).tolist()
 
     def finish(self,data):
+        if self.power_events is not None:
+            self.event_report=sequential_power.finish(self,data,self.power_events)
         self.runs=sum(r.get("runs",0) for st in data for r in st) + len(data)
         remove=set()
         for pin,arc,tab,refs,shape in self.dest:
@@ -804,4 +809,5 @@ def characterize(reference, cell_file, model_include, temperature, *, osdi=(), c
     elapsed=time.perf_counter()-start
     return lib,dict(runs=runs,seconds=elapsed,planning_seconds=prepared-start,
                     native_seconds=solved-prepared,reduction_seconds=elapsed-(solved-start),
-                    records=records,errors=errors)
+                    records=records,errors=errors,
+                    sequential_events={p.cell.label:p.event_report for p in active if p.power_events is not None})
