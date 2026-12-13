@@ -528,6 +528,8 @@ The 300 K comparisons below list PSP / physical grid at the same biases. The lar
 
 All lengths and temperatures use the same physical changes. No cold SG13G2 process-corner device or timing measurements are available. The cold distributions are extrapolations. [Extraction example](../../examples/cryo_process.py)
 
+The slow 150 nm pMOS exposed a local minimum in compact extraction. Its first fit gave 8.17 µA/µm at 4.2 K for a 143.19 µA/µm grid endpoint, preventing six O21AI rise tables from completing at the slow supply. The extractor retries a corner fit from the nominal card of the same length when a supply endpoint exceeds the 10% current-residual scale. It keeps the lower weighted residual across the original observations. The corrected card gives 143.21 µA/µm at 4.2 K and 122.37 versus 123.95 µA/µm at 77 K. Both O21AI sweeps then recovered every timing table.
+
 Across the eight 130 nm corner devices, the largest compact-card error relative to its own grid is 5.29 mV in threshold and 4.56% in on-current at 300 K. At 77 K the corresponding maxima are 1.14 mV and 2.04%, and at 4.2 K they are 6.00 mV and 5.28%. Comparing the cells at exactly 300 K gives the following median / P95 absolute delay differences (%) between card and PSP at the same process and voltage. Each edge uses all reference slews and loads. The FF comparison reaches 26.99% P95 for inverter falling delay.
 
 | Process | Cell | Points per edge | Rise median / P95 | Fall median / P95 |
@@ -561,7 +563,7 @@ P. ’t Hart, M. Babaie, E. Charbon, A. Vladimirescu and F. Sebastiano studied s
 
 ### A design through synthesis and timing
 
-The offline example is a 12-bit enabled sample accumulator with asynchronous reset. Yosys maps against the typical kit library restricted to cells usable in every selected library. The resulting 87 cells occupy 1,339.03 µm² by their Liberty areas, including 12 flip-flops and eight O21AI gates. OpenSTA reads the same structural netlist at every operating point. The table uses a 50 ps full clock ramp, ideal clocks, no external output loads and no wire parasitics. Each row reports hold and power at its own minimum register-to-register setup period. Non-clock primary inputs have 0.10 transitions per cycle and 50% duty. OpenSTA propagates this activity, so these are workload assumptions.
+The offline example is a 12-bit enabled sample accumulator with asynchronous reset. Yosys maps against the typical kit library restricted to cells usable in every selected library, including every reference propagation and constraint table. The resulting 87 cells occupy 1,339.03 µm² by their Liberty areas, including 12 flip-flops and eight O21AI gates. OpenSTA reads the same structural netlist at every operating point. The table uses a 50 ps full clock ramp, ideal clocks, no external output loads and no wire parasitics. Each row reports hold and power at its own minimum register-to-register setup period. Non-clock primary inputs have 0.10 transitions per cycle and 50% duty. OpenSTA propagates this activity, so these are workload assumptions.
 
 | Library | K | Minimum period (ps) | Hold slack (ps) | Switching (µW) | Leakage (nW) |
 |---|---:|---:|---:|---:|---:|
