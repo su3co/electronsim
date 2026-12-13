@@ -68,7 +68,7 @@ the contacts `source`, `drain`, `gate` and `body`:
 | Name | Meaning | Default |
 |---|---|---|
 | `polarity` (alias `channel`) | `"n"` or `"p"` | `"n"` |
-| `gate_length` | distance between the junctions at the surface | 250e-7 |
+| `gate_length` | nominal distance between surface junctions before adding pockets | 250e-7 |
 | `oxide_thickness`, `oxide_permittivity` | the gate insulator | 2.5e-7, 3.9 |
 | `substrate_doping` | doping of the substrate | 5e17 |
 | `channel_doping`, `implant_depth` | Optional surface channel doping in cm⁻³; its difference from the substrate decays as exp(−(depth/implant_depth)²). The 1/e depth is in cm. | uniform substrate, 30e−7 |
@@ -306,7 +306,7 @@ At |Vgs| = |Vds| = 0.8 V, independent centered 0.1 mV grid perturbations and com
 
 The example reads the signed drain currents and recorded terminal biases in the kit's IC-CAP MDM files. The nominal 233, 300 and 398 K filenames correspond to −40, 27 and 125 °C in their headers. The typical PSP comparison includes each DUT's layout dimensions, finger count, junction areas and perimeters. Errors use fractional current above 100 nA/µm and decades below that. Measured currents below 10 pA per DUT or opposite to the applied drain bias are excluded and counted.
 
-Run `python examples/cryo_recenter.py --pdk DIR --calibrate OUTPUT` for the physical calibration. At 27 °C, the 10 µm long DUT sets substrate doping, a gate-work-function offset and surface-scatterer density. The 130 nm DUT adds a Gaussian channel implant 30 nm deep, effective length, junction depth, gate overlap and equal source/drain access resistances. The long-device doping and work function are shared with the short device. The oxide thicknesses are 2.65 nm (n) and 2.45 nm (p), from TGOXPW and TGOXNW in the process specification. The mobility law uses its published coefficients. Only room-temperature transfers at 50 mV and 1.2 V drain bias and zero and 0.6 V reverse body bias enter the fit. The validation includes every recorded transfer and output sweep on the same two DUTs at all three temperatures.
+Run `python examples/cryo_recenter.py --pdk DIR --calibrate OUTPUT` for the physical calibration. At 27 °C, the 10 µm long DUT sets substrate doping, a gate-work-function offset and surface-scatterer density. The 130 nm DUT adds a Gaussian channel implant 30 nm deep, effective length, junction depth, gate overlap and equal source/drain access resistances. The long-device doping and work function are shared with the short device. The oxide thicknesses are 2.65 nm (n) and 2.45 nm (p), from TGOXPW and TGOXNW in the process specification. The mobility law uses its published coefficients. The initial fit uses room-temperature transfers at 50 mV and 1.2 V drain bias and zero and 0.6 V reverse body bias. The short pMOS is refined on zero and 1.2 V reverse body bias, retaining the turn-on samples and the supply endpoint. The validation includes every recorded transfer and output sweep on the same two DUTs at all three temperatures.
 
 `device.calibrate_mosfet(section, kelvin, volts, currents, knobs)` fits the bounded physical parameters with rmpfit. A section contains a MOSFET `structure`, `physics`, a gate `barrier_shift` (V) and `access_ohm_um` per terminal. Each knob specifies a name (`parameter`), initial value, bounds (`min`, `max`) and an absolute finite-difference `step`. During fitting the measured current sets the voltage drop at each contact. `device.grid_current(section, kelvin, volts)` independently solves both contact drops at each external D,G,S,B voltage row.
 
@@ -317,24 +317,24 @@ The W = 10 µm, L = 0.13 µm devices give the following measured / grid values a
 | nMOS | 233 | .324 / .372 | 63.5 / 55.4 | 481 / 439 |
 | nMOS | 300 | .268 / .308 | 78.8 / 72.1 | 443 / 417 |
 | nMOS | 398 | .177 / .204 | 105 / 100 | 390 / 386 |
-| pMOS | 233 | .355 / .365 | 63.5 / 59.5 | 204 / 176 |
-| pMOS | 300 | .291 / .304 | 79.5 / 76.4 | 193 / 164 |
-| pMOS | 398 | .193 / .208 | 107 / 104 | 180 / 149 |
+| pMOS | 233 | .355 / .361 | 63.5 / 59.6 | 204 / 179 |
+| pMOS | 300 | .291 / .300 | 79.5 / 76.6 | 193 / 167 |
+| pMOS | 398 | .193 / .204 | 107 / 104 | 180 / 152 |
 
-Across all short-device 300 K transfers, the strong-current RMS errors are 22.9% (n) and 12.4% (p), and the weak-current RMS errors are 3.44 and 3.29 decades. Both exceed the 10% / 0.3-decade targets. On output sweeps the errors are 20.5% / 0.65 decade (n) and 10.0% / 0.21 decade (p). The output records for the long devices meet both targets at 300 K. At opposite gate polarity alone, the weak-current RMS errors reach 5.23 decades (n) and 5.45 (p). Over the gate-voltage range from zero towards inversion, the corresponding errors are 0.628 and 0.257 decade. The grid omits oxide tunnelling and gate-induced drain leakage. Run `--baseline` for the typical PSP errors at every measured geometry.
+On the 300 K inversion-polarity transfers, the strong-current RMS error (%) and weak-current RMS error (decades) are 22.87 / .628 (n) and 13.35 / .209 (p). Typical PSP gives 16.38 / .221 and 13.39 / .158 on those same points. For the output sweeps the grid gives 20.52 / .653 and 11.02 / .168, against 14.60 / .136 and 17.27 / .224 for PSP. At opposite gate polarity the grid weak errors reach 5.23 and 5.37 decades against .353 and .205 for PSP. Validation reports counts and both gate ranges separately. The 300 K long-device output errors meet the 10% / .3-decade targets.
 
-At 27 °C and zero body bias, the measured nMOS threshold at 50 mV drain bias rises from 264 mV (10 µm long) to 321 mV (130 nm). At 1.2 V it rises from 225 to 268 mV. Raising the drain bias thus lowers the short-device threshold by 53 mV, compared with 30 mV in the laterally uniform channel-implant fit. This supports testing a pocket of counterdoping near each junction. These transfers alone do not identify its profile. The pMOS threshold at 50 mV instead falls from 583 to 342 mV with decreasing length. At that drain bias removing the fitted pMOS access resistance raises the short-device on-current from 21.1 to 24.9 µA/µm, past the measured 21.9. A change in access resistance alone cannot be inferred from the high-drain on-current deficit.
+At 27 °C and zero body bias, the measured nMOS threshold at 50 mV drain bias rises from 264 mV (10 µm long) to 321 mV (130 nm). At 1.2 V it rises from 225 to 268 mV. Raising the drain bias thus lowers the short-device threshold by 53 mV, compared with 30 mV in the laterally uniform channel-implant fit. This supports testing a pocket of counterdoping near each junction. These transfers alone do not identify its profile. The pMOS threshold at 50 mV instead falls from 583 to 342 mV with decreasing length. At that drain bias removing the fitted pMOS access resistance raises the short-device on-current from 21.1 to 24.9 µA/µm, past the measured 21.9. A change in access resistance alone cannot be inferred from the high-drain on-current deficit. With both contacts ideal, the high-drain current is 176 µA/µm. Disabling velocity saturation gives 276 µA/µm and adding quantum confinement gives 109 µA/µm, each with the original contacts. The measurement is 193 µA/µm. These tests distinguish the directions of the corrections but do not determine a high-field mobility coefficient.
 
 Run `python examples/cryo_recenter.py --pdk DIR --extract OUTPUT` after calibration to extract one card per polarity. A 3 meV mobile band tail and the peak and integrated in-gap density of localized edge states come from published 28 nm bulk nMOS measurements. Each exponential has a peak of 3.99 × 10¹³ cm⁻² eV⁻¹ and a decay energy of 12.53 meV. Transferring the parameters across processes and reflecting the states about the valence edge for pMOS are assumptions. The kit's lowest measurement temperature is 233 K. [Beckers, Jazaeri and Enz, Fig. 4](https://arxiv.org/abs/2309.13667)
 
 | Polarity | Grid temperature (K) | Threshold magnitude (V) | Swing (mV/dec) | On-current magnitude (µA/µm) |
 |---|---:|---:|---:|---:|
 | nMOS | 300 / 77 / 4.2 | .308 / .500 / .541 | 72.0 / 24.1 / 19.5 | 417 / 507 / 551 |
-| pMOS | 300 / 77 / 4.2 | .304 / .490 / .533 | 76.3 / 27.3 / 22.3 | 164 / 209 / 243 |
+| pMOS | 300 / 77 / 4.2 | .300 / .487 / .530 | 76.6 / 27.3 / 22.3 | 167 / 212 / 245 |
 
-In a measured 160 nm bulk nMOS, cooling from 300 to 4 K raised threshold from 0.40 to 0.55 V, reduced swing from 87.0 to 22.8 mV/dec and raised on-current from 1.5 to 2.0 mA at 1.8 V. The SG13 grid gives a larger threshold shift (+233 mV), a similar swing reduction (3.69×) and a similar fractional on-current increase (1.32×) at 1.2 V. The same paper’s 1.6 µm-long pMOS gives about 40 mV/dec at 4 K. Length, bias and extraction conventions differ. This comparison uses no cold data for fitting. At 4.2 K the compact cards give 15.1 / 17.3 mV/dec and 574 / 226 µA/µm (n / p). [Incandela et al., Table III and Fig. 14](https://doi.org/10.1109/JEDS.2018.2821763)
+In a measured 160 nm bulk nMOS, cooling from 300 to 4 K raised threshold from 0.40 to 0.55 V, reduced swing from 87.0 to 22.8 mV/dec and raised on-current from 1.5 to 2.0 mA at 1.8 V. The SG13 grid gives a larger threshold shift (+233 mV), a similar swing reduction (3.69×) and a similar fractional on-current increase (1.32×) at 1.2 V. The same paper’s 1.6 µm-long pMOS gives about 40 mV/dec at 4 K. Length, bias and extraction conventions differ. This comparison uses no cold data for fitting. At 4.2 K the compact cards give 15.1 / 17.1 mV/dec and 574 / 243 µA/µm (n / p). [Incandela et al., Table III and Fig. 14](https://doi.org/10.1109/JEDS.2018.2821763)
 
-At 77 K, measurements on the 130 nm SKY130 process also show larger maximum on-current for an 8 µm nMOS and a 2 µm pMOS at 1.85 V. The SG13 short-device grids give increases of 22% and 28% at 1.2 V. [Beall et al., Fig. 2](https://doi.org/10.1088/1748-0221/21/11/P11014)
+At 77 K, measurements on the 130 nm SKY130 process also show larger maximum on-current for an 8 µm nMOS and a 2 µm pMOS at 1.85 V. The SG13 short-device grids give increases of 22% and 27% at 1.2 V. [Beall et al., Fig. 2](https://doi.org/10.1088/1748-0221/21/11/P11014)
 
 ### Standard cells
 
@@ -415,7 +415,7 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 ## What it does not do yet
 
 The device solver covers silicon in two dimensions on the CPU. Open areas
-include raised source/drain and metal interconnect thermal meshes, process-specific cold validation, multiband quantum wells, thermoelectric transport, tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.
+include raised source/drain and metal interconnect thermal meshes, process-specific cold validation, multiband quantum wells, thermoelectric transport, gate-induced drain leakage, oxide tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.
 
 The compact card represents a single drawn length. SG13 extraction includes two body biases, while the default 250 nm cards use zero body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. SG13G2 corners, narrow-device cold width dependence, junction dynamics and process-specific flicker noise require additional measurements. The SG13 wrapper models integrated layout charge and gate leakage empirically. The Verilog-A source accompanies the cards. Its compiled OSDI parity check awaits an OpenVAF build.
 

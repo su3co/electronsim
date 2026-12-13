@@ -153,7 +153,51 @@ def calibrate_geometry(m, long_section=None):
 def calibrate(pdk, pol):
     long_device, short_device = reference_files(pdk, pol, 300)
     long_section = calibrate_geometry(long_device)
-    return {"long": long_section, "short": calibrate_geometry(short_device, long_section)}
+    short_section = calibrate_geometry(short_device, long_section)
+    if pol == "p":
+        short_section = refine_profile(short_device, short_section)
+    return {"long": long_section, "short": short_section}
+
+
+def refine_profile(m, section, *, pocket=False, implant_nm=30.):
+    """Refit the short section over the measured reverse-body-bias span at 27 °C."""
+    from copy import deepcopy
+    section = deepcopy(section)
+    g = section["structure"]
+    nmos = m.polarity == "n"
+    if pocket:
+        g["channel_doping"] = None
+        knobs = [knob("pocket_doping", 3e18, 1e17, 1e19, 4e16),
+                 knob("pocket_reach", 35e-7, 12e-7, 80e-7, .5e-7)]
+    else:
+        g["implant_depth"] = implant_nm*1e-7
+        knobs = [knob("channel_doping", g["channel_doping"], 1e17, 5e18, 1e16)]
+    knobs += [knob("gate_length", g["gate_length"], (.10 if nmos else .07)*1e-4,
+                   (.19 if nmos else .13)*1e-4, 1e-7),
+              knob("junction_depth", g["junction_depth"], 20e-7, 100e-7, 1e-7),
+              knob("overlap", g["overlap"], 2e-7, 27e-7, .5e-7),
+              knob("access_ohm_um", section["access_ohm_um"], 0., 180., 2.)]
+    sign = 1 if nmos else -1
+    volts, ids = [], []
+    for c in m.curves:
+        v = c["volts"]
+        if abs(v[0,0]) not in (.05, 1.2) or abs(v[0,3]) not in (0., 1.2):
+            continue
+        current = sign*c["id"]
+        usable = np.flatnonzero((sign*v[:,1] >= 0) & (current >= 1e-11))
+        if not len(usable):
+            continue
+        # Keep the turn-on region and the nominal supply point on each curve.
+        on = usable[np.argmin(abs(v[usable,1]-sign*1.2))]
+        turn_on = usable[(current[usable] >= 1e-9) & (current[usable] < 2e-6)]
+        idx = np.unique(np.r_[usable[::3], usable[-1], on, turn_on])
+        volts.extend(v[idx])
+        ids.extend(c["id"][idx])
+    fit = device.calibrate_mosfet(section, m.temperature, volts, ids, knobs)
+    if not fit["converged"]:
+        raise RuntimeError(f'{m.path.name}: {fit["termination"]}')
+    print(m.polarity, "profile", fit["termination"], "chi-square", fit["chi_square"], flush=True)
+    return fit["section"]
 
 
 def transfer_figures(vg, ids, width, sign):
@@ -188,19 +232,30 @@ def validate(pdk, pol, sections):
         section = sections["long" if m.length_um > 1 else "short"]
         return device.grid_current(section, m.temperature, curve["volts"])
 
+    library = pdk/"libs.tech/ngspice/osdi/psp103.osdi"
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
         for (t, m, curve), ids in zip(tasks, pool.map(simulate, tasks)):
             v = curve["volts"]
             transfer = np.ptp(v[:, 1]) > 0
             kind = "transfer" if transfer else "output"
-            totals[t,m.length_um,kind] += errors(curve, ids, m.width_um)
+            predictions = {"grid": ids}
+            if t == 300 and library.is_file():
+                predictions["PSP"] = psp_current(pdk, library, m, curve)
+            inversion = sign*(v[:, 1]-v[:, 2]) >= 0
+            for region, mask in (("inversion", inversion), ("opposite", ~inversion)):
+                if np.any(mask):
+                    subset = dict(volts=v[mask], id=curve["id"][mask])
+                    for model, currents in predictions.items():
+                        totals[t,m.length_um,kind,region,model] += errors(subset, currents[mask], m.width_um)
             if transfer and v[0, 3] == 0 and abs(v[0, 0]) == 1.2:
                 a = transfer_figures(v[:, 1], curve["id"], m.width_um, sign)
                 b = transfer_figures(v[:, 1], ids, m.width_um, sign)
                 print(pol, t, m.length_um, "measured / grid |Vth| V, swing mV/dec, |Ion| µA/µm",
                       " ".join(f"{x:.5g}/{y:.5g}" for x,y in zip(a,b)), flush=True)
-    for (t,l,kind), (ss,ns,sw,nw,wrong,excluded) in sorted(totals.items()):
-        print(pol,t,l,kind,f"strong {np.sqrt(ss/ns):.2%} weak {np.sqrt(sw/nw):.3f} dec",
+    for (t,l,kind,region,model), (ss,ns,sw,nw,wrong,excluded) in sorted(totals.items()):
+        strong = f"{np.sqrt(ss/ns):.2%}" if ns else "n/a"
+        weak = f"{np.sqrt(sw/nw):.3f}" if nw else "n/a"
+        print(pol,t,l,kind,region,model,"strong",strong,"weak",weak,"dec",
               "counts", int(ns), int(nw), "wrong sign", int(wrong), "excluded", int(excluded))
 
 
@@ -512,12 +567,24 @@ if __name__ == "__main__":
     actions.add_argument("--baseline", action="store_true", help="compare all recorded warm sweeps with typical PSP")
     actions.add_argument("--calibrate", type=Path, metavar="DIR", help="fit the grid at 300 K and save its cross-sections in DIR")
     actions.add_argument("--extract", type=Path, metavar="DIR", help="read section-n/p.json from DIR and fit 300/77/4.2 K cards there")
+    actions.add_argument("--profile-trials", type=Path, metavar="DIR",
+                         help="compare short-device implant profiles starting from the calibrated sections in DIR")
     args = parser.parse_args()
     pdk = args.pdk.resolve()
-    if not (args.extract or args.calibrate or args.baseline):
+    if not (args.extract or args.calibrate or args.baseline or args.profile_trials):
         benchmark_cells(pdk, Path(__file__).resolve().parent/"data/sg13-cryo")
     elif (pdk/"libs.doc/meas/MOS").is_dir():
-        if args.extract:
+        if args.profile_trials:
+            for pol, name, settings in (("n", "pocket", {"pocket": True}),
+                                        ("p", "15nm", {"implant_nm": 15.}),
+                                        ("p", "30nm", {"implant_nm": 30.})):
+                sections = json.loads((args.profile_trials/f"section-{pol}.json").read_text())
+                m = reference_files(pdk, pol, 300)[1]
+                start = calibrate_geometry(m, sections["long"])
+                sections["short"] = refine_profile(m, start, **settings)
+                (args.profile_trials/f"trial-{pol}-{name}.json").write_text(json.dumps(sections, indent=2)+"\n")
+                validate(pdk, pol, sections)
+        elif args.extract:
             cards = {}
             for pol in ("n", "p"):
                 section = json.loads((args.extract/f"section-{pol}.json").read_text())["short"]
