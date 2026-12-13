@@ -634,8 +634,10 @@ fn a_gate_step_conserves_terminal_current_and_reaches_the_static_gate_charge() {
         for p in &trace[1..] {
             imbalance = imbalance.max((p.transferred[0]+p.transferred[1]).abs()/expected.abs());
         }
-        println!("Gate step {t} K, minority log10 {min:.1}, steps {}, gate {:.6e}, body {:.6e}, DC change {expected:.6e}, relative imbalance {imbalance:.2e}",trace.len()-1,last.transferred[0],last.transferred[1]);
-        assert!(error<0.01 && imbalance<1e-6);
+        let peak = trace[1..].iter().map(|p|p.current[0].abs()).fold(0.0,f64::max);
+        let step_imbalance = trace[1..].iter().map(|p|(p.current[0]+p.current[1]).abs()/peak).fold(0.0,f64::max);
+        println!("Gate step {t} K, minority log10 {min:.1}, steps {}, gate {:.6e}, body {:.6e}, DC change {expected:.6e}, relative imbalance {imbalance:.2e}, max step KCL / peak current {step_imbalance:.2e}",trace.len()-1,last.transferred[0],last.transferred[1]);
+        assert!(error<0.01 && imbalance<1e-6 && step_imbalance<1e-6);
         assert_eq!(last.time,2e-10);
         if t<10. { assert!(min< -300.); }
     }
@@ -647,11 +649,17 @@ fn the_resistor_admittance_has_ohmic_conductance_and_dielectric_displacement() {
     let d = stack(vec![layer("silicon",1e-4,1e17,0.)],"a","b").build().unwrap();
     let mut sim = Simulation::new(d,m.clone(),Controls::default()).unwrap();
     sim.solve(&[0.,0.]).unwrap();
-    let s = sim.admittance(&[1e7]).unwrap();
+    let s = sim.admittance(&[1e3,1e7]).unwrap();
+    let cv = sim.capacitance().unwrap();
+    for (i,row) in cv.iter().enumerate() {
+        for (j,&c) in row.iter().enumerate() {
+            assert!((s[0].y[i][j].im/(std::f64::consts::TAU*1e3*c)-1.).abs()<0.01);
+        }
+    }
     let g = Q*400.*1e17/1e-4;
     let w = std::f64::consts::TAU*1e7;
-    assert!((s[0].y[0][0].re/g-1.).abs()<1e-8);
-    assert!((s[0].y[0][0].im/(w*m.eps/1e-4)-1.).abs()<1e-8);
+    assert!((s[1].y[0][0].re/g-1.).abs()<1e-8);
+    assert!((s[1].y[0][0].im/(w*m.eps/1e-4)-1.).abs()<1e-8);
 }
 
 #[test]

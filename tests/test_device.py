@@ -145,6 +145,8 @@ def test_frequency_and_time_outputs_keep_contact_order():
                      controls={"capacitance": True, "frequencies": [1e3, 1e6],
                                "transient": {"duration": 2e-10, "tolerance": 2e-5}})
     assert r.admittance().shape == (2, 2, 2, 2)
+    np.testing.assert_allclose(r.charge_response()[:, 0], r.capacitance(), atol=1e-12, rtol=0.01)
+    np.testing.assert_array_equal(r.charge_response("top"), r.charge_response()[:, :, 0, 0])
     np.testing.assert_allclose(r.gate_capacitance("top")[:, 0], r.capacitance("top"), rtol=0.01)
     np.testing.assert_array_equal(r.admittance("top", "bottom"), r.admittance()[:, :, 0, 1])
     assert np.isnan(r.cutoff_frequency()).all()
@@ -161,3 +163,32 @@ def test_the_lattice_reports_its_spatial_temperature_and_heat_flow():
     assert t.shape == (1, *result.grid[::-1]) and t.max() > t.min() > 4.2
     assert h["terminal_power"] == pytest.approx(h["joule_power"], rel=0.01)
     assert h["heat_out"]["bottom"] == pytest.approx(h["terminal_power"], rel=0.01)
+
+
+def test_the_biased_transistor_reaches_unit_short_circuit_current_gain():
+    freq = np.logspace(6, 12, 7)
+    r = device.mosfet(4.2, [{"drain": 0.05, "gate": 0.7}],
+                      controls={"frequencies": freq.tolist(), "capacitance": True})
+    y = r.admittance()[0]
+    np.testing.assert_allclose(y.sum(axis=1), 0., atol=1e-8*np.max(np.abs(y)))
+    np.testing.assert_allclose(r.gate_capacitance("gate")[:, 0], r.capacitance("gate"), rtol=0.01)
+    gain = np.abs(r.admittance("drain", "gate")[0] / r.admittance("gate")[0])
+    i = np.flatnonzero((gain[:-1] >= 1.) & (gain[1:] < 1.))[0]
+    expected = np.interp(0., np.log(gain[i:i+2][::-1]), np.log(freq[i:i+2][::-1]))
+    assert r.cutoff_frequency()[0] == pytest.approx(np.exp(expected))
+
+
+def test_a_frozen_substrate_relaxes_on_its_own_time_scale():
+    layers = [{"material": "oxide", "thickness": 3e-6},
+              {"material": "silicon", "thickness": 1.5e-5, "acceptors": 5e17}]
+    bias = [{"top": -0.5}, {"top": -0.49}]
+    for duration in [1., 1e20]:
+        result = device.stack(4.2, layers, bias, controls={"transient": {"duration": duration, "tolerance": 1e-5}})
+        trace = result.transient()
+        static_change = np.diff(result.charge("top"))[0]
+        fraction = trace["transferred"][-1, 0]/static_change
+        assert trace["time"][-1] == duration
+        if duration == 1.:
+            assert 0.35 < fraction < 0.45
+        else:
+            assert fraction == pytest.approx(1., rel=0.01)

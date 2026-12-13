@@ -211,6 +211,8 @@ a second drain bias is supplied. Rust exposes the same extraction in
 | Control or result | Meaning |
 |---|---|
 | `controls.frequencies` | Increasing positive frequencies in Hz. Each DC bias gets a spectrum. |
+| `result.frequencies()` | Frequency grid in Hz shared by all bias points. |
+| `result.charge_response(contact, drive)` | Complex Gauss-law electrode charge per applied volt in F (F/cm² for stacks). With no arguments, returns the full matrix at each frequency and bias. |
 | `result.admittance(contact, drive)` | Complex short-circuit terminal current per applied volt, including displacement and carrier injection. JSON encodes complex numbers as real/imaginary pairs. |
 | `result.gate_capacitance(gate, drive)` | Imaginary gate current per angular frequency and applied volt. |
 | `result.cutoff_frequency()` | First downward crossing of unit short-circuit current gain, interpolated in log frequency and log gain. NaN if the grid misses the crossing. |
@@ -226,7 +228,7 @@ charge, and its total current includes conduction. Time evolution uses variable-
 BDF2 with backward Euler at each voltage jump and a step-doubling estimate of local error.
 Both dynamic analyses restore the transport unknowns of a one-reservoir capacitor by
 default. Explicit carrier selections still apply. Dynamic analyses currently use
-classical transport.
+classical isothermal transport.
 
 ## Self-heating
 
@@ -243,8 +245,7 @@ the local carrier statistics, band gap, dopant ionization, scattering and satura
 Permittivity for Poisson's equation is fixed at the bath value. This classical DC calculation
 uses a prescribed bath and covers lattice temperatures of 1–573 K.
 
-Bulk silicon uses log interpolation of the published high-purity conductivity table. Thermal
-SiO₂ uses vitreous silica data. The thin-film silicon fit was calibrated for a 6 nm film and
+Bulk silicon uses log interpolation of the published high-purity conductivity table. Every insulating cell uses vitreous SiO₂ thermal conductivity, including a layer with custom electrical permittivity. The thin-film silicon fit was calibrated for a 6 nm film and
 extrapolated by its authors at low temperature. The 1 K point of the bulk silicon table is
 also an extrapolation. Contact resistances and boundary scattering depend on the process.
 [Bulk silicon, p. 394](https://doi.org/10.1063/1.3253100) ·
@@ -260,11 +261,14 @@ also an extrapolation. Contact resistances and boundary scattering depend on the
 - Room-temperature electron mobility agrees within 14.0% at ten measured fields spanning 0.1–1 MV/cm. The comparison uses sheet charge to determine effective field. [Takagi et al. (1994)](https://doi.org/10.1109/16.337449), [measurements reproduced in Sano, Fig. 4(b)](https://arxiv.org/abs/2604.22155).
 - At 1 mV drain bias, the peak effective electron mobility in inversion rises from 517 to 2882 cm²/(V s) between 300 K and 4.2 K. The ratio of 5.58 lies between the measured ratios of about 4.5 and 6.9 for two conventional bulk devices. Inversion starts when the central surface electron density reaches the substrate doping. [Wong et al., Fig. 4, STD](https://in4.iue.tuwien.ac.at/pdfs/sispad2023/SISPAD2023_P-14.pdf) · [Thomas, Fig. 5.19, (100)](https://warwick.ac.uk/fac/sci/physics/research/condensedmatt/silicon/papers/theses/stephen_thomas_phd_thesis.pdf)
 - At 300 K, the hole mobility is within 6% of the measured (100) curve over the plotted 0.10–0.95 MV/cm range, using the hole sheet-charge coefficient 1/3. [Takagi et al., Fig. 2](https://doi.org/10.1109/16.337449)
-- A uniform trap band gives 85.46 mV/decade at 300 K against 83.63 from the depletion-plus-trap capacitance formula. At 4.2 K a 3.5 meV exponential edge band produces a local 9.15 mV/decade. A separate 1 µeV edge-band test gives 42.0, 41.5 and 40.7 mV/decade over 0.340–0.345 V at 4.2, 1 and 0.1 K. Deep-subthreshold slopes depend on the sampled gate interval.
+- A uniform trap band gives 85.46 mV/decade at 300 K against 83.63 from the depletion-plus-trap capacitance formula. At 4.2 K a 3.5 meV exponential edge band produces a local 9.13 mV/decade. A separate 1 µeV edge-band test gives 36.7, 37.1 and 38.6 mV/decade over 0.340–0.345 V at 4.2, 1 and 0.1 K. Deep-subthreshold slopes depend on the sampled gate interval.
 - A classical 30 nm oxide capacitor reaches 98.77% of oxide capacitance in accumulation and 98.92% in inversion at 300 K. The depletion value agrees with the series formula within 0.03%. A four-contact biased transistor passes the row-sum and independent charge-difference checks.
 - At a sheet density of 1e10 cm⁻², confinement shifts the gate voltage by 80.1 mV at 300 K and 106.3 mV at 4.2 K. Triangular-well estimates are 91.4 and 101.8 mV. Charge peaks at 1.27 nm at both temperatures, compared with 1.36 and 1.29 nm. Quantized transistor transport reaches inversion at 300, 77, 4.2, 1 and 0.1 K.
-
 - In a 7 nm depleted film on 25 nm of buried oxide, the computed back-gate factors are −0.09146 at 300 K and −0.09130 at 4.2 K. A 5 nm film gives a 16.30 meV ground-state shift against the square-well estimate of 16.42 meV.
+
+- Both channel polarities reproduce hand-interpolated constant-current and maximum-gm thresholds, gm/Id, swing and DIBL. The temperature-sweep test compares extracted values with independent runs at both drain biases.
+- Low-frequency electrode charge response reproduces the static capacitance matrix within 1%. A finite trap time of 100 µs produces dispersion around 1.59 kHz. A 10 mV gate step transfers 5.705 and 6.432 nC/cm² at 300 K and 4.2 K respectively, in agreement with the static gate-charge differences. The cold test includes minority densities below 10⁻³⁰⁰ cm⁻³.
+- The lattice heat balance passes at bath temperatures of 1, 4.2 and 300 K. In an 11 nm SOI film on 145 nm of buried oxide with source, drain and back held at 4.2 K, the calculated mean channel rise is 38.4 K at 0.100 mW/µm and 83.4 K at 0.501 mW/µm. The corresponding experimental rises are about 44 and 169 K. The ideal-contact model underestimates heating at the higher power. [Triantopoulos et al., Fig. 5(a)](https://doi.org/10.1109/TED.2019.2919924)
 
 ## What it does not do yet
 

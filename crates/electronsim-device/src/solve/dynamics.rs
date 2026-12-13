@@ -78,6 +78,7 @@ type Populations = Vec<[Population;2]>;
 
 impl Simulation {
     fn dynamic_copy(&self) -> Result<Self> {
+        ensure!(self.heat.is_none(), "dynamic transport requires an isothermal operating point");
         ensure!(!self.material.physics.quantum, "dynamic transport currently requires classical carrier statistics without quantum confinement");
         let mut sim = Self::build(self.device.clone(), self.material.clone(), self.controls.clone(), true)?;
         sim.state = self.state.clone();
@@ -257,6 +258,7 @@ impl Simulation {
         self.bias.clone_from_slice(bias);
         self.hold_contacts();
 
+        let mut polished = false;
         for _ in 0..self.controls.max_iterations.min(80) {
             let mut pop = self.populations();
             let (_,mut scales) = self.coupled_equations(false,None);
@@ -271,9 +273,10 @@ impl Simulation {
             let max = residual.iter().fold(0.0f64, |a,v| a.max(v.abs()));
             // The terminal flux at a conducting reservoir can be more sensitive
             // to roundoff than the internal potentials. Resolve its last update.
-            if max < (1e-5*self.controls.tolerance*self.material.vt).max(3e-16) {
+            if max < self.controls.tolerance*self.material.vt && (polished || max==0.) {
                 return Ok(self.time_contacts(pop,bdf,h,bias));
             }
+            polished = max < self.controls.tolerance*self.material.vt;
             // Bound a Newton update of log density before exponentiation.
             let mut change = 0.0f64;
             for (i,cols) in self.columns.iter().enumerate().filter(|(i,_)| self.geometry.semi[*i]) {
@@ -375,10 +378,28 @@ impl Simulation {
         for bias in levels {
             ensure!(bias.len()==self.bias.len() && bias.iter().all(|v| v.is_finite()),"invalid transient bias");
             let end = time+controls.duration;
+            ensure!(end.is_finite() && end>time,"transient end time is outside floating-point resolution");
             let mut older = None;
+            // An ideal voltage edge can excite fast dielectric and diffusion
+            // modes even when the requested hold spans many decades longer.
             let mut h = controls.duration/16.0;
+            for e in sim.geometry.edges.iter().filter(|e| e.c_semi>0.) {
+                for c in 0..2 {
+                    if sim.solved[c] {
+                        let diffusion_time = e.len*e.len*(sim.bulk_rate[e.a][c]+sim.bulk_rate[e.b][c])/(2.*sim.material.vt);
+                        h = h.min(diffusion_time);
+                    }
+                }
+            }
+            if let Some(t) = sim.material.physics.interface_traps.filter(|t| t.time_constant>0.) {
+                h = h.min(t.time_constant/8.);
+            }
+            // At a later event the earliest representable output is one ulp away.
+            h = h.max(time.next_up()-time);
+            let mut retries = 0;
             while time < end {
                 h = h.min(end-time);
+                ensure!(time+h>time,"transient step is below floating-point resolution at {time} s");
                 let attempt = (|| -> Result<_> {
                     let full = sim.time_step(&old,older.as_ref(),h,bias)?;
                     let (half,_) = sim.time_step(&old,older.as_ref(),h/2.,bias)?;
@@ -392,6 +413,7 @@ impl Simulation {
                 })();
                 match attempt {
                     Ok(((next,current),error)) => {
+                        retries = 0;
                         time += h;
                         trace.push(TimePoint { time,bias:bias.clone(),charge:next.charge.clone(),current,transferred:next.transferred.clone() });
                         older = Some(std::mem::replace(&mut old,next));
@@ -399,7 +421,8 @@ impl Simulation {
                     }
                     Err(e) => {
                         h *= 0.5;
-                        if h < controls.duration*1e-14 || time+h==time { return Err(e.context(format!("transient at {time} s"))); }
+                        retries += 1;
+                        if retries>60 || time+h==time { return Err(e.context(format!("transient at {time} s"))); }
                     }
                 }
             }

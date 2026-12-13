@@ -52,7 +52,7 @@ impl InversionScattering {
     pub fn rate(self, ionized: f64, inverse_length_sq: f64) -> f64 {
         // Conwell & Weisskopf (1950), Phys. Rev. 77, 388: half the mean ion spacing.
         let spacing_inv = 2.0*(self.dopants*ionized).cbrt();
-        let cross = if ionized == 0.0 { 0.0 } else {
+        let cross = if ionized == 0.0 || self.dopants == 0.0 { 0.0 } else {
             (1.0 / ((spacing_inv*spacing_inv + inverse_length_sq)*self.impact*self.impact)).ln_1p()
         };
         (self.lattice + self.neutral*(1.0-ionized) + self.coulomb*ionized*cross).max(self.floor)
@@ -98,4 +98,15 @@ pub(crate) fn coulomb_rate(c: usize, t: f64, dielectric: f64, depth: f64, defect
         sum += 2.0 * s * s * potential * potential;
     }
     1e-4 * defects * 1e4 * mass * mass * sum / (16.0 * Q * HBAR.powi(3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_undoped_host_scatters_only_from_the_lattice() {
+        let rate = InversionScattering::new(0,300.,11.7*8.854e-14,0.,0.,0.);
+        assert_eq!(rate.rate(1.,0.),1./1417.);
+    }
 }

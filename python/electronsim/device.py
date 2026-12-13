@@ -17,7 +17,7 @@ Poisson's equation and the two continuity equations are solved in two
 dimensions with the densities kept as logarithms, so a temperature of 4 K or
 0.1 K needs no extended precision. Lengths are in cm, densities in cm^-3,
 energies in eV and voltages in V. A specification is plain data (`run` takes
-it as a dictionary); `mosfet` and `stack` write it for the two structures.
+it as a dictionary); `mosfet`, `soi` and `stack` construct the respective geometries.
 """
 
 from __future__ import annotations
@@ -121,14 +121,21 @@ class Result:
 
     def admittance(self, contact=None, drive=None) -> np.ndarray:
         """Complex short-circuit Y in S, with axes (bias, frequency, terminal, drive)."""
+        return self._frequency_matrix("y", contact, drive)
+
+    def charge_response(self, contact=None, drive=None) -> np.ndarray:
+        """Complex electrode charge per applied volt in F (F/cm² for stacks), in contact order."""
+        return self._frequency_matrix("charge_response", contact, drive)
+
+    def _frequency_matrix(self, field, contact, drive):
         self.frequencies()
-        parts = np.asarray([[s["y"] for s in p["spectrum"]] for p in self.points])
+        parts = np.asarray([[s[field] for s in p["spectrum"]] for p in self.points])
         y = parts[..., 0] + 1j*parts[..., 1]
         if contact is None and drive is None:
             return y
         drive = contact if drive is None else drive
         if contact not in self.contacts or drive not in self.contacts:
-            raise KeyError("unknown admittance contact")
+            raise KeyError("unknown frequency-response contact")
         return y[:, :, self.contacts.index(contact), self.contacts.index(drive)]
 
     def gate_capacitance(self, gate="gate", drive=None) -> np.ndarray:
@@ -170,7 +177,7 @@ class Result:
         samples = []
         for point, drain in zip(self.points, self._terminal("drain")):
             bias = point["bias"]
-            if any(v != self.points[0]["bias"][name] for name, v in bias.items() if name != "gate"):
+            if any(v != self.points[0]["bias"].get(name) for name, v in bias.items() if name != "gate"):
                 raise ValueError("a transfer sweep needs fixed non-gate biases")
             samples.append(dict(vgs=bias["gate"]-bias["source"], vds=bias["drain"]-bias["source"],
                                 current=drain["current"], ln_current=drain["ln_current"]))

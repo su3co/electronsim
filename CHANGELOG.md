@@ -17,7 +17,7 @@
   depleted SOI adds a back gate and optional two-wall film confinement.
   Transfer curves provide thresholds, gm, gm/Id, windowed swing, DIBL and
   on/off currents, individually or in a temperature sweep. Classical devices
-  support terminal admittance, frequency-dependent gate capacitance, current-gain
+  support terminal admittance, complex electrode charge response, gate capacitance versus frequency, current-gain
   cutoff, finite trap response and adaptive second-order voltage-step transients.
   Optional self-consistent DC lattice heating reports the temperature field,
   electrical dissipation and heat delivered to each thermal contact.

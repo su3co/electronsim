@@ -1,7 +1,7 @@
 //! Figures extracted from a transfer sweep at fixed terminal biases.
 //! Use the log current for ratios, threshold crossings and subthreshold swing.
 use crate::spec::{Output, Spec, run};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::LN_10;
 
@@ -32,7 +32,7 @@ pub fn samples(output: &Output) -> Result<Vec<Sample>> {
     output.points.iter().map(|p| {
         let voltage = |name| p.bias.get(name).copied().ok_or_else(|| anyhow::anyhow!("a transfer sweep needs the {name} contact"));
         for (name, v) in &p.bias {
-            ensure!(name == "gate" || *v == output.points[0].bias[name], "a transfer sweep needs constant {name} bias");
+            ensure!(name == "gate" || output.points[0].bias.get(name) == Some(v), "a transfer sweep needs constant {name} bias");
         }
         let source = voltage("source")?;
         let drain = p.terminals.iter().find(|t| t.contact=="drain").ok_or_else(|| anyhow::anyhow!("missing drain current"))?;
@@ -44,11 +44,12 @@ pub fn samples(output: &Output) -> Result<Vec<Sample>> {
 impl Figures {
     /// Positive DIBL (V/V) means that raising |Vds| lowers |Vth|.
     pub fn dibl(&self, high: &Figures) -> Result<f64> {
+        self.threshold_lowering(high)?.ok_or_else(|| anyhow::anyhow!("the threshold current must lie on both sweeps"))
+    }
+
+    fn threshold_lowering(&self, high: &Figures) -> Result<Option<f64>> {
         ensure!(self.vds*high.vds>0.0 && high.vds.abs()>self.vds.abs(), "DIBL needs increasing drain bias magnitudes of the same polarity");
-        match (self.threshold_cc,high.threshold_cc) {
-            (Some(a),Some(b)) => Ok(self.vds.signum()*(a-b)/(high.vds.abs()-self.vds.abs())),
-            _ => bail!("the threshold current must lie on both sweeps"),
-        }
+        Ok(self.threshold_cc.zip(high.threshold_cc).map(|(a,b)| self.vds.signum()*(a-b)/(high.vds.abs()-self.vds.abs())))
     }
 }
 
@@ -79,7 +80,7 @@ pub fn extract(samples: &[Sample], threshold_current: f64, window: [f64;2]) -> R
     let mut result = Figures { vds, vgs_mid:vec![], gm:vec![], gm_over_id:vec![],
         threshold_cc:None, threshold_gm:None, swing_mv_dec:None, on_current:on.current, off_current:off.current,
         log10_on_current:on.ln_current.map(|l|l/LN_10), log10_off_current:off.ln_current.map(|l|l/LN_10) };
-    let mut best = 0.0;
+    let mut best_log_gm = f64::NEG_INFINITY;
     let mut crossings = [None;3];
     for pair in points.windows(2) {
         let (a,b) = (pair[0],pair[1]);
@@ -92,8 +93,17 @@ pub fn extract(samples: &[Sample], threshold_current: f64, window: [f64;2]) -> R
         let (la,lb) = (a.ln_current.unwrap_or(f64::NEG_INFINITY), b.ln_current.unwrap_or(f64::NEG_INFINITY));
         let delta = lb-la;
         result.gm_over_id.push(2.0*(0.5*delta).tanh()/dv);
-        if gm>best {
-            best = gm;
+        // The tangent intercept remains measurable even when both currents
+        // round to zero. Work with their ratio for a forward transfer curve.
+        if delta>0.0 && a.current*vds.signum()>=0.0 && b.current*vds.signum()>=0.0 {
+            let rise = -(-delta).exp_m1();
+            let log_gm = lb+rise.ln()-dv.abs().ln();
+            if log_gm>best_log_gm {
+                best_log_gm = log_gm;
+                result.threshold_gm = Some(a.vgs-dv*(-delta).exp()/rise-vds/2.0);
+            }
+        } else if gm>0.0 && gm.ln()>best_log_gm {
+            best_log_gm = gm.ln();
             result.threshold_gm = Some(a.vgs-a.current/gm-vds/2.0);
         }
         for (j,target) in [threshold_current,window[0],window[1]].into_iter().enumerate() {
@@ -130,7 +140,7 @@ pub fn temperature_sweep(spec: &Spec, temperatures: &[f64], threshold: f64, wind
             for (bias,point) in high.bias.iter_mut().zip(&base.points) {
                 bias.insert("drain".into(),point.bias["source"]+vds);
             }
-            Some(figures.dibl(&extract(&samples(&run(&high)?)?,threshold,window)?)?)
+            figures.threshold_lowering(&extract(&samples(&run(&high)?)?,threshold,window)?)?
         } else { None };
         table.push(TemperatureRow {temperature:t,figures,dibl});
     }
@@ -153,6 +163,10 @@ mod tests {
             assert!((f.gm_over_id[0]-sign*180./11.).abs()<1e-10);
             assert!((f.swing_mv_dec.unwrap()-100.).abs()<1e-10);
             assert_eq!((f.on_current,f.off_current),(sign*1e-6,sign*1e-9));
+            let mut tiny = p.clone();
+            for s in &mut tiny { s.current = 0.; s.ln_current = s.ln_current.map(|l|l-1000.); }
+            let scaled = extract(&tiny,1e-7,[1e-9,1e-7]).unwrap();
+            assert!((scaled.threshold_gm.unwrap()-f.threshold_gm.unwrap()).abs()<1e-12);
             let mut high = p.clone();
             for s in &mut high { s.vds=sign*0.6; s.vgs-=sign*0.05; }
             assert!((f.dibl(&extract(&high,1e-7,[1e-9,1e-7]).unwrap()).unwrap()-0.1).abs()<1e-12);

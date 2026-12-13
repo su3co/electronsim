@@ -1488,6 +1488,7 @@ impl Simulation {
     /// Quasi-static dQ_i/dV_j, including the signs of the mutual entries.
     /// One coupled factorization and one back-substitution per contact.
     pub fn capacitance(&mut self) -> Result<Vec<Vec<f64>>> {
+        anyhow::ensure!(self.heat.is_none(),"capacitance requires an isothermal operating point");
         let mut ac = self.small_signal();
         let n = ac.matrix.pattern.n;
         let count = self.bias.len();
