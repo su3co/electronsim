@@ -421,7 +421,9 @@ class Cell:
         clock_edge="rise" if kind.endswith("_rising") or kind=="min_pulse_width" else "fall"
         rd=c.ramp(cslew,direction)
         rc=c.ramp(point.get("related_pin_transition",cslew),clock_edge)
-        bound=3*max(rd,rc,self.settle)
+        opposite = "fall" if rising else "rise"
+        return_ramp = c.ramp(cslew, opposite)
+        bound=3*max(rd,rc,self.settle,return_ramp if kind=="min_pulse_width" else 0.)
         # Use the noninverting output to observe the stored bit. Initialize it
         # opposite to the bit to be captured so a missing clock cannot pass.
         out=next(name for name,expr in self.outputs.items() if expr==self.seq.args[0])
@@ -476,7 +478,11 @@ class Cell:
             if pin==clk and s[clk]==a:
                 for dp,bit in self.data_vector(s,target).items():
                     w.edge(dp,bit,start+self.settle,self.fast)
-            kw["pulse"]=dict(source="v_"+pin, center=center,ramp=rd,voltage=c.vdd,high=rising)
+            first = c.levels[direction][0]/c.vdd
+            last = c.levels[opposite][0]/c.vdd
+            kw["pulse"]=dict(source="v_"+pin,center=center,ramp=rd,return_ramp=return_ramp,
+                             leading_fraction=first if rising else 1.-first,
+                             trailing_fraction=1.-last if rising else last,voltage=c.vdd,high=rising)
         else:
             w.edge(clk,1-a if self.latch else a,center,rc,
                    fraction=c.levels[clock_edge][0]/c.vdd)

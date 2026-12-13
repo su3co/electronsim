@@ -130,18 +130,20 @@ def test_cold_flip_flop_has_clock_reset_and_data_constraints_at_the_first_table_
     assert any(r.value > 0 for r in report["records"] if r.quantity == "cell_rise" and r.arc == "CLK")
 
 
-def test_minimum_width_preserves_the_specified_slope_and_full_voltage_swing():
+@pytest.mark.parametrize("first,last,back,width", [(.5,.5,1.,1.), (.3,.4,2.,1.5)])
+def test_minimum_width_preserves_the_specified_slope_and_full_voltage_swing(first,last,back,width):
     import json
     from electronsim import _core
 
     ramp = 1e-9
-    pulse = dict(source="vclk", center=2*ramp, ramp=ramp, voltage=1., high=True)
+    pulse = dict(source="vclk", center=2*ramp, ramp=ramp, return_ramp=back*ramp,
+                 leading_fraction=first, trailing_fraction=last, voltage=1., high=True)
     # This receiver would recognize a 60% amplitude runt. A full-swing clock
-    # at this slope still needs one ramp between its half-supply crossings.
+    # must reach its rail between the two specified input thresholds.
     point = dict(stop=7*ramp, step=ramp/20, pulse=pulse,
                  measures=[dict(signal="v(clk)", kind="max")],
                  search=dict(low=0., high=3*ramp, resolution=ramp/200, quiet=[1., .6]))
     body = [dict(netlist="clock pulse\nVclk clk 0 0\nR clk 0 1k\n",
                  states=[dict(initial={}, points=[point])])]
     got = json.loads(_core.characterize_batch(json.dumps(body), [], 1))[0][0][0]
-    assert got["values"] == pytest.approx([ramp], abs=1e-15)
+    assert got["values"] == pytest.approx([width*ramp], abs=1e-15)

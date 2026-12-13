@@ -35,9 +35,18 @@ struct Search {
     quiet:Option<[f64;2]>, // sign, threshold: sign*(value-threshold) >= 0
 }
 
-/// A fixed-slope pulse, with width between its half-supply crossings.
+/// Width is the interval between the two reference input thresholds.
 #[derive(Deserialize)]
-struct Pulse { source:String, center:f64, ramp:f64, voltage:f64, high:bool }
+struct Pulse {
+    source:String, center:f64, ramp:f64, return_ramp:f64, voltage:f64, high:bool,
+    leading_fraction:f64, trailing_fraction:f64,
+}
+
+impl Pulse {
+    fn minimum_width(&self) -> f64 {
+        self.ramp*(1.-self.leading_fraction)+self.return_ramp*self.trailing_fraction
+    }
+}
 
 #[derive(Deserialize)]
 struct Measure {
@@ -114,13 +123,15 @@ fn measure(circuit:&Circuit, bias:&[f64], indices:&[usize], p:&Point, offset:f64
             Some(Waveform::Pwl{points})=>points,None=>vec![(0.,src.dc)],_=>bail!("unexpected pulse source waveform")
         };
         let (t,r)=(pulse.center,pulse.ramp);
-        ensure!(offset>=r && r>0. && points.last().unwrap().0<t-r/2. && points.last().unwrap().1==v(0.),"invalid full-swing pulse");
-        points.push((t-r/2.,v(0.)));
-        points.push((t+r/2.,v(1.)));
-        if offset>r {
-            points.push((t+offset-r/2.,v(1.)));
+        let start=t-r*pulse.leading_fraction;
+        ensure!(r>0. && pulse.return_ramp>0. && offset>=pulse.minimum_width() &&
+                points.last().unwrap().0<start && points.last().unwrap().1==v(0.),"invalid full-swing pulse");
+        points.push((start,v(0.)));
+        points.push((t+r*(1.-pulse.leading_fraction),v(1.)));
+        if offset>pulse.minimum_width() {
+            points.push((t+offset-pulse.return_ramp*pulse.trailing_fraction,v(1.)));
         }
-        points.push((t+offset+r/2.,v(0.)));
+        points.push((t+offset+pulse.return_ramp*(1.-pulse.trailing_fraction),v(0.)));
         src.wave=Some(Waveform::Pwl{points});
     }
     for (name,&load) in &p.loads {
@@ -151,10 +162,9 @@ fn point(c:&Circuit,bias:&[f64],names:&[String],p:&Point,runs:&mut usize) -> Res
         return Ok(json!({"values":v,"runs":runs}));
     };
     ensure!(s.low<s.high && s.resolution>0., "invalid constraint bracket");
-    // Two full-swing linear edges of specified slope require at least one
-    // ramp duration between their midpoints. Directly test that shortest
-    // pulse: if it captures, there is no shorter admissible waveform.
-    let (mut lo,mut hi)=(p.pulse.as_ref().map_or(s.low,|p|s.low.max(p.ramp)),s.high);
+    // Even with no plateau the two specified threshold crossings have a
+    // finite separation. Test that shortest full-swing pulse directly.
+    let (mut lo,mut hi)=(p.pulse.as_ref().map_or(s.low,|p|s.low.max(p.minimum_width())),s.high);
     ensure!(lo<hi,"constraint bracket is shorter than the full-swing ramp");
     let reference=trial(hi)?;
     let delay=|v:&[Option<f64>]| Some(v.get(1).copied().flatten()? - v.first().copied().flatten()?);
@@ -167,7 +177,7 @@ fn point(c:&Circuit,bias:&[f64],names:&[String],p:&Point,runs:&mut usize) -> Res
     } else {delay(v).is_some_and(|d| d<=limit)};
     ensure!(passes(&reference),"safe end of constraint bracket failed");
     if passes(&trial(lo)?) {
-        ensure!(p.pulse.as_ref().is_some_and(|p|lo==p.ramp),"unsafe end of constraint bracket passed");
+        ensure!(p.pulse.as_ref().is_some_and(|p|lo==p.minimum_width()),"unsafe end of constraint bracket passed");
         return Ok(json!({"values":[lo],"runs":runs}));
     }
     while hi-lo>s.resolution {
