@@ -43,3 +43,27 @@ def test_measured_low_drain_transfer_agrees_with_the_report_plot(pdk, polarity, 
     # Read from the measured markers at the end of the zero-body-bias
     # traces on pages 70 (nMOS) and 64 (pMOS) of the kit's LV reports.
     assert sign*curve["id"][i]*1e6 == pytest.approx(840 if sign == 1 else 250, rel=.05)
+
+
+def test_psp_baseline_uses_measured_geometry_bias_sign_and_temperature(pdk):
+    import runpy
+    from electronsim import Circuit
+    example = runpy.run_path(str(Path(__file__).resolve().parents[1]/"examples/cryo_recenter.py"))
+    library = pdk/"libs.tech/ngspice/osdi/psp103.osdi"
+    if not library.is_file():
+        pytest.skip("PSP 103 OSDI library is absent")
+    path = next((pdk/"libs.doc/meas/MOS/SG13_pmosXm1Y3").glob("*10u0_L0u13*~dc_idvg~233K.mdm"))
+    m = read_mdm(path)
+    curve = m.curves[0]
+    drain, gate, source, body = curve["volts"][-1]
+    point = Circuit(f'''.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt
+.temp -40
+Vd d 0 {drain}
+Vg g 0 {gate}
+Vs s 0 {source}
+Vb b 0 {body}
+Xd d g s b sg13_lv_pmos w=10u l=130n ng=1 ad={m.instance["ad"]} as={m.instance["as"]} pd={m.instance["pd"]} ps={m.instance["ps"]}
+''', osdi=[str(library)]).op()
+    simulated = example["psp_current"](pdk, library, m, curve)
+    assert simulated[-1] < 0
+    assert simulated[-1] == pytest.approx(-point["i(vd)"], rel=1e-6)
