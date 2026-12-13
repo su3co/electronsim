@@ -600,19 +600,37 @@ At each 4.2 K corner the critical path runs from the launch register through 13 
 
 All three paths meet the 10% cross-check against their transistor models. These results assume the room-temperature physical process shifts persist on cooling. SG13G2 has no cold silicon timing data for this comparison. [Synthesis and timing example](../../examples/cryo_design_timing.py)
 
-The same command accepts a larger design. The PicoRV32 processor (ISC licence, not included; pass `--design picorv32.v --top picorv32`) maps to 8,157 cells with 1,597 flip-flops on 153,963 µm², and all thirteen libraries are timed in under a minute. **Its periods are not yet usable.** The synthesis script does not buffer high-fanout nets. With the kit's typical library, OpenSTA reports six outputs above the 0.3 pF load limit, four of them flip-flops driving 1.3 to 2.5 pF, and 1,113 inputs above the 2.5 ns slew limit. The critical path starts at one of those flip-flops, so most of its delay is extrapolated beyond the characterised tables: 3.35 ns of 4.63 ns at 4.2 K.
+PicoRV32 maps to 8,353 cells on 155,697.71 µm², including 1,597 flip-flops and 196 added buffers. Pass a local copy of the ISC-licensed RTL with `--design picorv32.v --top picorv32`. After technology mapping, synthesis sizes overloaded drivers and divides larger loads among buffers using sink capacitance and driver slew tables from every selected library. A common netlist allows a direct comparison across supply and temperature. The accumulator requires no repairs.
 
-| Library | Minimum period (ps) | 4.2 K path, OpenSTA / transistor (ps) | Transistor vs OpenSTA |
+OpenSTA reports **zero maximum capacitance and maximum slew violations in all thirteen libraries**. The last column identifies lookups below a table’s first knot on the path setting the period. Loads are in fF and slews in ps. All measured path coordinates fall within the upper bounds.
+
+| Library | Minimum period (ps) | Below the first knot |
+|---|---:|---|
+| typ_1p20V_25C | 5480.45 | None |
+| psp_298p15K | 5245.12 | None |
+| card_300K | 4477.26 | None |
+| card_77K | 3512.33 | None |
+| card_4p2K | 3017.03 | Slew 16.45 (minimum 18.6) |
+| slow_1p08V_125C | 8754.29 | None |
+| card_ss_4p2K | 5416.85 | Load 0.91 (minimum 1) |
+| card_ss_77K | 6233.21 | Load 0.92 (minimum 1) |
+| psp_ss_398p15K | 8339.98 | None |
+| fast_1p32V_m40C | 3649.79 | None |
+| card_ff_4p2K | 2019.81 | Slew 13.03 (minimum 18.6) |
+| card_ff_77K | 2333.43 | Slew 15.17 (minimum 18.6) |
+| psp_ff_233p15K | 3541.75 | None |
+
+At typical supply the PSP period is 4.29% shorter than the kit period, down from 24.1% before repair. Substituting the kit’s input capacitances and their rise/fall ranges into the PSP library raises its period from 5,245.12 to 5,420.11 ps on the same netlist. Pin load accounts for 175.00 ps of the 235.33 ps difference. The remaining 60.34 ps comes from the timing tables at matched loads.
+
+The five worst register paths end at the same five distinct pins in each 4.2 K process corner. Entries give OpenSTA and transistor clock-to-D in ps. The largest difference is 2.90% at slow process. Reconvergent side inputs connect to their upstream transistor net when the other side inputs keep the arc sensitised for either logic value.
+
+| Endpoint | Typical | Slow | Fast |
 |---|---:|---:|---:|
-| Kit TT, 25 °C | 9002.91 | | |
-| PSP TT, 25 °C | 6831.70 | | |
-| Card TT, 300 K | 6733.25 | | |
-| Card TT, 77 K | 5425.66 | | |
-| Card TT, 4.2 K | 4711.98 | 4633.00 / 4059.01 | −12.4% |
-| Card SS, 4.2 K | 8521.43 | 8388.00 / 7657.18 | −8.7% |
-| Card FF, 4.2 K | 3282.17 | 3245.00 / 2819.61 | −13.1% |
-
-Two of the three transistor cross-checks miss the 10% target. The 24% gap between the kit and PSP typical libraries also comes from that net: the pin capacitances measured here are 14% below the kit's in the median, which lowers its load from 2.41 to 1.73 pF, and the extrapolation multiplies the difference. Buffering high-fanout nets and reporting load and slew violations come before any timing claim for a design of this size.
+| `_14244_/D` | 2944 / 2872.67 | 5265 / 5117.06 | 1978 / 1959.41 |
+| `_14243_/D` | 2924 / 2848.58 | 5227 / 5075.39 | 1966 / 1942.17 |
+| `_14242_/D` | 2881 / 2814.73 | 5150 / 5010.63 | 1937 / 1920.26 |
+| `_14241_/D` | 2828 / 2756.02 | 5056 / 4911.34 | 1901 / 1878.85 |
+| `_14240_/D` | 2784 / 2719.59 | 4977 / 4842.68 | 1871 / 1854.87 |
 
 ## Circuits with an extracted card
 
