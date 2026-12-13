@@ -490,7 +490,7 @@ With `--counter`, OpenSTA reads a VCD built from interpolated half-supply crossi
 | Typical card, 77 K | 320.29 | 141.70 |
 | Typical card, 4.2 K | 297.03 | 139.86 |
 
-The largest OpenSTA term is internal power. For example, at 300 K the card library gives 271.69 fJ internal, 17.63 fJ switching and 0.0026 fJ leakage per clock. Conditional clock-pin and both complementary output-pin tables measure whole-cell supply energy in separate experiments. The accumulated internal energy is sensitive to that attribution and to state correlations. Transistor measurements remain the reference for absolute power.
+The largest OpenSTA term is internal power. For example, at 300 K the card library gives 271.69 fJ internal, 17.63 fJ switching and 0.0026 fJ leakage per clock. Conditional clock-pin and both complementary output-pin tables measure whole-cell supply energy in separate experiments. The accumulated internal energy is sensitive to that attribution and to state correlations. Separate branch-current probes locate the 300 K excess in the flip-flops. The four physical supplies consume 48.32, 32.04, 24.54 and 20.30 fJ per count, totalling 125.20 fJ. OpenSTA attributes 266.12 fJ to the sequential instances. The six combinational cells consume 23.39 fJ in the transient and 23.21 fJ in OpenSTA. Two active-clock conditions that change the stored bit have scalar zero input rise power in the kit. Measuring the complete supply event also on that input assigns energy already seen at its outputs. The full kit typical library, evaluated with the same 300 K card activity as a control, reports 375.17 fJ per count. Transistor measurements remain the reference for absolute power.
 
 ### Process corners
 
