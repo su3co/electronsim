@@ -228,3 +228,29 @@ def test_corner_libraries_select_their_voltage_temperature_and_model(pdk):
         model,t,include,osdi=next(example["corners"](pdk,"psp",None,temp,process=corner))
         assert model=="psp" and t==pytest.approx(kelvin)
         assert f"mos_{corner}" in include and osdi[0].is_file()
+
+
+def test_kit_corner_changes_have_the_expected_polarity_and_layout_scaling(pdk, monkeypatch):
+    import json
+    examples = Path(__file__).resolve().parents[1]/"examples"
+    monkeypatch.syspath_prepend(str(examples))
+    from cryo_process import multipliers, psp_transfer, threshold
+    from cryo_recenter import layout_capacitances
+    models=pdk/"libs.tech/ngspice/models/cornerMOSlv.lib"
+    if not models.is_file() or not (pdk/"libs.tech/ngspice/osdi/psp103.osdi").is_file():
+        pytest.skip("SG13G2 PSP corner models are absent")
+    for pol in ("n","p"):
+        typical=multipliers(models,"tt",pol)
+        curves=psp_transfer(pdk,pol,"tt")
+        card=json.loads((examples/f"data/sg13-cryo/{pol}mos.json").read_text())
+        area,perimeter,_=layout_capacitances(pdk,pol,card)
+        for process in ("ss","ff","sf","fs"):
+            corner=multipliers(models,process,pol)
+            ratios={k:corner[k]/v for k,v in typical.items() if v}
+            curve=psp_transfer(pdk,pol,process)
+            slow=process[0 if pol=="n" else 1]=="s"
+            assert (threshold(curve,1e-6)>threshold(curves,1e-6))==slow
+            assert (curve[1][-1]<curves[1][-1])==slow
+            a,b,_=layout_capacitances(pdk,pol,card,ratios)
+            assert a/area==pytest.approx(ratios["cjorbot"])
+            assert b/perimeter==pytest.approx(ratios["cjorsti"])

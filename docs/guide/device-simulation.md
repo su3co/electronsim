@@ -492,6 +492,16 @@ With `--counter`, OpenSTA reads a VCD built from interpolated half-supply crossi
 
 The largest OpenSTA term is internal power. For example, at 300 K the card library gives 271.69 fJ internal, 17.63 fJ switching and 0.0026 fJ leakage per clock. Conditional clock-pin and both complementary output-pin tables measure whole-cell supply energy in separate experiments. The accumulated internal energy is sensitive to that attribution and to state correlations. Transistor measurements remain the reference for absolute power.
 
+### Process corners
+
+The kit names its timing files slow (1.08 V, 125 °C) and fast (1.32 V, −40 °C). The Liberty headers give the operating conditions. The local kit supplies no characterisation deck identifying the exact model include. The PSP comparisons pair these files with the identically named slow/slow and fast/fast transistor sections, respectively. Select them with `cryo_liberty.py --process ss` or `--process ff`. The mixed SF and FS processes use the nominal 1.20 V supply and the typical file's axes because the kit supplies no mixed Liberty reference.
+
+`cryo_process.py --pdk DIR --sections TYPICAL --out OUTPUT` transfers the four PSP process shifts to the calibrated nMOS and pMOS sections. At 300 K, the 130 nm × 10 µm devices use |VDS| = 1.20 V. Threshold is measured at 100 nA/µm and on-current at |VGS| = 1.20 V. The calibration matches the **absolute corner-minus-typical** shift of each quantity, retaining the measured typical-process calibration and its residual errors.
+
+The oxide thickness and external access resistance follow the corner-to-typical ratios of `toxo` and `rsw1`. An effective surface-implant density represents changes to PSP's surface-potential and electrostatic terms (`dphib*` and `ctl`). A multiplier of the silicon saturation velocity represents the residual change in high-field drive, including mobility and velocity terms (`themuo`, `thesat*` and width dependence). These two fitted quantities describe the 130 nm DUT and cannot uniquely identify changes to a fabricated implant or transport coefficient. The external junction area and perimeter capacitances follow `cjorbot`, `cjorsti` and `cjorgat`. The per-side Miller estimate scales inversely with `toxovo`. The gate leakage and the empirical narrow-width threshold correction retain their typical calibrations.
+
+All lengths and temperatures use the same physical changes. No cold SG13G2 process-corner device or timing measurements are available. The cold distributions are extrapolations. [Extraction example](../../examples/cryo_process.py)
+
 ## Circuits with an extracted card
 
 Place the two bulk JSON cards beside this netlist and run a DC sweep. Circuit temperatures use degrees Celsius, so this example uses a 4.2 K bath.

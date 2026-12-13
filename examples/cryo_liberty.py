@@ -34,7 +34,8 @@ def distribution(records):
 
 
 # Supply and temperature for measurement come from the selected Liberty.
-REFERENCE = {"tt":"typ_1p20V_25C", "ss":"slow_1p08V_125C", "ff":"fast_1p32V_m40C"}
+REFERENCE = {"tt":"typ_1p20V_25C", "ss":"slow_1p08V_125C", "ff":"fast_1p32V_m40C",
+             "sf":"typ_1p20V_25C", "fs":"typ_1p20V_25C"}  # Mixed processes use the nominal supply and axes.
 
 
 def library_name(model, process, t):
@@ -116,7 +117,7 @@ def main():
     ap.add_argument("--temperature",nargs="+",type=float,help="kelvin, default 300, 77 and 4.2 for cards")
     ap.add_argument("--threads",type=int,default=4,choices=range(1,33),metavar="N")
     ap.add_argument("--model",choices=("both","card","psp"),default="both")
-    ap.add_argument("--process",choices=REFERENCE,default="tt",help="select the typical, slow or fast process")
+    ap.add_argument("--process",choices=REFERENCE,default="tt",help="select the process; mixed corners use the typical supply and reference axes")
     ap.add_argument("--card-dir",type=Path,help="directory of the selected process substitution")
     ap.add_argument("--sta",help="OpenSTA executable (default: sta on PATH)")
     ap.add_argument("--counter",action="store_true",help="compare counter STA and transistor timing")

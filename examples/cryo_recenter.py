@@ -285,7 +285,7 @@ def validate(pdk, pol, sections, *, lengths=False):
               "counts", int(ns), int(nw), "wrong sign", int(wrong), "excluded", int(excluded))
 
 
-def cold_curves(section):
+def cold_curves(section, *, workers=None):
     """IV at external bias and zero-drain quasi-static Cgg of the calibrated grid."""
     structure = section["structure"]
     sign = 1 if structure["polarity"] == "n" else -1
@@ -332,7 +332,7 @@ def cold_curves(section):
                 v, current = np.vstack((v,x))[order], np.r_[current,y][order]
         return dict(temperature=t, volts=v.tolist(), id=current.tolist())
 
-    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+    with ThreadPoolExecutor(max_workers=workers or min(8, os.cpu_count() or 1)) as pool:
         return list(pool.map(simulate, jobs))
 
 
@@ -380,7 +380,7 @@ def extract_card(curves, pol, length_um=.13):
     return fit["card"]
 
 
-def layout_capacitances(pdk, pol, card):
+def layout_capacitances(pdk, pol, card, ratios=None):
     """Charge-equivalent 27 °C parasitics over the 1.2 V switching range."""
     folder = pdk/f"libs.doc/meas/MOS/SG13_{pol}mosXm1Y3"
     sign = 1 if pol=="n" else -1
@@ -407,6 +407,12 @@ def layout_capacitances(pdk, pol, card):
     # The process specification lists the per-side Miller capacitance per
     # unit width. Include only the portion absent from the extracted overlap.
     miller = .36e-9 if pol=="n" else .35e-9
+    if ratios:
+        area *= ratios["cjorbot"]
+        if ratios["cjorsti"] != ratios["cjorgat"]:
+            raise ValueError("the measured perimeter does not separate STI and gate edges")
+        sidewall *= ratios["cjorsti"]
+        miller /= ratios["toxovo"]
     fringe = max(0., miller - card["overlap"]/(card["width_um"]*1e-6))
     return area, sidewall, fringe
 
@@ -474,7 +480,7 @@ def card_filename(pol, nm):
     return f"{pol}mos.json" if nm == 130 else f"{pol}mos-{nm}nm.json"
 
 
-def substitution(pdk, cards):
+def substitution(pdk, cards, layout_ratios=None):
     """A standalone SPICE include with a distinct model for each drawn length."""
     lines = ["* SG13G2 LV cold substitution from calibrated device grids and 300 K layout C-V"]
     for pol, lengths in cards.items():
@@ -487,7 +493,7 @@ def substitution(pdk, cards):
             if card["polarity"] != pol or abs(card["length_um"]*1000-nm) > 1e-9:
                 raise ValueError(f"{pol}MOS {nm} nm card has incompatible reference geometry")
             name = f"sg13_cryo_{pol}_{nm}"
-            area, sidewall, fringe = layout_capacitances(pdk, pol, card)
+            area, sidewall, fringe = layout_capacitances(pdk, pol, card, (layout_ratios or {}).get(pol))
             parameters = dict(card)
             threshold = parameters.pop("vth0")
             lines.append(device.ekv_model(name,parameters).removesuffix(")") + f" vth0={{{threshold}+dwth}})")
