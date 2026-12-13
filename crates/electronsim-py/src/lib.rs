@@ -181,6 +181,25 @@ fn device_temperature_sweep(py: Python<'_>, spec: &str, temperatures: Vec<f64>, 
     serde_json::to_string(&table).map_err(|e| err(e.into()))
 }
 
+#[pyfunction]
+fn device_extract_ekv(py:Python<'_>, curves:&str, settings:&str) -> PyResult<String> {
+    py.detach(|| -> anyhow::Result<_> {
+        let curves:Vec<electronsim_device::extract::Curve> = serde_json::from_str(curves)?;
+        let fit = electronsim_device::extract::extract(&curves,&serde_json::from_str(settings)?)?;
+        Ok(serde_json::to_string(&fit)?)
+    }).map_err(err)
+}
+
+#[pyfunction]
+fn device_evaluate_ekv(py:Python<'_>, card:&str, t:f64, volts:Vec<[f64;4]>) -> PyResult<String> {
+    py.detach(|| -> anyhow::Result<_> {
+        let card:electronsim_core::models::cryo_ekv::Card = serde_json::from_str(card)?;
+        card.validate()?;
+        let points = volts.into_iter().map(|v| card.evaluate(t,v)).collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(serde_json::to_string(&points)?)
+    }).map_err(err)
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -194,6 +213,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(command, m)?)?;
     m.add_function(wrap_pyfunction!(device_figures, m)?)?;
     m.add_function(wrap_pyfunction!(device_temperature_sweep, m)?)?;
+    m.add_function(wrap_pyfunction!(device_extract_ekv, m)?)?;
+    m.add_function(wrap_pyfunction!(device_evaluate_ekv, m)?)?;
     m.add_function(wrap_pyfunction!(device_run, m)?)?;
     Ok(())
 }

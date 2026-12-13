@@ -29,7 +29,7 @@ import numpy as np
 
 from . import _core
 
-__all__ = ["run", "mosfet", "soi", "stack", "sweep", "temperature_sweep", "Result"]
+__all__ = ["run", "mosfet", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "Result"]
 
 
 class Result:
@@ -203,6 +203,17 @@ class Result:
         the central column, in V/cm."""
         return self._carrier_values("effective_field", carrier)
 
+    def extraction_curve(self, temperature, *, current=True, capacitance=False):
+        """Build fit arrays at this run's temperature. The SOI back gate occupies B."""
+        body = "back" if "back" in self.contacts else "body"
+        curve = {"temperature": float(temperature),
+                 "volts": np.column_stack([self.voltage(k) for k in ("drain", "gate", "source", body)]).tolist()}
+        if current:
+            curve["id"] = self.current("drain").tolist()
+        if capacitance:
+            curve["cgg"] = self.capacitance("gate").tolist()
+        return curve
+
     def figures(self, threshold_current: float = 1e-7, window=(1e-12, 1e-8)) -> dict:
         """Extract signed currents, thresholds in V, interval gm in S and gm/Id in 1/V.
         Currents specifying crossings are positive magnitudes in amperes."""
@@ -306,3 +317,23 @@ def sweep(contact: str, values, **fixed: float) -> list[dict]:
 def temperature_sweep(spec: dict, temperatures, *, threshold_current=1e-7, window=(1e-12, 1e-8), high_vds=None) -> list[dict]:
     """Run the same transfer specification at each temperature, optionally extracting DIBL."""
     return json.loads(_core.device_temperature_sweep(json.dumps(spec), list(temperatures), threshold_current, window, high_vds))
+
+def extract_ekv(curves, *, initial=None, width_um=1., floor_current=1e-15, weak_current=1e-7):
+    """Fit one geometry-specific JSON card to measured or simulated curves across temperatures.
+    Each curve has temperature, volts (D,G,S,B rows), and id in A and/or cgg in F.
+    Current classification thresholds are absolute amperes per micrometre of width."""
+    data = []
+    for curve in curves:
+        row = dict(curve)
+        for k in ("volts", "id", "cgg"):
+            if k in row:
+                row[k] = np.asarray(row[k], dtype=float).tolist()
+        data.append(row)
+    options = dict(initial={} if initial is None else initial, width_um=width_um,
+                   floor_current=floor_current, weak_current=weak_current)
+    return json.loads(_core.device_extract_ekv(json.dumps(data), json.dumps(options)))
+
+
+def evaluate_ekv(card, temperature, volts):
+    """Evaluate a compact card on rows of terminal voltages in D,G,S,B order."""
+    return json.loads(_core.device_evaluate_ekv(json.dumps(card), temperature, np.asarray(volts, dtype=float).tolist()))

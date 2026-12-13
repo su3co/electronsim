@@ -247,3 +247,34 @@ def test_channel_diffusion_and_distributed_traps_follow_the_long_channel_limits(
         assert r.noise("drain")[0, 0].real/thermal == pytest.approx(1., rel=0.01)
         if t == 300:
             assert r.noise("drain")[1, 0].real/thermal == pytest.approx(2/3, rel=0.10)
+
+
+def test_measured_arrays_recover_a_p_channel_card_and_report_fit_uncertainty():
+    target = {"polarity": "p", "vth0": 0.46, "vth_linear": -0.10, "vth_gap": -0.04,
+              "slope": 1.19, "tail_ev": 0.003, "beta0": 0.0033, "phonon": 0.8,
+              "theta": 0.6, "roughness": 1.2, "velocity": 0.9, "dibl": 0.025,
+              "cox_wl": 3.8e-15, "overlap": 1.3e-16}
+    curves = []
+    for t in (4.2, 77., 300.):
+        for vd in (-0.02, -0.4):
+            v = np.array([[vd, vg, 0., 0.] for vg in np.linspace(0., -1.1, 22)])
+            op = device.evaluate_ekv(target, t, v)
+            curves.append({"temperature": t, "volts": v, "id": [p["id"] for p in op],
+                           "cgg": [p["dq_dv"][1][1] for p in op]})
+    fit = device.extract_ekv(curves, initial={"polarity": "p"})
+    assert fit["converged"] and fit["card"]["polarity"] == "p"
+    for k in target.keys() - {"polarity"}:
+        assert fit["card"][k] == pytest.approx(target[k], rel=0.01, abs=0.)
+        assert fit["standard_errors"][k] is not None
+    assert {r["quantity"] for r in fit["residuals"]} == {"weak_current", "strong_current", "gate_capacitance"}
+    assert max(abs(r["residual"]) for r in fit["residuals"]) < 1e-5
+    with pytest.raises(RuntimeError, match="invalid measurement array"):
+        device.extract_ekv([dict(curves[0], cgg=[1.])])
+
+
+def test_an_soi_result_exports_the_back_contact_as_the_fourth_terminal():
+    r = device.soi(77, [{"gate": 0.6, "drain": 0.02, "back": -0.1}], controls={"capacitance": True})
+    curve = r.extraction_curve(77, capacitance=True)
+    assert curve["volts"] == [[0.02, 0.6, 0., -0.1]]
+    assert curve["temperature"] == 77 and curve["id"] == list(r.current("drain"))
+    assert curve["cgg"] == list(r.capacitance("gate"))

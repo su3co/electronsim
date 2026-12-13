@@ -288,6 +288,7 @@ dependencies = [
  "faer",
  "num-complex",
  "rayon",
+ "rmpfit",
  "serde",
  "serde_json",
 ]
@@ -1368,6 +1369,12 @@ name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
+
+[[package]]
+name = "rmpfit"
+version = "2.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61612e393bf9916f7cd6c7f91d45986f3613bedb67b2b5064b09d4399e9a9775"
 
 [[package]]
 name = "rustc-hash"
