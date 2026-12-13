@@ -256,6 +256,31 @@ def test_kit_corner_changes_have_the_expected_polarity_and_layout_scaling(pdk, m
             assert b/perimeter==pytest.approx(ratios["cjorsti"])
 
 
+@pytest.mark.parametrize("process", ["ss","ff","sf","fs"])
+def test_corner_cards_regenerate_their_include_and_keep_the_300k_shift(process,pdk,monkeypatch):
+    import json
+    examples=Path(__file__).resolve().parents[1]/"examples"
+    monkeypatch.syspath_prepend(str(examples))
+    from cryo_recenter import CELL_LENGTHS, card_filename, substitution
+    from cryo_process import psp_transfer, threshold
+    if not (pdk/"libs.tech/ngspice/osdi/psp103.osdi").is_file():
+        pytest.skip("SG13G2 PSP models are required")
+    data=examples/"data/sg13-cryo"/process
+    cards={}
+    ratios={}
+    for pol,lengths in CELL_LENGTHS.items():
+        cards[pol]={n:json.loads((data/card_filename(pol,n)).read_text()) for n in lengths}
+        report=json.loads((data/f"shifts-{pol}.json").read_text())
+        ratios[pol]=report["ratios"]
+        curve=psp_transfer(pdk,pol,process)
+        typical=psp_transfer(pdk,pol,"tt")
+        target_v=1000*(threshold(curve,1e-6)-threshold(typical,1e-6))
+        target_i=(curve[1][-1]-typical[1][-1])*1e5
+        assert abs(report["grid"]["threshold_mv"]-target_v)<10.
+        assert report["grid"]["ion_ua_um"]==pytest.approx(target_i,rel=.03)
+    assert substitution(pdk,cards,ratios)==(data/"sg13_lv.spice").read_text()
+
+
 def test_mismatch_wrapper_draws_independent_reproducible_devices(pdk,monkeypatch):
     import json
     from electronsim import Circuit
