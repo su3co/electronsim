@@ -43,7 +43,7 @@ pub enum Request {
     Phasenoise { orbit:Option<crate::periodic::PssOptions>, offsets:Vec<f64> },
     Pac { #[serde(flatten)] rf: RfSweep, input: String },
     Ptf { #[serde(flatten)] rf: RfSweep, output:String, reference:Option<String> },
-    Pnoise { #[serde(flatten)] rf: RfSweep, #[serde(default)] method:crate::conversion::NoiseMethod, input:String, output:String, reference:Option<String> },
+    Pnoise { #[serde(flatten)] rf: RfSweep, #[serde(default)] method:crate::conversion::NoiseMethod, sample:Option<crate::conversion::Sample>, input:String, output:String, reference:Option<String> },
     Hb { #[serde(flatten)] options:crate::harmonic::HbOptions },
     Pss { #[serde(flatten)] options: crate::periodic::PssOptions },
     Op,
@@ -124,8 +124,8 @@ impl Request {
             Request::Pac { rf,input } => rf.analysis(e,crate::conversion::Probe::Ac(input.clone()))?,
             Request::Ptf { rf,output,reference } => rf.analysis(e,crate::conversion::Probe::Transfer {
                 out:node_of(e,output)?,reference:node_of(e,reference.as_deref().unwrap_or("0"))? })?,
-            Request::Pnoise { rf,input,output,reference,method } => rf.analysis(e,crate::conversion::Probe::Noise {
-                method:*method,input:input.clone(),out:node_of(e,output)?,reference:node_of(e,reference.as_deref().unwrap_or("0"))? })?,
+            Request::Pnoise { rf,input,output,reference,method,sample } => rf.analysis(e,crate::conversion::Probe::Noise {
+                sample:*sample,method:*method,input:input.clone(),out:node_of(e,output)?,reference:node_of(e,reference.as_deref().unwrap_or("0"))? })?,
             Request::Hb { options } => Analysis::Hb(options.clone()),
             Request::Pss { options } => Analysis::Pss(options.clone()),
             Request::Op => Analysis::Op,

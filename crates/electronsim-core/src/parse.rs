@@ -1383,7 +1383,7 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             let probe = if card==".ptf" { Probe::Transfer {out,reference} } else {
                 if args.is_empty() { bail!("{card} needs an input source"); }
                 let input = args.remove(0);
-                if card==".pac" { Probe::Ac(input) } else { Probe::Noise {out,reference,input,method} }
+                if card==".pac" { Probe::Ac(input) } else { Probe::Noise {out,reference,input,method,sample:None} }
             };
             if !(5..=6).contains(&args.len()) && !(card==".pnoise" && method==crate::conversion::NoiseMethod::Time && args.len()==4) { bail!("{card} takes a sweep, points, fstart, fstop, sideband count and optional output band"); }
             let integer = |n:f64| -> Result<isize> { if !n.is_finite() || n.fract()!=0. { bail!("expected an integer, got {n}"); } Ok(n as isize) };

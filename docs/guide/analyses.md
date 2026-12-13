@@ -253,6 +253,17 @@ PSP induced gate noise remains unresolved through 63 sidebands because its
 internal conductance switches by many orders of magnitude. The example
 checks mesh convergence before reporting a noise figure.
 
+For a sampled output, `Circuit.sampled_noise(output, phase, sweep, points, fstart, fstop)`
+computes the voltage spectrum observed once per period. Phase is a fraction
+of a cycle. `Circuit.edge_jitter(output, threshold, sweep, points, fstart, fstop,
+edge="rising")` locates the first crossing of that polarity and integrates the
+sampled voltage spectrum over the requested frequency interval, up to half the
+clock frequency. The two orbit points bracketing the crossing also give its
+slope. The metadata contain `rms_jitter` in seconds and `jitter_variances` in
+s² per independent source. The variances add. Refine both the orbit and the
+frequency integral. `examples/driven_clock_noise.py` constructs the four-stage
+fan-out-of-four buffer, including receiver transistor loads at every stage.
+
 ## Oscillator phase noise
 
 Follow a free-running `.pss` with `.phasenoise offset [offset ...]`.

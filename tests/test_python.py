@@ -362,6 +362,18 @@ def test_driven_noise_uses_the_step_adjoint_and_preserves_the_fourier_solver():
         assert shifted["gain2"][0] == pytest.approx(.25)
 
 
+def test_sampled_edge_jitter_refers_voltage_noise_to_the_crossing_slope():
+    c=es.Circuit("Vclk in 0 sin(0 1 1meg)\nR1 in x 100\nC1 x 0 20p\n.pss auto steps=128")
+    edge=c.edge_jitter("x",0,"lin",8,100.,5e5)
+    sampled=c.sampled_noise("x",edge.meta["sample_phase"],"lin",8,100.,5e5)
+    variance=edge.meta["rms_jitter"]**2
+    assert variance>0
+    assert sum(edge.meta["jitter_variances"].values()) == pytest.approx(variance,rel=1e-12,abs=0)
+    assert sampled.meta["voltage_variance"]/edge.meta["slope"]**2 == pytest.approx(variance,rel=1e-12,abs=0)
+    with pytest.raises(Exception,match="threshold crossing"):
+        c.edge_jitter("x",3,"lin",8,100.,5e5)
+
+
 def test_phase_noise_of_a_tank_has_the_resistor_level_and_neutral_mode():
     c = es.Circuit("L1 x 0 1n\nC1 x 0 1p\nR1 x 0 3162.27766\n"
                    "B1 x 0 i=(-1.1*v(x)+0.1333333333*v(x)**3)/3162.27766\n.ic v(x)=1\n"

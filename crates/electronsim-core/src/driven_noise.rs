@@ -3,11 +3,11 @@
 
 use crate::analysis::sweep_points;
 use crate::circuit::Kind;
-use crate::conversion::Conversion;
+use crate::conversion::{Conversion,Sample};
 use crate::engine::{Engine,NoiseSource};
 use crate::periodic::{PssResult,Sweep};
 use crate::run::Table;
-use anyhow::{Context,Result,ensure};
+use anyhow::{Result,ensure};
 use faer::{Mat,linalg::solvers::Solve};
 use num_complex::Complex64 as Z;
 use serde_json::json;
@@ -85,6 +85,34 @@ fn density(values:&[(usize,Vec<f64>)], id:(usize,usize)) -> f64 {
     values.iter().find(|(e,_)| *e==id.0).unwrap().1[id.1]
 }
 
+// The derivative of a linearly interpolated crossing time is the sampled
+// voltage perturbation divided by the secant slope, with opposite sign.
+fn observation(orbit:&PssResult, out:usize, reference:usize, sample:Sample) -> Result<(usize,f64,Option<f64>)> {
+    let steps=orbit.time.len()-1;
+    let h=orbit.period/steps as f64;
+    match sample {
+        Sample::Phase(phase) => {
+            ensure!((0.0..1.0).contains(&phase),"sample phase must be in [0,1)");
+            let j=phase*steps as f64;
+            Ok((j.floor() as usize,j.fract(),None))
+        }
+        Sample::Rising(t) | Sample::Falling(t) => {
+            let voltage=|x:&[f64]| {
+                let at=|k:usize| if k==0 {0.} else {x[k-1]};
+                at(out)-at(reference)
+            };
+            for (j,pair) in orbit.x.windows(2).enumerate() {
+                let (a,b)=(voltage(&pair[0]),voltage(&pair[1]));
+                if matches!(sample,Sample::Rising(_)) && a<t && b>=t ||
+                    matches!(sample,Sample::Falling(_)) && a>t && b<=t {
+                    return Ok((j,(t-a)/(b-a),Some((b-a)/h)));
+                }
+            }
+            anyhow::bail!("no requested threshold crossing on the driven orbit")
+        }
+    }
+}
+
 impl Engine {
     fn orbit_spectra(&self, orbit:&PssResult, low:f64, high:f64) -> Result<Vec<Spectrum>> {
         let steps=orbit.time.len()-1;
@@ -118,15 +146,21 @@ impl Engine {
         Ok(spectra)
     }
 
-    pub(crate) fn time_noise(&mut self, orbit:&PssResult, s:&Conversion, out:usize, reference:usize, input:&str) -> Result<Table> {
+    pub(crate) fn time_noise(&mut self, orbit:&PssResult, s:&Conversion, out:usize, reference:usize, input:&str, sample:Option<Sample>) -> Result<Table> {
         let ns=orbit.time.len()-1;
         let n=self.n;
         ensure!(out<=n && reference<=n,"invalid periodic-noise output");
         let f0=1./orbit.period;
         let fs=ns as f64*f0;
         let freqs=sweep_points(s.kind,s.points,s.fstart,s.fstop)?;
-        let src=self.independent_sources().into_iter().find(|s| s.name.eq_ignore_ascii_case(input)).context("unknown periodic-noise input source")?;
-        let stationary=orbit.x.iter().all(|x| *x==orbit.x[0]) &&
+        let obs=sample.map(|v| observation(orbit,out,reference,v)).transpose()?;
+        if obs.is_some() {
+            ensure!(s.output_band==0 && s.fstart>=0. && s.fstop<=0.5*f0*(1.+1e-12),"sampled spectra use the baseband from zero to half the clock frequency");
+        }
+        let src=self.independent_sources().into_iter().find(|s| s.name.eq_ignore_ascii_case(input));
+        ensure!(src.is_some() || (input.is_empty() && obs.is_some()),"unknown periodic-noise input source");
+        let injection=src.as_ref().map_or(&[][..],|s| s.injection.as_slice());
+        let stationary=obs.is_none() && orbit.x.iter().all(|x| *x==orbit.x[0]) &&
             !self.ckt.devices.iter().any(|d| matches!(&d.kind,Kind::Behav {prog,..} if prog.uses_time()));
         let start=[orbit.x[ns-1].as_slice(),orbit.x[0].as_slice()].concat();
         let sweep=self.shoot(&start,orbit.period,orbit.start_time,ns,false)?;
@@ -150,7 +184,7 @@ impl Engine {
                 let mut u=vec![Z::default();n];
                 if out>0 {u[out-1]+=1.;} if reference>0 {u[reference-1]-=1.;}
                 ac.solve_transposed(&mut u);
-                let gain:Z=src.injection.iter().map(|&(k,b)| u[k]*b).sum();
+                let gain:Z=injection.iter().map(|&(k,b)| u[k]*b).sum();
                 let local=self.noise_sources(&orbit.x[0]);
                 let model=self.model_noise(fo.abs());
                 let mut psd=vec![];
@@ -163,12 +197,20 @@ impl Engine {
             } else {
                 ensure!(fo.abs()<fs/2. && f.abs()<fs/2.,"refine the orbit to resolve the input and output frequencies");
                 let angle=|hz:f64,i:usize| TAU*(hz/f0)*((i+1) as f64/ns as f64);
-                let forcing=(0..ns).map(|i| Z::from_polar(1.,-angle(fo,i))).collect::<Vec<_>>();
+                let forcing=if let Some((j,a,_))=obs {
+                    let mut b=vec![Z::default();ns];
+                    // Mesh entry 0 is stored as the endpoint of the period.
+                    let previous=if j==0 { Z::from_polar(1.,-TAU*f/f0) } else {Z::from(1.)};
+                    b[(j+ns-1)%ns]=previous*((1.-a)*ns as f64);
+                    b[j]=Z::from(a*ns as f64);
+                    b
+                } else {(0..ns).map(|i| Z::from_polar(1.,-angle(fo,i))).collect()};
                 let first=adj.sensitivity(&matrix,f/f0,&forcing,out,reference,&[])?;
                 // Deferred correction from BDF2 to BDF3. The difference
                 // of their charge derivatives is the third backward
                 // difference divided by 3h. Its transpose samples ahead.
                 let twist=Z::from_polar(1.,-TAU*f/f0);
+                let u=if obs.is_some() {first} else {
                 let mut defect=vec![vec![Z::default();n];ns];
                 for i in 0..ns {
                     let v:Vec<_>=(0..n).map(|k| {
@@ -179,8 +221,9 @@ impl Engine {
                         defect[i][c as usize]+=cap*v[r as usize];
                     }
                 }
-                let u=adj.sensitivity(&matrix,f/f0,&forcing,out,reference,&defect)?;
-                let gain:Z=u.iter().enumerate().map(|(i,row)| src.injection.iter().map(|&(k,b)| row[k]*b).sum::<Z>()*
+                adj.sensitivity(&matrix,f/f0,&forcing,out,reference,&defect)?
+                };
+                let gain:Z=u.iter().enumerate().map(|(i,row)| injection.iter().map(|&(k,b)| row[k]*b).sum::<Z>()*
                     Z::from_polar(1.,angle(f,i))).sum::<Z>()/ns as f64;
                 let base=f-(f/f0).round()*f0;
                 let phase:Vec<_>=(0..ns).map(|i| Z::from_polar(1.,angle(base,i))).collect();
@@ -221,7 +264,21 @@ impl Engine {
             let total=psd.iter().sum::<f64>();
             for (row,v) in data.iter_mut().zip([total,total/gain2,gain2].into_iter().chain(psd)) {row.push(v);}
         }
+        let mut meta=json!({"method":"time","steps":ns,"fundamental":f0,"output_band":s.output_band});
+        if let Some((j,a,slope))=obs {
+            let integral=|row:&[f64]| row.windows(2).zip(freqs.windows(2)).map(|(p,f)| (p[0]+p[1])*0.5*(f[1]-f[0])).sum::<f64>();
+            meta["sample_phase"]=json!((j as f64+a)/ns as f64);
+            meta["voltage_variance"]=json!(integral(&data[0]));
+            if let Some(slope)=slope {
+                ensure!(freqs.len()>1,"rms edge jitter requires a frequency interval");
+                meta["slope"]=json!(slope);
+                meta["rms_jitter"]=json!(integral(&data[0]).sqrt()/slope.abs());
+                let shares:serde_json::Map<_,_>=spectra.iter().zip(&data[3..]).map(|(s,row)|
+                    (format!("{}:{}",s.source.device,s.source.kind),json!(integral(row)/slope.powi(2)))).collect();
+                meta["jitter_variances"]=json!(shares);
+            }
+        }
         Ok(Table {kind:"pnoise".into(),sweep_name:"frequency".into(),sweep:freqs,names,data,imag:None,
-            meta:json!({"method":"time","steps":ns,"fundamental":f0,"output_band":s.output_band})})
+            meta})
     }
 }

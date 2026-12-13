@@ -348,6 +348,18 @@ class Circuit:
                               points=points, fstart=fstart, fstop=fstop, sidebands=sidebands or 0,
                               output_band=output_band, orbit=orbit))
 
+    def sampled_noise(self, output, phase, sweep, points, fstart, fstop, reference=None, orbit=None):
+        """Voltage spectrum sampled once per period at phase in [0, 1)."""
+        return self._run(dict(type="pnoise", input="", output=output, reference=reference, sweep=sweep,
+                              points=points, fstart=fstart, fstop=fstop, sample={"phase":phase}, orbit=orbit))
+
+    def edge_jitter(self, output, threshold, sweep, points, fstart, fstop, edge="rising", reference=None, orbit=None):
+        """RMS timing jitter at the first matching crossing, integrated over the specified baseband."""
+        if edge not in ("rising","falling"):
+            raise ValueError("edge must be rising or falling")
+        return self._run(dict(type="pnoise", input="", output=output, reference=reference, sweep=sweep,
+                              points=points, fstart=fstart, fstop=fstop, sample={edge:threshold}, orbit=orbit))
+
     def tran(self, tstep, tstop, tstart=0.0, tmax=None, uic=False):
         """Transient analysis. The time points are those the integrator
         chose (`tstep` bounds the step); `uic=True` starts from the initial

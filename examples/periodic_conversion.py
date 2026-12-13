@@ -11,7 +11,7 @@ K = 1.380649e-23
 CARDS = Path(__file__).resolve().parent/"data/sg13-cryo"
 
 
-def sampler(temp, bands=None, steps=512, points=120):
+def sampler(temp, bands=None, steps=512, points=120, phase=None):
     cap = 1e-9
     clock = 1e8
     c = Circuit(f""".temp {temp-273.15}
@@ -23,7 +23,8 @@ C1 out 0 {cap}
 .pss auto steps={steps}""")
     # The continuous-time, phase-averaged spectrum. The missing tail above
     # fclk/2 must also fit in the error budget.
-    r = c.pnoise("out","vin","dec",points,1.,clock/2,bands)
+    r = (c.pnoise("out","vin","dec",points,1.,clock/2,bands) if phase is None else
+         c.sampled_noise("out",phase,"dec",points,1.,clock/2))
     variance = np.trapezoid(r["onoise"],r.frequency)
     return variance, variance/(K*temp/cap)
 
