@@ -25,6 +25,9 @@ module cryo_ekv(d,g,s,b);
     parameter real roughness=1 from [0:inf);
     parameter real velocity=1 from [0:inf);
     parameter real dibl=0.02 from [0:inf);
+    parameter real clm=0 from [0:inf);
+    parameter real clm_thermal=0 from [0:inf);
+    parameter real clm_voltage=0.2 from [0:inf);
     parameter real cox_wl=3.5e-15 from (0:inf);
     parameter real overlap=1e-16 from [0:inf);
     parameter real kf=0 from [0:inf); // gate voltage PSD at 1 Hz and width_um
@@ -55,7 +58,7 @@ module cryo_ekv(d,g,s,b);
     endfunction
 
     real t,tc,u,n,vth,vd,vg,vs,vds,mag,drive,phi,a,vp;
-    real ls,ld,qs,qd,h,delta,diff,ov,drop,rate,scale,ids;
+    real ls,ld,qs,qd,h,delta,diff,ov,drop,rate,scale,ids,modulation;
     real q,weight,z,pos,element,qsource,qdrain,qgate,qgs,qgd;
     real qmean,gnoise,gm;
     integer i;
@@ -92,7 +95,10 @@ module cryo_ekv(d,g,s,b);
         rate=1+phonon*pow(t,phonon_power)+coulomb/h+ov*(theta+theta_phonon*t)
             +ov*ov*roughness+(sqrt(drop*drop+1e-18)-1e-9)*velocity*(1+0.8*exp(tc/600))/1.8;
         scale=m*w/(width_um*1e-6);
-        ids=polarity*scale*2*n*beta0*u*u*diff*h/rate;
+        modulation=1+0.5*((qs+qd)/h)*(clm+clm_thermal*t)*ln((vds*vds+u*u+clm_voltage*clm_voltage)
+                              /(drop*drop+u*u+clm_voltage*clm_voltage));
+        rate=rate+(sqrt(drop*drop+1e-18)-1e-9)*velocity*(1+0.8*exp(tc/600))/1.8*(modulation-1);
+        ids=modulation*polarity*scale*2*n*beta0*u*u*diff*h/rate;
         I(d,s)<+ids;
 
         qsource=0;
@@ -115,7 +121,7 @@ module cryo_ekv(d,g,s,b);
         I(s,b)<+ddt(polarity*scale*(qsource-qgs));
 
         qmean=0.5*(qs+qd)+(qs-qd)*(qs-qd)/(6*h);
-        gnoise=scale*2*n*beta0*u*qmean/rate;
+        gnoise=modulation*scale*2*n*beta0*u*qmean/rate;
         gm=ddx(ids,V(g));
         I(d,s)<+white_noise(4*1.380649e-23*$temperature*gnoise,"channel");
         I(d,s)<+flicker_noise(kf*gm*gm/scale,1,"flicker");

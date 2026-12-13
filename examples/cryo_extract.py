@@ -74,6 +74,16 @@ if __name__ == "__main__":
         fit = device.extract_ekv(curves, length_um=0.25, fit_gm_over_id=True, initial={"polarity": "p" if kind == "p" else "n"})
         if not fit["converged"]:
             raise RuntimeError(fit["termination"])
+        run = device.soi if kind == "soi" else device.mosfet
+        sign = -1 if kind == "p" else 1
+        geometry = {} if kind == "soi" else {"polarity": kind}
+        for t in (300., 77., 4.2):
+            for vg in (.45, .65, .95):
+                bias = device.sweep("drain", sign*np.linspace(.05, 1.2, 24), gate=sign*vg)
+                curves.append(run(t, bias, **geometry).extraction_curve())
+        fit = device.extract_ekv(curves, length_um=.25, fit_gm_over_id=True, fit_gds=True, weak_scale=.12 if kind == "n" else .3, initial=fit["card"])
+        if not fit["converged"]:
+            raise RuntimeError(fit["termination"])
         (args.output_dir/filename).write_text(json.dumps(fit["card"], indent=2)+"\n")
         print(filename, "   strong RMS   weak RMS   weak max   gm/Id RMS   gm/Id max    Cgg RMS", flush=True)
         errors(curves, fit)

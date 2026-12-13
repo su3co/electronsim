@@ -49,6 +49,12 @@ pub struct Card {
     pub velocity:f64,
     /// Drain-induced barrier lowering, V/V.
     pub dibl:f64,
+    /// Fractional length modulation per natural logarithm of the drain-field ratio.
+    pub clm:f64,
+    /// Additional room-temperature channel-length modulation coefficient.
+    pub clm_thermal:f64,
+    /// Characteristic drain voltage of the high-field region.
+    pub clm_voltage:f64,
     /// Total channel oxide capacitance in F.
     pub cox_wl:f64,
     /// Gate overlap capacitance of each end in F.
@@ -58,7 +64,7 @@ pub struct Card {
 impl Default for Card {
     fn default() -> Self {
         Self { polarity:Polarity::N,width_um:1.,length_um:None,kf:0.,vth0:0.45,vth_linear:-0.12,vth_gap:-0.05,slope:1.15,tail_ev:0.002,
-            beta0:0.004,phonon:1.,phonon_power:1.5,slope_room:1.15,coulomb:0.5,theta:0.5,theta_phonon:0.5,roughness:1.,velocity:1.,dibl:0.02,cox_wl:3.5e-15,overlap:1e-16 }
+            beta0:0.004,phonon:1.,phonon_power:1.5,slope_room:1.15,coulomb:0.5,theta:0.5,theta_phonon:0.5,roughness:1.,velocity:1.,dibl:0.02,clm:0.,clm_thermal:0.,clm_voltage:0.2,cox_wl:3.5e-15,overlap:1e-16 }
     }
 }
 
@@ -91,7 +97,7 @@ impl Card {
         ensure!(self.width_um.is_finite() && self.width_um>0.
             && self.length_um.is_none_or(|l|l.is_finite() && l>0.) && self.kf.is_finite() && self.kf>=0., "invalid EKV reference geometry or flicker coefficient");
         ensure!([self.vth0,self.vth_linear,self.vth_gap].iter().all(|v| v.is_finite())
-            && [self.tail_ev,self.phonon,self.coulomb,self.theta,self.theta_phonon,self.roughness,self.velocity,self.dibl,self.overlap].iter().all(|v| v.is_finite() && *v>=0.)
+            && [self.tail_ev,self.phonon,self.coulomb,self.theta,self.theta_phonon,self.roughness,self.velocity,self.dibl,self.clm,self.clm_thermal,self.clm_voltage,self.overlap].iter().all(|v| v.is_finite() && *v>=0.)
             && self.phonon_power.is_finite() && self.phonon_power>0. && self.slope_room.is_finite() && self.slope_room>=1.
             && self.slope.is_finite() && self.slope>=1. && self.beta0.is_finite() && self.beta0>0.
             && self.cox_wl.is_finite() && self.cox_wl>0., "invalid cryogenic EKV card");
@@ -154,7 +160,21 @@ impl Card {
         let velocity = self.velocity*(1.+0.8*(tc/600.).exp())/1.8;
         let resistance = Dual::c(self.coulomb)/total+overdrive*(self.theta+self.theta_phonon*t)+overdrive*overdrive*self.roughness+abs_drop*velocity+1.+self.phonon*t.powf(self.phonon_power);
         let scale = 2.*slope*self.beta0*u*u;
-        let id = diff*total*(sign*scale)/resistance;
+        // In a gated high-field region the drain perturbation decays
+        // exponentially along the channel. Its extent grows logarithmically
+        // with the drain field beyond the end of the gradual channel.
+        // Regularize both fields at the same voltage for smooth reversal.
+        let log_field = |v:Dual<4>| {
+            let voltage=v.v.hypot(u.hypot(self.clm_voltage));
+            v.chain(voltage.ln(),(v.v/voltage)/voltage)
+        };
+        let depleted = log_field(vds)-log_field(channel_drop);
+        // The gradual-channel shortening applies to the drift fraction of
+        // the EKV transport integral. DIBL acts on the diffusion current.
+        let modulation = depleted*((qs+qd)/total)*(self.clm+self.clm_thermal*t)+1.;
+        // Shortening also increases the longitudinal field at the same drop.
+        let resistance = resistance+abs_drop*velocity*(modulation-1.);
+        let id = diff*total*(sign*scale)*modulation/resistance;
         // Ward–Dutton partition in the charge coordinate. The integrand is
         // quartic, so a three-point Gauss rule is exact even at pinch-off.
         let (mut source,mut drain) = (Dual::c(0.),Dual::c(0.));
@@ -171,8 +191,8 @@ impl Card {
         let qgs = (g-s)*self.overlap;
         let charges = [drain-qgd,gate+qgd+qgs,source-qgs,body].map(|q| q*sign);
         let qmean = (qs.v+qd.v)*0.5+(qs.v-qd.v)*((qs.v-qd.v)/total.v)/6.;
-        OperatingPoint { id:id.v, noise_conductance:2.*slope*self.beta0*u*qmean/resistance.v,
-            ln_abs_id:(vds.v!=0.).then(|| scale.ln()+log_diff+total.v.ln()-resistance.v.ln()),
+        OperatingPoint { id:id.v, noise_conductance:2.*slope*self.beta0*u*qmean*modulation.v/resistance.v,
+            ln_abs_id:(vds.v!=0.).then(|| scale.ln()+log_diff+total.v.ln()+modulation.v.ln()-resistance.v.ln()),
             did_dv:id.d,charge:charges.map(|q|q.v),dq_dv:charges.map(|q|q.d) }
     }
 }

@@ -325,12 +325,14 @@ def temperature_sweep(spec: dict, temperatures, *, threshold_current=1e-7, windo
     """Run the same transfer specification at each temperature, optionally extracting DIBL."""
     return json.loads(_core.device_temperature_sweep(json.dumps(spec), list(temperatures), threshold_current, window, high_vds))
 
-def extract_ekv(curves, *, initial=None, width_um=1., length_um=None, floor_current=1e-15, weak_current=1e-7, fit_gm_over_id=False,
-                weak_scale=0.3, relative_scale=0.1):
+def extract_ekv(curves, *, initial=None, width_um=1., length_um=None, floor_current=1e-15, weak_current=1e-7, fit_gm_over_id=False, fit_gds=False,
+                weak_scale=0.3, relative_scale=0.1, gds_scale=0.2):
     """Fit one geometry-specific JSON card to measured or simulated curves across temperatures.
     Each curve has temperature, volts (D,G,S,B rows), and id in A and/or cgg in F.
     Current classification thresholds are absolute amperes per micrometre of width.
     fit_gm_over_id adds relative errors of adjacent transfer slopes to the objective.
+    fit_gds fits the length modulation parameters to positive output secants below
+    10% of the endpoint DC conductance. gds_scale sets their relative residual scale.
     Each residual refers to its curve and point. standard_errors contains local covariance
     estimates in card units, with None for active bounds or unresolved parameters."""
     data = []
@@ -341,8 +343,8 @@ def extract_ekv(curves, *, initial=None, width_um=1., length_um=None, floor_curr
                 row[k] = np.asarray(row[k], dtype=float).tolist()
         data.append(row)
     options = dict(initial={} if initial is None else initial, width_um=width_um, length_um=length_um,
-                   floor_current=floor_current, weak_current=weak_current, fit_gm_over_id=fit_gm_over_id,
-                   weak_scale=weak_scale, relative_scale=relative_scale)
+                   floor_current=floor_current, weak_current=weak_current, fit_gm_over_id=fit_gm_over_id, fit_gds=fit_gds,
+                   weak_scale=weak_scale, relative_scale=relative_scale, gds_scale=gds_scale)
     return json.loads(_core.device_extract_ekv(json.dumps(data), json.dumps(options)))
 
 

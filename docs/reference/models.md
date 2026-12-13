@@ -99,6 +99,7 @@ Use `.model name CRYOEKV (file="card.json" ...)` or give the parameters on the m
 | `slope`, `slope_room`, `tail_ev` | Cold and 300 K slope factors, tail energy (eV) | 1.15, 1.15, 0.002 |
 | `beta0`, `phonon`, `phonon_power` | Cold transport prefactor (A/V²), relative room-temperature phonon rate and exponent | 0.004, 1, 1.5 |
 | `coulomb`, `theta`, `theta_phonon`, `roughness` | Screened impurity coefficient, cold and temperature-dependent surface terms (V⁻¹), quadratic surface term (V⁻²) | 0.5, 0.5, 0.5, 1 |
+| `clm`, `clm_thermal`, `clm_voltage` | Dimensionless cold and additional room-temperature length modulation of the drift current, and the drain-field crossover voltage (V) | 0, 0, 0.2 |
 | `velocity`, `dibl` | Longitudinal velocity saturation (V⁻¹) and drain-induced barrier lowering (V/V) | 1, 0.02 |
 | `cox_wl`, `overlap` | Total channel oxide capacitance and gate overlap per end, F at the extraction width | 3.5e−15, 1e−16 |
 | `kf` | Gate-referred flicker voltage PSD at 1 Hz for the extraction width (V²/Hz) | 0 |

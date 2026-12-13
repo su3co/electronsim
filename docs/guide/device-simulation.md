@@ -278,6 +278,7 @@ One geometry-specific card fits transfer current, output current and quasi-stati
 | `device.extract_ekv(curves, initial=..., width_um=..., length_um=...)` | Accepts measured arrays in the same format. Each curve has `temperature`, `volts`, and one or both of signed `id` in A and `cgg` in F. Set `initial={"polarity": "p"}` for a p-channel device. The width (default 1 µm) sets the current classification in A/µm. Supply the gate length in µm to enable instance length checks. Both dimensions travel with the card. |
 | `floor_current`, `weak_current` | By default, the fit uses weak-current data from 1e−15 through 1e−7 A/µm and strong-current data above that. Positive and negative drain biases use the same magnitude thresholds. |
 | `weak_scale`, `relative_scale`, `fit_gm_over_id` | MPFIT minimizes scaled residuals. Default scales are 0.3 decade for weak current and 0.1 for fractional errors in strong current and Cgg. Optionally include fractional error in interval gm/Id from adjacent transfer points. |
+| `fit_gds`, `gds_scale` | Fit channel-length modulation to adjacent output samples above the current floor where the positive secant conductance is below 10% of the DC chord conductance. The default residual scale is 0.2. The fit needs saturation data at multiple drain and gate voltages. |
 | Fit result | `card` is serializable as JSON. Each `residuals` entry gives the curve, point, quantity, measured value, prediction and unscaled error. `standard_errors` reports local one-sigma estimates from the linearized covariance and residual scatter. An active bound or drop in numerical rank can yield `None`. Also inspect `converged`, `termination` and `iterations`. |
 | `device.evaluate_ekv(card, temperature, volts)` | Returns signed drain current, natural logarithm of its magnitude, four charges, `did_dv` in S, `dq_dv` in F and `noise_conductance` in S for each bias row. All terminal arrays use D, G, S, B order. Exactly zero drain bias gives `ln_abs_id=None`. |
 
@@ -287,9 +288,9 @@ For each shipped card, the table gives the largest error across the 300, 77 and 
 
 | Card | Strong-current RMS | Weak-current maximum (decade) | gm/Id RMS | gm/Id maximum | Cgg RMS |
 |---|---:|---:|---:|---:|---:|
-| Bulk nMOS | 7.97% | 0.211 | 7.27% | 19.62% | 12.55% |
-| Bulk pMOS | 9.70% | 0.227 | 7.53% | 22.50% | 14.66% |
-| SOI nMOS | 8.64% | 0.207 | 7.75% | 18.55% | 15.90% |
+| Bulk nMOS | 8.20% | 0.146 | 7.64% | 21.33% | 11.59% |
+| Bulk pMOS | 9.73% | 0.215 | 7.40% | 20.78% | 14.49% |
+| SOI nMOS | 8.78% | 0.280 | 8.59% | 21.06% | 12.58% |
 
 ## Circuits with an extracted card
 
@@ -314,18 +315,18 @@ The example uses a 0.8 V supply, 1 µm-wide devices and 5 fF of external load on
 
 | T (K) | Circuit switching point (V) | Device-grid switching point (V) | Gain (V/V) | Static current at switch (µA) | Ring (GHz) | Energy per stage transition (fJ) |
 |---:|---:|---:|---:|---:|---:|---:|
-| 300 | 0.32311 | 0.32315 | −1098 | 11.96 | 1.103 | 3.86 |
-| 77 | 0.36489 | 0.36396 | −1139 | 8.88 | 1.988 | 3.68 |
-| 4.2 | 0.37282 | 0.37134 | −1139 | 14.50 | 2.757 | 3.69 |
-| 1 | 0.37278 | — | −1139 | 15.06 | 2.792 | 3.69 |
+| 300 | 0.32276 | 0.32314 | −72.9 | 12.48 | 1.143 | 3.82 |
+| 77 | 0.36553 | 0.36394 | −182.6 | 9.24 | 2.047 | 3.64 |
+| 4.2 | 0.37311 | 0.37131 | −181.8 | 14.99 | 2.797 | 3.67 |
+| 1 | 0.37299 | — | −179.9 | 15.58 | 2.832 | 3.67 |
 
-The 10 µA current mirror at 4.2 K gives 10.078 µA, incremental current gain 0.996 and input noise 1.47e−25 A²/Hz. A 20 µA differential pair with two 20 kΩ loads gives 0.600 V at both drains, differential gain 7.45 and input noise 1.13e−18 V²/Hz. Both spectra are at 1 kHz with the cards’ default thermal noise. Circuit gain, delay and noise are predictions of the fitted cards. The grid comparison above checks the DC switching point.
+The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.998 and input noise 1.54e−25 A²/Hz. A 20 µA differential pair with two 20 kΩ loads gives 0.600 V at both drains, differential gain 7.34 and input noise 1.19e−18 V²/Hz. Both spectra are at 1 kHz with the cards’ default thermal noise. Circuit gain, delay and noise are predictions of the fitted cards. The two grids give inverter gains of −81.3, −187.5 and −224.1 at their unity crossings.
 
 ## What was checked
 
 The Rust device and core tests, Python tests and extraction example cover the following cases.
 
-- Synthetic multi-temperature I–V and C–V recover all 17 compact parameters within 1%. Each card meets the strong- and weak-current targets on its extraction curves down to 1e−15 A/µm. Only bulk nMOS and SOI nMOS at 300 K stay within 10% gm/Id on every gate interval. The largest interval error occurs near Vg = −0.87 V and Vd = −0.5 V in 4.2 K bulk pMOS. On independent 150 K transfer sweeps at |Vds| = 30 mV, the three cards give 2.22–3.25% strong-current RMS error and at most 0.238 decade of weak-current error.
+- Synthetic multi-temperature I–V and C–V recover all 20 compact parameters within 1%. Each card meets the strong- and weak-current targets on its extraction curves down to 1e−15 A/µm. All three cards meet the interval gm/Id target at 300 K. Individual cold intervals exceed 10%. Although the inverter gains meet the 20% gate, output conductance close to the saturation knee can still miss by more than a factor of two.
 - Four-terminal circuit DC sweeps agree with the evaluator to 1e−9 relative for both polarities. AC tests exercise all 16 charge derivatives, source/drain reversal interchanges charge and its derivatives, and integrated terminal currents recover the four charge changes. Channel noise gives 4kT gds at zero drain bias. The example circuits converge at 4.2 K and 1 K with default solver tolerances.
 - With the example exponential edge band and a 100 µs relaxation time, the 10 Hz edge-plus-oxide gate-voltage spectrum is 3.77e−10 V²/Hz at 300 K and 2.19e−13 V²/Hz at 4.2 K, both at 0.1 V above the constant-current threshold. The cold/warm ratio is 0.000581. Most of the edge states are filled at the cold bias. The measured bulk NMOS shows comparable levels at matched overdrive. Trap kinetics and densities in the example are illustrative. [Kiene et al., Figs. 7–8](https://arxiv.org/abs/2405.17685)
 - The 24 example sweeps took zero retried steps. The 0.1 K SOI sweep with a 3.5 meV tail went from 1,222 factorisations to 420. Median elapsed time over three pinned runs went from 13.61 s to 2.29 s.

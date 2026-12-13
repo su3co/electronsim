@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Compact MOSFET extraction can fit saturation output conductance. The
+  refitted bulk cards reproduce the grid inverter gain within 20% from 300 K to 4.2 K.
+
 - The circuit engine accepts four-terminal `CRYOEKV` MOSFETs from an
   extracted JSON card, hand-written model line or Python card dictionary.
   DC, AC, transient and noise use the same charge-based evaluator. The

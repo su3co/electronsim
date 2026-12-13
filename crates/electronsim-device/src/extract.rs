@@ -30,18 +30,22 @@ pub struct Settings {
     pub weak_current:f64,
     /// Include secant gm/Id from consecutive transfer points above the floor.
     pub fit_gm_over_id:bool,
+    /// Include output conductance from adjacent drain-bias points.
+    pub fit_gds:bool,
+    /// Relative scale for saturation output conductance.
+    pub gds_scale:f64,
     /// Residual scales in decades (weak current) and fractions (all other data).
     pub weak_scale:f64,
     pub relative_scale:f64,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { initial:Card::default(),width_um:1.,length_um:None,floor_current:1e-15,weak_current:1e-7,fit_gm_over_id:false,weak_scale:0.3,relative_scale:0.1 } }
+    fn default() -> Self { Self { initial:Card::default(),width_um:1.,length_um:None,floor_current:1e-15,weak_current:1e-7,fit_gm_over_id:false,fit_gds:false,gds_scale:0.2,weak_scale:0.3,relative_scale:0.1 } }
 }
 
 #[derive(Clone,Copy,Debug,Serialize)]
 #[serde(rename_all="snake_case")]
-pub enum Quantity { WeakCurrent, StrongCurrent, GateCapacitance, GmOverId }
+pub enum Quantity { WeakCurrent, StrongCurrent, GateCapacitance, GmOverId, OutputConductance }
 
 #[derive(Debug,Serialize)]
 pub struct Residual {
@@ -65,10 +69,10 @@ pub struct Fit {
     pub iterations:usize,
 }
 
-const COUNT:usize=17;
+const COUNT:usize=20;
 const NAMES:[&str;COUNT]=[
     "vth0","vth_linear","vth_gap","slope","tail_ev","beta0","phonon","theta","roughness",
-    "velocity","dibl","cox_wl","overlap","phonon_power","slope_room","coulomb","theta_phonon",
+    "velocity","dibl","cox_wl","overlap","phonon_power","slope_room","coulomb","theta_phonon","clm","clm_thermal","clm_voltage",
 ];
 
 struct Data {
@@ -77,7 +81,7 @@ struct Data {
     t:f64,
     volt:[f64;4],
     quantity:Quantity,
-    previous_gate:Option<f64>,
+    previous_voltage:Option<f64>,
     measured:f64,
 }
 
@@ -88,17 +92,18 @@ struct Problem {
     limits:Vec<MPPar>,
     weak_scale:f64,
     relative_scale:f64,
+    gds_scale:f64,
 }
 
 fn values(c:&Card) -> [f64;COUNT] {
-    [c.vth0,c.vth_linear,c.vth_gap,c.slope,c.tail_ev,c.beta0,c.phonon,c.theta,c.roughness,c.velocity,c.dibl,c.cox_wl,c.overlap,c.phonon_power,c.slope_room,c.coulomb,c.theta_phonon]
+    [c.vth0,c.vth_linear,c.vth_gap,c.slope,c.tail_ev,c.beta0,c.phonon,c.theta,c.roughness,c.velocity,c.dibl,c.cox_wl,c.overlap,c.phonon_power,c.slope_room,c.coulomb,c.theta_phonon,c.clm,c.clm_thermal,c.clm_voltage]
 }
 
 impl Problem {
     fn card(&self,x:&[f64]) -> Card {
-        let [vth0,vth_linear,vth_gap,slope,tail_ev,beta0,phonon,theta,roughness,velocity,dibl,cox_wl,overlap,phonon_power,slope_room,coulomb,theta_phonon] =
+        let [vth0,vth_linear,vth_gap,slope,tail_ev,beta0,phonon,theta,roughness,velocity,dibl,cox_wl,overlap,phonon_power,slope_room,coulomb,theta_phonon,clm,clm_thermal,clm_voltage] =
             std::array::from_fn(|j|x[j]*self.scale[j]);
-        Card { polarity:self.initial.polarity,vth0,vth_linear,vth_gap,slope,tail_ev,beta0,phonon,theta,roughness,velocity,dibl,cox_wl,overlap,phonon_power,slope_room,coulomb,theta_phonon,..self.initial.clone() }
+        Card { polarity:self.initial.polarity,vth0,vth_linear,vth_gap,slope,tail_ev,beta0,phonon,theta,roughness,velocity,dibl,cox_wl,overlap,phonon_power,slope_room,coulomb,theta_phonon,clm,clm_thermal,clm_voltage,..self.initial.clone() }
     }
 }
 
@@ -110,11 +115,18 @@ impl Data {
             Quantity::StrongCurrent => (op.id,op.id/self.measured-1.),
             Quantity::GmOverId => {
                 let mut previous=self.volt;
-                previous[1]=self.previous_gate.unwrap();
+                previous[1]=self.previous_voltage.unwrap();
                 let prev=card.evaluate(self.t,previous)?;
                 let delta=op.ln_abs_id.unwrap()-prev.ln_abs_id.unwrap();
                 let gm_over_id=2.*(0.5*delta).tanh()/(self.volt[1]-previous[1]);
                 (gm_over_id,gm_over_id/self.measured-1.)
+            }
+            Quantity::OutputConductance => {
+                let mut previous=self.volt;
+                previous[0]=self.previous_voltage.unwrap();
+                let prev=card.evaluate(self.t,previous)?;
+                let gd=(op.id-prev.id)/(self.volt[0]-previous[0]);
+                (gd,gd/self.measured-1.)
             }
             Quantity::GateCapacitance => (op.dq_dv[1][1],op.dq_dv[1][1]/self.measured-1.),
         })
@@ -125,7 +137,7 @@ impl MPFitter for Problem {
     fn eval(&mut self,x:&[f64],deviates:&mut [f64]) -> MPResult<()> {
         let card = self.card(x);
         for (d,r) in self.data.iter().zip(deviates) {
-            let scale=if matches!(d.quantity,Quantity::WeakCurrent) {self.weak_scale} else {self.relative_scale};
+            let scale=if matches!(d.quantity,Quantity::WeakCurrent) {self.weak_scale} else if matches!(d.quantity,Quantity::OutputConductance) {self.gds_scale} else {self.relative_scale};
             *r=d.residual(&card).map_err(|_|MPError::Eval)?.1/scale;
         }
         Ok(())
@@ -138,7 +150,7 @@ pub fn extract(curves:&[Curve], settings:&Settings) -> Result<Fit> {
     settings.initial.validate()?;
     let (width,lo,cut)=(settings.width_um,settings.floor_current,settings.weak_current);
     ensure!(width.is_finite() && width>0. && lo>0. && cut.is_finite() && cut>lo,"need positive width and ordered current windows");
-    ensure!([settings.weak_scale,settings.relative_scale].iter().all(|s| s.is_finite() && *s>0.),"residual scales must be finite and positive");
+    ensure!([settings.weak_scale,settings.relative_scale,settings.gds_scale].iter().all(|s| s.is_finite() && *s>0.),"residual scales must be finite and positive");
     let mut data=Vec::new();
     for (k,curve) in curves.iter().enumerate() {
         let len=curve.volts.len();
@@ -147,12 +159,21 @@ pub fn extract(curves:&[Curve], settings:&Settings) -> Result<Fit> {
         ensure!(curve.id.iter().chain(&curve.cgg).all(|v| v.len()==len && v.iter().all(|v| v.is_finite())),"invalid measurement array in curve {k}");
         for (i,&volt) in curve.volts.iter().enumerate() {
             ensure!(volt.iter().all(|v|v.is_finite()),"invalid voltages in curve {k}");
-            let mut add = |quantity,measured,previous_gate| data.push(Data { curve:k,point:i,t:curve.temperature,volt,quantity,measured,previous_gate });
+            let mut add = |quantity,measured,previous_voltage| data.push(Data { curve:k,point:i,t:curve.temperature,volt,quantity,measured,previous_voltage });
             if let Some(id) = &curve.id {
                 let current = id[i].abs()/width;
                 if current>=lo {
                     ensure!(id[i].signum()==(volt[0]-volt[2]).signum() && volt[0]!=volt[2],"drain current must have the sign of Vds at curve {k}, point {i}");
                     add(if current<=cut {Quantity::WeakCurrent} else {Quantity::StrongCurrent},id[i],None);
+                    if settings.fit_gds && i>0 && id[i-1].abs()/width>=lo {
+                        let prev=curve.volts[i-1];
+                        if volt[0]!=prev[0] && volt[1..]==prev[1..] {
+                            let gd=(id[i]-id[i-1])/(volt[0]-prev[0]);
+                            // Beyond pinch-off the incremental conductance is a small
+                            // fraction of the DC (chord) conductance.
+                            if gd>0. && (gd*(volt[0]-volt[2])/id[i]).abs()<0.1 { add(Quantity::OutputConductance,gd,Some(prev[0])); }
+                        }
+                    }
                     if settings.fit_gm_over_id && i>0 && id[i-1].abs()/width>=lo {
                         let prev=curve.volts[i-1];
                         let dv=volt[1]-prev[1];
@@ -170,13 +191,16 @@ pub fn extract(curves:&[Curve], settings:&Settings) -> Result<Fit> {
             }
         }
     }
-    ensure!(data.len()>COUNT,"insufficient observations to extract a card");
+    ensure!(!settings.fit_gds || data.iter().any(|d| matches!(d.quantity,Quantity::OutputConductance)),
+        "fit_gds needs saturation output intervals above the current floor");
+    let free_parameters=if settings.fit_gds { COUNT } else { COUNT-3 };
+    ensure!(data.len()>free_parameters,"insufficient observations to extract a card");
     ensure!(data.iter().any(|d| matches!(d.quantity,Quantity::GateCapacitance)) &&
         data.iter().any(|d| matches!(d.quantity,Quantity::StrongCurrent)),"the extraction needs both current and gate C-V");
     let initial=Card { width_um:width,length_um:settings.length_um.or(settings.initial.length_um),..settings.initial.clone() };
     initial.validate()?;
     ensure!(initial.phonon_power>=0.05,"extraction needs an initial phonon_power of at least 0.05");
-    let scale=[1.,0.1,0.1,1.,0.003,initial.beta0,1.,1.,1.,1.,0.05,initial.cox_wl,initial.cox_wl,1.,1.,1.,1.];
+    let scale=[1.,0.1,0.1,1.,0.003,initial.beta0,1.,1.,1.,1.,0.05,initial.cox_wl,initial.cox_wl,1.,1.,1.,1.,0.1,0.1,0.2];
     let mut limits:Vec<_>=(0..COUNT).map(|_| MPPar::default()).collect();
     for (j,p) in limits.iter_mut().enumerate().skip(3) {
         p.limited_low=true;
@@ -189,9 +213,12 @@ pub fn extract(curves:&[Curve], settings:&Settings) -> Result<Fit> {
             _=>0.,
         };
     }
+    // Preserve the original extraction when only transfer and C-V data are
+    // supplied. Length modulation needs independent drain-bias observations.
+    for j in COUNT-3..COUNT { limits[j].fixed=!settings.fit_gds; }
     let mut x=values(&initial);
     for (p,s) in x.iter_mut().zip(scale) { *p/=s; }
-    let mut problem=Problem { data,initial,scale,limits,weak_scale:settings.weak_scale,relative_scale:settings.relative_scale };
+    let mut problem=Problem { data,initial,scale,limits,weak_scale:settings.weak_scale,relative_scale:settings.relative_scale,gds_scale:settings.gds_scale };
     let status=problem.mpfit(&mut x).map_err(|e| anyhow::anyhow!("compact-model least squares: {e:?}"))?;
     let card=problem.card(&x);
     let scatter=(status.best_norm/(status.n_func-status.n_free) as f64).sqrt();
@@ -216,7 +243,7 @@ mod tests {
     #[test]
     fn extracting_synthetic_curves_recovers_one_card_across_temperatures() {
         let card=Card { vth0:0.48,vth_linear:-0.1,vth_gap:-0.06,slope:1.18,tail_ev:0.0035,
-            beta0:0.003,phonon:1.3,phonon_power:1.7,slope_room:1.22,coulomb:0.75,theta_phonon:0.7,theta:0.4,roughness:1.2,velocity:0.8,dibl:0.035,cox_wl:4e-15,overlap:2e-16,..Card::default() };
+            beta0:0.003,phonon:1.3,phonon_power:1.7,slope_room:1.22,coulomb:0.75,theta_phonon:0.7,theta:0.4,roughness:1.2,velocity:0.8,dibl:0.0025,clm:0.06,clm_thermal:0.03,clm_voltage:0.12,cox_wl:4e-15,overlap:2e-16,..Card::default() };
         let mut curves=Vec::new();
         for t in [300.,150.,77.,4.2] {
             for vd in [0.01,0.1,0.6] {
@@ -226,7 +253,12 @@ mod tests {
                     cgg:Some(ops.iter().map(|p|p.dq_dv[1][1]).collect()) });
             }
         }
-        let fit=extract(&curves,&Settings::default()).unwrap();
+        for t in [300.,77.,4.2] {
+            let volts:Vec<_>=(1..18).map(|i|[i as f64/20.,0.6,0.,0.]).collect();
+            let id=volts.iter().map(|&v|card.evaluate(t,v).unwrap().id).collect();
+            curves.push(Curve { temperature:t,volts,id:Some(id),cgg:None });
+        }
+        let fit=extract(&curves,&Settings { fit_gds:true,..Settings::default() }).unwrap();
         assert!(fit.converged,"{}",fit.termination);
         for ((a,b),name) in values(&fit.card).into_iter().zip(values(&card)).zip(NAMES) {
             assert!((a/b-1.).abs()<0.01,"{name}: {a} vs {b}");

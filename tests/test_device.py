@@ -291,12 +291,17 @@ def test_the_example_cards_reproduce_the_default_on_currents_across_temperatures
     references = {"bulk-n": [58.61, 89.96, 108.67], "bulk-p": [-14.42, -29.33, -45.58],
                   "soi-n": [54.08, 83.99, 99.85]}
     cards = Path(__file__).resolve().parents[1] / "examples/data/cryo-ekv"
+    # Centered grid derivative at |Vgs| = |Vds| = 0.8 V, in µS.
+    conductance = {"bulk-n": [13.1922, 12.3001, 11.6596], "bulk-p": [4.6576, 6.2559, 7.3500],
+                   "soi-n": [1.9593, 1.3115, 1.2222]}
     for name, currents in references.items():
         card = json.loads((cards / f"{name}.json").read_text())
         sign = -1 if name == "bulk-p" else 1
-        for t, expected in zip([300, 77, 4.2], currents):
+        for t, expected, gd in zip([300, 77, 4.2], currents, conductance[name]):
             point = device.evaluate_ekv(card, t, [[0.05*sign, 1.2*sign, 0., 0.]])[0]
             assert point["id"]*1e6 == pytest.approx(expected, rel=0.1)
+            sat = device.evaluate_ekv(card, t, [[.8*sign, .8*sign, 0., 0.]])[0]
+            assert sat["did_dv"][0]*1e6 == pytest.approx(gd, rel=.2)
 
 
 @pytest.mark.parametrize("polarity", ["n", "p"])
@@ -382,12 +387,15 @@ def test_cold_circuits_switch_oscillate_and_bias_with_the_default_solver():
         inv = example["inverter"](t)
         if vm is not None:
             assert abs(inv["vm"]-vm)<.020
+            gain = {300.: -81.327, 77.: -187.463, 4.2: -224.055}
+            assert inv["gain"] == pytest.approx(gain[t], rel=.2)
         assert inv["gain"] < -1 and inv["static_at_switch"]>0
         assert inv["dc"]["v(out)"][0]>.79 and inv["dc"]["v(out)"][-1]<.01
         osc = example["ring"](t)
         assert 5e8 < osc["frequency"] < 4e9 and 1e-15 < osc["energy"] < 1e-14
         analog = example["analog"](t)
-        assert analog["mirror_current"] == pytest.approx(10e-6,rel=.02)
+        grid_current = {300.: 10.343, 77.: 10.282, 4.2: 10.276, 1.: 10.277}
+        assert analog["mirror_current"] == pytest.approx(grid_current[t]*1e-6,rel=.02)
         assert analog["mirror_gain"] == pytest.approx(1.,rel=.02)
         assert analog["pair_vout"] == pytest.approx(.6,abs=1e-4)
         assert analog["pair_gain"]>1 and min(analog["pair_input_psd"],analog["mirror_input_psd"])>0
