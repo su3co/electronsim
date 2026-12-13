@@ -33,21 +33,36 @@ def distribution(records):
              "p95_pct":float(np.percentile(v,95))} for (c,k),v in sorted(groups.items())]
 
 
-def corners(pdk, model, temperatures, reference_k, *, counter=False):
+# Supply and temperature for measurement come from the selected Liberty.
+REFERENCE = {"tt":"typ_1p20V_25C", "ss":"slow_1p08V_125C", "ff":"fast_1p32V_m40C"}
+
+
+def library_name(model, process, t):
+    corner = "" if process=="tt" else "_"+process
+    return f"sg13g2_stdcell_{model}{corner}_{t:g}K".replace(".", "p")
+
+
+def corners(pdk, model, temperatures, reference_k, *, counter=False, process="tt", card_dir=None):
     models=pdk/"libs.tech/ngspice/models"
     diode=f'\n.include "{models}/diodes.lib"' if (models/"diodes.lib").is_file() else ""
     if model in ("psp","both"):
         osdi=pdk/"libs.tech/ngspice/osdi/psp103.osdi"
         if osdi.is_file():
-            warm = temperatures if model == "psp" and temperatures else [reference_k]
+            warm = temperatures if model=="psp" and temperatures else [reference_k]
             if counter and not temperatures and 300. not in warm:
                 warm = [*warm, 300.]
             for t in warm:
-                yield "psp",t,f'.lib "{models}/cornerMOSlv.lib" mos_tt'+diode,[osdi]
+                yield "psp",t,f'.lib "{models}/cornerMOSlv.lib" mos_{process}'+diode,[osdi]
         else:
             print("Skipping PSP. The kit has no compiled psp103.osdi.")
     if model in ("card","both"):
-        models=Path(__file__).resolve().parent/"data/sg13-cryo/sg13_lv.spice"
+        if card_dir is None:
+            card_dir = Path(__file__).resolve().parent/"data/sg13-cryo"
+            if process!="tt":
+                card_dir = card_dir/process
+        models=card_dir.resolve()/"sg13_lv.spice"
+        if not models.is_file():
+            raise FileNotFoundError(f"Missing {process} substitution: {models}")
         for t in (temperatures or [300.,77.,4.2]):
             yield "card",t,f'.include "{models}"'+diode,[]
 
@@ -101,15 +116,17 @@ def main():
     ap.add_argument("--temperature",nargs="+",type=float,help="kelvin, default 300, 77 and 4.2 for cards")
     ap.add_argument("--threads",type=int,default=4,choices=range(1,33),metavar="N")
     ap.add_argument("--model",choices=("both","card","psp"),default="both")
+    ap.add_argument("--process",choices=REFERENCE,default="tt",help="select the typical, slow or fast process")
+    ap.add_argument("--card-dir",type=Path,help="directory of the selected process substitution")
     ap.add_argument("--sta",help="OpenSTA executable (default: sta on PATH)")
     ap.add_argument("--counter",action="store_true",help="compare counter STA and transistor timing")
     args=ap.parse_args()
     pdk=args.pdk.resolve()
     folder=pdk/"libs.ref/sg13g2_stdcell"
-    ref=folder/"lib/sg13g2_stdcell_typ_1p20V_25C.lib"
+    ref=folder/"lib"/f"sg13g2_stdcell_{REFERENCE[args.process]}.lib"
     spice=folder/"spice/sg13g2_stdcell.spice"
     if not ref.is_file() or not spice.is_file():
-        print("Skipping SG13G2 characterization. The typical Liberty and SPICE cell files are required.")
+        print("Skipping SG13G2 characterization. The selected reference Liberty and SPICE cell files are required.")
         return
     reference=liberty.read(ref)
     temps=args.temperature
@@ -121,10 +138,12 @@ def main():
     reference_k = float(reference.attr("nom_temperature")) + 273.15
     if not sta and (args.counter or args.sta):
         print("Skipping timing-tool checks. OpenSTA was not found.")
-    for model,t,include,osdi in corners(pdk,args.model,temps,reference_k,counter=args.counter):
-        name=f"sg13g2_stdcell_{model}_{t:g}K".replace(".","p")
+    for model,t,include,osdi in corners(pdk,args.model,temps,reference_k,counter=args.counter,process=args.process,card_dir=args.card_dir):
+        name=library_name(model,args.process,t)
         lib,report=characterize(reference,spice,include,t,osdi=osdi,cells=cells,threads=args.threads,name=name)
-        warm_name = f"sg13g2_stdcell_psp_{reference_k:g}K".replace(".", "p")
+        warm_name = library_name("psp",args.process,t)
+        if args.process=="tt" and not (args.out/(warm_name+".csv.gz")).is_file():
+            warm_name = library_name("psp",args.process,reference_k)
         psp_points = args.out / (warm_name + ".csv.gz") if model == "card" and t == 300. else None
         save(args.out,lib,report,args.threads,psp_points)
         if sta:

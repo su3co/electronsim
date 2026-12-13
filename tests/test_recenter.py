@@ -211,3 +211,20 @@ Vg g 0 {voltage}
 Xtest d g 0 0 sg13_lv_{pol}mos w=10u l={nm}n
 ''').op()["i(vd)"]
         assert -current == pytest.approx(expected, rel=1e-7)
+
+
+def test_corner_libraries_select_their_voltage_temperature_and_model(pdk):
+    import runpy
+    example = runpy.run_path(str(Path(__file__).resolve().parents[1]/"examples/cryo_liberty.py"))
+    from electronsim import liberty
+    from electronsim.characterize import Conditions
+    for corner,volts,kelvin in (("ss",1.08,398.15),("ff",1.32,233.15)):
+        ref=pdk/"libs.ref/sg13g2_stdcell/lib"/f"sg13g2_stdcell_{example['REFERENCE'][corner]}.lib"
+        if not ref.exists() or not (pdk/"libs.tech/ngspice/osdi/psp103.osdi").is_file():
+            pytest.skip("optional process-corner libraries absent")
+        lib=liberty.read(ref)
+        assert Conditions(lib).vdd==pytest.approx(volts)
+        temp=float(lib.attr("nom_temperature"))+273.15
+        model,t,include,osdi=next(example["corners"](pdk,"psp",None,temp,process=corner))
+        assert model=="psp" and t==pytest.approx(kelvin)
+        assert f"mos_{corner}" in include and osdi[0].is_file()
