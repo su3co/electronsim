@@ -106,3 +106,16 @@ def test_width_scales_the_current_and_contact_resistance_together_for_both_polar
         narrow = device.grid_current(section, 300., bias)
         assert sign*narrow[0] > 0
         np.testing.assert_allclose(device.grid_current(wide, 300., bias), 3*narrow, rtol=2e-8, atol=1e-15)
+
+
+@pytest.mark.parametrize("pol,sign,vth,ion", [("n",1,.5404,573.6), ("p",-1,.5277,226.4)])
+def test_130_nm_cards_predict_the_reference_width_transfer_at_four_kelvin(pol, sign, vth, ion):
+    import json
+    from electronsim import device
+    path = Path(__file__).resolve().parents[1]/f"examples/data/sg13-cryo/{pol}mos.json"
+    card = json.loads(path.read_text())
+    assert (card["width_um"],card["length_um"]) == (10.,.13)
+    v = [[sign*1.2,sign*x,0.,0.] for x in (vth-.002,vth+.002,1.2)]
+    ids = [sign*point["id"]/10 for point in device.evaluate_ekv(card,4.2,v)]
+    assert ids[0] < 1e-7 < ids[1]
+    assert ids[-1]*1e6 == pytest.approx(ion, rel=.005)

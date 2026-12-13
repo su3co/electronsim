@@ -200,14 +200,111 @@ def validate(pdk, pol, sections):
               "counts", int(ns), int(nw), "wrong sign", int(wrong), "excluded", int(excluded))
 
 
+def cold_curves(section):
+    """IV at external bias and zero-drain quasi-static Cgg of the calibrated grid."""
+    structure = section["structure"]
+    sign = 1 if structure["polarity"] == "n" else -1
+    width = structure["width"]*1e4
+    jobs = [(t,vd,body,None) for t in (300.,77.,4.2)
+            for vd,body in ((.05,0.),(.6,0.),(1.2,0.),(1.2,-.6))]
+    jobs.extend((t,None,0.,gate) for t in (300.,77.,4.2) for gate in (.45,.75,1.2,None))
+
+    def simulate(job):
+        t, vd, body, gate = job
+        if vd is None and gate is None:
+            vg = sign*np.linspace(-.25, 1.2, 21)
+            # The boundary condition is gate voltage minus gate barrier.
+            # At Vds=0 there is no channel current or series voltage drop.
+            bias = device.sweep("gate", vg-section["barrier_shift"])
+            run = device.mosfet(t, bias, physics=section["physics"],
+                                controls={"capacitance": True}, **structure)
+            curve = run.extraction_curve(current=False, capacitance=True)
+            for row, external in zip(curve["volts"], vg):
+                row[1] = float(external)
+            return curve
+
+        def solve(samples):
+            v = np.zeros((len(samples), 4))
+            v[:, 0] = sign*(samples if vd is None else vd)
+            v[:, 1] = sign*(samples if gate is None else gate)
+            v[:, 3] = sign*body
+            return v, device.grid_current(section, t, v)
+
+        if vd is None:
+            v, current = solve(np.linspace(.01, 1.2, 25))
+        else:
+            gates = np.linspace(-.4 if t == 300. else 0., 1.2, 49)
+            v, current = solve(gates)
+            log_i = np.log10(np.maximum(sign*current/width, 1e-300))
+            # Refine each current decade, retaining the forward solves rather
+            # than interpolating currents through the sharp cold threshold.
+            levels = np.linspace(-15., -5., 41)
+            extra = np.unique(np.interp(levels, np.maximum.accumulate(log_i), gates))
+            extra = np.setdiff1d(extra, gates)
+            if len(extra):
+                x, y = solve(extra)
+                order = np.argsort(np.r_[gates,extra])
+                v, current = np.vstack((v,x))[order], np.r_[current,y][order]
+        return dict(temperature=t, volts=v.tolist(), id=current.tolist())
+
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+        return list(pool.map(simulate, jobs))
+
+
+def extract_card(curves, pol):
+    """Fit the 10 µm-wide reference with the standard cells' drawn length."""
+    start = dict(polarity=pol, vth0=.5, tail_ev=.003, beta0=.04 if pol=="n" else .015,
+                 cox_wl=1.7e-14, overlap=2e-15, dibl=.02)
+    fit = device.extract_ekv(curves, initial=start, width_um=10., length_um=.13, fit_gm_over_id=True)
+    if not fit["converged"]:
+        raise RuntimeError(fit["termination"])
+    # Strong drain coupling in a short channel can leave no output secant
+    # below the extractor's 10% incremental/chord conductance criterion.
+    try:
+        fit = device.extract_ekv(curves, initial=fit["card"], width_um=10., length_um=.13,
+                                 fit_gm_over_id=True, fit_gds=True)
+    except RuntimeError as err:
+        if "fit_gds needs saturation output intervals" not in str(err):
+            raise
+        print(pol, "No qualifying saturation secants. Retaining the current and Cgg fit.")
+    if not fit["converged"] and fit["termination"] == "maximum number of iterations reached":
+        fit = device.extract_ekv(curves, initial=fit["card"], width_um=10., length_um=.13,
+                                 fit_gm_over_id=True, fit_gds=True)
+    if not fit["converged"]:
+        raise RuntimeError(fit["termination"])
+    sign = 1 if pol == "n" else -1
+    for c in curves:
+        v = np.asarray(c["volts"])
+        t = c["temperature"]
+        if np.ptp(v[:,0]) or abs(v[0,0])!=1.2 or v[0,3]!=0.:
+            continue
+        ids = np.array([x["id"] for x in device.evaluate_ekv(fit["card"],t,v)])
+        grid = transfer_figures(v[:,1], np.asarray(c["id"]), 10., sign)
+        card = transfer_figures(v[:,1], ids, 10., sign)
+        print(pol,t,"grid/card |Vth| V, swing mV/dec, |Ion| µA/µm",
+              " ".join(f"{a:.5g}/{b:.5g}" for a,b in zip(grid,card)))
+        for quantity in ("strong_current","weak_current","gm_over_id","gate_capacitance","output_conductance"):
+            rows = [r["residual"] for r in fit["residuals"] if r["quantity"]==quantity and
+                    curves[r["curve"]]["temperature"]==t]
+            if rows:
+                print(pol,t,quantity,"RMS",f"{np.sqrt(np.mean(np.square(rows))):.5g}",len(rows),"samples")
+    return fit["card"]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pdk", type=Path, required=True, help="the ihp-sg13g2 kit folder")
     parser.add_argument("--calibrate", type=Path, metavar="DIR", help="fit the grid at 300 K and save its cross-sections in DIR")
+    parser.add_argument("--extract", type=Path, metavar="DIR", help="read section-n/p.json from DIR and fit 300/77/4.2 K cards there")
     args = parser.parse_args()
     pdk = args.pdk.resolve()
     if (pdk/"libs.doc/meas/MOS").is_dir():
-        if args.calibrate:
+        if args.extract:
+            for pol in ("n", "p"):
+                section = json.loads((args.extract/f"section-{pol}.json").read_text())["short"]
+                card = extract_card(cold_curves(section), pol)
+                (args.extract/f"{pol}mos.json").write_text(json.dumps(card, indent=2)+"\n")
+        elif args.calibrate:
             args.calibrate.mkdir(parents=True, exist_ok=True)
             for pol in ("n", "p"):
                 sections = calibrate(pdk, pol)
