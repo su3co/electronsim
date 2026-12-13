@@ -600,6 +600,20 @@ At each 4.2 K corner the critical path runs from the launch register through 13 
 
 All three paths meet the 10% cross-check against their transistor models. These results assume the room-temperature physical process shifts persist on cooling. SG13G2 has no cold silicon timing data for this comparison. [Synthesis and timing example](../../examples/cryo_design_timing.py)
 
+The same command accepts a larger design. The PicoRV32 processor (ISC licence, not included; pass `--design picorv32.v --top picorv32`) maps to 8,157 cells with 1,597 flip-flops on 153,963 µm², and all thirteen libraries are timed in under a minute. **Its periods are not yet usable.** The synthesis script does not buffer high-fanout nets. With the kit's typical library, OpenSTA reports six outputs above the 0.3 pF load limit, four of them flip-flops driving 1.3 to 2.5 pF, and 1,113 inputs above the 2.5 ns slew limit. The critical path starts at one of those flip-flops, so most of its delay is extrapolated beyond the characterised tables: 3.35 ns of 4.63 ns at 4.2 K.
+
+| Library | Minimum period (ps) | 4.2 K path, OpenSTA / transistor (ps) | Transistor vs OpenSTA |
+|---|---:|---:|---:|
+| Kit TT, 25 °C | 9002.91 | | |
+| PSP TT, 25 °C | 6831.70 | | |
+| Card TT, 300 K | 6733.25 | | |
+| Card TT, 77 K | 5425.66 | | |
+| Card TT, 4.2 K | 4711.98 | 4633.00 / 4059.01 | −12.4% |
+| Card SS, 4.2 K | 8521.43 | 8388.00 / 7657.18 | −8.7% |
+| Card FF, 4.2 K | 3282.17 | 3245.00 / 2819.61 | −13.1% |
+
+Two of the three transistor cross-checks miss the 10% target. The 24% gap between the kit and PSP typical libraries also comes from that net: the pin capacitances measured here are 14% below the kit's in the median, which lowers its load from 2.41 to 1.73 pF, and the extrapolation multiplies the difference. Buffering high-fanout nets and reporting load and slew violations come before any timing claim for a design of this size.
+
 ## Circuits with an extracted card
 
 Place the two bulk JSON cards beside this netlist and run a DC sweep. Circuit temperatures use degrees Celsius, so this example uses a 4.2 K bath.
@@ -667,6 +681,8 @@ include raised source/drain and metal interconnect thermal meshes, process-speci
 The compact card represents a single drawn length. SG13 extraction includes two body biases, while the default 250 nm cards use zero body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. SG13G2 corners, narrow-device cold width dependence, junction dynamics and process-specific flicker noise require additional measurements. The SG13 wrapper models integrated layout charge and gate leakage empirically. The Verilog-A source accompanies the cards. Its compiled OSDI parity check awaits an OpenVAF build.
 
 OpenSTA counter energy exceeds the transistor measurements at every characterised process and temperature. At typical process and 300 K the discrepancy is concentrated in sequential internal power. [Counter energy measurements](#counter-power-from-measured-switching-activity)
+
+The synthesis example does not buffer high-fanout nets or size cells. A processor-sized netlist drives loads and slews beyond the characterised tables, and its periods are extrapolations. [PicoRV32 measurements](#a-design-through-synthesis-and-timing)
 
 From Rust the same simulator is the crate `electronsim-device`. Use
 `electronsim_device::spec::run` for a typed specification or `run_json`
