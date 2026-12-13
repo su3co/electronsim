@@ -266,7 +266,11 @@ sampled voltage spectrum over the requested frequency interval, up to half the
 clock frequency. The two orbit points bracketing the crossing also give its
 slope. The metadata contain `rms_jitter` in seconds and `jitter_variances` in
 s² per independent source. The variances add. Refine both the orbit and the
-frequency integral. `examples/driven_clock_noise.py` constructs the four-stage
+frequency integral. In the 100 MHz sampler example, the end-of-hold samples
+recover kT/C within 0.01% on the 1 Hz to 50 MHz band. The continuously
+observed voltage has power above 50 MHz. Integrating its spectrum to
+50 MHz recovers 99.898% of kT/C, and extending to 150 MHz gives 99.966%.
+`examples/driven_clock_noise.py` constructs the four-stage
 fan-out-of-four buffer, including receiver transistor loads at every stage.
 
 ## Transient noise

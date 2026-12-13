@@ -11,7 +11,7 @@ K = 1.380649e-23
 CARDS = Path(__file__).resolve().parent/"data/sg13-cryo"
 
 
-def sampler(temp, bands=None, steps=512, points=120, phase=None):
+def sampler(temp, bands=None, steps=512, points=600, phase=None):
     cap = 1e-9
     clock = 1e8
     c = Circuit(f""".temp {temp-273.15}
@@ -21,8 +21,8 @@ S1 in out lo 0 sw
 .model sw sw(ron=1k roff=1e12 vt=.5 vh=0)
 C1 out 0 {cap}
 .pss auto steps={steps}""")
-    # The continuous-time, phase-averaged spectrum. The missing tail above
-    # fclk/2 must also fit in the error budget.
+    # The sampled spectrum folds the full variance into the first Nyquist band.
+    # Continuous-time voltage also has a small tail beyond that band.
     r = (c.pnoise("out","vin","dec",points,1.,clock/2,bands) if phase is None else
          c.sampled_noise("out",phase,"dec",points,1.,clock/2))
     variance = np.trapezoid(r["onoise"],r.frequency)
@@ -120,7 +120,8 @@ if __name__=="__main__":
     if args.case=="sampler":
         for temp in (300,77,4.2):
             for steps in (64,128,256,512,1024):
-                print(temp,steps,*sampler(temp,steps=steps),flush=True)
+                for phase in [None,31/32]:
+                    print(temp,steps,"phase",phase,*sampler(temp,steps=steps,phase=phase),flush=True)
     elif args.case=="ideal":
         ideal()
     else:

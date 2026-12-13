@@ -336,8 +336,11 @@ to low temperature. The 1/f approximation uses the low-frequency level.
 Cold minority-carrier and displacement responses can depart from it near
 cutoff. Spatial refinement also changes some strong-inversion cold source
 densities appreciably. Cold circuit tables quantify the model response.
-Broadband measurements find a shot-noise floor, and measured low-frequency
-noise depends on geometry and polarity. [Ohmori and Amakawa](https://doi.org/10.1109/EDTM55494.2023.10103124), [Kiene et al.](https://arxiv.org/abs/2405.17685)
+At a matched gate and drain bias of 0.8 and 0.1 V, the nMOS grid gives
+S/(2qI + 4kTgds) of 0.373, 0.160 and 0.00757 at 300, 100 and 4.2 K.
+Ohmori and Amakawa report 0.44, 0.36 and 0.29 at 300, 100 and 4 K
+in a different 180 nm device. Measured low-frequency noise also depends
+on geometry and polarity. [Ohmori and Amakawa](https://doi.org/10.1109/EDTM55494.2023.10103124), [Kiene et al.](https://arxiv.org/abs/2405.17685)
 
 ## Re-centring the SG13G2 low-voltage MOSFETs
 
