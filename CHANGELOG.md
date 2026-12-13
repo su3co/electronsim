@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Planar and SOI device cross-sections accept symmetric Gaussian pocket implants at the source and drain junctions. Their concentration and lateral and vertical widths can be fitted to measured currents.
+
 - SG13G2 re-centring reads IC-CAP DC measurements, benchmarks typical PSP,
   fits physical MOSFET cross-sections at room temperature and tests them at
   233 and 398 K. Extracted 130 nm cards run the kit's inverter, NAND and

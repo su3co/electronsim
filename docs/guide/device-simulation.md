@@ -72,6 +72,7 @@ the contacts `source`, `drain`, `gate` and `body`:
 | `oxide_thickness`, `oxide_permittivity` | the gate insulator | 2.5e-7, 3.9 |
 | `substrate_doping` | doping of the substrate | 5e17 |
 | `channel_doping`, `implant_depth` | Optional surface channel doping in cm⁻³; its difference from the substrate decays as exp(−(depth/implant_depth)²). The 1/e depth is in cm. | uniform substrate, 30e−7 |
+| `pocket_doping`, `pocket_reach`, `pocket_depth` | Additional body-type dopants (cm⁻³) in a Gaussian centred at each nominal surface junction. Lateral and vertical 1/e widths are in cm. | 0, 25e−7, 30e−7 |
 | `well_doping`, `junction_depth`, `lateral_spread` | source and drain | 1e20, 50e-7, 0.7 |
 | `gate_barrier` | work function of the gate above the electron affinity of silicon (V) | doped polysilicon |
 | `width` | width of the transistor | 1e-4 |

@@ -67,7 +67,7 @@ pub fn currents(section:&CrossSection,t:f64,volts:&[[f64;4]]) -> Result<Vec<f64>
 
 #[derive(Clone,Copy,Deserialize,Hash,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
-pub enum Parameter { ChannelDoping, GateLength, SubstrateDoping, BarrierShift, JunctionDepth, Overlap, AccessOhmUm, SurfaceScatterers }
+pub enum Parameter { PocketDoping, PocketReach, PocketDepth, ChannelDoping, GateLength, SubstrateDoping, BarrierShift, JunctionDepth, Overlap, AccessOhmUm, SurfaceScatterers }
 
 #[derive(Deserialize)]
 pub struct Knob { parameter:Parameter, initial:f64, min:f64, max:f64, step:f64 }
@@ -75,6 +75,9 @@ pub struct Knob { parameter:Parameter, initial:f64, min:f64, max:f64, step:f64 }
 impl Parameter {
     fn assign(self,c:&mut CrossSection,x:f64) {
         match self {
+            Self::PocketDoping=>c.structure.pocket_doping=x,
+            Self::PocketReach=>c.structure.pocket_reach=x,
+            Self::PocketDepth=>c.structure.pocket_depth=x,
             Self::ChannelDoping=>c.structure.channel_doping=Some(x),
             Self::GateLength=>c.structure.gate_length=x,
             Self::SubstrateDoping=>c.structure.substrate_doping=x,

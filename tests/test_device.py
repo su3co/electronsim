@@ -502,3 +502,12 @@ def test_surface_implant_equal_to_substrate_preserves_the_uniform_channel():
     np.testing.assert_allclose(same.current("drain"), uniform.current("drain"), rtol=1e-10)
     with pytest.raises(RuntimeError, match="implant depth"):
         device.mosfet(300., biases, channel_doping=8e17, implant_depth=-1.)
+
+
+def test_counterdoped_junction_pockets_raise_the_channel_barrier():
+    bias = [{"gate": .3, "drain": .05}]
+    geometry = dict(gate_length=100e-7, junction_spacing=3e-7, growth=1.4)
+    base = device.mosfet(300., bias, **geometry)
+    pocket = device.mosfet(300., bias, **geometry, pocket_doping=2e18,
+                           pocket_reach=30e-7, pocket_depth=30e-7)
+    assert 0 < pocket.current("drain")[0] < base.current("drain")[0]

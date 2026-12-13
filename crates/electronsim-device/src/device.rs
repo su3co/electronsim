@@ -353,6 +353,11 @@ pub struct Mosfet {
     /// Optional total surface channel doping and Gaussian 1/e depth, in cm.
     pub channel_doping: Option<f64>,
     pub implant_depth: f64,
+    /// Excess body-type dopant concentration at each nominal junction and
+    /// Gaussian 1/e widths along the surface and into silicon.
+    pub pocket_doping: f64,
+    pub pocket_reach: f64,
+    pub pocket_depth: f64,
     /// The peak doping of the source and drain, and the depth at which it
     /// has fallen to the substrate's.
     pub well_doping: f64,
@@ -392,6 +397,7 @@ impl Default for Mosfet {
             oxide_thickness: 2.5e-7,
             oxide_permittivity: 3.9,
             substrate_doping: 5e17, channel_doping: None, implant_depth: 30e-7,
+            pocket_doping: 0., pocket_reach: 25e-7, pocket_depth: 30e-7,
             well_doping: 1e20,
             junction_depth: 50e-7,
             lateral_spread: 0.7,
@@ -449,6 +455,9 @@ impl Mosfet {
         if self.channel_doping.is_some() && !(surface_doping>0. && surface_doping<self.well_doping && self.implant_depth>0. && self.implant_depth.is_finite()) {
             bail!("channel doping must lie between zero and the well doping and the implant depth must be positive");
         }
+        if !(self.pocket_doping.is_finite() && self.pocket_doping >= 0. && self.pocket_reach.is_finite() && self.pocket_reach > 0. && self.pocket_depth.is_finite() && self.pocket_depth > 0.) {
+            bail!("pocket concentration must be finite and nonnegative and both widths positive and finite");
+        }
         if self.overlap + self.spacer >= self.well_length {
             bail!("the wells ({} cm) are shorter than the overlap of the gate plus the spacer", self.well_length);
         }
@@ -492,12 +501,17 @@ impl Mosfet {
             self.well_doping * source.max(drain) * fall(py.max(0.0), sy)
         };
         let (mut wells, mut substrate) = (vec![0.0; nx * ny], vec![0.0; nx * ny]);
+        let pockets: Vec<_> = x.iter().map(|px| {
+            let from = |junction: f64| (-((px-junction)/self.pocket_reach).powi(2)).exp();
+            self.pocket_doping * (from(lw) + from(lw+lg))
+        }).collect();
         for iy in no..=film_end {
+            let depth_factor = (-(y[iy]/self.pocket_depth).powi(2)).exp();
             let doping=self.channel_doping.map_or(self.substrate_doping,|peak|
                 self.substrate_doping+(peak-self.substrate_doping)*(-(y[iy]/self.implant_depth).powi(2)).exp());
             for ix in 0..nx {
                 wells[ix + nx * iy] = well(x[ix], y[iy]);
-                substrate[ix + nx * iy] = doping;
+                substrate[ix + nx * iy] = doping + pockets[ix]*depth_factor;
             }
         }
         let (donors, acceptors) = if n_channel { (wells, substrate) } else { (substrate, wells) };
@@ -519,6 +533,22 @@ impl Mosfet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pockets_add_body_dopants_at_both_junctions_of_either_polarity() {
+        for channel in ["n","p"] {
+            let m = Mosfet { channel: channel.into(), pocket_doping: 8e17, ..Mosfet::default() };
+            let dev = m.build(1.12).unwrap();
+            let body = if channel == "n" { &dev.acceptors } else { &dev.donors };
+            for (ix,&x) in dev.x.iter().enumerate() {
+                for (iy,&y) in dev.y.iter().enumerate().filter(|(_,y)| **y >= 0.) {
+                    let extra: f64 = [m.well_length, m.well_length+m.gate_length].iter().map(|edge|
+                        m.pocket_doping * (-((x-edge)/m.pocket_reach).powi(2) - (y/m.pocket_depth).powi(2)).exp()).sum();
+                    assert!((body[iy*dev.x.len()+ix]-m.substrate_doping-extra).abs() < 1e-14*m.pocket_doping);
+                }
+            }
+        }
+    }
 
     #[test]
     fn graded_lines_pass_through_their_breaks() {
