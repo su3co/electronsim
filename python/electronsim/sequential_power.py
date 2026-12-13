@@ -17,8 +17,12 @@ def plan(cell):
     for p in cell.cell.groups("pin"):
         p.items=[a for a in p.items if a.name!="internal_power"]
     # One physical state pin suffices even when Q and Q_N both exist.
-    # For a clock gate the stored enable is a named internal pin.
+    # On an integrated clock gate the output exposes the stored enable in
+    # the opaque phase. Its activity is available on a physical net.
     memory=next((p for p,f in cell.outputs.items() if f==cell.seq.args[0]),cell.seq.args[0])
+    if cell.clock_gate:
+        held=[(s,q) for s,q in cell.all_states() if s[cell.clock]!=cell.active]
+        memory=next((p for p in cell.outputs if all(cell.full(s,q)[p]==bool(q) for s,q in held)),memory)
     legal=defaultdict(set)
     for state,q in cell.all_states():
         for src in cell.inputs:
@@ -44,6 +48,8 @@ def plan(cell):
                 needs_state=any(len(legal[src,bits,b])>1 for b in (0,1))
                 if is_input and needs_state:
                     condition[memory]=q
+                if not is_input:
+                    condition[owner]=int(before[owner])
                 when=" & ".join(("" if v else "!")+p for p,v in condition.items())
                 key=owner,src,when
                 if key not in groups:
@@ -76,6 +82,13 @@ def plan(cell):
     # possible activity estimate of Q. Fill the unreachable branch with it.
     for (owner,src,when),group in groups.items():
         if owner!=src:
+            # The previous output level permits just one edge. OpenSTA
+            # averages both directional tables against the transition count.
+            # Their conditional mean is the one measured energy in this state.
+            key=(owner,src,when)
+            measured=next(tables[key,edge] for edge in ("rise_power","fall_power") if (key,edge) in tables)
+            for edge in ("rise_power","fall_power"):
+                tables.setdefault((key,edge),measured)
             continue
         terms=when.split(" & ")
         if terms[-1].lstrip("!")!=memory:

@@ -160,6 +160,9 @@ def test_cold_flip_flop_has_clock_reset_and_data_constraints_at_the_first_table_
             amount=arcs[0].groups(edge)[0].rows()[0][0]
             if owner==src and event["outputs"]:
                 assert amount==0
+            if owner!=src:
+                assert owner in arcs[0].attr("when").replace("!","").split(" & ")
+                assert arcs[0].groups("rise_power")[0].rows()==arcs[0].groups("fall_power")[0].rows()
             energy+=amount*Conditions(ref).energy*1e15
         assert energy==pytest.approx(event["unloaded_energy_fj"],abs=.02)
 
