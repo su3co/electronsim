@@ -212,9 +212,16 @@ fn device_evaluate_ekv(py:Python<'_>, card:&str, t:f64, volts:Vec<[f64;4]>) -> P
     }).map_err(err)
 }
 
+#[pyfunction]
+fn characterize_batch(py:Python<'_>, jobs:&str, osdi:Vec<String>, threads:usize) -> PyResult<String> {
+    let opts = options(HashMap::new(),None,None,osdi);
+    py.detach(|| electronsim_core::characterize::run(jobs,&opts,threads)).map_err(err)
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add_function(wrap_pyfunction!(characterize_batch, m)?)?;
     m.add_function(wrap_pyfunction!(simulate, m)?)?;
     m.add_function(wrap_pyfunction!(monte_carlo, m)?)?;
     m.add_function(wrap_pyfunction!(devices, m)?)?;

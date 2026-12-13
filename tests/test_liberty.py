@@ -49,3 +49,49 @@ def test_complete_kit_library_survives_a_round_trip():
     library = liberty.read(path)
     assert len(library.groups("cell")) == 84
     assert liberty.loads(liberty.dumps(library)) == library
+
+
+def test_batched_slew_and_load_measurements_use_the_reference_units(tmp_path):
+    from electronsim.characterize import characterize
+    ref = liberty.loads('''library(tiny) {
+      time_unit:"1ps"; voltage_unit:"1V"; capacitive_load_unit(1,ff); leakage_power_unit:"1nW";
+      nom_voltage:1; nom_temperature:25; default_operating_conditions:typ;
+      operating_conditions(typ){temperature:25;voltage:1;process:1;}
+      input_threshold_pct_rise:40;input_threshold_pct_fall:60;
+      output_threshold_pct_rise:50;output_threshold_pct_fall:50;
+      slew_lower_threshold_pct_rise:20;slew_upper_threshold_pct_rise:80;
+      slew_lower_threshold_pct_fall:20;slew_upper_threshold_pct_fall:80;
+      lu_table_template(t){variable_1:input_net_transition;variable_2:total_output_net_capacitance;
+        index_1("2");index_2("8, 16");}
+      cell(inv){pin(A){direction:input;capacitance:1;rise_capacitance:1;fall_capacitance:1;}
+        pin(Y){direction:output;function:"!A";timing(){related_pin:"A";timing_type:combinational;
+          cell_rise(t){values("8,16");} rise_transition(t){values("10,20");}
+          cell_fall(t){values("8,16");} fall_transition(t){values("10,20");}}}}
+    }''')
+    spice=tmp_path/"cells.sp"
+    spice.write_text("* hand-written inverter\n.subckt inv Y A VDD VSS\n"
+                     "Edrive n VSS VDD A 1\nRout n Y 1k\nCin A VSS 2f\nRleak VDD VSS 1g\n.ends\n")
+    got,report=characterize(ref,spice,"",77.,threads=2)
+    assert not report["errors"]
+    assert ref.attr("nom_temperature")=="25"
+    assert float(got.attr("nom_temperature"))==pytest.approx(-196.15)
+    cell=got.group("cell","inv")
+    assert float(cell.group("pin","A").attr("capacitance"))==pytest.approx(2.,rel=.01)
+    assert len(cell.groups("leakage_power"))==2
+    assert float(cell.attr("cell_leakage_power"))==pytest.approx(1.,rel=.01)
+    arc=cell.group("pin","Y").groups("timing")[0]
+    a,b=arc.group("rise_transition","t").rows()[0]
+    import math
+    assert (a,b)==pytest.approx((8*math.log(4),16*math.log(4)),rel=.02)
+    assert len(report["records"])>=8
+
+
+def test_one_bad_batch_point_does_not_stop_its_siblings():
+    import json
+    from electronsim import _core
+    point=dict(step=1e-11,stop=1e-9,measures=[dict(signal="v(out)",kind="last")])
+    body=[dict(netlist="test\nVx out 0 1\nR out 0 1k\n",
+               states=[dict(initial={},points=[dict(point,loads={"r":1e-12}),point])])]
+    one,two=json.loads(_core.characterize_batch(json.dumps(body),[],2))[0][0]
+    assert "not a capacitor" in one["error"]
+    assert two["values"]==pytest.approx([1.])

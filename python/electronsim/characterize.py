@@ -1,0 +1,639 @@
+"""Measure reference Liberty tables using the transistor-level circuit engine."""
+import ast
+import copy
+import itertools
+import json
+import math
+import re
+import time
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+
+from . import _core, liberty
+
+
+@lru_cache(maxsize=512)
+def _expression(text):
+    # Liberty uses prefix ! or postfix ' for complement, and either
+    # arithmetic or logic operators for AND and OR. Never execute input.
+    text = re.sub(r"(\w+)'", r"~\1", text).replace("!", "~").replace("*", "&").replace("+", "|")
+    return ast.parse(text.strip(), mode="eval").body
+
+
+def logic(text, state):
+    def visit(node):
+        if isinstance(node, ast.Name):
+            return bool(state[node.id])
+        if isinstance(node, ast.Constant) and node.value in (0, 1):
+            return bool(node.value)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
+            return not visit(node.operand)
+        if isinstance(node, ast.BinOp):
+            a, b = visit(node.left), visit(node.right)
+            if isinstance(node.op, ast.BitAnd):
+                return a and b
+            if isinstance(node.op, ast.BitOr):
+                return a or b
+            if isinstance(node.op, ast.BitXor):
+                return a != b
+        raise ValueError(f"unsupported Liberty function {text!r}")
+    return visit(_expression(text))
+
+
+def _unit(text, dimension):
+    match = re.fullmatch(r"\s*([\d.eE+-]+)\s*([fpnumk]?)([sfvw])\s*", text.lower())
+    if not match or match[3] != dimension:
+        raise ValueError(f"invalid {dimension} unit {text!r}")
+    return float(match[1])*{"":1, "f":1e-15, "p":1e-12, "n":1e-9, "u":1e-6, "m":1e-3, "k":1e3}[match[2]]
+
+
+class Conditions:
+    def __init__(self, lib):
+        self.time = _unit(lib.attr("time_unit"), "s")
+        self.cap = _unit("".join(map(liberty.unquote, lib.call("capacitive_load_unit").args)), "f")
+        self.leak = _unit(lib.attr("leakage_power_unit"), "w")
+        self.vunit = _unit(lib.attr("voltage_unit"), "v")
+        self.vdd = float(lib.attr("nom_voltage"))*self.vunit
+        self.energy = self.cap*self.vunit**2
+        self.derate = float(lib.attr("slew_derate_from_library", "1"))
+        self.levels = {}
+        for edge in ("rise", "fall"):
+            self.levels[edge] = [float(lib.attr(f"{s}_pct_{edge}"))*.01*self.vdd for s in
+                                 ("input_threshold", "output_threshold", "slew_lower_threshold", "slew_upper_threshold")]
+        self.templates = {g.label:g for name in ("lu_table_template","power_lut_template") for g in lib.groups(name)}
+
+    def ramp(self, slew, edge):
+        _, _, low, high = self.levels[edge]
+        return slew*self.time*self.derate*self.vdd/(high-low)
+
+    def axes(self, table):
+        if table.label == "scalar":
+            return []
+        template = self.templates[table.label]
+        axes = []
+        for j in (1, 2):
+            kind = template.attr(f"variable_{j}")
+            if kind:
+                name = f"index_{j}"
+                owner = table if any(v.name==name for v in table.items) else template
+                axes.append((kind, owner.rows(name)[0]))
+        return axes
+
+
+def _headers(path):
+    text = re.sub(r"\n\s*\+\s*", " ", Path(path).read_text())
+    return {name.lower():pins.split() for name,pins in re.findall(r"^\s*\.subckt\s+(\S+)\s+([^\n]+)", text, re.I|re.M)}
+
+
+def _measure(signal, kind, start=0., level=None):
+    return dict(signal=signal, kind=kind, **{"from":start}, level=level)
+
+
+class Stimulus:
+    def __init__(self, state, cond):
+        self.initial = dict(state)
+        self.state = dict(state)
+        self.events = {}
+        self.cond = cond
+
+    def edge(self, pin, bit, center, ramp, move=0., fraction=.5):
+        if bit == self.state[pin]:
+            return
+        waves = self.events.setdefault("v_"+pin, [[0., self.state[pin]*self.cond.vdd, 0.]])
+        start = center-ramp*(fraction if bit else 1.-fraction)
+        waves.extend([[start, self.state[pin]*self.cond.vdd, move], [start+ramp, bit*self.cond.vdd, move]])
+        self.state[pin] = bit
+
+
+@dataclass
+class Record:
+    cell: str
+    pin: str
+    arc: str
+    when: str
+    quantity: str
+    row: int
+    column: int
+    reference: float
+    value: float
+    timing_type: str = ""
+
+
+class Cell:
+    def __init__(self, cell, cfg, ports, include, cell_file, celsius):
+        self.cell, self.c = cell, cfg
+        pins = cell.groups("pin")
+        self.inputs = [p.label for p in pins if p.attr("direction") in ("input","inout")]
+        self.outputs = {p.label:p.attr("function") for p in pins if p.attr("direction") == "output"}
+        self.three_state = {p.label:p.attr("three_state") for p in pins if p.attr("three_state")}
+        self.states = list(dict(zip(self.inputs,bits)) for bits in itertools.product((0,1), repeat=len(self.inputs)))
+        self.seq = next(iter(cell.groups("ff") + cell.groups("latch")), None)
+        self.latch = self.seq is not None and self.seq.name == "latch"
+        if self.seq:
+            trigger = self.seq.attr("enable" if self.latch else "clocked_on")
+            self.clock = trigger.strip("!'")
+            self.active = int(trigger == self.clock)
+            self.data_expr = self.seq.attr("data_in" if self.latch else "next_state")
+            self.data_pins = [p for p in self.inputs if p in re.findall(r"\w+", self.data_expr)]
+            if not self.data_pins or self.seq.attr("preset"):
+                raise ValueError("dual asynchronous controls or unknown next-state inputs")
+            self.data = self.data_pins[0]
+            clear = self.seq.attr("clear", "")
+            self.reset = clear.strip("!'")
+            self.reset_active = int(clear == self.reset)
+        if any(p.attr("direction")=="internal" for p in pins):
+            raise ValueError("internal clock-gating state table requires a clock-gate fixture")
+        wires = {p:p for p in [*self.inputs,*self.outputs]}
+        wires.update(VSS="0", VDD="supply")
+        body = ["Liberty measurement of "+cell.label, include, f'.include "{cell_file}"', f".temp {celsius:.12g}", f"V_supply supply 0 {cfg.vdd:.16g}",
+                "Xcell "+" ".join(wires[p] for p in ports)+" "+cell.label]
+        body += [f"V_{p} {p} 0 0" for p in self.inputs]
+        body += [f"C_{p} {p} 0 1e-18" for p in self.outputs]
+        self.bench = {"netlist":"\n".join(body)+"\n", "states":[]}
+        self.by_state = {}
+        self.experiments = {}
+        self.windows = {}
+        self.dest = []
+        self.errors = []
+        self.records = []
+        self.runs = 0
+        self.lut = []
+        for pin in pins:
+            for arc in pin.groups("timing"):
+                for tab in arc.items:
+                    if isinstance(tab,liberty.Group) and tab.name in ("cell_rise","cell_fall","rise_transition","fall_transition"):
+                        ax = self.c.axes(tab)
+                        if len(ax)==2:
+                            self.lut.append((ax,tab.rows()))
+        # Use the cell's fast, lightly loaded table corner for conditioning.
+        # Reference delays set observation windows only.
+        tmpl = next((g for g in cfg.templates.values() if g.attr("variable_1")=="input_net_transition"),None)
+        if not tmpl:
+            raise ValueError("missing input-transition template")
+        self.slew0 = tmpl.rows("index_1")[0][0]
+        self.load0 = tmpl.rows("index_2")[0][0]
+        self.fast = cfg.ramp(self.slew0,"rise")
+        self.settle = max([3*self.fast]+[abs(v[0][0])*cfg.time*3 for _,v in self.lut])
+
+    def report(self, pin, arc, message):
+        self.errors.append(f"{pin}/{arc}: {message}")
+
+    def full(self, state, q=None):
+        full = dict(state)
+        if self.seq:
+            full.update(zip(self.seq.args, (bool(q),not q)))
+        for pin, function in self.outputs.items():
+            full[pin] = None if pin in self.three_state and logic(self.three_state[pin],state) else logic(function,full)
+        return full
+
+    def valid(self,s,q):
+        if not self.seq:
+            return True
+        if self.reset and s[self.reset]==self.reset_active:
+            return q==0
+        return not (self.latch and s[self.clock]==self.active and q!=logic(self.data_expr,s))
+
+    def successor(self,s,q,after):
+        if not self.seq:
+            return None
+        if self.reset and after[self.reset]==self.reset_active:
+            return 0
+        if after[self.clock]==self.active and (self.latch or s[self.clock]!=self.active):
+            return int(logic(self.data_expr,after))
+        return q
+
+    def data_vector(self,state,q):
+        if len(self.data_pins)==1:
+            return {self.data:q}
+        candidates=(dict(zip(self.data_pins,bits)) for bits in itertools.product((0,1),repeat=len(self.data_pins)))
+        return min((v for v in candidates if logic(self.data_expr,state|v)==q),
+                   key=lambda v:sum(v[k]!=state[k] for k in v))
+
+    def prepare(self, state, q):
+        if not self.seq:
+            return Stimulus(state,self.c),0.
+        clk, d, a, t = self.clock,self.data,self.active,self.settle
+        initial = dict(state)
+        # Choose a data vector that captures q on the conditioning clock,
+        # changing as few data and scan inputs as possible.
+        initial.update(self.data_vector(state,q))
+        initial[clk]=1-a
+        if self.reset:
+            initial[self.reset] = self.reset_active
+        w = Stimulus(initial,self.c)
+        if self.reset:
+            w.edge(self.reset,1-self.reset_active,t,self.fast)
+        w.edge(clk,a,2*t,self.fast)
+        if state[clk]!=a:
+            w.edge(clk,1-a,3*t,self.fast)
+        for pin in self.data_pins:
+            w.edge(pin,state[pin],4*t,self.fast)
+        if self.reset:
+            w.edge(self.reset,state[self.reset],5*t,self.fast)
+        return w,6*t
+
+    def add(self, wave, point):
+        key = tuple(sorted(wave.initial.items()))
+        if key not in self.by_state:
+            self.by_state[key] = len(self.bench["states"])
+            self.bench["states"].append(dict(initial={"v_"+p:b*self.c.vdd for p,b in key},points=[]))
+        i = self.by_state[key]
+        pts = self.bench["states"][i]["points"]
+        point["waves"] = wave.events
+        pts.append(point)
+        return i,len(pts)-1
+
+    def window(self, slew, load):
+        if (slew,load) in self.windows:
+            return self.windows[slew,load]
+        t = self.c.time
+        estimates = [self.fast, slew*t]
+        for (sx,cx),v in self.lut:
+            # Input capacitance and internal-power fixtures can use a load
+            # outside a particular output's axes.
+            i = min(len(sx[1])-1, np.searchsorted(sx[1],slew))
+            j = min(len(cx[1])-1, np.searchsorted(cx[1],load))
+            estimates.append(abs(v[i][j])*t)
+        self.windows[slew,load]=max(estimates)
+        return self.windows[slew,load]
+
+    def transition(self,s,q,src,out,slew,load):
+        key = tuple(s.items()),q,src,out,slew,load
+        if key in self.experiments:
+            return self.experiments[key]
+        after=dict(s)
+        after[src]=1-s[src]
+        direction = "rise" if after[src] else "fall"
+        v0=self.full(s,q)
+        v1=self.full(after,self.successor(s,q,after))
+        edge="rise" if out and v1[out] else "fall"
+        wave,start=self.prepare(s,q)
+        ramp=self.c.ramp(slew,direction)
+        center=start+ramp
+        wave.edge(src,after[src],center,ramp,fraction=self.c.levels[direction][0]/self.c.vdd)
+        scale=self.window(slew,load)
+        stop=start+2*ramp+8*scale
+        measures=[_measure("v("+src+")",direction,start,self.c.levels[direction][0])]
+        dst="v("+out+")" if out else "v("+src+")"
+        _,mid,low,high=self.c.levels[edge]
+        measures += [_measure(dst,edge,start,x) for x in (mid,low,high)]
+        for n in ("i(v_supply)","i(v_"+src+")"):
+            measures += [_measure(n,k,start) for k in ("integral","first","last")]
+        # Only charge delivered during the input ramp defines the pin cap.
+        ramp_start,ramp_end = wave.events["v_"+src][-2:]
+        measures.append(dict(_measure("i(v_"+src+")","integral",ramp_start[0]),to=ramp_end[0]))
+        job=self.add(wave,dict(loads={"c_"+out:load*self.c.cap} if out else {},
+                               stop=stop,step=max(self.fast,scale)/18.,measures=measures))
+        result=(job,start,stop,after[src],bool(out and v1[out] and not v0[out]),load,ramp_start[0],ramp_end[0])
+        self.experiments[key]=result
+        return result
+
+    def static(self,s,q):
+        wave,time0=self.prepare(s,q)
+        signals = ["i(v_supply)"]+["i(v_"+pin+")" for pin,b in s.items() if b]
+        if self.seq:
+            p=dict(stop=time0+self.settle,step=self.settle/10,measures=[_measure(n,"final_dc") for n in signals])
+        else:
+            p=dict(measures=[_measure(n,"dc") for n in signals])
+        return self.add(wave,p)
+
+    def all_states(self):
+        for s in self.states:
+            for q in ((0,1) if self.seq else (None,)):
+                if self.valid(s,q):
+                    yield s,q
+
+    def matching(self, src, out, direction, when, kind):
+        for s,q in self.all_states():
+            a=dict(s); a[src]=1-s[src]
+            before=self.full(s,q)
+            if when and not logic(when,before):
+                continue
+            after=self.full(a,self.successor(s,q,a))
+            if kind in ("rising_edge","falling_edge") and bool(a[src])!=(kind=="rising_edge"):
+                continue
+            if out:
+                if before[out] is None or after[out] is None:
+                    continue
+                if before[out]==after[out] or bool(after[out])!=(direction=="rise"):
+                    continue
+            elif bool(a[src])!=(direction=="rise"):
+                continue
+            yield s,q
+
+    def plan(self):
+        for pin in self.cell.groups("pin"):
+            name=pin.label
+            for arc in pin.groups("timing")+pin.groups("internal_power"):
+                src=arc.attr("related_pin",name)
+                kind=arc.attr("timing_type","combinational")
+                when=arc.attr("when","")
+                for tab in [x for x in arc.items if isinstance(x,liberty.Group)]:
+                    try:
+                        self.table(pin,arc,tab,src,kind,when)
+                    except (ValueError,IndexError,KeyError) as e:
+                        self.report(name,src,str(e))
+                        self.dest.append((pin,arc,tab,[],None))
+            if name in self.inputs:
+                for direction in ("rise","fall"):
+                    refs=[]
+                    for s,q in self.all_states():
+                        if bool(s[name])==(direction=="fall"):
+                            # Measure input charge at the first slew/load corner.
+                            out=next(iter(self.outputs),None)
+                            refs.append(self.transition(s,q,name,out,self.slew0,self.load0))
+                    self.dest.append((pin,None,direction+"_capacitance",refs,None))
+        # Some tie and physical cells only have a scalar leakage attribute.
+        # Characterize all reachable states even when the reference omits them.
+        leakage = self.cell.groups("leakage_power")
+        for state,q in self.all_states():
+            full = self.full(state,q)
+            if any(not a.attr("when") or logic(a.attr("when"),full) for a in leakage):
+                continue
+            g = liberty.Group("leakage_power",[])
+            if state:
+                condition = "&".join(("" if bit else "!")+pin for pin,bit in state.items())
+                if self.seq:
+                    out=next(iter(self.outputs))
+                    condition += "&"+("" if full[out] else "!")+out
+                g.set_attr("when",'"'+condition+'"')
+            self.cell.items.append(g)
+            leakage.append(g)
+        for leak in leakage:
+            when=leak.attr("when")
+            jobs=[self.static(s,q) for s,q in self.all_states() if not when or logic(when,self.full(s,q))]
+            self.dest.append((self.cell,leak,"value",jobs,None))
+
+    def table(self,pin,arc,tab,src,kind,when):
+        if kind.startswith("three_state"):
+            raise ValueError("enable/disable delay requires a high-impedance output load fixture")
+        axes=self.c.axes(tab)
+        rows=tab.rows()
+        if len(axes)==1 and len(rows)==1 and len(rows[0])>1:
+            shape=(1,len(axes[0][1]))
+        else:
+            shape=tuple(len(a[1]) for a in axes)+(1,)*(2-len(axes))
+        if len(rows)!=shape[0] or any(len(r)!=shape[1] for r in rows):
+            raise ValueError("table dimension differs from template")
+        direction="rise" if "rise" in tab.name else "fall"
+        out=pin.label if pin.label in self.outputs else None
+        refs=[]
+        for i,j in itertools.product(range(shape[0]),range(shape[1])):
+            coords=(j if shape[0]==1 and len(axes)==1 else i,j)
+            point={a[0]:a[1][k] for a,k in zip(axes,coords)}
+            if tab.name.endswith("_constraint"):
+                refs.append(self.constraint(pin.label,src,kind,direction,point,when))
+                continue
+            slew=point.get("input_net_transition",point.get("input_transition_time",self.slew0))
+            load=point.get("total_output_net_capacitance",self.load0)
+            states=list(self.matching(src,out,direction,when,kind))
+            if not states and tab.label=="scalar" and out and arc.name=="internal_power":
+                # A constant zero in the reference denotes a transition the
+                # cell's logic cannot make (e.g. reset raising Q).
+                if tab.rows()==[[0.]]:
+                    self.dest.append((pin,arc,tab,"unreachable",shape))
+                    return
+            refs.append([self.transition(s,q,src,out,slew,load) for s,q in states])
+        self.dest.append((pin,arc,tab,refs,shape))
+
+    def constraint(self,pin,src,kind,direction,point,when):
+        if not self.seq:
+            raise ValueError(f"unsupported constraint {kind}")
+        if pin in self.data_pins and kind.startswith(("setup","hold")):
+            refs=[]
+            for bits in itertools.product((0,1),repeat=len(self.data_pins)):
+                data=dict(zip(self.data_pins,bits))
+                if data[pin] == (direction=="rise"):
+                    continue
+                before=logic(self.data_expr,data)
+                after=logic(self.data_expr,data|{pin:1-data[pin]})
+                if before!=after:
+                    refs.append(self.constraint_point(pin,kind,direction,point,when,data,int(after if kind.startswith("setup") else before)))
+            return refs
+        return [self.constraint_point(pin,kind,direction,point,when,{},None)]
+
+    def constraint_point(self,pin,kind,direction,point,when,data,capture):
+        c=self.c
+        rising=direction=="rise"
+        cslew=point["constrained_pin_transition"]
+        clock_edge="rise" if kind.endswith("_rising") or kind=="min_pulse_width" else "fall"
+        rd=c.ramp(cslew,direction)
+        rc=c.ramp(point.get("related_pin_transition",cslew),clock_edge)
+        bound=3*max(rd,rc,self.settle)
+        # Use the noninverting output to observe the stored bit. Initialize it
+        # opposite to the bit to be captured so a missing clock cannot pass.
+        out=next(name for name,expr in self.outputs.items() if expr==self.seq.args[0])
+        sense="v("+out+")"
+        s={p:0 for p in self.inputs}
+        if self.reset: s[self.reset]=1-self.reset_active
+        a=self.active
+        clk=self.clock
+        s[clk]=1-a
+        setup=kind.startswith("setup")
+        hold=kind.startswith("hold")
+        recovery=kind.startswith("recovery")
+        removal=kind.startswith("removal")
+        width=kind=="min_pulse_width"
+        if not (setup or hold or recovery or removal or width):
+            raise ValueError(f"unsupported constraint {kind}")
+        target=capture if capture is not None else int(rising) if setup else int(not rising)
+        if recovery or removal:
+            s[pin]=self.reset_active
+            s.update(self.data_vector(s,1))
+            if self.latch: s[clk]=a
+            target=int(recovery)
+            q=0
+        elif width:
+            target=int(pin==clk)
+            q=1-target
+            if pin==clk:
+                s[clk]=int(not rising)
+                s.update(self.data_vector(s,q if self.latch and s[clk]==a else target))
+            elif pin==self.reset and rising==bool(self.reset_active):
+                s.update(self.data_vector(s,1))
+            else:
+                raise ValueError("unsupported pulse direction")
+        else:
+            q=1-target
+            s.update(data)
+            if self.latch:
+                s[clk]=a
+                q=int(logic(self.data_expr,s))
+        if when and not logic(when,self.full(s,q)):
+            raise ValueError("constraint preparation does not satisfy its condition")
+        w,start=self.prepare(s,q)
+        center=start+2*bound
+        kw={}
+        quiet=None
+        at=center-max(rd,rc)
+        if width:
+            if pin==clk and self.latch and s[clk]==a:
+                # A closing pulse must store a bit despite a change to D
+                # while the latch is opaque. Observe before it reopens.
+                raise ValueError("minimum opaque latch pulse requires a retention fixture")
+            if pin==clk and s[clk]==a:
+                for dp,bit in self.data_vector(s,target).items():
+                    w.edge(dp,bit,start+self.settle,self.fast)
+            kw["pulse"]=dict(source="v_"+pin, center=center,ramp=rd,voltage=c.vdd,high=rising)
+        else:
+            w.edge(clk,1-a if self.latch else a,center,rc,
+                   fraction=c.levels[clock_edge][0]/c.vdd)
+            w.edge(pin,int(rising),center,rd,-1. if setup or recovery else 1.,
+                   fraction=c.levels[direction][0]/c.vdd)
+        stop=center+2*bound+self.settle
+        if self.latch or removal or width:
+            # A transparent latch can change before its closing edge. Verify
+            # the stored bit after the data is challenged in its opaque phase.
+            if self.latch and setup:
+                w.edge(pin,1-target,center+1.5*bound,self.fast)
+            sign=1. if target else -1.
+            quiet=[sign,c.vdd*(.9 if target else .1)]
+            measures=[_measure(sense,"min" if target else "max",stop-self.settle/2)]
+        else:
+            edge="rise" if target else "fall"
+            measures=[_measure("v("+clk+")",clock_edge,at,c.levels[clock_edge][0]),
+                      _measure(sense,edge,at,c.levels[edge][1])]
+        p=dict(stop=stop,step=max(self.fast,rd,rc,self.settle)/18,measures=measures,
+               loads={"c_"+out:self.load0*c.cap},
+               search=dict(low=0. if width else -bound,high=bound,resolution=self.fast*.005,quiet=quiet),**kw)
+        return self.add(w,p)
+
+    def quantities(self,data,ref):
+        job,start,stop,up,rise,load,ramp_start,ramp_end=ref
+        v=self.values(data,job)
+        t,mid,lo,hi,es,ps0,ps1,eg,pg0,pg1,pin_charge=v
+        # Replace quiescent leakage by a step between the two endpoint values.
+        if t is None:
+            raise ValueError("input threshold was not crossed")
+        def charge(integral,first,last):
+            return -(integral-(t-start)*first-(stop-t)*last)
+        supply=charge(es,ps0,ps1)*self.c.vdd
+        return dict(delay=None if mid is None else (mid-t)/self.c.time,
+                    slew=None if hi is None or lo is None else abs(hi-lo)/self.c.time/self.c.derate,
+                    power=(supply-(load*self.c.cap*self.c.vdd**2 if rise else 0.))/self.c.energy,
+                    capacitance=-(pin_charge-(t-ramp_start)*pg0-(ramp_end-t)*pg1)*(1 if up else -1)/self.c.vdd/self.c.cap)
+
+    @staticmethod
+    def values(data,job):
+        item=data[job[0]][job[1]]
+        if "error" in item:
+            raise ValueError(item["error"])
+        return item["values"]
+
+    def finish(self,data):
+        self.runs=sum(r.get("runs",0) for st in data for r in st) + len(data)
+        remove=set()
+        for pin,arc,tab,refs,shape in self.dest:
+            name=pin.label
+            try:
+                if isinstance(tab,str):
+                    if tab=="value":
+                        values=[-sum(self.values(data,j))*self.c.vdd/self.c.leak for j in refs]
+                        owner=arc
+                    else:
+                        values=[self.quantities(data,j)["capacitance"] for j in refs]
+                        owner=pin
+                    if not values: raise ValueError("no reachable state")
+                    avg=sum(values)/len(values)
+                    old=float(owner.attr(tab,"nan"))
+                    owner.set_attr(tab,format(avg,".12g"))
+                    self.records.append(Record(self.cell.label,name,"",arc.attr("when","") if arc else "",tab,0,0,old,avg))
+                    if tab.endswith("capacitance"):
+                        for item in pin.items:
+                            if item.name==tab+"_range":
+                                item.args=[format(min(values),".12g"),format(max(values),".12g")]
+                    continue
+                if not shape:
+                    raise ValueError("table planning failed")
+                if refs=="unreachable":
+                    tab.set_rows([[0.]])
+                    continue
+                reference=tab.rows()
+                values=[]
+                for k,experiments in enumerate(refs):
+                    coord=divmod(k,shape[1])
+                    if not experiments: raise ValueError(f"no sensitising state at {coord}")
+                    key="delay" if tab.name.startswith("cell_") else "slew" if tab.name.endswith("_transition") else "power"
+                    try:
+                        if tab.name.endswith("_constraint"):
+                            measured=[self.values(data,j)[0]/self.c.time for j in experiments]
+                        else:
+                            measured=[self.quantities(data,j)[key] for j in experiments]
+                    except ValueError as e:
+                        raise ValueError(f"point {coord}: {e}") from e
+                    if any(x is None or not math.isfinite(x) for x in measured):
+                        raise ValueError(f"missing output crossing at point {k}")
+                    values.append(float(np.mean(measured)) if key=="power" and not tab.name.endswith("_constraint") else max(measured))
+                new=np.reshape(values,shape).tolist()
+                for i,row in enumerate(new):
+                    for j,x in enumerate(row):
+                        self.records.append(Record(self.cell.label,name,arc.attr("related_pin",pin.label),arc.attr("when",""),
+                                                   tab.name,i,j,reference[i][j],x,arc.attr("timing_type","")))
+                tab.set_rows(new)
+            except (ValueError,KeyError) as e:
+                self.report(name,arc.attr("related_pin",name) if arc else name,f"{getattr(tab,'name',tab)}: {e}")
+                if isinstance(tab,liberty.Group) and arc.name=="internal_power":
+                    arc.items=[v for v in arc.items if v is not tab]
+                    if not any(isinstance(v,liberty.Group) for v in arc.items):
+                        remove.add(id(arc))
+                elif arc is not None:
+                    remove.add(id(arc))
+                else:
+                    pin.items=[x for x in pin.items if x.name not in (tab,tab+"_range","capacitance")]
+        for p in [self.cell]+self.cell.groups("pin"):
+            p.items=[v for v in p.items if id(v) not in remove]
+            if p.attr("rise_capacitance") and p.attr("fall_capacitance"):
+                cap=(float(p.attr("rise_capacitance"))+float(p.attr("fall_capacitance")))/2
+                p.set_attr("capacitance",format(cap,".12g"))
+        leaks=[float(a.attr("value")) for a in self.cell.groups("leakage_power")]
+        if leaks:
+            self.cell.set_attr("cell_leakage_power",format(sum(leaks)/len(leaks),".12g"))
+        else:
+            self.cell.items=[v for v in self.cell.items if v.name!="cell_leakage_power"]
+
+
+def characterize(reference, cell_file, model_include, temperature, *, osdi=(), cells=None, threads=1, name=None):
+    """Return a Liberty group and measurement report. Temperature is in K."""
+    if not (1 <= threads <= 32 and math.isfinite(temperature) and temperature>0):
+        raise ValueError("positive temperature and 1 to 32 threads required")
+    start=time.perf_counter()
+    lib=copy.deepcopy(reference)
+    cfg=Conditions(lib)
+    cell_file=Path(cell_file).resolve()
+    ports=_headers(cell_file)
+    celsius=temperature-273.15
+    old=lib.label
+    lib.args=[name or f"{old}_{temperature:g}K".replace(".","p")]
+    lib.set_attr("nom_temperature",format(celsius,".12g"))
+    op=lib.group("operating_conditions",lib.attr("default_operating_conditions"))
+    op.args=lib.args.copy()
+    op.set_attr("temperature",format(celsius,".12g"))
+    lib.set_attr("default_operating_conditions",lib.label)
+    chosen=set(cells) if cells is not None else None
+    if chosen is not None and (unknown:=chosen-{c.label for c in lib.groups("cell")}):
+        raise ValueError(f"unknown reference cells {sorted(unknown)}")
+    active=[]; errors={}; keep=set()
+    for cell in lib.groups("cell"):
+        if chosen is not None and cell.label not in chosen:
+            continue
+        try:
+            plan=Cell(cell,cfg,ports[cell.label.lower()],model_include,cell_file,celsius)
+            plan.plan()
+            active.append(plan); keep.add(cell.label)
+        except (ValueError,KeyError,IndexError) as e:
+            errors[cell.label]=[str(e)]
+    lib.items=[g for g in lib.items if g.name!="cell" or g.label in keep]
+    req=json.dumps([p.bench for p in active],allow_nan=False)
+    result=json.loads(_core.characterize_batch(req,list(map(str,osdi)),threads))
+    records=[]; runs=0
+    for plan,data in zip(active,result):
+        plan.finish(data); records+=plan.records; runs+=plan.runs
+        if plan.errors:
+            errors[plan.cell.label]=plan.errors
+            if not plan.records:
+                lib.items=[v for v in lib.items if v is not plan.cell]
+    elapsed=time.perf_counter()-start
+    return lib,dict(runs=runs,seconds=elapsed,records=records,errors=errors)

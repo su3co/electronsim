@@ -184,7 +184,7 @@ pub fn sweep_points(kind: SweepKind, points: usize, start: f64, stop: f64) -> Re
 
 impl Engine {
     /// Newton iteration from `x`. Returns the iteration count.
-    fn newton(&mut self, x: &mut Vec<f64>, ld: Load, maxit: usize) -> Result<usize> {
+    pub(crate) fn newton(&mut self, x: &mut Vec<f64>, ld: Load, maxit: usize) -> Result<usize> {
         let o = self.ckt.options.clone();
         let mut ld = ld;
         // linear equations are solved by their first solution: no second one to confirm it
@@ -402,13 +402,34 @@ impl Engine {
             bail!("a transient analysis needs positive tstep and tstop");
         }
         let o = self.ckt.options.clone();
-        let mut x = if uic {
+        let x = if uic {
             self.start_uic()
         } else {
             let op = self.op_for(true)?;
             self.start_transient(&op.x, o.gmin);
             op.x
         };
+        self.integrate(tstep,tstop,tstart,tmax,x)
+    }
+
+    /// Same topology, DC sources, and temperature as the cached solution.
+    /// The caller may change capacitors and the waveform after time zero.
+    pub(crate) fn tran_from_bias(&mut self, step:f64, stop:f64, bias:&[f64]) -> Result<TranResult> {
+        let ld = Load { tran_op:true, ..Load::dc(self.ckt.options.gmin) };
+        // A new instance's junction limiters start at zero. Bring them to
+        // the saved bias before sampling its charge history.
+        for _ in 0..self.ckt.options.itl1 {
+            self.load(bias,&ld);
+            if !self.noncon {
+                self.start_transient(bias,ld.gmin);
+                return self.integrate(step,stop,0.,Some(step),bias.to_vec());
+            }
+        }
+        bail!("device voltage limiting did not settle at the cached operating point")
+    }
+
+    fn integrate(&mut self, tstep:f64, tstop:f64, tstart:f64, tmax:Option<f64>, mut x:Vec<f64>) -> Result<TranResult> {
+        let o = self.ckt.options.clone();
         let hmax = tmax.unwrap_or_else(|| tstep.min((tstop - tstart) / 50.0)).min(tstop);
         let hmin = 1e-13 * tstop;
         let mut bps = self.breakpoints(tstop);
