@@ -417,19 +417,19 @@ The native batch releases the Python interpreter lock, parses each circuit once,
 
 ### Comparison with the typical library
 
-At 1.20 V and 25 °C, 81 of 84 reference cells produced measurements. The full run made 94,638 initial-state and transient solves in 354.50 s on 24 threads (267/s), including constraint bisections. Planning and dispatch took 9.00 s, the native batch took 344.91 s, and result decoding and reduction took 0.60 s. This timing ends before writing the output files. Relative errors below use absolute differences from the kit's nonzero reference values. The distribution pools points, so cells with more arcs contribute more observations. The JSON also reports each cell separately.
+At 1.20 V and 25 °C, all 84 reference cells produced measurements. The full run made 117,734 initial-state and transient solves in 466.49 s on 24 threads (252/s), including constraint bisections. Planning and dispatch took 9.50 s, the native batch took 456.39 s and result reduction took 0.60 s. This timing ends before writing the output files. Relative errors below use absolute differences from the kit's nonzero reference values. The distribution pools points, so cells with more arcs contribute more observations. The JSON also reports each cell separately.
 
 | Quantity | Compared points | Median absolute error | 95th percentile |
 |---|---:|---:|---:|
-| Delay, both edges | 23,373 | 2.54% | 9.48% |
-| Output slew, both edges | 23,373 | 1.39% | 13.10% |
-| Pin capacitance, both edges | 378 | 15.11% | 28.56% |
-| State leakage | 597 | 5.77% | 8.82% |
-| Internal energy | 26,086 | 58.75% | 277.87% |
-| All sequential constraints | 1,852 | 5.85% | 52.82% |
-| Minimum pulse width (included above) | 124 | 0.99% | 21.57% |
+| Delay, both edges | 25,039 | 2.65% | 11.57% |
+| Output slew, both edges | 25,039 | 1.41% | 14.95% |
+| Pin capacitance, both edges | 400 | 14.90% | 28.58% |
+| State leakage | 626 | 5.81% | 8.95% |
+| Internal energy | 27,682 | 59.62% | 292.50% |
+| All sequential constraints | 2,364 | 6.42% | 64.54% |
+| Minimum pulse width (included above) | 156 | 0.99% | 26.71% |
 
-Both delay polarities meet the 5% median and 15% tail targets. For slew, the rising 95th percentile is 9.98% and the falling one is 15.08%. Pin capacitance is typically low (median signed deviation −14.90%). Capacitance depends on the integration window and output feedback. For the inverter's rising input, integrating until the output settles gives 3.80 fF, integrating the input ramp gives 2.99 fF and the kit gives 2.92 fF. The whole-library 5% capacitance target remains unmet.
+Both delay polarities meet the 5% median and 15% tail targets. For slew, the rising 95th percentile is 12.43% and the falling one is 16.51%. Capacitance depends on the integration window and output feedback. For the inverter's rising input, integrating until the output settles gives 3.80 fF, integrating the input ramp gives 2.99 fF and the kit gives 2.92 fF. The whole-library 5% capacitance target remains unmet.
 
 The inverter at 18.6 ps input slew and 1 fF load gives 4.337 and −1.248 fJ on rising and falling outputs. The corresponding kit values are 1.518 and 1.549 fJ. A complete cycle gives 3.089 versus 3.068 fJ. The agreement of the cycle total does not extend to the assignment of energy to each edge. The supplied SPICE view identifies itself as schematic. The snapshot supplies the typical Liberty file and process specification, but does not identify the reference characterisation simulator, extraction deck, per-pin charge window or energy allocation. The calculations here include the devices' declared junction geometry and omit extracted interconnect. Those differences can affect the comparison, and their individual contributions are unknown.
 
@@ -437,7 +437,7 @@ The two integrated clock gates use the transparent and held phases of the Libert
 
 For a three-state enable, a 1 MΩ pull precharges the output to the opposite rail. The external capacitance is the tabulated load less the declared output pin capacitance. For disable, a midpoint voltage clamp measures the loss of drive current between the conducting and high-impedance states. Delay and slew use the library threshold fractions of that current swing. The kit gives no clamp or turn-off current criterion. For the three buffer drives, enable delay differs by 21.33% median / 41.04% P95 and disable delay by 67.62% / 800.43%. The three inverter drives have rise-only enable and disable tables, with delay errors of 4.19% / 32.48% and 39.96% / 50.01% respectively. The kit's disable slew and delay tables are identical and almost independent of load. The measured discharge-current slew is a separate quantity.
 
-These are typical-process, reference-arc libraries. The 77 and 4.2 K predictions rely on the extrapolated cards and room-temperature parasitic assumptions. The lowest supplied SG13G2 device measurement is 233 K.
+The typical PSP file retains every cell and timing arc. Eleven leakage conditions contradict the reachable outputs of the reset latch or scan flip-flops. They are listed in the report. Both antenna power edges now converge after enforcing current and stored-charge continuity at the diode breakdown crossover. Their seven slew points differ from the reference by roughly 483% in the median. The 77 and 4.2 K predictions rely on the extrapolated cards and room-temperature parasitic assumptions. The lowest supplied SG13G2 device measurement is 233 K.
 
 ### Timing with the cold cards
 
@@ -524,7 +524,7 @@ The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.
 
 ## What was checked
 
-- The 84-cell typical Liberty library round-trips, and a hand-written RC fixture recovers its input capacitance and output rise time at two loads using the reference units. A cold flip-flop regression covers clock, data and reset constraints. [Library measurements](#characterising-cells-to-liberty)
+- The 84-cell typical Liberty library round-trips, and a hand-written RC fixture recovers its input capacitance and output rise time at two loads using the reference units. Kit-conditional regressions cover gated clocks, asynchronous set/reset, three-state drivers and the corner reference operating points. [Library measurements](#characterising-cells-to-liberty)
 
 The Rust device and core tests, Python tests and extraction example cover the following cases.
 

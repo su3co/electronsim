@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Liberty characterisation measures all 84 typical SG13G2 cells, including gated clocks, three-state drivers and asynchronous set/reset. The counter example compares OpenSTA power with transistor supply energy over the same 16 increments.
 - SG13G2 cold-card extraction covers the drawn lengths used in the standard-cell schematics. The wrapper selects by length, and the re-centring example compares the fixed process description with measured wide devices at other lengths.
 - Liberty import and export preserve conditional arcs and table precision. A parallel transistor-level characteriser measures delay, slew, pin capacitance, leakage, internal energy and sequential constraints. The SG13G2 example generates typical-process libraries at 300, 77 and 4.2 K and compares counter paths in OpenSTA with transistor transients. [Characterisation results and limits](docs/guide/device-simulation.md#characterising-cells-to-liberty)
 
