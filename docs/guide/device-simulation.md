@@ -481,16 +481,25 @@ OpenSTA read all generated corners without library warnings. All eight compariso
 
 ### Counter power from measured switching activity
 
-With `--counter`, OpenSTA reads a VCD built from interpolated half-supply crossings at every counter port and instance pin. The window spans 16 increments at 1 GHz after reset release. For power, reset duty comes from the trace. The transistor energy integrates VDD current over the same window and excludes the two ideal stimulus supplies. At 1.2 V with 2 fF on each bit, the 15% total-energy target is missed at every temperature.
+OpenSTA reads a VCD built from interpolated half-supply crossings at all 43 counter ports and instance pins. The window spans 16 increments at 1 GHz after reset release, with 2 fF on each output bit. Reset duty comes from the trace. The transistor energy integrates VDD current over the same window and excludes the two ideal stimulus supplies. OpenSTA overestimates energy by 60.1% to 126.0% across the eleven measurements. Every corner misses the 15% target.
 
-| Process and temperature | OpenSTA (fJ/cycle) | Transistor (fJ/cycle) |
-|---|---:|---:|
-| Typical PSP, 300 K | 340.02 | 174.78 |
-| Typical card, 300 K | 289.33 | 148.59 |
-| Typical card, 77 K | 320.29 | 141.70 |
-| Typical card, 4.2 K | 297.03 | 139.86 |
+| Library | VDD (V) | T (K) | OpenSTA (fJ/cycle) | Transistor (fJ/cycle) | OpenSTA excess |
+|---|---:|---:|---:|---:|---:|
+| PSP TT | 1.20 | 300.00 | 340.02 | 174.78 | +94.5% |
+| PSP TT | 1.20 | 298.15 | 339.67 | 174.75 | +94.4% |
+| Card TT | 1.20 | 300.00 | 289.33 | 148.59 | +94.7% |
+| Card TT | 1.20 | 77.00 | 320.29 | 141.70 | +126.0% |
+| Card TT | 1.20 | 4.20 | 297.03 | 139.86 | +112.4% |
+| PSP SS | 1.08 | 398.15 | 274.77 | 138.88 | +97.8% |
+| Card SS | 1.08 | 77.00 | 235.90 | 111.27 | +112.0% |
+| Card SS | 1.08 | 4.20 | 245.44 | 109.92 | +123.3% |
+| PSP FF | 1.32 | 233.15 | 440.00 | 218.27 | +101.6% |
+| Card FF | 1.32 | 77.00 | 287.46 | 179.57 | +60.1% |
+| Card FF | 1.32 | 4.20 | 389.17 | 176.61 | +120.4% |
 
-The largest OpenSTA term is internal power. For example, at 300 K the card library gives 271.69 fJ internal, 17.63 fJ switching and 0.0026 fJ leakage per clock. Conditional clock-pin and both complementary output-pin tables measure whole-cell supply energy in separate experiments. The accumulated internal energy is sensitive to that attribution and to state correlations. Separate branch-current probes locate the 300 K excess in the flip-flops. The four physical supplies consume 48.32, 32.04, 24.54 and 20.30 fJ per count, totalling 125.20 fJ. OpenSTA attributes 266.12 fJ to the sequential instances. The six combinational cells consume 23.39 fJ in the transient and 23.21 fJ in OpenSTA. Two active-clock conditions that change the stored bit have scalar zero input rise power in the kit. Measuring the complete supply event also on that input assigns energy already seen at its outputs. The full kit typical library, evaluated with the same 300 K card activity as a control, reports 375.17 fJ per count. Transistor measurements remain the reference for absolute power.
+The largest OpenSTA term is internal power. For example, at 300 K the card library gives 271.69 fJ internal, 17.63 fJ switching and 0.0026 fJ leakage per clock. Conditional clock-pin and both complementary output-pin tables measure whole-cell supply energy in separate experiments. The accumulated internal energy is sensitive to that attribution and to state correlations. Separate branch-current probes locate the 300 K excess in the flip-flops. The four physical supplies consume 48.32, 32.04, 24.54 and 20.30 fJ per count, totalling 125.20 fJ. OpenSTA attributes 266.12 fJ to the sequential instances. The six combinational cells consume 23.39 fJ in the transient and 23.21 fJ in OpenSTA. Two active-clock conditions that change the stored bit have scalar zero input rise power in the kit. Measuring the complete supply event also on that input assigns energy already seen at its outputs. The full kit typical library, evaluated with the same 300 K card activity as a control, reports 375.17 fJ per count.
+
+At 300 K a separate copy of the typical card library tested the effect of overlapping tables. Assigning the two switching clock events to the outputs alone reduced the OpenSTA result from 289.33 to 270.16 fJ. Sharing the unloaded event between the two complementary outputs reduced it to 227.31 fJ. Removing the unconditional clock and data fallback groups as well gave 123.53 fJ, against 148.59 fJ at transistor level. Applied to all ten full libraries, the combined changes still missed the 15% target in six. The reported libraries retain the measured tables and the reference grouping.
 
 ### Process corners
 
@@ -528,7 +537,7 @@ The 300 K comparisons below list PSP / physical grid at the same biases. The lar
 
 All lengths and temperatures use the same physical changes. No cold SG13G2 process-corner device or timing measurements are available. The cold distributions are extrapolations. [Extraction example](../../examples/cryo_process.py)
 
-The slow 150 nm pMOS exposed a local minimum in compact extraction. Its first fit gave 8.17 µA/µm at 4.2 K for a 143.19 µA/µm grid endpoint, preventing six O21AI rise tables from completing at the slow supply. The extractor retries a corner fit from the nominal card of the same length when a supply endpoint exceeds the 10% current-residual scale. It keeps the lower weighted residual across the original observations. The corrected card gives 143.21 µA/µm at 4.2 K and 122.37 versus 123.95 µA/µm at 77 K. Both O21AI sweeps then recovered every timing table.
+The slow 150 nm pMOS exposed a local minimum in compact extraction. Its first fit gave 8.17 µA/µm at 4.2 K for a 143.19 µA/µm grid endpoint, preventing six O21AI rise tables from completing at the slow supply. The extractor retries a corner fit from the nominal card of the same length when a supply endpoint exceeds the 10% current-residual scale. It keeps the lower weighted residual across the original observations. The corrected card gives 143.21 µA/µm at 4.2 K and 122.37 versus 123.95 µA/µm at 77 K. Both O21AI sweeps then recovered every timing table. Across the six cold libraries, all 84 cells have the same 1,199 propagation, transition and constraint tables as their kit references. Each library omits only the same 11 unreachable leakage states.
 
 Across the eight 130 nm corner devices, the largest compact-card error relative to its own grid is 5.29 mV in threshold and 4.56% in on-current at 300 K. At 77 K the corresponding maxima are 1.14 mV and 2.04%, and at 4.2 K they are 6.00 mV and 5.28%. Comparing the cells at exactly 300 K gives the following median / P95 absolute delay differences (%) between card and PSP at the same process and voltage. Each edge uses all reference slews and loads. The FF comparison reaches 26.99% P95 for inverter falling delay.
 
@@ -559,21 +568,37 @@ The table gives the sample standard deviation of rising / falling propagation de
 | NAND2 | 6.02 / 9.01 | 3.94 / 8.93 | 3.09 / 7.84 |
 | NOR2 | 8.51 / 6.92 | 5.28 / 6.31 | 3.96 / 5.92 |
 
-P. ’t Hart, M. Babaie, E. Charbon, A. Vladimirescu and F. Sebastiano studied subthreshold mismatch in nanometre CMOS at cryogenic temperatures (ESSDERC 2019, pp. 98–101). The available kit and local literature do not establish a measured temperature multiplier for SG13G2. The fixed-coefficient study above supplies no such measurement. [Monte Carlo example](../../examples/cryo_mismatch.py)
+’t Hart et al. reported cryogenic mismatch measurements in nanometre CMOS at ESSDERC 2018 (pp. 246–249) and studied subthreshold mismatch at ESSDERC 2019 (pp. 98–101). A quantitative threshold-mismatch change with temperature could not be verified from the available material. The table uses the SG13G2 kit’s room-temperature coefficients throughout. [2018 mismatch study](https://doi.org/10.1109/ESSDERC.2018.8486859) · [Monte Carlo example](../../examples/cryo_mismatch.py)
 
 ### A design through synthesis and timing
 
 The offline example is a 12-bit enabled sample accumulator with asynchronous reset. Yosys maps against the typical kit library restricted to cells usable in every selected library, including every reference propagation and constraint table. The resulting 87 cells occupy 1,339.03 µm² by their Liberty areas, including 12 flip-flops and eight O21AI gates. OpenSTA reads the same structural netlist at every operating point. The table uses a 50 ps full clock ramp, ideal clocks, no external output loads and no wire parasitics. Each row reports hold and power at its own minimum register-to-register setup period. Non-clock primary inputs have 0.10 transitions per cycle and 50% duty. OpenSTA propagates this activity, so these are workload assumptions.
 
-| Library | K | Minimum period (ps) | Hold slack (ps) | Switching (µW) | Leakage (nW) |
-|---|---:|---:|---:|---:|---:|
-| Kit typical | 298.15 | 1787.44 | 258.57 | 180.24 | 15.854 |
-| PSP typical | 298.15 | 1717.51 | 234.72 | 171.58 | 14.949 |
-| Card typical | 300.00 | 1506.82 | 216.48 | 169.41 | 12.991 |
-| Card typical | 77.00 | 1169.57 | 167.98 | 208.36 | 11.919 |
-| Card typical | 4.20 | 984.80 | 143.61 | 246.59 | 11.916 |
+| Library | VDD (V) | T (K) | Minimum period (ps) | Hold slack (ps) | Switching (µW) | Leakage (nW) |
+|---|---:|---:|---:|---:|---:|---:|
+| Kit TT | 1.20 | 298.15 | 1787.44 | 258.57 | 180.24 | 15.854 |
+| PSP TT | 1.20 | 298.15 | 1717.51 | 234.72 | 171.58 | 14.949 |
+| Card TT | 1.20 | 300.00 | 1506.82 | 216.48 | 169.41 | 12.991 |
+| Card TT | 1.20 | 77.00 | 1169.57 | 167.98 | 208.36 | 11.919 |
+| Card TT | 1.20 | 4.20 | 984.80 | 143.61 | 246.59 | 11.916 |
+| Kit SS | 1.08 | 398.15 | 2811.48 | 405.19 | 86.89 | 70.895 |
+| PSP SS | 1.08 | 398.15 | 2694.94 | 366.29 | 79.83 | 70.158 |
+| Card SS | 1.08 | 77.00 | 2011.64 | 276.10 | 84.00 | 6.880 |
+| Card SS | 1.08 | 4.20 | 1745.77 | 243.08 | 95.09 | 6.880 |
+| Kit FF | 1.32 | 233.15 | 1183.04 | 175.92 | 354.35 | 35.374 |
+| PSP FF | 1.32 | 233.15 | 1148.13 | 157.41 | 346.05 | 34.275 |
+| Card FF | 1.32 | 77.00 | 780.94 | 117.76 | 434.36 | 19.624 |
+| Card FF | 1.32 | 4.20 | 664.58 | 102.16 | 512.81 | 19.616 |
 
-The 4.2 K typical setup path runs from a launch register through 13 combinational cells to the capture D pin. OpenSTA gives 918.30 ps from the launching clock to D, including clock-to-Q. The transistor transient gives 917.64 ps, a −0.07% difference. The 984.80 ps setup period also includes the capture setup constraint. The path deck gives every repeated side net a consistent static value, drives the actual launch register with two clock pulses, and loads each net with its off-path fanout pin capacitances. The next on-path transistor input provides its own capacitance. This checks the selected path under a sensitising state. Placement, wiring and silicon timing at 4.2 K remain unmeasured. [Synthesis and timing example](../../examples/cryo_design_timing.py)
+At each 4.2 K corner the critical path runs from the launch register through 13 combinational cells to the capture D pin. The transient drives the launch register with two clock pulses, holds each shared side net at a consistent sensitising value, and adds the capacitance of every off-path and capture input. The next on-path transistor input supplies its own load. The measured interval includes clock-to-Q. The setup period above also includes the capture setup constraint.
+
+| 4.2 K process | OpenSTA clock-to-D (ps) | Transistor clock-to-D (ps) | Transistor vs OpenSTA |
+|---|---:|---:|---:|
+| TT | 918.30 | 917.64 | -0.07% |
+| SS | 1605.00 | 1627.69 | +1.41% |
+| FF | 626.10 | 623.81 | -0.37% |
+
+All three paths meet the 10% cross-check against their transistor models. These results assume the room-temperature physical process shifts persist on cooling. SG13G2 has no cold silicon timing data for this comparison. [Synthesis and timing example](../../examples/cryo_design_timing.py)
 
 ## Circuits with an extracted card
 
@@ -607,6 +632,7 @@ The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.
 
 ## What was checked
 
+- Ten generated libraries match all 1,199 propagation, transition and constraint tables in each applicable 84-cell reference. One 87-cell netlist runs against those ten and the three kit references. Its 4.2 K critical path agrees with transistor timing within 1.42% at the three process corners. [Design results](#a-design-through-synthesis-and-timing)
 - The 84-cell typical Liberty library round-trips, and a hand-written RC fixture recovers its input capacitance and output rise time at two loads using the reference units. Kit-conditional regressions cover gated clocks, asynchronous set/reset, three-state drivers and the corner reference operating points. [Library measurements](#characterising-cells-to-liberty)
 
 The Rust device and core tests, Python tests and extraction example cover the following cases.
@@ -639,6 +665,8 @@ The device solver covers silicon in two dimensions on the CPU. Open areas
 include raised source/drain and metal interconnect thermal meshes, process-specific cold validation, multiband quantum wells, thermoelectric transport, gate-induced drain leakage, oxide tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.
 
 The compact card represents a single drawn length. SG13 extraction includes two body biases, while the default 250 nm cards use zero body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. SG13G2 corners, narrow-device cold width dependence, junction dynamics and process-specific flicker noise require additional measurements. The SG13 wrapper models integrated layout charge and gate leakage empirically. The Verilog-A source accompanies the cards. Its compiled OSDI parity check awaits an OpenVAF build.
+
+OpenSTA counter energy exceeds the transistor measurements at every characterised process and temperature. At typical process and 300 K the discrepancy is concentrated in sequential internal power. [Counter energy measurements](#counter-power-from-measured-switching-activity)
 
 From Rust the same simulator is the crate `electronsim-device`. Use
 `electronsim_device::spec::run` for a typed specification or `run_json`

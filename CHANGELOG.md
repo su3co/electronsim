@@ -4,7 +4,7 @@
 
 - Cold transistor instances accept threshold and current-factor offsets. Seeded cell mismatch runs compare the kit’s PSP distribution with room-temperature and 4.2 K card delay spreads. [Mismatch results](docs/guide/device-simulation.md#threshold-and-current-factor-mismatch)
 
-- A Yosys and OpenSTA example maps Verilog against the common SG13G2 cells and times one netlist across libraries. It reconstructs the 4.2 K critical path at transistor level with sensitised side inputs and fanout loads. [Accumulator results](docs/guide/device-simulation.md#a-design-through-synthesis-and-timing)
+- A Yosys and OpenSTA example maps Verilog against the common SG13G2 cells and times one netlist across libraries. It reconstructs the 4.2 K critical path at typical, slow and fast process corners with sensitised side inputs and fanout loads. [Accumulator results](docs/guide/device-simulation.md#a-design-through-synthesis-and-timing)
 
 - SG13G2 characterisation accepts slow, fast and mixed PSP processes. A physical corner extraction example transfers room-temperature threshold and drive shifts to the grid, including a temperature-independent factor on the silicon saturation velocity. [Process assumptions](docs/guide/device-simulation.md#process-corners)
 
