@@ -121,6 +121,10 @@ def main():
     ap.add_argument("--card-dir",type=Path,help="directory of the selected process substitution")
     ap.add_argument("--sta",help="OpenSTA executable (default: sta on PATH)")
     ap.add_argument("--monte-carlo",type=int,metavar="N",help="measure mismatch delay spread for combinational cells")
+    ap.add_argument("--cold-mismatch-temperature",type=float,default=4.2,metavar="K",
+                    help="also measure scaled card mismatch at this temperature (default 4.2 K)")
+    ap.add_argument("--cold-avt-scale",type=float,default=1.22,help="cold threshold-mismatch coefficient multiplier")
+    ap.add_argument("--cold-abeta-scale",type=float,default=1.75,help="cold current-factor mismatch coefficient multiplier")
     ap.add_argument("--seed",type=int,default=17,help="first Monte Carlo sample seed")
     ap.add_argument("--pin-charge-window",choices=("ramp","settled"),default="ramp",
                     help="integrate input charge over the ramp or through output settling")

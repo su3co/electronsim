@@ -67,13 +67,17 @@ Cload out 0 {load:.12g}
 def run(args,pdk,reference,spice,cells):
     if args.monte_carlo<2 or args.seed<0:
         raise ValueError("Monte Carlo requires at least two samples and a nonnegative seed")
+    cold=args.cold_mismatch_temperature
+    scales=args.cold_avt_scale,args.cold_abeta_scale
+    if not np.isfinite(cold) or cold<=0 or not all(np.isfinite(x) and x>=0 for x in scales):
+        raise ValueError("Select a positive finite mismatch temperature and finite nonnegative coefficient scales")
     # Circuit.monte_carlo uses the native Rayon pool for independent draws.
     os.environ["RAYON_NUM_THREADS"]=str(args.threads)
     cfg=Conditions(reference)
     headers=_headers(spice)
     selected=cells or ["sg13g2_inv_1","sg13g2_nand2_1","sg13g2_nor2_1"]
     models=pdk/"libs.tech/ngspice/models"
-    inputs=[("psp",[300.]),("card",args.temperature or [300.,4.2])]
+    inputs=[("psp",[300.]),("card",args.temperature or list(dict.fromkeys((300.,cold))))]
     for kind,temps in inputs:
         if args.model not in ("both",kind):
             continue
@@ -84,6 +88,7 @@ def run(args,pdk,reference,spice,cells):
                 continue
             osdi=[module]
             include=f'.lib "{models}/cornerMOSlv.lib" mos_{args.process}_mismatch'
+            cases=[(t,include,(1.,1.),"") for t in temps]
         else:
             osdi=[]
             folder=args.card_dir or Path(__file__).resolve().parent/"data/sg13-cryo"
@@ -93,14 +98,22 @@ def run(args,pdk,reference,spice,cells):
                    for p,lengths in CELL_LENGTHS.items()}
             ratios={p:json.loads((folder/f"shifts-{p}.json").read_text())["ratios"]
                     for p in cards} if args.process!="tt" else None
-            wrapper=args.out/f"sg13_{args.process}_mismatch.spice"
-            wrapper.write_text(substitution(pdk,cards,ratios,mismatch=True))
-            include=f'.include "{wrapper.resolve()}"'
-        include+=f'\n.include "{models}/diodes.lib"\n.include "{spice}"'
-        for t in temps:
+            def card_include(suffix,coefficients):
+                wrapper=args.out/f"sg13_{args.process}{suffix}_mismatch.spice"
+                wrapper.write_text(substitution(pdk,cards,ratios,mismatch=True,mismatch_scales=coefficients))
+                return f'.include "{wrapper.resolve()}"'
+            base=card_include("",(1.,1.))
+            cases=[(t,base,(1.,1.),"") for t in temps]
+            if cold in temps:
+                # Keep the random draws paired. Only the two Pelgrom coefficients change.
+                tag=f"_avt{scales[0]:g}_abeta{scales[1]:g}"
+                cases.append((cold,card_include(tag,scales),scales,tag))
+        for t,include,coefficients,tag in cases:
+            include+=f'\n.include "{models}/diodes.lib"\n.include "{spice}"'
             rows=[measure_cell(reference.group("cell",name),cfg,headers,include,osdi,t,args.monte_carlo,args.seed)
                   for name in selected]
-            report=dict(model=kind,process=args.process,temperature_k=t,runs=args.monte_carlo,seed=args.seed,cells=rows)
-            path=args.out/f"{kind}_{args.process}_{t:g}K.mismatch.json"
+            report=dict(model=kind,process=args.process,temperature_k=t,runs=args.monte_carlo,seed=args.seed,cells=rows,
+                        threshold_coefficient_scale=coefficients[0],current_factor_coefficient_scale=coefficients[1])
+            path=args.out/f"{kind}_{args.process}_{t:g}K{tag}.mismatch.json"
             path.write_text(json.dumps(report,indent=2)+"\n")
             print(f"{path}: {args.monte_carlo} samples per cell",flush=True)

@@ -500,8 +500,12 @@ def card_filename(pol, nm):
     return f"{pol}mos.json" if nm == 130 else f"{pol}mos-{nm}nm.json"
 
 
-def substitution(pdk, cards, layout_ratios=None, *, mismatch=False):
+def substitution(pdk, cards, layout_ratios=None, *, mismatch=False, mismatch_scales=(1.,1.)):
     """A standalone SPICE include with a distinct model for each drawn length."""
+    if mismatch:
+        if len(mismatch_scales)!=2 or not all(np.isfinite(x) and x>=0 for x in mismatch_scales):
+            raise ValueError("Mismatch requires two finite nonnegative coefficient scales")
+        threshold_scale,current_factor_scale=mismatch_scales
     lines = ["* SG13G2 LV cold substitution from calibrated device grids and 300 K layout C-V"]
     for pol, lengths in cards.items():
         _, short = reference_files(pdk,pol,300)
@@ -517,7 +521,8 @@ def substitution(pdk, cards, layout_ratios=None, *, mismatch=False):
                 if not m:
                     raise ValueError(f"Missing {pol}MOS mismatch coefficient {key}")
                 return float(m[1])
-            avt,abeta=coefficient("delvto"),coefficient("factuo")
+            avt=threshold_scale*coefficient("delvto")
+            abeta=current_factor_scale*coefficient("factuo")
         for nm, card in sorted(lengths.items()):
             if card["polarity"] != pol or abs(card["length_um"]*1000-nm) > 1e-9:
                 raise ValueError(f"{pol}MOS {nm} nm card has incompatible reference geometry")

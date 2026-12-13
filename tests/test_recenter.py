@@ -290,7 +290,16 @@ def test_mismatch_wrapper_draws_independent_reproducible_devices(pdk,monkeypatch
     if not (pdk/"libs.tech/ngspice/models/sg13g2_moslv_mismatch.lib").is_file():
         pytest.skip("SG13G2 mismatch model is absent")
     cards={p:{130:json.loads((examples/f"data/sg13-cryo/{p}mos.json").read_text())} for p in ("n","p")}
-    body=substitution(pdk,cards,mismatch=True)+"""
+    wrapper=substitution(pdk,cards,mismatch=True)
+    scaled=substitution(pdk,cards,mismatch=True,mismatch_scales=(1.22,1.75))
+    import re
+    def widths(net):
+        return [float(x) for x in re.findall(r"agauss\([01],([.\deE+-]+)/sqrt",net)]
+    np.testing.assert_allclose(widths(scaled),np.array(widths(wrapper))*[1.22,1.75,1.22,1.75])
+    assert wrapper==substitution(pdk,cards,mismatch=True,mismatch_scales=(1.,1.))
+    with pytest.raises(ValueError,match="coefficient"):
+        substitution(pdk,cards,mismatch=True,mismatch_scales=(1.,float("nan")))
+    body=wrapper+"""
 V1 d1 0 1.2
 V2 d2 0 1.2
 Vg g 0 .9
@@ -320,3 +329,26 @@ def test_slow_150nm_pmos_preserves_drive_on_cooling(pdk,monkeypatch):
         grid=device.grid_current(section,temp,volts)[0]
         current=device.evaluate_ekv(card,temp,volts)[0]["id"]
         assert current==pytest.approx(grid,rel=.10)
+
+
+def test_scaled_delay_spread_is_paired_only_at_the_selected_temperature(pdk,tmp_path,monkeypatch):
+    import json
+    import sys
+    examples=Path(__file__).resolve().parents[1]/"examples"
+    monkeypatch.syspath_prepend(str(examples))
+    from cryo_liberty import main
+    monkeypatch.setenv("RAYON_NUM_THREADS","1")
+    monkeypatch.setattr(sys,"argv",["cryo_liberty","--pdk",str(pdk),"--out",str(tmp_path),"--model","card",
+                                    "--cells","inv_1","--temperature","77","4.2","--monte-carlo","4",
+                                    "--threads","1","--cold-avt-scale","0","--cold-abeta-scale","0"])
+    main()
+    reports=[json.loads(p.read_text()) for p in tmp_path.glob("*.mismatch.json")]
+    assert sorted((r["temperature_k"],r["threshold_coefficient_scale"],r["current_factor_coefficient_scale"])
+                  for r in reports)==[(4.2,0.,0.),(4.2,1.,1.),(77.,1.,1.)]
+    assert {r["seed"] for r in reports}=={17}
+    for r in reports:
+        sigma=r["cells"][0]["edges"]["rise"]["sigma_ps"]
+        if r["threshold_coefficient_scale"]==0:
+            assert sigma==pytest.approx(0.,abs=1e-9)
+        else:
+            assert sigma>0.
