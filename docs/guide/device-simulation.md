@@ -384,20 +384,34 @@ The joint trial uses the long-device background doping and fitted work function 
 
 | K | L (nm) | MOS | Pocket transfer | PSP transfer | Pocket output | PSP output |
 |---:|---:|---|---:|---:|---:|---:|
+| 233 | 130 | n | 25.20 / 0.856 | 19.97 / 0.283 | 19.48 / 0.706 | 25.90 / 0.269 |
 | 233 | 130 | p | 20.97 / 0.670 | 14.57 / 0.244 | 18.55 / 0.157 | 18.52 / 0.299 |
+| 233 | 180 | n | 17.41 / 0.928 | 13.35 / 0.219 | 20.78 / 0.734 | 14.65 / 0.102 |
 | 233 | 180 | p | 23.52 / 0.763 | 21.26 / 0.298 | 24.39 / 0.100 | 24.53 / 0.361 |
+| 233 | 10000 | n | 19.73 / 0.584 | 9.09 / 0.299 | 22.79 / 0.527 | 13.48 / 0.256 |
 | 233 | 10000 | p | 3.42 / 1.346 | 4.76 / 0.214 | 3.96 / 0.081 | 5.18 / 0.107 |
+| 300 | 130 | n | 31.10 / 0.283 | 16.38 / 0.221 | 23.71 / 0.348 | 14.60 / 0.136 |
 | 300 | 130 | p | 15.24 / 0.143 | 13.39 / 0.158 | 14.09 / 0.117 | 17.27 / 0.224 |
+| 300 | 150 | n | 22.86 / 0.312 | 31.60 / 0.409 | 25.52 / 0.366 | 26.09 / 0.300 |
 | 300 | 150 | p | 13.16 / 0.169 | 21.76 / 0.221 | 12.47 / 0.095 | 25.37 / 0.329 |
+| 300 | 180 | n | 16.76 / 0.373 | 24.55 / 0.299 | 19.30 / 0.405 | 22.24 / 0.221 |
 | 300 | 180 | p | 16.43 / 0.199 | 22.92 / 0.235 | 17.34 / 0.059 | 26.29 / 0.323 |
+| 300 | 500 | n | 14.40 / 0.145 | 41.84 / 0.355 | 14.00 / 0.201 | 53.31 / 0.350 |
 | 300 | 500 | p | 11.72 / 0.358 | 10.43 / 0.230 | 15.03 / 0.109 | 13.42 / 0.265 |
+| 300 | 1200 | n | 7.64 / 0.213 | 34.13 / 0.384 | 10.00 / 0.246 | 50.47 / 0.357 |
 | 300 | 1200 | p | 5.23 / 0.394 | 5.06 / 0.193 | 6.05 / 0.070 | 5.41 / 0.181 |
+| 300 | 10000 | n | 8.57 / 0.276 | 4.46 / 0.197 | 13.30 / 0.284 | 8.74 / 0.167 |
 | 300 | 10000 | p | 1.71 / 0.597 | 3.46 / 0.161 | 1.69 / 0.031 | 3.64 / 0.132 |
+| 398 | 130 | n | 45.17 / 0.151 | 36.82 / 0.263 | 41.22 / 0.145 | 25.58 / 0.164 |
 | 398 | 130 | p | 11.78 / 0.070 | 8.35 / 0.288 | 11.55 / 0.085 | 8.77 / 0.079 |
+| 398 | 180 | n | 25.33 / 0.114 | 58.54 / 0.425 | 28.61 / 0.161 | 56.65 / 0.396 |
 | 398 | 180 | p | 11.11 / 0.044 | 15.48 / 0.351 | 12.03 / 0.041 | 18.68 / 0.154 |
+| 398 | 10000 | n | 11.80 / 0.146 | 7.69 / 0.222 | 11.49 / 0.130 | 6.79 / 0.173 |
 | 398 | 10000 | p | 1.94 / 0.203 | 4.10 / 0.640 | 1.41 / 0.009 | 4.27 / 0.175 |
 
-The pMOS fit converged in 15 iterations at 1.19 × 10¹⁸ cm⁻³, 30.7 nm lateral reach, 61.3 nm electrical length at drawn 130 nm and the lower bound of zero access resistance. At 180 nm and 300 K the strong transfer/output errors fall from 53.28%/58.60% to 16.43%/17.34%. All 24 pMOS strong-inversion errors meet the 1.5× PSP bound. Four weak-inversion errors exceed 0.5 decade. At 130 nm and 300 K, the strong-transfer and output errors worsen from 13.35%/11.02% to 15.24%/14.09%, and on-current falls from 166.83 to 154.26 µA/µm against 193.24 measured. These errors rule out replacing the card-generating sections.
+The nMOS fit converged in 30 iterations at 9.42 × 10¹⁷ cm⁻³, 72.0 nm lateral reach, 74.2 nm electrical length at drawn 130 nm and 112.2 Ω·µm access resistance per terminal. At the held-out 180 nm length and 300 K, the strong-transfer error falls from 54.66% to 16.76%. At 130 nm the supply on-current improves from 416.56 to 432.78 µA/µm against 442.70 measured, but the full strong-transfer error grows from 22.87% to 31.10%, versus 16.38% for PSP. Weak-transfer error improves from 0.628 to 0.283 decades, versus 0.221 for PSP. The room-temperature nMOS gap remains.
+
+The pMOS fit converged in 15 iterations at 1.19 × 10¹⁸ cm⁻³, 30.7 nm lateral reach, 61.3 nm electrical length at drawn 130 nm and the lower bound of zero access resistance. At 180 nm and 300 K the strong transfer/output errors fall from 53.28%/58.60% to 16.43%/17.34%. All 24 pMOS strong-inversion errors meet the 1.5× PSP bound. Four weak-inversion errors exceed 0.5 decade. At 130 nm and 300 K, the strong-transfer and output errors worsen from 13.35%/11.02% to 15.24%/14.09%, and on-current falls from 166.83 to 154.26 µA/µm against 193.24 measured. Across both polarities, 9 of the 48 inversion sweep groups exceed the 1.5× PSP strong-error bound and 10 exceed 0.5 decade in weak inversion. Both 130 nm sections also regress. The existing typical and process cards remain the basis for the ten timing libraries.
 
 The measured low-drain nMOS threshold falls from 321 mV at 130 nm to 226 mV at 500 nm, then rises to 264 mV at 10 µm. The pMOS threshold magnitudes at those lengths are 342, 350 and 583 mV. The curves constrain this length dependence more strongly than the shape of either pocket. At each fitted section we perturbed the four parameters by their finite-difference steps and evaluated the same 160 weighted current residuals. After normalizing each sensitivity vector to unit length, the dot products for pocket concentration and lateral reach are 0.987 (nMOS) and 0.993 (pMOS). A higher concentration can therefore compensate locally for a shorter reach.
 
@@ -789,6 +803,8 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 
 The device solver covers silicon in two dimensions on the CPU. Open areas
 include raised source/drain and metal interconnect thermal meshes, process-specific cold validation, multiband quantum wells, thermoelectric transport, gate-induced drain leakage, oxide tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.
+
+The measured-length joint pocket fit improves the 180 nm holdout, but its 130 nm strong-current errors still exceed the previous fits. [Joint calibration](#joint-fit-with-a-held-out-gate-length)
 
 The compact card represents a single drawn length. SG13 extraction includes two body biases, while the default 250 nm cards use zero body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. SG13G2 corners, narrow-device cold width dependence, cold mismatch coefficients, junction dynamics and process-specific flicker noise require additional measurements. The SG13 wrapper models integrated layout charge and gate leakage empirically. The Verilog-A source accompanies the cards. Its compiled OSDI parity check awaits an OpenVAF build.
 
