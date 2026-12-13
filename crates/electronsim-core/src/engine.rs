@@ -79,6 +79,7 @@ enum Elem {
     Ccvs { br: usize, s: [usize; 5], r: f64 },
     Diode { op: DiodeOp, cur: Branch, chg: Branch, rs: Option<[usize; 4]>, vold: f64 },
     Bjt { op: BjtOp, br: Vec<Branch>, res: Vec<([usize; 4], f64)>, vbe: f64, vbc: f64, cs: Option<Branch> },
+    Cryo(Box<CryoElem>),
     Mos { op: MosOp, br: Vec<Branch>, meyer: Vec<Meyer>, res: Vec<([usize; 4], f64)>, vgs: f64, vds: f64, vbs: f64, ev: MosEval },
     Switch { br: Branch, model: SwitchModel },
     /// A formula source. `br` holds the terminals and, as its controls, the
@@ -100,6 +101,27 @@ enum Elem {
     Nport(Box<NportElem>),
     /// A compact model from an OSDI library.
     Osdi(Box<OsdiElem>),
+}
+
+#[derive(Debug)]
+struct CryoElem {
+    nodes:[i32;4],
+    card:cryo_ekv::Card,
+    temperature:f64,
+    current:Branch,
+    charges:[Branch;4],
+    previous:[f64;4],
+}
+
+impl CryoElem {
+    fn volts(&self,x:&[f64]) -> [f64;4] {
+        let v=self.nodes.map(|n| if n<0 {0.} else {x[n as usize]});
+        v.map(|a| a-v[3])
+    }
+
+    fn at(&self,x:&[f64]) -> cryo_ekv::OperatingPoint {
+        self.card.at(self.temperature,self.volts(x))
+    }
 }
 
 /// An OSDI device in the circuit. The device numbers its unknowns locally
@@ -550,6 +572,21 @@ impl Engine {
                     let cs = if op.cjs > 0.0 { Some(mk(s, ci, &[(s, ci)], Some(state()))) } else { None };
                     Elem::Bjt { vbe: op.vcrit, vbc: 0.0, op, br, res, cs }
                 }
+                Kind::CryoEkv { nodes,card,scale } => {
+                    let temperature=temp+273.15;
+                    anyhow::ensure!(temperature>0. && temperature.is_finite() && *scale>0. && scale.is_finite(),"invalid EKV temperature or instance scale");
+                    let nodes=nodes.map(idx);
+                    let mut card=(**card).clone();
+                    card.beta0*=scale;
+                    card.cox_wl*=scale;
+                    card.overlap*=scale;
+                    card.kf/=scale;
+                    card.validate()?;
+                    let mut mk=|p,n,charge| Branch { p,n,charge,ctrl:nodes[..3].iter().map(|&cp| Ctrl { cp,cn:nodes[3],s:quad(&mut pat,p,n,cp,nodes[3]) }).collect() };
+                    let current=mk(nodes[0],nodes[2],None);
+                    let charges=nodes.map(|p| mk(p,-1,Some(state())));
+                    Elem::Cryo(Box::new(CryoElem { nodes,card,temperature,current,charges,previous:[0.;4] }))
+                }
                 Kind::Mosfet { d: dn, g, s, b, model, w, l, ad, as_, pd, ps, m } => {
                     let op = MosOp::new(model, *w, *l, *ad, *as_, *pd, *ps, *m, temp, tnom);
                     let (dn, g, s, b) = (idx(*dn), idx(*g), idx(*s), idx(*b));
@@ -855,6 +892,26 @@ impl Engine {
                         let vs = pol * (v(b.p) - v(b.n));
                         let (q, c) = depletion(vs, op.cjs, op.m.vjs, op.m.mjs, op.m.fc);
                         self.stamp(b, pol * q, &[c], &[pol * vs], ld);
+                    }
+                }
+                Elem::Cryo(m) => {
+                    let actual=m.volts(x);
+                    let mut volts=actual;
+                    if ld.init && !ld.uic && actual==[0.;4] {
+                        // At a cold all-zero Newton guess both channels may
+                        // underflow. Start the tangent in inversion at Vds=0.
+                        volts[1]=(m.card.vth0+0.1)*if m.card.polarity==cryo_ekv::Polarity::N {1.} else {-1.};
+                    } else if !ld.init {
+                        for (k,v) in volts[..3].iter_mut().enumerate() {
+                            *v=v.clamp(m.previous[k]-0.25,m.previous[k]+0.25);
+                        }
+                    }
+                    self.noncon |= volts!=actual;
+                    m.previous=volts;
+                    let op=m.card.at(m.temperature,volts);
+                    self.stamp(&m.current,op.id,&op.did_dv,&volts,ld);
+                    for (k,br) in m.charges.iter().enumerate() {
+                        self.stamp(br,op.charge[k],&op.dq_dv[k],&volts,ld);
                     }
                 }
                 Elem::Mos { op, br, meyer, res, vgs, vds, vbs, ev } => {
@@ -1320,6 +1377,11 @@ impl Engine {
                         branch(solver, b, &[c]);
                     }
                 }
+                Elem::Cryo(m) => {
+                    let op=m.at(x);
+                    branch(solver,&m.current,&op.did_dv);
+                    for (k,b) in m.charges.iter().enumerate() { branch(solver,b,&op.dq_dv[k]); }
+                }
                 Elem::Mos { op, br, meyer, res, .. } => {
                     for (s, g) in res {
                         quadc(solver, s, one * *g);
@@ -1479,6 +1541,14 @@ impl Engine {
                         }
                     }
                 }
+                Elem::Cryo(m) => {
+                    let op=m.at(x);
+                    thermal(&mut out,name,"channel",m.current.p,m.current.n,op.noise_conductance);
+                    if m.card.kf>0. {
+                        out.push(NoiseSource { device:name.into(),kind:"flicker".into(),p:m.current.p,n:m.current.n,
+                            white:0.,flicker:m.card.kf*op.did_dv[1].powi(2),model:None });
+                    }
+                }
                 Elem::Mos { op, br, .. } => {
                     let pol = op.polarity;
                     let (d, s, b) = (br[0].p, br[0].n, br[1].p);
@@ -1541,6 +1611,11 @@ impl Engine {
                     let ev = op.eval(vbe, vbc, gmin);
                     let (ic, ib) = (ev.it - ev.ibc, ev.ibe + ev.ibc);
                     out.push((name.to_string(), vec![("vbe", pol * vbe), ("vbc", pol * vbc), ("vce", pol * (vbe - vbc)), ("ic", pol * ic), ("ib", pol * ib), ("gm", ev.dit_dvbe + ev.dit_dvbc), ("gpi", ev.gpi), ("go", -ev.dit_dvbc), ("beta", if ib != 0.0 { ic / ib } else { 0.0 }), ("cpi", ev.cbe_dvbe), ("cmu", ev.cbc)]));
+                }
+                Elem::Cryo(m) => {
+                    let op=m.at(x);
+                    out.push((name.to_string(),vec![("id",op.id),("gm",op.did_dv[1]),("gds",op.did_dv[0]),("gmbs",op.did_dv[3]),
+                        ("qd",op.charge[0]),("qg",op.charge[1]),("qs",op.charge[2]),("qb",op.charge[3])]));
                 }
                 Elem::Mos { op, br, .. } => {
                     let pol = op.polarity;

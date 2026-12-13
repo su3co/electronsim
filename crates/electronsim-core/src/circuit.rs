@@ -511,6 +511,7 @@ pub enum Kind {
     Ccvs { p: Node, n: Node, ctrl: usize, r: f64 },
     Diode { a: Node, k: Node, model: DiodeModel, area: f64 },
     Bjt { c: Node, b: Node, e: Node, s: Node, model: BjtModel, area: f64 },
+    CryoEkv { nodes: [Node; 4], card: Box<crate::models::cryo_ekv::Card>, scale: f64 },
     Mosfet { d: Node, g: Node, s: Node, b: Node, model: MosModel, w: f64, l: f64, ad: f64, as_: f64, pd: f64, ps: f64, m: f64 },
     Switch { p: Node, n: Node, cp: Node, cn: Node, model: SwitchModel },
     /// A source given by a formula of voltages, currents and time (`B`

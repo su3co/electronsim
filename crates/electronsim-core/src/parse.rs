@@ -21,6 +21,7 @@ use crate::behav::{self, BVar, Funcs, Program, VarText};
 use crate::circuit::*;
 use crate::expr::{Rng, Scope, value};
 use crate::osdi;
+use crate::models::cryo_ekv::Card;
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -50,6 +51,7 @@ struct Subckt {
 
 #[derive(Clone, Debug)]
 struct RawModel {
+    card: Option<std::sync::Arc<Card>>,
     kind: String,
     params: Vec<(String, String)>,
 }
@@ -674,8 +676,48 @@ fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
     if pos.len() < 3 {
         bail!("{line}: .model needs a name and a type");
     }
-    ctx.models.insert(pos[1].clone(), RawModel { kind: pos[2].clone(), params: pairs });
+    let mut params = pairs;
+    let card = if pos[2]=="cryoekv" {
+        let mut card = Card::default();
+        if let Some(i) = params.iter().position(|(k,_)| k=="file") {
+            let path = ctx.base.join(params.remove(i).1);
+            let bytes = std::fs::read(&path).with_context(|| format!("reading EKV card {}",path.display()))?;
+            card = serde_json::from_slice(&bytes).with_context(|| format!("invalid EKV card {}",path.display()))?;
+        }
+        Some(std::sync::Arc::new(card))
+    } else { None };
+    ctx.models.insert(pos[1].clone(), RawModel { kind: pos[2].clone(), params, card });
     Ok(())
+}
+
+fn cryo_instance(model:&RawModel, base:&Card, pairs:&[(String,String)], scope:&mut Scope, nodes:[Node;4]) -> Result<Kind> {
+    let mut fields=serde_json::to_value(base)?;
+    for (k,v) in &model.params {
+        fields[k]=if k=="polarity" { serde_json::Value::String(v.clone()) } else {
+            let x=value(v,scope)?;
+            anyhow::ensure!(x.is_finite(),"non-finite EKV parameter {k}");
+            serde_json::json!(x)
+        };
+    }
+    let card:Card=serde_json::from_value(fields)?;
+    card.validate()?;
+    let mut width=card.width_um*1e-6;
+    let mut mult=1.;
+    for (k,v) in pairs {
+        let x=value(v,scope)?;
+        anyhow::ensure!(x.is_finite() && x>0.,"EKV {k} must be finite and positive");
+        match k.as_str() {
+            "w" => width=x,
+            "m" => mult=x,
+            "l" => {
+                let length=card.length_um.ok_or_else(|| anyhow!("EKV card has no reference length for instance L"))?*1e-6;
+                anyhow::ensure!((x-length).abs()<=1e-12*length,"EKV instance length differs from extracted length {length} m");
+            }
+            _ => bail!("unsupported EKV instance parameter {k}"),
+        }
+    }
+    let scale=mult*(width/(card.width_um*1e-6));
+    Ok(Kind::CryoEkv { nodes,card:Box::new(card),scale })
 }
 
 fn model_params(m: &RawModel, scope: &mut Scope, known: &[&str], ignored: &[&str], name: &str, warnings: &mut Vec<String>) -> Result<HashMap<String, f64>> {
@@ -1164,6 +1206,12 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 need(6)?;
                 let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
                 let m = ctx.models.get(&pos[5]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?;
+                if let Some(card)=&m.card {
+                    anyhow::ensure!(pos.len()==6,"{line}: unexpected EKV instance fields");
+                    let kind=cryo_instance(&m,card,&pairs,scope,[n[0],n[1],n[2],n[3]]).map_err(|e| anyhow!("{line}: {e:#}"))?;
+                    ctx.circuit.add(&name,kind);
+                    continue;
+                }
                 if m.kind != "nmos" && m.kind != "pmos" {
                     bail!("{line}: model {:?} is not a MOSFET model", pos[5]);
                 }

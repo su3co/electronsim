@@ -325,7 +325,7 @@ def temperature_sweep(spec: dict, temperatures, *, threshold_current=1e-7, windo
     """Run the same transfer specification at each temperature, optionally extracting DIBL."""
     return json.loads(_core.device_temperature_sweep(json.dumps(spec), list(temperatures), threshold_current, window, high_vds))
 
-def extract_ekv(curves, *, initial=None, width_um=1., floor_current=1e-15, weak_current=1e-7, fit_gm_over_id=False,
+def extract_ekv(curves, *, initial=None, width_um=1., length_um=None, floor_current=1e-15, weak_current=1e-7, fit_gm_over_id=False,
                 weak_scale=0.3, relative_scale=0.1):
     """Fit one geometry-specific JSON card to measured or simulated curves across temperatures.
     Each curve has temperature, volts (D,G,S,B rows), and id in A and/or cgg in F.
@@ -340,7 +340,7 @@ def extract_ekv(curves, *, initial=None, width_um=1., floor_current=1e-15, weak_
             if k in row:
                 row[k] = np.asarray(row[k], dtype=float).tolist()
         data.append(row)
-    options = dict(initial={} if initial is None else initial, width_um=width_um,
+    options = dict(initial={} if initial is None else initial, width_um=width_um, length_um=length_um,
                    floor_current=floor_current, weak_current=weak_current, fit_gm_over_id=fit_gm_over_id,
                    weak_scale=weak_scale, relative_scale=relative_scale)
     return json.loads(_core.device_extract_ekv(json.dumps(data), json.dumps(options)))
@@ -349,3 +349,22 @@ def extract_ekv(curves, *, initial=None, width_um=1., floor_current=1e-15, weak_
 def evaluate_ekv(card, temperature, volts):
     """Evaluate a compact card on rows of terminal voltages in D,G,S,B order."""
     return json.loads(_core.device_evaluate_ekv(json.dumps(card), temperature, np.asarray(volts, dtype=float).tolist()))
+
+
+def ekv_model(name, card):
+    """Return a SPICE .model line for an extracted card dictionary."""
+    if not name or not all(ch.isalnum() or ch in "_-" for ch in name):
+        raise ValueError("invalid SPICE model name")
+    fields = []
+    for key, value in card.items():
+        if not key.isidentifier():
+            raise ValueError("invalid EKV parameter name")
+        if key == "polarity":
+            if value not in ("n", "p"):
+                raise ValueError("polarity must be n or p")
+        elif value is None and key == "length_um":
+            continue
+        else:
+            value = repr(float(value))
+        fields.append(f"{key}={value}")
+    return f".model {name} cryoekv ({' '.join(fields)})"

@@ -18,6 +18,11 @@ pub enum Polarity { N, P }
 #[serde(default,deny_unknown_fields)]
 pub struct Card {
     pub polarity:Polarity,
+    /// Geometry at extraction. Older cards assumed a 1 µm width.
+    pub width_um:f64,
+    pub length_um:Option<f64>,
+    /// Input-referred flicker PSD at 1 Hz, V²/Hz at the reference width.
+    pub kf:f64,
     /// Cold threshold and its linear and band-gap temperature shifts, in V.
     pub vth0:f64,
     pub vth_linear:f64,
@@ -52,7 +57,7 @@ pub struct Card {
 
 impl Default for Card {
     fn default() -> Self {
-        Self { polarity:Polarity::N,vth0:0.45,vth_linear:-0.12,vth_gap:-0.05,slope:1.15,tail_ev:0.002,
+        Self { polarity:Polarity::N,width_um:1.,length_um:None,kf:0.,vth0:0.45,vth_linear:-0.12,vth_gap:-0.05,slope:1.15,tail_ev:0.002,
             beta0:0.004,phonon:1.,phonon_power:1.5,slope_room:1.15,coulomb:0.5,theta:0.5,theta_phonon:0.5,roughness:1.,velocity:1.,dibl:0.02,cox_wl:3.5e-15,overlap:1e-16 }
     }
 }
@@ -60,6 +65,9 @@ impl Default for Card {
 #[derive(Clone,Debug,Serialize)]
 pub struct OperatingPoint {
     pub id:f64,
+    /// Mobility times the mean mobile channel charge divided by length².
+    /// Its product with 4 kT is the one-sided thermal current spectrum.
+    pub noise_conductance:f64,
     /// None at exactly zero drain bias. Retained below the f64 current floor.
     pub ln_abs_id:Option<f64>,
     pub did_dv:[f64;4],
@@ -80,6 +88,8 @@ fn log_charge(x:Dual<4>) -> Dual<4> {
 
 impl Card {
     pub fn validate(&self) -> Result<()> {
+        ensure!(self.width_um.is_finite() && self.width_um>0.
+            && self.length_um.is_none_or(|l|l.is_finite() && l>0.) && self.kf.is_finite() && self.kf>=0., "invalid EKV reference geometry or flicker coefficient");
         ensure!([self.vth0,self.vth_linear,self.vth_gap].iter().all(|v| v.is_finite())
             && [self.tail_ev,self.phonon,self.coulomb,self.theta,self.theta_phonon,self.roughness,self.velocity,self.dibl,self.overlap].iter().all(|v| v.is_finite() && *v>=0.)
             && self.phonon_power.is_finite() && self.phonon_power>0. && self.slope_room.is_finite() && self.slope_room>=1.
@@ -91,6 +101,13 @@ impl Card {
     pub fn evaluate(&self, temperature:f64, volts:[f64;4]) -> Result<OperatingPoint> {
         self.validate()?;
         ensure!(temperature>0. && temperature.is_finite() && volts.iter().all(|v| v.is_finite()),"invalid temperature or terminal voltage");
+        let op = self.at(temperature,volts);
+        ensure!(op.id.is_finite() && op.ln_abs_id.is_none_or(f64::is_finite) && op.noise_conductance.is_finite()
+            && op.charge.iter().chain(&op.did_dv).chain(op.dq_dv.iter().flatten()).all(|v|v.is_finite()),"compact model left its finite evaluation range");
+        Ok(op)
+    }
+
+    pub(crate) fn at(&self, temperature:f64, volts:[f64;4]) -> OperatingPoint {
         let sign = if self.polarity==Polarity::N {1.} else {-1.};
         let [d,g,s,b] = std::array::from_fn(|k| Dual::var(volts[k],k)*sign);
         let u = (8.617333262e-5*temperature).hypot(self.tail_ev);
@@ -153,17 +170,54 @@ impl Card {
         let qgd = (g-d)*self.overlap;
         let qgs = (g-s)*self.overlap;
         let charges = [drain-qgd,gate+qgd+qgs,source-qgs,body].map(|q| q*sign);
-        let op = OperatingPoint { id:id.v, ln_abs_id:(vds.v!=0.).then(|| scale.ln()+log_diff+total.v.ln()-resistance.v.ln()),
-            did_dv:id.d,charge:charges.map(|q|q.v),dq_dv:charges.map(|q|q.d) };
-        ensure!(op.id.is_finite() && op.ln_abs_id.is_none_or(f64::is_finite)
-            && op.charge.iter().chain(&op.did_dv).chain(op.dq_dv.iter().flatten()).all(|v|v.is_finite()),"compact model left its finite evaluation range");
-        Ok(op)
+        let qmean = (qs.v+qd.v)*0.5+(qs.v-qd.v)*((qs.v-qd.v)/total.v)/6.;
+        OperatingPoint { id:id.v, noise_conductance:2.*slope*self.beta0*u*qmean/resistance.v,
+            ln_abs_id:(vds.v!=0.).then(|| scale.ln()+log_diff+total.v.ln()-resistance.v.ln()),
+            did_dv:id.d,charge:charges.map(|q|q.v),dq_dv:charges.map(|q|q.d) }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reversing_a_symmetric_drain_drive_interchanges_the_charges_and_their_slopes() {
+        for polarity in [Polarity::N,Polarity::P] {
+            let sign=if polarity==Polarity::N {1.} else {-1.};
+            let card=Card { polarity,..Card::default() };
+            for t in [300.,77.,4.2,1.] {
+                let r=t/300.;
+                let threshold=card.vth0+card.vth_linear*r+card.vth_gap*r*r*936./(t+636.);
+                for gate in [threshold-0.02,threshold,threshold+0.15] {
+                    let at=|h| card.evaluate(t,[h,sign*gate,-h,0.]).unwrap();
+                    let center=at(0.);
+                    for h in [1e-2,1e-6,1e-12] {
+                        let (a,b)=(at(h),at(-h));
+                        assert!((a.id+b.id).abs()<a.id.abs()*1e-9+1e-30);
+                        for (i,ri) in [2,1,0,3].into_iter().enumerate() {
+                            assert!((a.charge[i]-b.charge[ri]).abs()<1e-28);
+                            assert!((a.did_dv[i]+b.did_dv[ri]).abs()<1e-15);
+                            for (j,rj) in [2,1,0,3].into_iter().enumerate() {
+                                assert!((a.dq_dv[i][j]-b.dq_dv[ri][rj]).abs()<1e-27);
+                            }
+                        }
+                        if h==1e-12 {
+                            let slope=center.did_dv[0]-center.did_dv[2];
+                            assert!((a.id/h-slope).abs()<1e-8*slope.abs()+1e-25);
+                            assert!((a.did_dv[0]-a.did_dv[2]-slope).abs()<1e-8*slope.abs()+1e-25);
+                        }
+                    }
+                }
+                let at=|dv| card.evaluate(t,[0.,sign*(threshold+dv),0.,0.]).unwrap();
+                let (lo,hi)=(at(-1e-10),at(1e-10));
+                for (a,b) in lo.dq_dv.iter().flatten().zip(hi.dq_dv.iter().flatten()) {
+                    assert!((a-b).abs()<2e-21);
+                }
+                assert!((lo.did_dv[0]-hi.did_dv[0]).abs()<1e-11);
+            }
+        }
+    }
 
     #[test]
     fn the_compact_charges_conserve_charge_and_the_derivatives_follow_the_terminals() {

@@ -71,7 +71,7 @@ if __name__ == "__main__":
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for kind, filename in [("n", "bulk-n.json"), ("p", "bulk-p.json"), ("soi", "soi-n.json")]:
         curves = curves_for(kind)
-        fit = device.extract_ekv(curves, fit_gm_over_id=True, initial={"polarity": "p" if kind == "p" else "n"})
+        fit = device.extract_ekv(curves, length_um=0.25, fit_gm_over_id=True, initial={"polarity": "p" if kind == "p" else "n"})
         if not fit["converged"]:
             raise RuntimeError(fit["termination"])
         (args.output_dir/filename).write_text(json.dumps(fit["card"], indent=2)+"\n")

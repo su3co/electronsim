@@ -24,6 +24,8 @@ pub struct Settings {
     pub initial:Card,
     /// Geometry width in micrometres, for classifying currents in A/µm.
     pub width_um:f64,
+    /// Gate length of the measured device, when supplied.
+    pub length_um:Option<f64>,
     pub floor_current:f64,
     pub weak_current:f64,
     /// Include secant gm/Id from consecutive transfer points above the floor.
@@ -34,7 +36,7 @@ pub struct Settings {
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { initial:Card::default(),width_um:1.,floor_current:1e-15,weak_current:1e-7,fit_gm_over_id:false,weak_scale:0.3,relative_scale:0.1 } }
+    fn default() -> Self { Self { initial:Card::default(),width_um:1.,length_um:None,floor_current:1e-15,weak_current:1e-7,fit_gm_over_id:false,weak_scale:0.3,relative_scale:0.1 } }
 }
 
 #[derive(Clone,Copy,Debug,Serialize)]
@@ -96,7 +98,7 @@ impl Problem {
     fn card(&self,x:&[f64]) -> Card {
         let [vth0,vth_linear,vth_gap,slope,tail_ev,beta0,phonon,theta,roughness,velocity,dibl,cox_wl,overlap,phonon_power,slope_room,coulomb,theta_phonon] =
             std::array::from_fn(|j|x[j]*self.scale[j]);
-        Card { polarity:self.initial.polarity,vth0,vth_linear,vth_gap,slope,tail_ev,beta0,phonon,theta,roughness,velocity,dibl,cox_wl,overlap,phonon_power,slope_room,coulomb,theta_phonon }
+        Card { polarity:self.initial.polarity,vth0,vth_linear,vth_gap,slope,tail_ev,beta0,phonon,theta,roughness,velocity,dibl,cox_wl,overlap,phonon_power,slope_room,coulomb,theta_phonon,..self.initial.clone() }
     }
 }
 
@@ -171,7 +173,8 @@ pub fn extract(curves:&[Curve], settings:&Settings) -> Result<Fit> {
     ensure!(data.len()>COUNT,"insufficient observations to extract a card");
     ensure!(data.iter().any(|d| matches!(d.quantity,Quantity::GateCapacitance)) &&
         data.iter().any(|d| matches!(d.quantity,Quantity::StrongCurrent)),"the extraction needs both current and gate C-V");
-    let initial=settings.initial.clone();
+    let initial=Card { width_um:width,length_um:settings.length_um.or(settings.initial.length_um),..settings.initial.clone() };
+    initial.validate()?;
     ensure!(initial.phonon_power>=0.05,"extraction needs an initial phonon_power of at least 0.05");
     let scale=[1.,0.1,0.1,1.,0.003,initial.beta0,1.,1.,1.,1.,0.05,initial.cox_wl,initial.cox_wl,1.,1.,1.,1.];
     let mut limits:Vec<_>=(0..COUNT).map(|_| MPPar::default()).collect();

@@ -264,8 +264,9 @@ def test_measured_arrays_recover_a_p_channel_card_and_report_fit_uncertainty():
             op = device.evaluate_ekv(target, t, v)
             curves.append({"temperature": t, "volts": v, "id": [p["id"] for p in op],
                            "cgg": [p["dq_dv"][1][1] for p in op]})
-    fit = device.extract_ekv(curves, initial={"polarity": "p"}, fit_gm_over_id=True)
+    fit = device.extract_ekv(curves, initial={"polarity": "p"}, width_um=2., length_um=.18, fit_gm_over_id=True)
     assert fit["converged"] and fit["card"]["polarity"] == "p"
+    assert fit["card"]["width_um"] == 2. and fit["card"]["length_um"] == .18
     for k in target.keys() - {"polarity"}:
         assert fit["card"][k] == pytest.approx(target[k], rel=0.01, abs=0.)
         assert fit["standard_errors"][k] is not None
@@ -296,3 +297,77 @@ def test_the_example_cards_reproduce_the_default_on_currents_across_temperatures
         for t, expected in zip([300, 77, 4.2], currents):
             point = device.evaluate_ekv(card, t, [[0.05*sign, 1.2*sign, 0., 0.]])[0]
             assert point["id"]*1e6 == pytest.approx(expected, rel=0.1)
+
+
+@pytest.mark.parametrize("polarity", ["n", "p"])
+def test_the_circuit_sweep_and_four_terminal_ac_matrix_follow_the_card(polarity):
+    from electronsim import Circuit
+    root = Path(__file__).resolve().parents[1]/"examples/data/cryo-ekv"
+    card = json.loads((root/f"bulk-{polarity}.json").read_text())
+    sign = 1 if polarity == "n" else -1
+    nodes = "dgsb"
+    for t in (300., 77., 4.2):
+        v = np.array([.09, .53, .01, -.02])*sign
+        base = f'.temp {t-273.15:.15g}\nM1 d g s b cold w=2u l=250n m=3\n'
+        model = f'.model cold CRYOEKV (file="bulk-{polarity}.json")\n'
+        sources = lambda drive: "".join(f"V{n} {n} 0 {bias} ac {int(j==drive)}\n"
+                                        for j,(n,bias) in enumerate(zip(nodes,v)))
+        dc = Circuit(base+model+sources(0), base_dir=root).dc("vg", .10*sign, .90*sign, .025*sign)
+        sweep = [device.evaluate_ekv(card,t,[[v[0],vg,v[2],v[3]]])[0]["id"] for vg in dc.sweep]
+        np.testing.assert_allclose(-dc["i(vd)"], np.array(sweep)*6, rtol=1e-9, atol=1e-320)
+        op = device.evaluate_ekv(card,t,[v])[0]
+        for j in range(4):
+            ckt = Circuit(base+device.ekv_model("cold",card)+"\n"+sources(j))
+            ac = ckt.ac("lin",1,3e6,3e6)
+            actual = -np.array([ac[f"i(v{n})"][0] for n in nodes])
+            deriv = op["did_dv"][j]
+            expected = np.array([deriv,0.,-deriv,0.])+2j*np.pi*3e6*np.array(op["dq_dv"])[:,j]
+            np.testing.assert_allclose(actual,6*expected,rtol=1e-9,atol=1e-17)
+        with pytest.raises(RuntimeError, match="differs from extracted length"):
+            Circuit(base.replace("250n","251n")+model+sources(0), base_dir=root)
+
+
+def test_the_four_circuit_charge_currents_conserve_charge_during_a_gate_ramp():
+    from electronsim import Circuit
+    # No channel current at Vds=0. The measured source currents are the
+    # four charge currents, including those of the non-grounded body.
+    nodes = "dgsb"
+    card = dict(length_um=.25, overlap=2e-16)
+    for t in (300., 4.2):
+        ckt = Circuit(f".temp {t-273.15}\n"+device.ekv_model("cold",card)+"""
+M1 d g s b cold
+Vd d 0 0
+Vg g 0 pwl(0 .15 10p .15 110p .75 120p .75)
+Vs s 0 0
+Vb b 0 -.03
+""")
+        tr = ckt.tran(2e-13,120e-12)
+        currents = -np.array([tr[f"i(v{n})"] for n in nodes])
+        np.testing.assert_allclose(currents.sum(axis=0),0,atol=2e-12)
+        q = device.evaluate_ekv(card,t,[[0,vg,0,-.03] for vg in [.15,.75]])
+        expected = np.subtract(q[1]["charge"],q[0]["charge"])
+        flowed = ((currents[:,1:]+currents[:,:-1])*np.diff(tr.time)/2).sum(axis=1)
+        np.testing.assert_allclose(flowed,expected,rtol=1e-3,atol=1e-20)
+
+
+def test_equilibrium_channel_noise_and_width_scaled_flicker():
+    from electronsim import Circuit
+    for t in (300.,4.2):
+        for vd in (0.,.05):
+            for width in (1.,3.):
+                card = dict(kf=1e-12)
+                ckt = Circuit(f""".temp {t-273.15}
+{device.ekv_model("cold",card)}
+M1 d g 0 0 cold w={width}u
+Vg g 0 .65 ac 1
+Vbias supply 0 {vd}
+R1 supply d 1k
+""")
+                op = ckt.op()
+                p = device.evaluate_ekv(card,t,[[op["v(d)"],.65,0,0]])[0]
+                freq=1e3
+                r = ckt.noise("d","vg","lin",1,freq,freq)
+                zsq = (1e-3+width*p["did_dv"][0])**-2
+                gnoise = p["did_dv"][0] if vd==0 else p["noise_conductance"]
+                assert r["onoise(m1:channel)"][0] == pytest.approx(4*1.380649e-23*t*width*gnoise*zsq,rel=1e-9,abs=1e-35)
+                assert r["onoise(m1:flicker)"][0] == pytest.approx(width*1e-12*p["did_dv"][1]**2*zsq/freq,rel=1e-9,abs=1e-35)
