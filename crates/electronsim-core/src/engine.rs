@@ -1614,8 +1614,10 @@ impl Engine {
                 }
                 Elem::Cryo(m) => {
                     let op=m.at(x);
-                    out.push((name.to_string(),vec![("id",op.id),("gm",op.did_dv[1]),("gds",op.did_dv[0]),("gmbs",op.did_dv[3]),
-                        ("qd",op.charge[0]),("qg",op.charge[1]),("qs",op.charge[2]),("qb",op.charge[3])]));
+                    let mut vars=vec![("id",op.id),("gm",op.did_dv[1]),("gds",op.did_dv[0]),("gmbs",op.did_dv[3]),
+                        ("qd",op.charge[0]),("qg",op.charge[1]),("qs",op.charge[2]),("qb",op.charge[3])];
+                    if let Some(log)=op.ln_abs_id { vars.push(("ln_abs_id",log)); }
+                    out.push((name.to_string(),vars));
                 }
                 Elem::Mos { op, br, .. } => {
                     let pol = op.polarity;

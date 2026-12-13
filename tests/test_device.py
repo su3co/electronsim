@@ -371,3 +371,23 @@ R1 supply d 1k
                 gnoise = p["did_dv"][0] if vd==0 else p["noise_conductance"]
                 assert r["onoise(m1:channel)"][0] == pytest.approx(4*1.380649e-23*t*width*gnoise*zsq,rel=1e-9,abs=1e-35)
                 assert r["onoise(m1:flicker)"][0] == pytest.approx(width*1e-12*p["did_dv"][1]**2*zsq/freq,rel=1e-9,abs=1e-35)
+
+
+def test_cold_circuits_switch_oscillate_and_bias_with_the_default_solver():
+    import runpy
+    example = runpy.run_path(str(Path(__file__).resolve().parents[1]/"examples/cryo_inverter.py"))
+    # Independent crossing of signed currents of two diode-connected
+    # grid devices. The compact circuit uses the same physical widths.
+    for t,vm in [(300.,.3231485),(77.,.3639607),(4.2,.3713386),(1.,None)]:
+        inv = example["inverter"](t)
+        if vm is not None:
+            assert abs(inv["vm"]-vm)<.020
+        assert inv["gain"] < -1 and inv["static_at_switch"]>0
+        assert inv["dc"]["v(out)"][0]>.79 and inv["dc"]["v(out)"][-1]<.01
+        osc = example["ring"](t)
+        assert 5e8 < osc["frequency"] < 4e9 and 1e-15 < osc["energy"] < 1e-14
+        analog = example["analog"](t)
+        assert analog["mirror_current"] == pytest.approx(10e-6,rel=.02)
+        assert analog["mirror_gain"] == pytest.approx(1.,rel=.02)
+        assert analog["pair_vout"] == pytest.approx(.6,abs=1e-4)
+        assert analog["pair_gain"]>1 and min(analog["pair_input_psd"],analog["mirror_input_psd"])>0
