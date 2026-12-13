@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- The circuit engine accepts four-terminal `CRYOEKV` MOSFETs from an
+  extracted JSON card, hand-written model line or Python card dictionary.
+  DC, AC, transient and noise use the same charge-based evaluator. The
+  refitted bulk and SOI cards record their geometry. An inverter, ring,
+  current mirror and differential pair run down to 1 K. A Verilog-A
+  source accompanies the cards. [Cold circuits](docs/guide/device-simulation.md#circuits-with-an-extracted-card)
+- Exponential interface states can have independent relaxation times for
+  their admittance, transient charge and number-fluctuation noise.
+
 - Device simulation, `electronsim.device` in Python and the crate
   `electronsim-device` in Rust: the cross-section of a planar MOSFET, or a
   stack of layers, with Poisson's equation and the continuity equations of

@@ -103,13 +103,16 @@ M2 out in vdd vdd pch w={wp} l=0.5u
 X1 a b vdd inverter wp=8u
 ```
 
-Model types: `d`, `npn`, `pnp`, `nmos`, `pmos`, `sw`, `c`
+Model types: `d`, `npn`, `pnp`, `nmos`, `pmos`, `cryoekv`, `sw`, `c`
 ([parameters](../reference/models.md)), and the modules of loaded OSDI
 libraries ([compact models](compact-models.md)). Subcircuits nest, take parameters
 with defaults, and may hold their own `.param` lines; a value given on the
 instance line stands over a `.param` of that name in the body, which is how
 process kits declare the parameters of their devices. The devices of an
 instance are named `x1.m1`, its internal nodes `x1.node`.
+
+A cryogenic MOSFET accepts `Mname d g s b model [w=..] [l=..] [m=..]`.
+Use `.model cold CRYOEKV file="card.json"` to load an extracted card relative to the netlist base directory. A declaration such as `.model cold CRYOEKV (polarity=p vth0=0.45 length_um=0.25)` takes hand-written values. Numeric parameters can use expressions. Fields on the model line override the JSON values. [EKV parameters and dimensions](../reference/models.md#cryogenic-charge-based-mosfet)
 
 In `.param`, `.subckt` and `.model` lines a value may be an expression
 without quotes or braces as long as it has no blank outside parentheses:

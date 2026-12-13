@@ -87,6 +87,28 @@ Meyer's model, integrated with the mean of two time points, as in SPICE.
 
 Other levels are rejected with a message rather than approximated.
 
+## Cryogenic charge-based MOSFET
+
+Use `.model name CRYOEKV (file="card.json" ...)` or give the parameters on the model line. Quoted file names preserve case. Unknown EKV fields raise an error.
+
+| Parameters | Units and meaning | Defaults |
+|---|---|---|
+| `polarity` | Channel polarity, `n` or `p` | n |
+| `width_um`, `length_um` | Extraction width and gate length, µm | 1, unspecified |
+| `vth0`, `vth_linear`, `vth_gap` | Cold threshold and linear and band-gap temperature shifts, V, in polarity-normalized coordinates | 0.45, −0.12, −0.05 |
+| `slope`, `slope_room`, `tail_ev` | Cold and 300 K slope factors, tail energy (eV) | 1.15, 1.15, 0.002 |
+| `beta0`, `phonon`, `phonon_power` | Cold transport prefactor (A/V²), relative room-temperature phonon rate and exponent | 0.004, 1, 1.5 |
+| `coulomb`, `theta`, `theta_phonon`, `roughness` | Screened impurity coefficient, cold and temperature-dependent surface terms (V⁻¹), quadratic surface term (V⁻²) | 0.5, 0.5, 0.5, 1 |
+| `velocity`, `dibl` | Longitudinal velocity saturation (V⁻¹) and drain-induced barrier lowering (V/V) | 1, 0.02 |
+| `cox_wl`, `overlap` | Total channel oxide capacitance and gate overlap per end, F at the extraction width | 3.5e−15, 1e−16 |
+| `kf` | Gate-referred flicker voltage PSD at 1 Hz for the extraction width (V²/Hz) | 0 |
+
+The circuit sets the temperature with `.temp` in °C. The model uses kelvin internally. Instance `w` and `l` use metres. The multiplier is `s = m × w / (width_um × 1e−6)`, with `m=1` and the extraction width by default. Current, charge and thermal-noise power scale by `s`. An explicit `l` requires a known, matching `length_um`. Legacy cards without geometry use a 1 µm reference width and accept an instance with omitted length. Supply the actual dimensions when importing measured curves.
+
+AC stamps δId and jωδQ at the operating point. The transient integrates the four terminal charges. The one-sided channel thermal PSD is 4kT times the channel mobility times the mean mobile charge divided by length squared. In normalized EKV charge coordinates the spatial mean is (qs+qd)/2 + (qs−qd)²/[6(1+qs+qd)]. It yields 4kT gds at zero drain bias and the long-channel 2/3 charge factor at strong-inversion pinch-off. The independent flicker PSD is gm² kf/(s f) with the instance gm. Supply a measured kf for the process and operating conditions.
+
+The portable Verilog-A module uses integer polarity +1 for nMOS and −1 for pMOS. Its instance terminals are D, G, S, B. Pass the numeric model fields from the JSON card. Compiling the source and checking the resulting library through OSDI requires OpenVAF. [Verilog-A source](../../examples/data/cryo-ekv/cryo_ekv.va) · [Circuit examples](../guide/device-simulation.md#circuits-with-an-extracted-card)
+
 ## Capacitor: `.model name c (...)`
 
 For `Cname n1 n2 model l=.. w=..`: the capacitance is `cj (w - narrow) (l -

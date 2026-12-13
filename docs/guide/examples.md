@@ -17,6 +17,10 @@ curve and its switching into a second inverter.
 
 ![An inverter: transfer curve and switching](../img/inverter.svg)
 
+## Cryogenic CMOS circuits
+
+`cryo_inverter.py` uses extracted bulk cards in a 0.8 V inverter, five-stage ring oscillator, current mirror and differential pair at 300, 77, 4.2 and 1 K. The example returns the inverter transfer curve and reports switching point, gain, static currents, ring frequency, energy per transition and input-referred noise. [Results and geometry](device-simulation.md#circuits-with-an-extracted-card)
+
 ## Mismatch of a current mirror
 
 `bandgap_monte_carlo.py`: a 50 uA current mirror whose transistors have

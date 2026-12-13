@@ -306,7 +306,7 @@ def test_the_circuit_sweep_and_four_terminal_ac_matrix_follow_the_card(polarity)
     card = json.loads((root/f"bulk-{polarity}.json").read_text())
     sign = 1 if polarity == "n" else -1
     nodes = "dgsb"
-    for t in (300., 77., 4.2):
+    for t in (300., 77., 4.2, 1.):
         v = np.array([.09, .53, .01, -.02])*sign
         base = f'.temp {t-273.15:.15g}\nM1 d g s b cold w=2u l=250n m=3\n'
         model = f'.model cold CRYOEKV (file="bulk-{polarity}.json")\n'
@@ -453,3 +453,35 @@ def test_band_edge_noise_has_its_own_relaxation_time_and_occupancy_variance():
     split,shared = sample(tau),sample(None)
     np.testing.assert_allclose(charge_psd(split,"band_edge_traps")+charge_psd(split,"interface_traps"),
                                charge_psd(shared,"interface_traps"),rtol=1e-10,atol=0.)
+
+
+def test_model_line_overrides_participate_in_parameter_sweeps_and_monte_carlo():
+    from electronsim import Circuit
+    cards = Path(__file__).resolve().parents[1]/"examples/data/cryo-ekv"
+    ckt = Circuit(""".temp -268.95
+.param vt={agauss(.31,.001,1)}
+.model cold cryoekv file="bulk-n.json" vth0={vt}
+M1 d g 0 0 cold
+Vd d 0 .05
+Vg g 0 .6
+""",base_dir=cards)
+    assert abs(ckt.with_params(vt=.30).op()["i(vd)"]) > abs(ckt.with_params(vt=.32).op()["i(vd)"])
+    runs = ckt.monte_carlo(16,"op",signals=["i(vd)"],seed=41)
+    assert not runs.failed and runs["i(vd)"][:,0].std()>0
+
+
+def test_slow_edge_states_delay_the_gate_charge_and_preserve_terminal_balance():
+    layers = [dict(material="oxide",thickness=1e-6),dict(material="silicon",thickness=1e-5,donors=1e17)]
+    early = []
+    for tau in [2e-10,2e-9]:
+        band = dict(uniform=2e11,edge=2e13,width=.035,edge_time_constant=tau)
+        result = device.stack(300,layers,[{"top":-.15},{"top":-.145}],
+            physics={"interface_traps":{"time_constant":2e-10,"acceptor":band},
+                     "recombination":False,"incomplete_ionization":False},
+            controls={"carriers":"none","transient":{"duration":2e-8,"tolerance":1e-6}})
+        trace = result.transient()
+        q = trace["charge"][:,0]
+        early.append(np.interp(3e-10,trace["time"],q))
+        np.testing.assert_allclose(trace["transferred"].sum(axis=1),0.,atol=1e-19)
+        assert q[-1] == pytest.approx(result.charge("top")[-1],rel=1e-5,abs=0.)
+    assert early[0]-early[1]>1e-11

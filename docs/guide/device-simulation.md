@@ -216,7 +216,7 @@ a second drain bias is supplied. Rust exposes the same extraction in
 | `result.admittance(contact, drive)` | Complex short-circuit terminal current per applied volt, including displacement and carrier injection. JSON encodes complex numbers as real/imaginary pairs. |
 | `result.gate_capacitance(gate, drive)` | Imaginary gate current per angular frequency and applied volt. |
 | `result.cutoff_frequency()` | First downward crossing of unit short-circuit current gain, interpolated in log frequency and log gain. NaN if the grid misses the crossing. |
-| `physics.interface_traps.time_constant` | First-order occupation time in seconds, shared by the interface bands. Zero gives instantaneous occupation. |
+| `physics.interface_traps.time_constant` | Default interface occupation time in seconds. Zero gives instantaneous occupation. |
 | `controls.transient` | `{"duration": 2e-10, "tolerance": 2e-5}`. The first bias is the DC initial condition. Subsequent bias vectors are ideal steps, each held for the specified number of seconds. Tolerance is the local potential error in volts. |
 | `result.transient()` | Accepted times, voltages, Gauss-law charges, instantaneous terminal currents and cumulative transferred charges. The initial displacement impulse is included in transferred charge. |
 
@@ -236,10 +236,11 @@ classical isothermal transport.
 |---|---|
 | `controls.noise` | Pass `{}` with `controls.frequencies` to request one-sided spectra at each bias and frequency. Uses the classical isothermal AC system. |
 | `result.noise(contact, other)` | Short-circuit current cross-spectrum E[Iᵢ Iⱼ*] in A²/Hz. One contact selects an autospectrum. With no contacts the last two axes are the full contact matrix. Stack noise refers to 1 cm² of area. |
-| `result.noise(source=...)` | Select `electron_diffusion`, `hole_diffusion`, `bulk_recombination`, `interface_traps` or `oxide_traps`. |
+| `result.noise(source=...)` | Select `electron_diffusion`, `hole_diffusion`, `bulk_recombination`, `interface_traps`, `band_edge_traps` or `oxide_traps`. |
 | `controls.noise.spatial` | Store a matrix per grid node. `result.noise(spatial=True)` has axes (bias, frequency, y, x, contact, contact). An edge contributes half to each end. |
 | `result.gate_referred_noise()` | Total drain noise divided by squared gate-to-drain admittance, in V²/Hz. An undefined gain gives NaN. |
-| `physics.interface_traps.acceptor.level`, `donor.level` | An optional discrete level with `density` in cm⁻² and `depth` in eV inward from its band edge. Shares the interface occupation time constant. |
+| `physics.interface_traps.acceptor.level`, `donor.level` | An optional discrete level with `density` in cm⁻² and `depth` in eV inward from its band edge. Uses the shared interface occupation time constant. |
+| `physics.interface_traps.acceptor.edge_time_constant`, `donor.edge_time_constant` | Optional relaxation time in s for each exponential edge DOS. An explicit value puts its noise in `band_edge_traps`. Omit it to use the shared kinetics and the `interface_traps` spectrum. The same times apply to AC and transient occupancy. |
 | `controls.noise.oxide_traps` | Dilute uniform DOS `density` (cm⁻³ eV⁻¹), `depth` and attenuation length `lambda` (cm), surface time `tau0` (s), and `carrier` (`electron` by default or `hole`). |
 
 The impedance-field calculation solves a transposed complex Jacobian per contact and frequency. Local diffusion uses both directional fluxes and the Fermi-gas compressibility. An SRH capture or release changes both carrier populations in the same box. Interface occupation has variance f(1−f). Near-interface oxide charge is projected onto the silicon interface, with independent fluctuations and τ(z) = τ₀ exp(z/λ). Its depth integral gives a finite band of flicker noise. This dilute oxide source omits its own feedback on the DC charge and AC capacitance. Process-specific trap densities and kinetics must come from the device under study.
@@ -274,11 +275,11 @@ One geometry-specific card fits transfer current, output current and quasi-stati
 | Python API | Inputs and results |
 |---|---|
 | `result.extraction_curve(current=True, capacitance=False)` | Exports the run temperature in K, terminal voltage rows in drain, gate, source, body order and the requested measurements. The SOI back gate occupies the body column. Request `controls.capacitance` in the simulation to export Cgg. |
-| `device.extract_ekv(curves, initial=..., width_um=...)` | Accepts measured arrays in the same format. Each curve has `temperature`, `volts`, and one or both of signed `id` in A and `cgg` in F. Set `initial={"polarity": "p"}` for a p-channel device. Width defaults to 1 µm and sets the current classification in A/µm. |
+| `device.extract_ekv(curves, initial=..., width_um=..., length_um=...)` | Accepts measured arrays in the same format. Each curve has `temperature`, `volts`, and one or both of signed `id` in A and `cgg` in F. Set `initial={"polarity": "p"}` for a p-channel device. The width (default 1 µm) sets the current classification in A/µm. Supply the gate length in µm to enable instance length checks. Both dimensions travel with the card. |
 | `floor_current`, `weak_current` | By default, the fit uses weak-current data from 1e−15 through 1e−7 A/µm and strong-current data above that. Positive and negative drain biases use the same magnitude thresholds. |
 | `weak_scale`, `relative_scale`, `fit_gm_over_id` | MPFIT minimizes scaled residuals. Default scales are 0.3 decade for weak current and 0.1 for fractional errors in strong current and Cgg. Optionally include fractional error in interval gm/Id from adjacent transfer points. |
 | Fit result | `card` is serializable as JSON. Each `residuals` entry gives the curve, point, quantity, measured value, prediction and unscaled error. `standard_errors` reports local one-sigma estimates from the linearized covariance and residual scatter. An active bound or drop in numerical rank can yield `None`. Also inspect `converged`, `termination` and `iterations`. |
-| `device.evaluate_ekv(card, temperature, volts)` | Returns signed drain current, natural logarithm of its magnitude, four charges, `did_dv` in S and `dq_dv` in F for each bias row. All terminal arrays use D, G, S, B order. Exactly zero drain bias gives `ln_abs_id=None`. |
+| `device.evaluate_ekv(card, temperature, volts)` | Returns signed drain current, natural logarithm of its magnitude, four charges, `did_dv` in S, `dq_dv` in F and `noise_conductance` in S for each bias row. All terminal arrays use D, G, S, B order. Exactly zero drain bias gives `ln_abs_id=None`. |
 
 Supply several drain biases, a range of gate voltages, and multiple temperatures to distinguish the temperature and field coefficients. Derived gm/Id samples share current measurements, so formal errors can understate uncertainty in a measured data set. The example generates the default bulk nMOS, bulk pMOS and SOI nMOS cards. It refines gate spacing in weak inversion before fitting to resolve current decades at 4.2 K. Run `python examples/cryo_extract.py OUTPUT_DIR`. [Extraction example](../../examples/cryo_extract.py) · [Fitted cards](../../examples/data/cryo-ekv)
 
@@ -286,15 +287,47 @@ For each shipped card, the table gives the largest error across the 300, 77 and 
 
 | Card | Strong-current RMS | Weak-current maximum (decade) | gm/Id RMS | gm/Id maximum | Cgg RMS |
 |---|---:|---:|---:|---:|---:|
-| Bulk nMOS | 7.96% | 0.204 | 7.17% | 20.46% | 12.56% |
-| Bulk pMOS | 9.72% | 0.227 | 7.55% | 23.02% | 14.68% |
-| SOI nMOS | 8.63% | 0.205 | 7.64% | 18.72% | 15.96% |
+| Bulk nMOS | 7.97% | 0.211 | 7.27% | 19.62% | 12.55% |
+| Bulk pMOS | 9.70% | 0.227 | 7.53% | 22.50% | 14.66% |
+| SOI nMOS | 8.64% | 0.207 | 7.75% | 18.55% | 15.90% |
+
+## Circuits with an extracted card
+
+Place the two bulk JSON cards beside this netlist and run a DC sweep. Circuit temperatures use degrees Celsius, so this example uses a 4.2 K bath.
+
+```spice
+Cold inverter
+.temp -268.95
+.model nch CRYOEKV file="bulk-n.json"
+.model pch CRYOEKV file="bulk-p.json"
+Vdd vdd 0 0.8
+Vin in 0 0
+Mn out in 0 0 nch w=1u l=250n
+Mp out in vdd vdd pch w=1u l=250n
+.dc Vin 0 0.8 0.001
+.end
+```
+
+From Python, append `device.ekv_model("nch", fit["card"])` to a circuit's netlist on its own line. Operating-point metadata includes `id`, its terminal derivatives `gm`, `gds` and `gmbs`, and `qd`, `qg`, `qs` and `qb`. At nonzero drain bias, `ln_abs_id` resolves off currents below the linear floating-point range. A wider instance scales current and all four charges. An explicit instance length must match the card. [Parameter reference](../reference/models.md#cryogenic-charge-based-mosfet)
+
+The example uses a 0.8 V supply, 1 µm-wide devices and 5 fF of external load on each of five ring stages. Gain is the inverter’s small-signal gain at the unity crossing. Ring energy integrates supply power over three settled periods and divides by the 30 stage transitions. The 1 K row extrapolates the cards below their lowest extraction temperature. [Runnable circuits](../../examples/cryo_inverter.py)
+
+| T (K) | Circuit switching point (V) | Device-grid switching point (V) | Gain (V/V) | Static current at switch (µA) | Ring (GHz) | Energy per stage transition (fJ) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 300 | 0.32311 | 0.32315 | −1098 | 11.96 | 1.103 | 3.86 |
+| 77 | 0.36489 | 0.36396 | −1139 | 8.88 | 1.988 | 3.68 |
+| 4.2 | 0.37282 | 0.37134 | −1139 | 14.50 | 2.757 | 3.69 |
+| 1 | 0.37278 | — | −1139 | 15.06 | 2.792 | 3.69 |
+
+The 10 µA current mirror at 4.2 K gives 10.078 µA, incremental current gain 0.996 and input noise 1.47e−25 A²/Hz. A 20 µA differential pair with two 20 kΩ loads gives 0.600 V at both drains, differential gain 7.45 and input noise 1.13e−18 V²/Hz. Both spectra are at 1 kHz with the cards’ default thermal noise. Circuit gain, delay and noise are predictions of the fitted cards. The grid comparison above checks the DC switching point.
 
 ## What was checked
 
 The Rust device and core tests, Python tests and extraction example cover the following cases.
 
-- Synthetic multi-temperature I–V and C–V recover all 17 compact parameters within 1%. Each card meets the strong- and weak-current targets on its extraction curves down to 1e−15 A/µm. Only bulk nMOS and SOI nMOS at 300 K stay within 10% gm/Id on every gate interval. The largest interval error occurs near Vg = −0.87 V and Vd = −0.5 V in 4.2 K bulk pMOS. On independent 150 K transfer sweeps at |Vds| = 30 mV, the three cards give 2.13–3.03% strong-current RMS error and at most 0.236 decade of weak-current error.
+- Synthetic multi-temperature I–V and C–V recover all 17 compact parameters within 1%. Each card meets the strong- and weak-current targets on its extraction curves down to 1e−15 A/µm. Only bulk nMOS and SOI nMOS at 300 K stay within 10% gm/Id on every gate interval. The largest interval error occurs near Vg = −0.87 V and Vd = −0.5 V in 4.2 K bulk pMOS. On independent 150 K transfer sweeps at |Vds| = 30 mV, the three cards give 2.22–3.25% strong-current RMS error and at most 0.238 decade of weak-current error.
+- Four-terminal circuit DC sweeps agree with the evaluator to 1e−9 relative for both polarities. AC tests exercise all 16 charge derivatives, source/drain reversal interchanges charge and its derivatives, and integrated terminal currents recover the four charge changes. Channel noise gives 4kT gds at zero drain bias. The example circuits converge at 4.2 K and 1 K with default solver tolerances.
+- With the example exponential edge band and a 100 µs relaxation time, the 10 Hz edge-plus-oxide gate-voltage spectrum is 3.77e−10 V²/Hz at 300 K and 2.19e−13 V²/Hz at 4.2 K, both at 0.1 V above the constant-current threshold. The cold/warm ratio is 0.000581. Most of the edge states are filled at the cold bias. The measured bulk NMOS shows comparable levels at matched overdrive. Trap kinetics and densities in the example are illustrative. [Kiene et al., Figs. 7–8](https://arxiv.org/abs/2405.17685)
 - The 24 example sweeps took zero retried steps. The 0.1 K SOI sweep with a 3.5 meV tail went from 1,222 factorisations to 420. Median elapsed time over three pinned runs went from 13.61 s to 2.29 s.
 
 - Noise checks cover 4kT/R at 300 and 4.2 K, zero-drain-bias transistor noise, a long-channel saturation factor of 0.686 at 300 K and ideal forward diode shot noise. A discrete trap reproduces its Lorentzian charge plateau and corner. Uniform oxide traps in a 1 µm channel give a gate-referred PSD within 1% of the number-fluctuation expression from 1 Hz to 10 kHz at 300 K. With the same bias and oxide parameters, the predicted gate-referred flicker PSD falls by a factor of eleven at 4.2 K. Measurements of 40 nm bulk NMOS showed much less change at matched overdrive. [Kiene et al.](https://arxiv.org/abs/2405.17685)
@@ -318,7 +351,7 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 The device solver covers silicon in two dimensions on the CPU. Open areas
 include raised source/drain and metal interconnect thermal meshes, process-specific calibration, multiband quantum wells, thermoelectric transport, tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.
 
-The compact card is calibrated at one geometry and fixed body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. Circuit-engine and netlist integration are future work.
+The compact card is calibrated at one geometry and fixed body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. Calibration at additional lengths, foundry PDK re-centring and process-specific circuit flicker coefficients require additional data. The Verilog-A source accompanies the cards. Its compiled OSDI parity check awaits an OpenVAF build.
 
 From Rust the same simulator is the crate `electronsim-device`. Use
 `electronsim_device::spec::run` for a typed specification or `run_json`

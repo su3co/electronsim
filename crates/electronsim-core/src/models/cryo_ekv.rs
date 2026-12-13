@@ -204,17 +204,25 @@ mod tests {
                         }
                         if h==1e-12 {
                             let slope=center.did_dv[0]-center.did_dv[2];
+                            for j in 0..4 {
+                                assert!((a.did_dv[j]-center.did_dv[j]).abs()<1e-8*slope.abs()+1e-25);
+                                for k in 0..4 { assert!((a.dq_dv[k][j]-center.dq_dv[k][j]).abs()<1e-23); }
+                            }
                             assert!((a.id/h-slope).abs()<1e-8*slope.abs()+1e-25);
                             assert!((a.did_dv[0]-a.did_dv[2]-slope).abs()<1e-8*slope.abs()+1e-25);
                         }
                     }
                 }
-                let at=|dv| card.evaluate(t,[0.,sign*(threshold+dv),0.,0.]).unwrap();
+                // Cross the depletion tangent at finite drain current.
+                let u=(8.617333262e-5*t).hypot(card.tail_ev);
+                let gate=threshold-card.dibl*(0.05_f64.hypot(u)-u);
+                let at=|dv| card.evaluate(t,[sign*0.05,sign*(gate+dv),0.,0.]).unwrap();
                 let (lo,hi)=(at(-1e-10),at(1e-10));
                 for (a,b) in lo.dq_dv.iter().flatten().zip(hi.dq_dv.iter().flatten()) {
                     assert!((a-b).abs()<2e-21);
                 }
-                assert!((lo.did_dv[0]-hi.did_dv[0]).abs()<1e-11);
+                for j in 0..4 { assert!((lo.did_dv[j]-hi.did_dv[j]).abs()<1e-11); }
+
             }
         }
     }
