@@ -1,0 +1,27 @@
+* SG13G2 LV cold substitution, derived from 300 K layout C-V and nmos.json and pmos.json
+.model sg13_cryo_n cryoekv (polarity=n width_um=10.0 length_um=0.13 kf=0.0 vth_linear=-0.12252959066957379 vth_gap=-0.04935104562849063 slope=1.0673660480410156 tail_ev=0.005564809146764027 beta0=0.5169580182184464 phonon=7.106091661774129 phonon_power=0.9357539806091046 slope_room=1.109657669148964 coulomb=104.38173587889833 theta=22.58127861733018 theta_phonon=0.793422587599974 roughness=0.0 velocity=13.267827550924729 dibl=0.023934100768994063 clm=0.0462796948773614 clm_thermal=0.12042054680355921 clm_voltage=0.19597531617038355 cox_wl=1.1552755346553253e-14 overlap=4.163629748229482e-15 vth0={0.5612638775922513+dwth})
+.subckt sg13_lv_nmos d g s b w=1u l=.13u ng=1 m=1 ad=0 as=0 pd=0 ps=0
+Mc d g s b sg13_cryo_n w={w} l={l} m={m}
+.param wf={w/ng} ind={floor(ng/2)} ed={ng-2*ind}
+.param dwth={0.0747859013136*(7.2767624945/(wf*1e6+7.2767624945)-0.421187852575)}
+.param ins={ng-1-ind} es={2-ed}
+.param ld={ed*.34u+ind*.38u} ls={es*.34u+ins*.38u}
+Cjd d b {m*(0.000835053441654*if(ad>0,ad,wf*ld)+2.03928682263e-11*if(pd>0,pd,2*(wf*(ind+ed)+ld)))}
+Bigd g d I={m*w*1*(2.86992546562e-05*max(0,(1*v(g,d)/1.2))^4.42795176482-2.96654621618e-06*max(0,-(1*v(g,d)/1.2))^3.59050238123)}
+Cjs s b {m*(0.000835053441654*if(as>0,as,wf*ls)+2.03928682263e-11*if(ps>0,ps,2*(wf*(ins+es)+ls)))}
+Bigs g s I={m*w*1*(2.86992546562e-05*max(0,(1*v(g,s)/1.2))^4.42795176482-2.96654621618e-06*max(0,-(1*v(g,s)/1.2))^3.59050238123)}
+.ends
+.model sg13_cryo_p cryoekv (polarity=p width_um=10.0 length_um=0.13 kf=0.0 vth_linear=-0.12525016092423477 vth_gap=-0.05568592114608987 slope=1.102907834923242 tail_ev=0.0056387474059545134 beta0=0.41045939962092803 phonon=13.398886741657982 phonon_power=32.89596062243888 slope_room=1.146556819236932 coulomb=185.50128693527785 theta=53.30290453818591 theta_phonon=15.829140128773112 roughness=0.0 velocity=25.23519845099199 dibl=0.03797656593656139 clm=0.0 clm_thermal=0.0 clm_voltage=0.2 cox_wl=7.326814759601268e-15 overlap=1.1307867298669994e-15 vth0={0.5573241748043475+dwth})
+.subckt sg13_lv_pmos d g s b w=1u l=.13u ng=1 m=1 ad=0 as=0 pd=0 ps=0
+Mc d g s b sg13_cryo_p w={w} l={l} m={m}
+.param wf={w/ng} ind={floor(ng/2)} ed={ng-2*ind}
+.param dwth={-0.0570575709785*(0.05/(wf*1e6+0.05)-0.00497512437811)}
+.param ins={ng-1-ind} es={2-ed}
+.param ld={ed*.34u+ind*.38u} ls={es*.34u+ins*.38u}
+Cjd d b {m*(0.000727183857996*if(ad>0,ad,wf*ld)+2.89666570538e-11*if(pd>0,pd,2*(wf*(ind+ed)+ld)))}
+Bigd g d I={m*w*-1*(7.1460569667e-06*max(0,(-1*v(g,d)/1.2))^3.72813735314-1.68369565569e-06*max(0,-(-1*v(g,d)/1.2))^2.95478768349)}
+Cgd g d {m*w*2.36921327013e-10}
+Cjs s b {m*(0.000727183857996*if(as>0,as,wf*ls)+2.89666570538e-11*if(ps>0,ps,2*(wf*(ins+es)+ls)))}
+Bigs g s I={m*w*-1*(7.1460569667e-06*max(0,(-1*v(g,s)/1.2))^3.72813735314-1.68369565569e-06*max(0,-(-1*v(g,s)/1.2))^2.95478768349)}
+Cgs g s {m*w*2.36921327013e-10}
+.ends

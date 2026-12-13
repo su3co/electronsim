@@ -33,7 +33,7 @@ class Measurement:
         for curve in self.curves:
             v, ids = curve["volts"], curve["id"]
             channel = (abs(ids) >= floor_a) & (ids*(v[:, 0]-v[:, 2]) > 0)
-            result.append(dict(curve, id=np.where(channel, ids, 0.)))
+            result.append(dict(temperature=self.temperature, volts=v, id=np.where(channel, ids, 0.)))
         return result
 
     @property
@@ -52,16 +52,39 @@ def _number(value):
     return float(match[1]) * {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3, "": 1.}[match[2]]
 
 
+def _header(path):
+    header, end, body = path.read_text().partition("END_HEADER")
+    if not end or "ICCAP_VALUES" not in header:
+        raise ValueError(f"{path}: incomplete MDM header")
+    meta = dict(re.findall(r'^\s*([\w.]+)\s+"([^"\n]*)"', header.split("ICCAP_VALUES", 1)[1], re.M))
+    return meta, body
+
+
+def capacitance_sweep(path):
+    """Read an SG13 single-block capacitance measurement, including SI geometry."""
+    path = Path(path)
+    meta, body = _header(path)
+    blocks = body.split("BEGIN_DB")
+    if len(blocks)!=2 or "END_DB" not in blocks[1]:
+        raise ValueError(f"{path}: expected one capacitance sweep")
+    header, _, rows = blocks[1].split("#",1)[1].strip().partition("\n")
+    fields = header.split()
+    if len(fields)!=2 or fields[0] not in ("vb","vg","vd") or not fields[1].startswith("c"):
+        raise ValueError(f"{path}: expected bias and capacitance columns")
+    v, cap = np.loadtxt(rows.split("END_DB",1)[0].splitlines(),ndmin=2).T
+    if len(v)<2 or not np.isfinite(v).all() or not np.isfinite(cap).all():
+        raise ValueError(f"{path}: invalid capacitance sweep")
+    geometry = {k: _number(meta["MAIN."+k.upper()]) for k in ("w","l","ad","pd","m")}
+    return geometry, v, cap
+
+
 def read_mdm(path):
     """Return raw signed id (A) and volts (D,G,S,B) for one SG13 DC file."""
     path = Path(path)
     name = path.name.split("~")
     if len(name) != 4 or name[0] not in ("SG13_nmos", "SG13_pmos") or not name[2].startswith(("dc_idvg", "dc_idvd")):
         raise ValueError(f"{path.name}: expected an SG13 LV DC measurement")
-    header, end, body = path.read_text().partition("END_HEADER")
-    if not end or "ICCAP_VALUES" not in header:
-        raise ValueError(f"{path}: incomplete MDM header")
-    meta = dict(re.findall(r'^\s*([\w.]+)\s+"([^"\n]*)"', header.split("ICCAP_VALUES", 1)[1], re.M))
+    meta, body = _header(path)
     temperature = _number(meta["TEMP"]) + 273.15
     keys = {"w": "W", "l": "L", "ng": "NF", "m": "M", "ad": "AD", "as": "AS", "pd": "PD", "ps": "PS"}
     instance = {k: _number(meta["MAIN."+v]) for k, v in keys.items()}
@@ -86,7 +109,10 @@ def read_mdm(path):
         volts = np.empty((len(rows), 4))
         for j, key in enumerate(("vd", "vg", "vs", "vb")):
             volts[:, j] = fields[key] if key in fields else bias[key]
-        curves.append(dict(temperature=temperature, volts=volts, id=fields["id"]))
+        curve = dict(temperature=temperature, volts=volts, id=fields["id"])
+        if "ig" in fields:
+            curve["ig"] = fields["ig"]
+        curves.append(curve)
     if not curves:
         raise ValueError(f"{path}: no measurement blocks")
     return Measurement(path, name[0][5], temperature, instance, curves)

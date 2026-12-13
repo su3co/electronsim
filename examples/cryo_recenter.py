@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 from electronsim import Circuit, device
-from electronsim.mdm import measurements, read_mdm
+from electronsim.mdm import capacitance_sweep, measurements, read_mdm
 
 
 def psp_current(pdk, library, measurement, curve):
@@ -291,19 +291,222 @@ def extract_card(curves, pol):
     return fit["card"]
 
 
+def layout_capacitances(pdk, pol, card):
+    """Charge-equivalent 27 °C parasitics over the 1.2 V switching range."""
+    folder = pdk/f"libs.doc/meas/MOS/SG13_{pol}mosXm1Y3"
+    sign = 1 if pol=="n" else -1
+
+    def average(path, direction):
+        geometry, v, cap = capacitance_sweep(path)
+        v = direction*v
+        order = np.argsort(v)
+        v, cap = v[order], cap[order]
+        if v[0]>0. or v[-1]<1.2:
+            raise ValueError(f"{path}: incomplete voltage range")
+        x = np.r_[0.,v[(v>0.) & (v<1.2)],1.2]
+        y = np.interp(x, v, cap)
+        return geometry, np.sum((y[:-1]+y[1:])*np.diff(x))/(2*1.2)
+
+    layout, measured = [], []
+    for kind in ("area","perim"):
+        geom, cap = average(next(folder.glob(f"*~c_bd_{kind}~300K.mdm")), -sign)
+        layout.append([geom["ad"],geom["pd"]])
+        measured.append(cap)
+    area, sidewall = np.linalg.solve(layout,measured)
+    if min(area,sidewall)<0:
+        raise ValueError("unphysical junction capacitance")
+    # The process specification lists the per-side Miller capacitance per
+    # unit width. Include only the portion absent from the extracted overlap.
+    miller = .36e-9 if pol=="n" else .35e-9
+    fringe = max(0., miller - card["overlap"]/(card["width_um"]*1e-6))
+    return area, sidewall, fringe
+
+
+def gate_leakage(measurement):
+    """Extract per-width gate current in both field directions at 300 K."""
+    sign = 1 if measurement.polarity=="n" else -1
+    curves = [c for c in measurement.curves if c["volts"][0,3]==0.]
+    v = sign*np.vstack([c["volts"] for c in curves])
+    ig = sign*np.concatenate([c["ig"] for c in curves])
+    vgs, vgd = v[:,1]-v[:,2], v[:,1]-v[:,0]
+    # One end sees most of the oxide field in each selected window. Fit
+    # amplitude and exponent in log current at biases above instrument noise.
+    branches = [(vgs, ig, (vgs>=.8) & (np.abs(vgd)<=.4)),
+                (-vgd, -ig, (-vgd>=.6) & (np.abs(vgs)<=.2))]
+    coeffs = []
+    for voltage,current,window in branches:
+        use = window & (current>=2e-12)
+        if use.sum()<3:
+            raise ValueError("insufficient gate-current measurements")
+        exponent, intercept = np.polyfit(np.log(voltage[use]/1.2),
+                                         np.log(current[use]/measurement.instance["w"]), 1)
+        if exponent<=1.:
+            raise ValueError("unresolved gate-current exponent")
+        coeffs.append((np.exp(intercept), exponent))
+    return coeffs
+
+
+def width_shift(pdk, pol):
+    """Fit width-dependent threshold offsets at 27 °C, anchored at the 10 µm DUT."""
+    sign = 1 if pol=="n" else -1
+    folder = pdk/f"libs.doc/meas/MOS/SG13_{pol}mosXm1Y3"
+    rows = defaultdict(list)
+    for path in sorted(folder.glob("*~dc_idvg~300K.mdm")):
+        m = read_mdm(path)
+        if not np.isclose(m.length_um,.13) or m.instance["ng"]!=1:
+            continue
+        for c in m.curves:
+            v = c["volts"]
+            if v[0,3]==0:
+                vt = transfer_figures(v[:,1],c["id"],m.width_um,sign)[0]
+                if np.isfinite(vt):
+                    rows[m.width_um,abs(v[0,0])].append(vt)
+    widths, shifts = [], []
+    for (width,vd), values in rows.items():
+        if width!=10. and (10.,vd) in rows:
+            widths.append(width)
+            shifts.append(np.median(values)-np.median(rows[10.,vd]))
+    # An edge region occupies a decreasing fraction of the width. A finite
+    # length scale keeps the empirical threshold correction bounded at small W.
+    if len(set(widths))<2:
+        raise ValueError("width calibration needs the wide DUT and at least two other widths")
+    w, y = np.asarray(widths), np.asarray(shifts)
+    best = None
+    for edge in np.geomspace(.05,10.,101):
+        x = edge/(w+edge)-edge/(10.+edge)
+        amplitude = (x@y)/(x@x)
+        error = np.sum((amplitude*x-y)**2)
+        if best is None or error<best[0]:
+            best = error, amplitude, edge
+    return best[1:]
+
+
+def substitution(pdk, cards):
+    """A standalone SPICE include. The kit passes total width across its fingers."""
+    lines = ["* SG13G2 LV cold substitution, derived from 300 K layout C-V and nmos.json and pmos.json"]
+    for pol,card in cards.items():
+        name = f"sg13_cryo_{pol}"
+        area, sidewall, fringe = layout_capacitances(pdk, pol, card)
+        _, short = reference_files(pdk,pol,300)
+        forward, reverse = gate_leakage(short)
+        sign = 1 if pol=="n" else -1
+        amplitude, edge = width_shift(pdk,pol)
+        # One set of temperature parameters. Only the threshold intercept
+        # changes with the width of a finger, in micrometres.
+        parameters = dict(card)
+        threshold = parameters.pop("vth0")
+        model = device.ekv_model(name,parameters).removesuffix(")") + f" vth0={{{threshold}+dwth}})"
+        lines.extend([model,
+                      f".subckt sg13_lv_{pol}mos d g s b w=1u l=.13u ng=1 m=1 ad=0 as=0 pd=0 ps=0",
+                      f"Mc d g s b {name} w={{w}} l={{l}} m={{m}}"])
+        # Count shared and outer diffusion regions if no layout was supplied.
+        lines.extend([".param wf={w/ng} ind={floor(ng/2)} ed={ng-2*ind}",
+                      f".param dwth={{{amplitude:.12g}*({edge:.12g}/(wf*1e6+{edge:.12g})-{edge/(10.+edge):.12g})}}",
+                      ".param ins={ng-1-ind} es={2-ed}",
+                      ".param ld={ed*.34u+ind*.38u} ls={es*.34u+ins*.38u}"])
+        for end,inner,outer in (("d","ind","ed"),("s","ins","es")):
+            a = f"if(a{end}>0,a{end},wf*l{end})"
+            perimeter = f"if(p{end}>0,p{end},2*(wf*({inner}+{outer})+l{end}))"
+            lines.append(f"Cj{end} {end} b {{m*({area:.12g}*{a}+{sidewall:.12g}*{perimeter})}}")
+            field = f"({sign}*v(g,{end})/1.2)"
+            # Each branch returns the gate current to its own channel end.
+            # Both coefficients are in A/m at 1.2 V across the oxide.
+            lines.append(f"Big{end} g {end} I={{m*w*{sign}*("
+                         f"{forward[0]:.12g}*max(0,{field})^{forward[1]:.12g}-"
+                         f"{reverse[0]:.12g}*max(0,-{field})^{reverse[1]:.12g})}}")
+            if fringe:
+                lines.append(f"Cg{end} g {end} {{m*w*{fringe:.12g}}}")
+        lines.append(".ends")
+    return "\n".join(lines)+"\n"
+
+
+def supply_energy(result, start, end, events):
+    # Include both interpolated endpoints even on an adaptive time mesh.
+    inside = result.time[(result.time>start) & (result.time<end)]
+    times = np.r_[start,inside,end]
+    if result.time[-1] < end:
+        raise ValueError("transient ended before the energy window")
+    current = np.interp(times, result.time, result["i(vdd)"])
+    return -1.2*np.sum((current[1:]+current[:-1])*np.diff(times)/2)/events
+
+
+def cells(pdk, model, temperature, name, card_directory):
+    from ihp_counter import netlist, crossings, counts, clock_to_output, VDD, PERIOD
+    if model == "PSP":
+        models = f'.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt'
+        osdi = [pdk/"libs.tech/ngspice/osdi/psp103.osdi"]
+    else:
+        models = f'.include "{card_directory}/sg13_lv.spice"'
+        osdi = []
+    temp = f".temp {temperature-273.15:.12g}\n"
+    if name == "counter":
+        circuit, periods = netlist(pdk, models=models)
+        bench = Circuit(temp+circuit,osdi=osdi)
+        static = -bench.op()["i(vdd)"]
+        print(model,temperature,name,"reset static A",f"{static:.5g}",flush=True)
+        res = bench.tran(5e-12, (periods+1)*PERIOD)
+        outputs = [res[f"v(q{k})"] for k in range(4)]
+        seen = counts(res.time, outputs, periods)
+        delays = clock_to_output(res.time, res["v(clk)"], outputs[-1])
+        energy = supply_energy(res, 1.25*PERIOD, 17.25*PERIOD, 16)
+        good = seen == [(k+1)%16 for k in range(periods)]
+        print(model,temperature,name,"mean clk-to-Q3 ps",float(np.mean(delays))*1e12 if len(delays) else "n/a",
+              "fJ/increment",energy*1e15,"correct",good,"counts",*seen,flush=True)
+        return
+    lib = pdk/"libs.ref/sg13g2_stdcell/spice/sg13g2_stdcell.spice"
+    pins = "y a" if name == "inv_1" else "y a vdd"
+    circuit = f'{models}\n.include "{lib}"\n{temp}Vdd vdd 0 {VDD}\nXcell {pins} vdd 0 sg13g2_{name}\nCload y 0 5f\n'
+    # A rail-held high input draws its gate current from VDD as well.
+    static = [-Circuit(circuit+f"Va a {rail} 0\n",osdi=osdi).op()["i(vdd)"] for rail in ("0","vdd")]
+    print(model,temperature,name,"static A, input low/high",*(f"{i:.5g}" for i in static),flush=True)
+    res = Circuit(circuit+"Va a 0 pulse(0 1.2 0.25n 20p 20p .48n 1n)\n",osdi=osdi).tran(2e-12,2.25e-9)
+    def delay(rising):
+        inputs = crossings(res.time, res["v(a)"], rising=not rising)
+        outputs = crossings(res.time, res["v(y)"], rising=rising)
+        if not len(inputs) or not np.any(outputs>inputs[0]):
+            raise ValueError(f"missing 50% crossing, output range {min(res['v(y)']):.4g} to {max(res['v(y)']):.4g} V")
+        return (outputs[outputs>inputs[0]][0]-inputs[0])*1e12
+    print(model,temperature,name,"tPHL/tPLH ps",f"{delay(False):.4g}",f"{delay(True):.4g}",
+          "fJ/transition",f"{supply_energy(res,.15e-9,2.15e-9,4)*1e15:.4g}",flush=True)
+
+
+def benchmark_cells(pdk, card_directory):
+    lib = pdk/"libs.tech/ngspice/osdi/psp103.osdi"
+    if not (pdk/"libs.ref/sg13g2_stdcell/spice/sg13g2_stdcell.spice").is_file():
+        print("Skipping cell comparison. The standard-cell SPICE library is absent.")
+        return
+    for temperature in (300.,77.,4.2):
+        for model in ("card","PSP"):
+            if model == "PSP" and not lib.is_file():
+                print("Skipping PSP comparison. The PSP 103 OSDI library is absent.")
+                continue
+            for name in ("inv_1","nand2_1","counter"):
+                try:
+                    cells(pdk, model, temperature, name, card_directory)
+                except (RuntimeError, ValueError) as err:
+                    print(model,temperature,name,"failed:",err,flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pdk", type=Path, required=True, help="the ihp-sg13g2 kit folder")
-    parser.add_argument("--calibrate", type=Path, metavar="DIR", help="fit the grid at 300 K and save its cross-sections in DIR")
-    parser.add_argument("--extract", type=Path, metavar="DIR", help="read section-n/p.json from DIR and fit 300/77/4.2 K cards there")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--baseline", action="store_true", help="compare all recorded warm sweeps with typical PSP")
+    actions.add_argument("--calibrate", type=Path, metavar="DIR", help="fit the grid at 300 K and save its cross-sections in DIR")
+    actions.add_argument("--extract", type=Path, metavar="DIR", help="read section-n/p.json from DIR and fit 300/77/4.2 K cards there")
     args = parser.parse_args()
     pdk = args.pdk.resolve()
-    if (pdk/"libs.doc/meas/MOS").is_dir():
+    if not (args.extract or args.calibrate or args.baseline):
+        benchmark_cells(pdk, Path(__file__).resolve().parent/"data/sg13-cryo")
+    elif (pdk/"libs.doc/meas/MOS").is_dir():
         if args.extract:
+            cards = {}
             for pol in ("n", "p"):
                 section = json.loads((args.extract/f"section-{pol}.json").read_text())["short"]
                 card = extract_card(cold_curves(section), pol)
                 (args.extract/f"{pol}mos.json").write_text(json.dumps(card, indent=2)+"\n")
+                cards[pol] = card
+            (args.extract/"sg13_lv.spice").write_text(substitution(pdk,cards))
         elif args.calibrate:
             args.calibrate.mkdir(parents=True, exist_ok=True)
             for pol in ("n", "p"):

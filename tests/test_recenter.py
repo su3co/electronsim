@@ -119,3 +119,43 @@ def test_130_nm_cards_predict_the_reference_width_transfer_at_four_kelvin(pol, s
     ids = [sign*point["id"]/10 for point in device.evaluate_ekv(card,4.2,v)]
     assert ids[0] < 1e-7 < ids[1]
     assert ids[-1]*1e6 == pytest.approx(ion, rel=.005)
+
+
+def test_substitution_uses_total_width_and_checks_the_drawn_length():
+    from electronsim import Circuit
+    directory = Path(__file__).resolve().parents[1]/"examples/data/sg13-cryo"
+    def current(width, fingers, mult, length=".13u"):
+        circuit = Circuit(f'''.include "{directory}/sg13_lv.spice"
+.temp -268.95
+Vd d 0 1.2
+Vg g 0 1.2
+Xtest d g 0 0 sg13_lv_nmos w={width} l={length} ng={fingers} m={mult}
+''')
+        result = circuit.op()
+        return np.array([-result["i(vd)"],-result["i(vg)"]])
+    unit = current("1u",1,1)
+    assert (unit>0).all()
+    np.testing.assert_allclose(current("2u",2,3),6*unit,rtol=1e-8)
+    with pytest.raises(RuntimeError, match="length differs"):
+        current("1u",1,1,".25u")
+
+
+def test_kit_layout_measurements_regenerate_the_substitution(pdk):
+    import json
+    import runpy
+    examples = Path(__file__).resolve().parents[1]/"examples"
+    data = examples/"data/sg13-cryo"
+    cards = {p: json.loads((data/f"{p}mos.json").read_text()) for p in ("n","p")}
+    script = runpy.run_path(str(examples/"cryo_recenter.py"))
+    assert script["substitution"](pdk,cards)==(data/"sg13_lv.spice").read_text()
+
+
+def test_unmodified_kit_counter_completes_a_cold_count(pdk, monkeypatch, capsys):
+    import runpy
+    examples = Path(__file__).resolve().parents[1]/"examples"
+    if not (pdk/"libs.ref/sg13g2_stdcell/spice/sg13g2_stdcell.spice").is_file():
+        pytest.skip("SG13G2 cell library is absent")
+    monkeypatch.syspath_prepend(str(examples))
+    script = runpy.run_path(str(examples/"cryo_recenter.py"))
+    script["cells"](pdk,"card",4.2,"counter",examples/"data/sg13-cryo")
+    assert "correct True counts 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2" in capsys.readouterr().out

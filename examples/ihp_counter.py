@@ -32,12 +32,12 @@ VDD = 1.2
 PERIOD = 1e-9
 
 
-def netlist(pdk, bits=4, periods=None):
+def netlist(pdk, bits=4, periods=None, *, models=None):
     """The counter of `bits` bits for `periods` clock periods (two more than a full round by default)."""
     pdk = Path(pdk)
     periods = periods or 2**bits + 2
     lines = [
-        f'.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt',
+        models or f'.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt',
         f'.include "{pdk}/libs.ref/sg13g2_stdcell/spice/sg13g2_stdcell.spice"',
         f"Vdd vdd 0 {VDD}",
         # the reset is let go a quarter of a period before the first rising edge
