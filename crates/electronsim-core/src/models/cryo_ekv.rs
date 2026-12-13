@@ -102,7 +102,17 @@ impl Card {
         // The depletion-to-oxide capacitance ratio changes as the substrate cools.
         // Interpolate its two endpoint values over the extraction range.
         let slope = self.slope+(self.slope_room-self.slope)*t.min(1.);
-        let vp = (g-b-threshold+drain_magnitude*self.dibl)/slope;
+        let drive = g-b-threshold+drain_magnitude*self.dibl;
+        // Continue the threshold tangent into subthreshold. In inversion,
+        // integrate Cdep proportional to 1/sqrt(surface potential).
+        // Eg/q approximates the threshold bending of strongly doped silicon.
+        let tc = temperature.min(300.);
+        let phi = 1.17-4.73e-4*tc*tc/(tc+636.);
+        let vp = if drive.v>0. {
+            let root = (drive/phi+slope*slope).sqrt();
+            let a = drive/(root+slope);
+            a*(a/phi+2.)
+        } else { drive/slope };
         let ls = log_charge((vp-(s-b))/u);
         let ld = log_charge((vp-(d-b))/u);
         let (qs,qd) = (ls.exp(),ld.exp());
@@ -122,7 +132,10 @@ impl Card {
         let channel_drop = diff*(2.*u);
         let abs_drop = channel_drop.chain(channel_drop.v.hypot(1e-9)-1e-9,channel_drop.v/channel_drop.v.hypot(1e-9));
         // A screened impurity contribution decreases as mobile charge fills the channel.
-        let resistance = Dual::c(self.coulomb)/total+overdrive*(self.theta+self.theta_phonon*t)+overdrive*overdrive*self.roughness+abs_drop*self.velocity+1.+self.phonon*t.powf(self.phonon_power);
+        // Inverse saturation velocity follows the silicon temperature law
+        // used by the device solver, normalized at its cold limit.
+        let velocity = self.velocity*(1.+0.8*(tc/600.).exp())/1.8;
+        let resistance = Dual::c(self.coulomb)/total+overdrive*(self.theta+self.theta_phonon*t)+overdrive*overdrive*self.roughness+abs_drop*velocity+1.+self.phonon*t.powf(self.phonon_power);
         let scale = 2.*slope*self.beta0*u*u;
         let id = diff*total*(sign*scale)/resistance;
         // Ward–Dutton partition in the charge coordinate. The integrand is
@@ -135,7 +148,7 @@ impl Card {
             drain = drain+x*element;
             source = source+(Dual::c(1.)-x)*element;
         }
-        let gate = -(drain+source)/slope+(g-b-threshold)*(self.cox_wl*(1.-1./slope));
+        let gate = -(drain+source)/slope+(drive-vp-drain_magnitude*(self.dibl*(1.-1./slope)))*self.cox_wl;
         let body = -(gate+drain+source);
         let qgd = (g-d)*self.overlap;
         let qgs = (g-s)*self.overlap;
