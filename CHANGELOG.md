@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Driven one- and two-tone harmonic balance with Fourier coefficients, signed mixing indices and optional guard harmonics (`.hb`, `Circuit.hb`).
+
 - Liberty characterisation can measure additional slew and load points for cold logic, including setup and hold tables (`--extend-slews`).
 
 - Oscillator Floquet modes, phase projection vectors, SSB phase noise and white period jitter (`.phasenoise`, `Circuit.phase_noise`).

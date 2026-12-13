@@ -291,3 +291,22 @@ a 40 nm oscillator, and 3.7 dB at 100 kHz after calibration. Their
 measurements and analysis identify weak temperature dependence of flicker
 noise and a shot-noise limit. The SG13G2 card's thermal channel model and
 ideal passive tank omit those limits. [Gong et al., Sec. V](https://doi.org/10.1109/TCSI.2022.3199997)
+
+## Harmonic balance
+
+`.hb f1 order1 [f2 order2] [guard=N]` solves a driven circuit in the Fourier domain. Frequencies are in Hz. For each tone the result includes signed indices from minus to plus the given order. The frequency of a two-tone line is `k1*f1 + k2*f2`. The indices identify distinct mixing products even when their physical frequencies coincide. To obtain the physical spectrum of commensurate tones with the given initial phases, sum coefficients at coincident frequencies.
+
+```python
+from electronsim import Circuit
+
+mixer = Circuit("""V1 a 0 sin(0 .04 100meg)
+V2 x a sin(0 .03 110meg)
+B1 out 0 i=.001*v(x)+.05*v(x)**3
+R1 out 0 1k""")
+r = mixer.hb([100e6, 110e6], [4, 4])
+print(2*abs(r.coefficient("v(out)", 2, -1)))  # peak volts at 90 MHz
+```
+
+The unknowns are the harmonics of the MNA voltages and currents. The solver evaluates static currents, charges and their Jacobians on a uniform phase grid. FFTs give the residual `F[k] + j*2π*f[k]*Q[k]`. Newton uses matrix-free GMRES with a sparse factor of the mean conductance and charge Jacobians at each harmonic. A delay line uses its exact propagation phase and a Touchstone multiport uses its ordinary AC stamp at the signed harmonic frequency. Bias-dependent Meyer gate capacitances require a history-dependent charge law and raise an error. A two-tone time-dependent behavioural drive needs separate source phases, which can be supplied using independent sources at the two tones.
+
+Coefficients use the same Fourier convention as shooting. A single positive-frequency coefficient and its complex conjugate form a real sinusoid with peak amplitude twice the coefficient magnitude. `guard` adds solved orders along each axis beyond the requested output range. For example, `.hb 1k 25 guard=102` solves orders −127 through +127 and reports −25 through +25. Increase the internal order until the output lines of interest converge, especially with sharp diode current pulses. `meta["mismatch"]` measures the largest preconditioned residual coefficient scaled by 1 V or 1 mA. The example reports error against a second-order-extrapolated shooting reference. [Runnable comparisons](../../examples/harmonic_balance.py)

@@ -215,3 +215,5 @@ kit mixer.
 level at three temperatures. Its `lc` and `ring` cases use the SG13G2
 circuits. `--impulses` compares the phase vector with positive and
 negative charge pulses at 16 phases on each of two nodes.
+
+`harmonic_balance.py rectifier` compares DC through the 25th output harmonic with a two-mesh shooting reference. The `amplifier` case checks DC through the fifth harmonic of a common-source stage. The `cubic` case checks both third-order mixing lines analytically. The `intercept` case measures the common-source input intercept at 300 and 4.2 K with a two-tone transient and a Hann window. These four cases use the devices and card in the repository. [Harmonic balance](analyses.md#harmonic-balance)

@@ -379,3 +379,41 @@ def test_kit_ring_shoots_with_warm_psp_and_the_cold_card():
         r = c.pss(estimate,steps=128,oscillator=True,phase=node,tstab=16*estimate)
         assert r.meta["mismatch"] < 1e-10
         assert np.ptp(r[f"v({node})"]) > 1
+
+
+def test_harmonic_balance_cards_and_api_agree_on_a_charge_mixer():
+    c = es.Circuit("V1 a 0 sin(0 .1 2)\nV2 x a sin(0 .2 3.7)\n"
+                   "B1 y 0 q=v(x)**3\nR1 y 0 1\n.hb 2 4 3.7 4 guard=2")
+    r = c.run()[0]
+    assert len(r.frequency)==81 and r.meta["guard"]==2
+    via_card = r.coefficient("v(y)",2,-1)
+    via_api = c.hb([2,3.7],[4,4],guard=2).coefficient("v(y)",2,-1)
+    assert via_api == pytest.approx(via_card)
+    assert 2*abs(via_api) == pytest.approx(2*np.pi*.3*3*.1**2*.2/4,rel=1e-9)
+    with pytest.raises(RuntimeError,match="not periodic"):
+        c.hb(1.7,3)
+
+
+@pytest.mark.skipif(not os.environ.get("IHP_PDK"),reason="set IHP_PDK for the PSP harmonic balance check")
+def test_harmonic_balance_linearizes_the_loaded_psp_transistor():
+    pdk=Path(os.environ["IHP_PDK"])
+    inc=pdk/"libs.tech/ngspice/models/cornerMOSlv.lib"
+    binary=pdk/"libs.tech/ngspice/osdi/psp103.osdi"
+    if not binary.is_file():
+        pytest.skip("PSP OSDI library absent")
+    c=es.Circuit(f'.lib "{inc}" mos_tt\nVdd dd 0 1.2\nVg g 0 ac 1 sin(.6 .001 10meg)\n'
+                 'Rd dd y 1k\nX1 y g 0 0 sg13_lv_nmos w=2u l=.13u',osdi=[binary])
+    v=c.hb(1e7,5).coefficient("v(y)",1)
+    assert abs(v/c.pss(steps=2048).harmonics("v(y)")[1]-1)<1e-5
+
+
+def test_harmonic_balance_keeps_a_line_and_a_measured_network_in_the_frequency_domain(tmp_path):
+    path=tmp_path/"through.s2p"
+    network=es.Circuit("R1 a b 40\nC1 b 0 20p").sparameters(["a","b"],"lin",9,1e6,1e9)
+    multiport=network.block("pad",["a","0","y","0"],path)
+    for device in ("T1 a 0 y 0 z0=50 td=.3n",multiport):
+        c=es.Circuit("V1 i 0 sin(0 1 500meg) ac 1\nR1 i a 50\nR2 y 0 50\n"+device)
+        gain=c.ac("lin",1,5e8,5e8)["v(y)"][0]
+        r=c.hb(5e8,3)
+        assert r.coefficient("v(y)",1)==pytest.approx(-.5j*gain,rel=1e-10)
+        assert r.coefficient("v(y)",-1)==pytest.approx((-.5j*gain).conjugate(),rel=1e-10)

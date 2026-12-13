@@ -1264,6 +1264,25 @@ impl Engine {
         std::mem::take(&mut self.bp_req)
     }
 
+    /// At an imposed voltage a junction limiter may take several loads to
+    /// reach the sample. The level-1 FET limits Vgs and Vds independently.
+    pub(crate) fn load_at_bias(&mut self,x:&[f64],ld:&Load) -> Result<()> {
+        let v=|i:i32| if i<0 {0.} else {x[i as usize]};
+        for _ in 0..self.ckt.options.itl1 {
+            self.load(x,ld);
+            if let Some(message)=self.fault.take() { anyhow::bail!("{message}"); }
+            if !self.noncon && self.elems.iter().all(|e| match e {
+                Elem::Mos {op,br,vgs,vds,vbs,..} => {
+                    let s=v(br[0].n);
+                    [(*vgs,v(br[0].ctrl[0].cp)),(*vds,v(br[0].p)),(*vbs,v(br[1].p))].iter()
+                        .all(|(actual,node)| (actual-op.polarity*(node-s)).abs()<=1e-13*(1.+actual.abs()))
+                }
+                _ => true,
+            }) { return Ok(()); }
+        }
+        anyhow::bail!("device limiting did not settle at the prescribed circuit bias")
+    }
+
     /// Check a time-dependent residual and its state derivatives one period apart.
     pub(crate) fn check_formula_period(&self, period: f64) -> Result<()> {
         for e in &self.elems {
@@ -1281,17 +1300,71 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn check_shooting_devices(&self) -> Result<()> {
+    pub(crate) fn check_periodic_devices(&self, analysis: &str) -> Result<()> {
         for (element, device) in self.elems.iter().zip(self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. }))) {
             let why = match element {
-                Elem::Tline { .. } => "the propagating wave has a delay history outside the lumped state",
-                Elem::Nport(_) => "the Touchstone small-signal table and transient rational fit have different states",
+                Elem::Tline { .. } if analysis=="PSS" => "the propagating wave has a delay history outside the lumped state",
+                Elem::Nport(_) if analysis=="PSS" => "the Touchstone small-signal table and transient rational fit have different states",
                 Elem::Mos { op, .. } if op.cox != 0.0 => "Meyer gate charge is path dependent and has no terminal charge Jacobian",
                 _ => continue,
             };
-            anyhow::bail!("PSS cannot shoot {}: {why}", device.name);
+            anyhow::bail!("{analysis} does not support {}: {why}", device.name);
         }
         Ok(())
+    }
+
+    /// Keep delay lines and measured multiports in the frequency domain
+    /// throughout HB. Their exact AC stamps include phase delay and, outside
+    /// a measured band, the same fitted states as ordinary AC analysis.
+    pub(crate) fn with_harmonic_networks<T>(&mut self,omega:&[f64],
+        solve:impl FnOnce(&mut Self,Vec<Vec<(usize,Complex64)>>)->Result<T>) -> Result<T> {
+        let distributed:Vec<_>=self.elems.iter().map(|e|matches!(e,Elem::Tline {..}|Elem::Nport(_))).collect();
+        if !distributed.contains(&true) { return solve(self,vec![]); }
+        let mut local=vec![]; let mut network=vec![];
+        for (e,&frequency) in std::mem::take(&mut self.elems).into_iter().zip(&distributed) {
+            if frequency {network.push(e);} else {local.push(e);}
+        }
+        self.elems=network;
+        let mut ac=self.complex_solver_for_batch();
+        let zero=vec![0.;self.n];
+        let blocks=omega.iter().map(|&w| {
+            self.load_ac(&zero,w.abs(),&mut ac);
+            ac.values.iter().take(ac.pattern.len()).enumerate().filter(|(_,a)|a.norm_sqr()>0.)
+                .map(|(slot,&a)|(slot,if w<0. {a.conj()} else {a})).collect()
+        }).collect();
+        let mut network=std::mem::replace(&mut self.elems,local).into_iter();
+        let result=solve(self,blocks);
+        let mut local=std::mem::take(&mut self.elems).into_iter();
+        self.elems=distributed.into_iter().map(|frequency| if frequency {network.next()} else {local.next()}.unwrap()).collect();
+        result
+    }
+
+    /// Terminal charges in the same MNA rows as the static residual.
+    /// The inductor equation is a voltage drop minus a flux derivative.
+    pub(crate) fn terminal_charge(&self) -> Vec<f64> {
+        let mut q = vec![0.;self.n];
+        let mut add = |p:i32,n:i32,st:usize| {
+            if p>=0 { q[p as usize] += self.q0[st]; }
+            if n>=0 { q[n as usize] -= self.q0[st]; }
+        };
+        for e in &self.elems {
+            let mut branch = |b:&Branch| { if let Some(st)=b.charge { add(b.p,b.n,st); } };
+            match e {
+                Elem::Cap { a,b,st,.. } => add(*a,*b,*st),
+                Elem::Ind { br,st,.. } => add(-1,*br as i32,*st),
+                Elem::Diode { chg,.. } => branch(chg),
+                Elem::Bjt { br,cs,.. } => br.iter().chain(cs).for_each(branch),
+                Elem::Cryo(m) => m.charges.iter().for_each(branch),
+                Elem::Mos { br,meyer,.. } => {
+                    br.iter().for_each(branch);
+                    for m in meyer { add(m.p,m.n,m.st); }
+                }
+                Elem::Behav { br,.. } => branch(br),
+                Elem::Osdi(o) => { for &(l,st) in &o.charge { add(o.glob[l],-1,st); } }
+                _ => {}
+            }
+        }
+        q
     }
 
     /// Whether an element reads its past between stored time points.

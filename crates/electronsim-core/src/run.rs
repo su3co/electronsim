@@ -44,6 +44,7 @@ pub enum Request {
     Pac { #[serde(flatten)] rf: RfSweep, input: String },
     Ptf { #[serde(flatten)] rf: RfSweep, output:String, reference:Option<String> },
     Pnoise { #[serde(flatten)] rf: RfSweep, input:String, output:String, reference:Option<String> },
+    Hb { #[serde(flatten)] options:crate::harmonic::HbOptions },
     Pss { #[serde(flatten)] options: crate::periodic::PssOptions },
     Op,
     Dc { source: String, start: f64, stop: f64, step: f64, #[serde(default)] source2: Option<(String, f64, f64, f64)> },
@@ -125,6 +126,7 @@ impl Request {
                 out:node_of(e,output)?,reference:node_of(e,reference.as_deref().unwrap_or("0"))? })?,
             Request::Pnoise { rf,input,output,reference } => rf.analysis(e,crate::conversion::Probe::Noise {
                 input:input.clone(),out:node_of(e,output)?,reference:node_of(e,reference.as_deref().unwrap_or("0"))? })?,
+            Request::Hb { options } => Analysis::Hb(options.clone()),
             Request::Pss { options } => Analysis::Pss(options.clone()),
             Request::Op => Analysis::Op,
             Request::Dc { source, start, stop, step, source2 } => {
@@ -184,7 +186,7 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
     let names = e.names.clone();
     let n = e.n;
     match o {
-        Outcome::Conversion(t) => t.clone(),
+        Outcome::Harmonic(t) | Outcome::Conversion(t) => t.clone(),
         Outcome::Pss(r) => Table { kind: "pss".into(), sweep_name: "time".into(), sweep: r.time.clone(),
             names, data: columns(&r.x,n), imag: None, meta: json!({"period": r.period, "frequency": 1.0/r.period, "start_time":r.start_time,
             "harmonics": r.harmonics, "iterations": r.iterations, "mismatch": r.mismatch, "matrix_free": r.matrix_free}) },

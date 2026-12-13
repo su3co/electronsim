@@ -867,6 +867,7 @@ impl Engine {
         for a in self.ckt.analyses.clone() {
             if !matches!(a,Analysis::Conversion(..) | Analysis::PhaseNoise(..) | Analysis::Pss(_)) { orbit = None; }
             out.push(match a {
+                Analysis::Hb(opts) => Outcome::Harmonic(self.hb(&opts)?),
                 Analysis::Pss(opts) => {
                     let r = self.pss(&opts)?;
                     orbit = Some((opts,out.len()));
@@ -906,6 +907,7 @@ fn at_bp_forced(h: f64, hmin: f64) -> bool {
 #[derive(Clone, Debug)]
 pub enum Outcome {
     Pss(crate::periodic::PssResult),
+    Harmonic(crate::run::Table),
     Conversion(crate::run::Table),
     Op(OpPoint),
     Dc(DcResult),

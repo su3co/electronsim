@@ -199,11 +199,7 @@ impl Engine {
         let mut initial_c = [vec![],vec![]];
         for (j,x) in start.chunks_exact(n).enumerate() {
             let ld = Load { time: base - (1-j) as f64*h, tran_op: true, ..Load::dc(gmin) };
-            for _ in 0..self.ckt.options.itl1 {
-                self.load(x,&ld);
-                if !self.noncon { break; }
-            }
-            ensure!(!self.noncon, "device limiting did not settle at the shooting boundary");
+            self.load_at_bias(x,&ld)?;
             self.accept(x);
             self.load_ac(x,1.0,&mut ac);
             initial_c[j] = ac.values.iter().map(|z| z.im).collect();
@@ -241,7 +237,7 @@ impl Engine {
 
     /// Driven or autonomous periodic steady state by Newton shooting.
     pub fn pss(&mut self, opts: &PssOptions) -> Result<PssResult> {
-        self.check_shooting_devices()?;
+        self.check_periodic_devices("PSS")?;
         ensure!(opts.steps >= 8 && opts.tstab.is_finite() && opts.tstab >= 0.0, "PSS needs at least eight steps and a nonnegative tstab");
         ensure!(opts.oscillator || opts.phase.is_none(), "a phase node applies to free-running PSS");
         let (mut period,delay) = self.drive_period(opts)?;

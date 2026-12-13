@@ -59,7 +59,8 @@ except its bipolar transistors, which are VBIC models.
 | Periodic AC and transfer | driven-orbit sideband gains |
 | Periodic noise | folded per-device spectra on a driven orbit |
 | Oscillator phase noise | neutral Floquet adjoint, white and 1/f sources |
-| Harmonic balance, envelope | no |
+| Driven harmonic balance | yes, one or two tones, including intermodulation |
+| Envelope analysis | no |
 | Monte Carlo | yes, in parallel on CPU cores |
 | Corners and parameter sweeps | through parameters and the Python API |
 

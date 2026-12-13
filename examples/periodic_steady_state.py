@@ -22,8 +22,8 @@ def rc(fine):
             print(wave, n, "relative harmonic errors", *error, flush=True)
 
 
-def rectifier(steps):
-    ckt = Circuit("""Vin in 0 sin(0 1 1k)
+def rectifier_circuit():
+    return Circuit("""Vin in 0 sin(0 1 1k)
 Rin in a 10
 D1 a out rect
 .model rect d(is=1n n=1)
@@ -31,6 +31,10 @@ Rload out 0 1meg
 C1 out 0 1u
 .options method=gear reltol=1e-8 vntol=1e-11 abstol=1e-15
 """)
+
+
+def rectifier(steps):
+    ckt = rectifier_circuit()
     start = perf_counter()
     r = ckt.pss(1e-3,steps=steps)
     shoot_s = perf_counter()-start

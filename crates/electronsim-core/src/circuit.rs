@@ -555,6 +555,7 @@ pub enum Analysis {
     PhaseNoise(crate::periodic::PssOptions,Vec<f64>),
     Conversion(crate::periodic::PssOptions,crate::conversion::Conversion),
     Pss(crate::periodic::PssOptions),
+    Hb(crate::harmonic::HbOptions),
     Op,
     Dc { sweeps: Vec<DcSweep> },
     Ac { kind: SweepKind, points: usize, fstart: f64, fstop: f64 },

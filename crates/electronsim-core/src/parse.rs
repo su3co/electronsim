@@ -1384,6 +1384,21 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                 fstop:value(&args[3],scope)?,sidebands:usize::try_from(integer(value(&args[4],scope)?)?)?,output_band:args.get(5).map(|v| integer(value(v,scope)?)).transpose()?.unwrap_or(0)};
             ctx.circuit.analyses.push(Analysis::Conversion(opts,spec));
         }
+        ".hb" => {
+            let mut tones=&toks[1..];
+            let mut guard=0;
+            if let Some(count)=tones.last().and_then(|w|w.strip_prefix("guard=")) {
+                guard=count.parse::<usize>().context("HB guard must be a nonnegative integer")?;
+                tones=&tones[..tones.len()-1];
+            }
+            anyhow::ensure!(matches!(tones.len(),2|4), ".hb frequency harmonics [frequency2 harmonics2] [guard=N]");
+            let mut frequencies=vec![]; let mut harmonics=vec![];
+            for tone in tones.chunks_exact(2) {
+                frequencies.push(value(&tone[0],scope)?);
+                harmonics.push(tone[1].parse::<usize>().map_err(|_| anyhow!(".hb harmonic count must be a positive integer"))?);
+            }
+            ctx.circuit.analyses.push(Analysis::Hb(crate::harmonic::HbOptions {frequencies,harmonics,guard}));
+        }
         ".pss" => {
             let (pos,pairs) = split_pairs(toks);
             let mut opts = crate::periodic::PssOptions::default();

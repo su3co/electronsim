@@ -95,6 +95,17 @@ class PeriodicResult(Result):
         return a[:, 0] + 1j * a[:, 1]
 
 
+class HarmonicResult(Result):
+    def coefficient(self, name, *indices):
+        """Complex coefficient at the signed harmonic indices of the drive tones."""
+        idx = list(indices)
+        try:
+            i = self.meta["indices"].index(idx)
+        except ValueError:
+            raise KeyError(tuple(indices)) from None
+        return self[name][i]
+
+
 class PhaseNoiseResult(Result):
     def ppv(self, name):
         """Time advance per unit impulse in the named circuit equation."""
@@ -103,6 +114,8 @@ class PhaseNoiseResult(Result):
 
 
 def _result(table):
+    if table["kind"] == "hb":
+        return HarmonicResult(table)
     if table["kind"] == "phasenoise":
         return PhaseNoiseResult(table)
     return (PeriodicResult if table["kind"] == "pss" else Result)(table)
@@ -300,6 +313,11 @@ class Circuit:
         a circuit whose equations are not a batch (a transmission line, an
         S-parameter block, a mesh)."""
         return self._run({"type": "ac", "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop}, device=device)
+
+    def hb(self, frequencies, harmonics, guard=0):
+        """Driven harmonic balance. Solve guard extra orders beyond each reporting band."""
+        return self._run({"type": "hb", "frequencies": np.atleast_1d(frequencies).tolist(),
+                          "harmonics": np.atleast_1d(harmonics).tolist(), "guard": guard})
 
     def pss(self, period=None, steps=256, tstab=0., oscillator=False, phase=None):
         """Shoot a driven circuit or find an oscillator period from a startup transient."""
