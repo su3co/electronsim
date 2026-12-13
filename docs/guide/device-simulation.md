@@ -389,7 +389,7 @@ The native batch releases the Python interpreter lock, parses each circuit once,
 
 ### Comparison with the typical library
 
-At 1.20 V and 25 °C, 81 of 84 reference cells produced measurements. The full run made 96,126 state or transient solves in 361 s on 24 threads (266/s), including constraint bisections. That timing includes Python planning and reduction. The full-swing pulse measurements were subsequently repeated separately. Relative errors below use absolute differences from the kit's nonzero reference values. The distribution pools points, so cells with more arcs contribute more observations. The JSON also reports each cell separately.
+At 1.20 V and 25 °C, 81 of 84 reference cells produced measurements. The full run made 94,638 initial-state and transient solves in 354.50 s on 24 threads (267/s), including constraint bisections. Planning and dispatch took 9.00 s, the native batch took 344.91 s, and result decoding and reduction took 0.60 s. This timing ends before writing the output files. Relative errors below use absolute differences from the kit's nonzero reference values. The distribution pools points, so cells with more arcs contribute more observations. The JSON also reports each cell separately.
 
 | Quantity | Compared points | Median absolute error | 95th percentile |
 |---|---:|---:|---:|
