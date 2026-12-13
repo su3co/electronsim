@@ -66,9 +66,9 @@ def test_accumulator_maps_and_times_with_the_kit_and_installed_tools(tmp_path,mo
 def test_missing_rise_table_excludes_a_partly_characterised_cell(monkeypatch):
     monkeypatch.syspath_prepend(str(EXAMPLES))
     from cryo_design_timing import timing_tables
-    cell=liberty.loads('''cell (a) { pin (Y) { timing () { related_pin : A;
+    cell=liberty.loads('''library (demo) { cell (a) { pin (Y) { timing () { related_pin : A;
         cell_rise (x) { values ("0.1"); } cell_fall (x) { values ("0.1"); }
-    } } }''')
+    } } } }''').group("cell","a")
     required=timing_tables(cell)
     arc=cell.group("pin","Y").groups("timing")[0]
     arc.items=[item for item in arc.items if item.name!="cell_rise"]
