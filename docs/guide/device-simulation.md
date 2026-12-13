@@ -614,15 +614,15 @@ Across the eight 130 nm corner devices, the largest compact-card error relative 
 
 The kit supplies one-sigma coefficients of 3.9 and 2.2 mV·µm for the nMOS and pMOS threshold offsets, and 0.005 and 0.0033 µm for their relative current-factor variations. Each standard deviation scales with the inverse square root of the total device area, including parallel multiplicity. On a `CRYOEKV` instance, `delvto` shifts the threshold magnitude in volts and positive `factuo` multiplies the current factor. The Monte Carlo substitution draws both independently for every transistor. The kit PSP mismatch section also varies width and length by 4 and 2 nm RMS, respectively. Fixed-length cold cards retain their extracted geometry.
 
-The table gives the sample standard deviation of rising / falling propagation delay, in ps, over 128 draws (seed 17). Each cell uses the first unconditional combinational timing arc, the middle tabulated input slew of 329.4 ps and output load of 64.8 fF. At 300 K, rising-edge spread is smaller for all three card cells than for PSP. Cold runs hold the room-temperature mismatch coefficients fixed. Their spread measures the change in circuit sensitivity with temperature under that assumption.
+The table gives the sample standard deviation of rising / falling propagation delay, in ps, over 128 draws (seed 17). Each cell uses the first unconditional combinational timing arc, the middle tabulated input slew of 329.4 ps and output load of 64.8 fF. At 300 K, rising-edge spread is smaller for all three card cells than for PSP. The two cold card cases share the same random draws. The first holds the room-temperature coefficients fixed. The second multiplies the threshold coefficient by 1.22 and the current-factor coefficient by 1.75 for both polarities.
 
-| Cell | PSP 300 K (ps) | Card 300 K (ps) | Card 4.2 K (ps) |
-|---|---:|---:|---:|
-| Inverter | 5.94 / 6.69 | 3.91 / 6.14 | 3.06 / 5.90 |
-| NAND2 | 6.02 / 9.01 | 3.94 / 8.93 | 3.09 / 7.84 |
-| NOR2 | 8.51 / 6.92 | 5.28 / 6.31 | 3.96 / 5.92 |
+| Cell | PSP 300 K (ps) | Card 300 K (ps) | Card 4.2 K, kit coefficients (ps) | Card 4.2 K, scaled coefficients (ps) |
+|---|---:|---:|---:|---:|
+| Inverter | 5.94 / 6.69 | 3.91 / 6.14 | 3.06 / 5.90 | 4.21 / 7.48 |
+| NAND2 | 6.02 / 9.01 | 3.94 / 8.93 | 3.09 / 7.84 | 4.26 / 9.93 |
+| NOR2 | 8.51 / 6.92 | 5.28 / 6.31 | 3.96 / 5.92 | 5.29 / 7.52 |
 
-’t Hart et al. reported cryogenic mismatch measurements in nanometre CMOS at ESSDERC 2018 (pp. 246–249) and studied subthreshold mismatch at ESSDERC 2019 (pp. 98–101). A quantitative threshold-mismatch change with temperature could not be verified from the available material. The table uses the SG13G2 kit’s room-temperature coefficients throughout. [2018 mismatch study](https://doi.org/10.1109/ESSDERC.2018.8486859) · [Monte Carlo example](../../examples/cryo_mismatch.py)
+In 40 nm bulk CMOS, ’t Hart et al. found that Pelgrom area scaling persists at 4.2 K. Section IV-B reports average increases of 22% in the threshold coefficient and 75% in the current-factor coefficient over three geometries and both polarities. Applying those ratios to the 130 nm SG13G2 coefficients is a cross-process extrapolation. The example applies the chosen multipliers only at the specified temperature. [’t Hart et al., Section IV-B](https://pure.tudelft.nl/ws/portalfiles/portal/71537207/09015956.pdf#page=5) · [Monte Carlo example](../../examples/cryo_mismatch.py)
 
 ### A design through synthesis and timing
 
@@ -752,7 +752,7 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 The device solver covers silicon in two dimensions on the CPU. Open areas
 include raised source/drain and metal interconnect thermal meshes, process-specific cold validation, multiband quantum wells, thermoelectric transport, gate-induced drain leakage, oxide tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.
 
-The compact card represents a single drawn length. SG13 extraction includes two body biases, while the default 250 nm cards use zero body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. SG13G2 corners, narrow-device cold width dependence, junction dynamics and process-specific flicker noise require additional measurements. The SG13 wrapper models integrated layout charge and gate leakage empirically. The Verilog-A source accompanies the cards. Its compiled OSDI parity check awaits an OpenVAF build.
+The compact card represents a single drawn length. SG13 extraction includes two body biases, while the default 250 nm cards use zero body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. SG13G2 corners, narrow-device cold width dependence, cold mismatch coefficients, junction dynamics and process-specific flicker noise require additional measurements. The SG13 wrapper models integrated layout charge and gate leakage empirically. The Verilog-A source accompanies the cards. Its compiled OSDI parity check awaits an OpenVAF build.
 
 OpenSTA uses per-pin activity and duty for sequential power. The event-by-event transistor comparison checks the effect of correlations that these summaries omit. [Counter energy measurements](#counter-power-from-measured-switching-activity)
 
