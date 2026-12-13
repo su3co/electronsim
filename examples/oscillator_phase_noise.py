@@ -2,6 +2,7 @@
 import argparse
 import os
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 from electronsim import Circuit
@@ -35,7 +36,9 @@ def kit(pdk,model,temp,kind,steps,impulses):
     # Compute PSS once, then use precisely that orbit for the noise.
     cards = f"\n.pss {estimate} osc phase={node} tstab={16*estimate} steps={steps}\n.phasenoise 100k 1meg 10meg"
     bench=Circuit(c.netlist+cards,osdi=c.osdi,title=False)
+    start=perf_counter()
     r,p=bench.run()
+    noise_seconds=perf_counter()-start
     white=p.meta["white_period_jitter"]
     supply=-1.2*np.mean(r["i(vdd)"][:-1])
     if kind=="lc":
@@ -54,7 +57,9 @@ def kit(pdk,model,temp,kind,steps,impulses):
         estimate_l=2*K*temp/(supply/1.2)*((4/3)/(1.2-vt)+1/1.2)*(r.frequency/1e6)**2
         print("Abidi at 1 MHz",10*np.log10(estimate_l),"difference dB",p["l"][1]-10*np.log10(estimate_l),flush=True)
     if impulses:
+        start=perf_counter()
         check_impulses(c,r,p,node,[node,"b" if kind=="lc" else "n2"],kind)
+        print("seconds PSS plus phase noise, impulse transients",noise_seconds,perf_counter()-start,flush=True)
 
 
 def check_impulses(c,r,p,phase,nodes,kind):

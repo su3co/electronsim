@@ -2,6 +2,7 @@
 import argparse
 import os
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 from electronsim import Circuit
@@ -66,10 +67,15 @@ C2 z 0 100f
     def gain(r):
         return r["v(y)@-1"][0]-r["v(z)@-1"][0]
     bands = 15
+    start = perf_counter()
     ac = gain(c.pac("vrf","lin",1,f,f,bands))
+    ac_seconds = perf_counter()-start
+    start = perf_counter()
     noise = c.pnoise("y","vrf","lin",1,f,f,bands,output_band=-1,reference="z")
     # Opposite RF drives cancel the LO feedthrough before projection onto the IF.
     # Use two complete common periods of the LO and RF.
+    noise_seconds = perf_counter()-start
+    start = perf_counter()
     amplitude = 1e-4
     traces=[]
     ts=np.linspace(20e-9,60e-9,40960,endpoint=False)
@@ -78,9 +84,11 @@ C2 z 0 100f
         tr=bench.tran(1e-12,60e-9,tstart=19.99e-9,tmax=1e-12)
         traces.append(np.interp(ts,tr.time,tr["v(y)"]-tr["v(z)"]))
     measured=abs(np.mean((traces[0]-traces[1])*np.exp(-2j*np.pi*50e6*ts))/amplitude)
+    transient_seconds = perf_counter()-start
     contrib=sorted(((noise[n][0],n) for n in noise.names if n.startswith("onoise(")),reverse=True)[:4]
     print(model,temp,"conversion",abs(ac),"transient",measured,"error dB",20*np.log10(abs(ac)/measured),
           "SSB NF dB",10*np.log10(noise["inoise"][0]/(4*K*temp*100)),"leading V^2/Hz",contrib,flush=True)
+    print(model,temp,"seconds PAC, PNoise, two transients",ac_seconds,noise_seconds,transient_seconds,flush=True)
 
 
 if __name__=="__main__":
