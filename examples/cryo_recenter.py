@@ -236,14 +236,14 @@ def length_measurements(pdk, pol):
     return [m for m in wide if round(m.length_um, 6) in nearest]
 
 
-def validate(pdk, pol, sections, *, lengths=False):
+def validate(pdk, pol, sections, *, lengths=False, files=None, workers=None):
     """Predict the warm sweeps at their recorded external biases, without refitting."""
     sign = 1 if pol == "n" else -1
     totals = defaultdict(lambda: np.zeros(6))
     tasks = []
-    if lengths:
+    if files is None and lengths:
         files = length_measurements(pdk, pol)
-    else:
+    elif files is None:
         files = []
         for t in (300, 233, 398):
             for ref in reference_files(pdk, pol, t):
@@ -260,7 +260,7 @@ def validate(pdk, pol, sections, *, lengths=False):
         return device.grid_current(section, m.temperature, curve["volts"])
 
     library = pdk/"libs.tech/ngspice/osdi/psp103.osdi"
-    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+    with ThreadPoolExecutor(max_workers=workers or min(8, os.cpu_count() or 1)) as pool:
         for (t, m, curve), ids in zip(tasks, pool.map(simulate, tasks)):
             v = curve["volts"]
             transfer = np.ptp(v[:, 1]) > 0

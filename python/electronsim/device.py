@@ -372,14 +372,17 @@ def ekv_model(name, card):
     return f".model {name} cryoekv ({' '.join(fields)})"
 
 
-def calibrate_mosfet(section, temperature, volts, current, knobs):
+def calibrate_mosfet(section, temperature, volts, current, knobs, *, length_offsets_cm=None):
     """Fit bounded physical parameters to signed currents at one temperature.
     section contains a MOSFET structure and optionally physics, barrier_shift
     (V) and access_ohm_um (per contact). Each knob gives parameter, initial,
-    min, max and the finite-difference step, all in physical units.
+    min, max and the finite-difference step, all in physical units. Optional
+    per-bias drawn-length offsets (cm) are added to the common gate length.
     """
     data = dict(section=section, temperature=temperature, volts=np.asarray(volts).tolist(),
                 id=np.asarray(current).tolist(), knobs=knobs)
+    if length_offsets_cm is not None:
+        data["length_offsets_cm"]=np.asarray(length_offsets_cm).tolist()
     return json.loads(_core.device_calibrate(json.dumps(data)))
 
 

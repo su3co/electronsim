@@ -93,7 +93,12 @@ impl Parameter {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Data { section:CrossSection, temperature:f64, volts:Vec<[f64;4]>, id:Vec<f64>, knobs:Vec<Knob> }
+pub struct Data {
+    section:CrossSection, temperature:f64, volts:Vec<[f64;4]>, id:Vec<f64>, knobs:Vec<Knob>,
+    /// Drawn length minus the reference drawn length at each bias, in cm.
+    #[serde(default)]
+    length_offsets_cm:Vec<f64>,
+}
 
 impl Data {
     fn section(&self,x:&[f64]) -> CrossSection {
@@ -103,16 +108,28 @@ impl Data {
     }
     fn residuals(&self,x:&[f64],out:&mut [f64]) -> Result<()> {
         let c=self.section(x);
-        let mut sim=c.simulation(self.temperature)?;
         let width=c.structure.width*1e4;
         let r=c.access_ohm_um/width;
-        for ((&v,&measured),res) in self.volts.iter().zip(&self.id).zip(out) {
-            // During extraction the measured current specifies both internal
-            // contact voltages exactly. Forward validation solves the load line.
-            let predicted=at(&mut sim,v,r*measured)?;
-            *res=if measured.abs()/width<=1e-7 {
-                ((predicted*measured.signum()).max(1e-300)/measured.abs()).log10()/0.3
-            } else { (predicted/measured-1.)/0.1 };
+        let offset=|i:usize| self.length_offsets_cm.get(i).copied().unwrap_or(0.);
+        // Consecutive biases at one geometry share the grid and previous solution.
+        let mut first=0;
+        while first<out.len() {
+            let delta=offset(first);
+            let mut section=c.clone();
+            section.structure.gate_length+=delta;
+            let mut sim=section.simulation(self.temperature)?;
+            let mut i=first;
+            while i<out.len() && offset(i)==delta {
+                // Measured current specifies the internal contact voltages during
+                // extraction. Forward validation independently solves the load line.
+                let measured=self.id[i];
+                let predicted=at(&mut sim,self.volts[i],r*measured)?;
+                out[i]=if measured.abs()/width<=1e-7 {
+                    ((predicted*measured.signum()).max(1e-300)/measured.abs()).log10()/0.3
+                } else { (predicted/measured-1.)/0.1 };
+                i+=1;
+            }
+            first=i;
         }
         Ok(())
     }
@@ -132,6 +149,8 @@ impl MPFitter for Fit<'_> {
 pub fn calibrate(data:&Data) -> Result<serde_json::Value> {
     ensure!(!data.knobs.is_empty() && data.id.len()>data.knobs.len() && data.volts.len()==data.id.len(),"invalid calibration dimensions");
     ensure!(data.volts.iter().zip(&data.id).all(|(v,i)| v.iter().all(|v|v.is_finite()) && i.is_finite() && i*(v[0]-v[2])>0.),"calibration needs signed channel currents at finite biases");
+    ensure!(data.length_offsets_cm.is_empty() || (data.length_offsets_cm.len()==data.id.len() && data.length_offsets_cm.iter().all(|d| d.is_finite())),
+        "length offsets must be finite and match the number of currents");
     let mut seen=HashSet::new();
     let mut limits=Vec::new();
     let mut x=Vec::new();
