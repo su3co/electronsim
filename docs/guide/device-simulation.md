@@ -343,16 +343,16 @@ Run `python examples/cryo_recenter.py --pdk DIR` to compare the extracted cards 
 | Cell and model | K | Falling / rising delay or clock-to-Q3 (ps) | Static supply current (pA, input low / high or counter reset) | Supply energy (fJ per transition or increment) |
 |---|---:|---:|---:|---:|
 | Inverter, PSP | 300 | 24.75 / 28.58 | 35.63 / 70.82 | 5.45 |
-| Inverter, card | 300 | 22.10 / 32.30 | 18.89 / 51.41 | 5.18 |
+| Inverter, card | 300 | 22.06 / 31.43 | 18.89 / 52.03 | 5.17 |
 | NAND2, PSP | 300 | 44.35 / 31.36 | 56.07 / 141.64 | 6.15 |
-| NAND2, card | 300 | 38.53 / 35.86 | 61.36 / 102.82 | 5.84 |
-| Counter, PSP / card | 300 | 193.62 / 170.21 | 2376 / 1796 | 174.78 / 149.36 |
-| Inverter, card | 77 | 19.60 / 25.24 | 18.20 / 44.36 | 5.11 |
-| NAND2, card | 77 | 32.51 / 27.83 | 60.68 / 88.72 | 5.76 |
-| Counter, card | 77 | 133.63 | 1649 | 142.22 |
-| Inverter, card | 4.2 | 18.15 / 24.24 | 18.20 / 44.36 | 5.08 |
-| NAND2, card | 4.2 | 29.17 / 26.71 | 60.68 / 88.72 | 5.74 |
-| Counter, card | 4.2 | 122.76 | 1649 | 140.66 |
+| NAND2, card | 300 | 38.44 / 34.89 | 61.36 / 104.06 | 5.83 |
+| Counter, PSP / card | 300 | 193.62 / 166.67 | 2376 / 1808 | 174.78 / 148.59 |
+| Inverter, card | 77 | 19.61 / 25.95 | 18.20 / 44.36 | 5.11 |
+| NAND2, card | 77 | 32.52 / 28.62 | 60.68 / 88.72 | 5.76 |
+| Counter, card | 77 | 136.25 | 1649 | 141.70 |
+| Inverter, card | 4.2 | 18.09 / 22.83 | 18.20 / 44.36 | 5.07 |
+| NAND2, card | 4.2 | 29.08 / 25.14 | 60.68 / 88.72 | 5.72 |
+| Counter, card | 4.2 | 117.63 | 1649 | 139.86 |
 
 The inverter and NAND drive 5 fF at 1.2 V with 20 ps input edges. Delay uses the half-supply crossings, and switching energy integrates VDD current over two full periods. The NAND’s other input is held high. Static high inputs are tied to VDD. The four-bit counter uses the original 1 GHz clock, reset, and 2 fF on each bit. Its energy averages 16 increments and its delay averages the clock edges on which Q3 changes. All three card temperatures count correctly through wraparound. At 4.2 K, typical PSP gives inverter and NAND output minima of 1.163 and 1.200 V. Neither produces a falling transition. The PSP counter operating point fails with a singular matrix.
 
@@ -390,7 +390,7 @@ The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.
 
 The Rust device and core tests, Python tests and extraction example cover the following cases.
 
-- At 300 K the SG13 inverter, NAND2 and counter delays agree with typical PSP within 14.4%; static currents agree within a factor of 1.89. The short-device physical calibration misses the full-transfer current targets. The 77 K and 4.2 K cell comparisons are extrapolations.
+- At 300 K the SG13 inverter, NAND2 and counter delays agree with typical PSP within 14.0%; static currents agree within a factor of 1.89. The short-device physical calibration misses the full-transfer current targets. The 77 K and 4.2 K cell comparisons are extrapolations.
 - Synthetic multi-temperature I–V and C–V recover all 20 compact parameters within 1%. Each of the three 250 nm cards meets the strong- and weak-current targets on its extraction curves down to 1e−15 A/µm. All three cards meet the interval gm/Id target at 300 K. Individual cold intervals exceed 10%. Although the inverter gains meet the 20% gate, output conductance close to the saturation knee can still miss by more than a factor of two.
 - Four-terminal circuit DC sweeps agree with the evaluator to 1e−9 relative for both polarities. AC tests exercise all 16 charge derivatives, source/drain reversal interchanges charge and its derivatives, and integrated terminal currents recover the four charge changes. Channel noise gives 4kT gds at zero drain bias. The example circuits converge at 4.2 K and 1 K with default solver tolerances.
 - With the example exponential edge band and a 100 µs relaxation time, the 10 Hz edge-plus-oxide gate-voltage spectrum is 3.77e−10 V²/Hz at 300 K and 2.19e−13 V²/Hz at 4.2 K, both at 0.1 V above the constant-current threshold. The cold/warm ratio is 0.000581. Most of the edge states are filled at the cold bias. The measured bulk NMOS shows comparable levels at matched overdrive. Trap kinetics and densities in the example are illustrative. [Kiene et al., Figs. 7–8](https://arxiv.org/abs/2405.17685)

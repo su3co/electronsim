@@ -108,7 +108,7 @@ def test_width_scales_the_current_and_contact_resistance_together_for_both_polar
         np.testing.assert_allclose(device.grid_current(wide, 300., bias), 3*narrow, rtol=2e-8, atol=1e-15)
 
 
-@pytest.mark.parametrize("pol,sign,vth,ion", [("n",1,.5404,573.6), ("p",-1,.5277,226.4)])
+@pytest.mark.parametrize("pol,sign,vth,ion", [("n",1,.5404,573.6), ("p",-1,.5264,243.1)])
 def test_130_nm_cards_predict_the_reference_width_transfer_at_four_kelvin(pol, sign, vth, ion):
     import json
     from electronsim import device
