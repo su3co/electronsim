@@ -35,16 +35,20 @@ def compatible_states(options):
     return choose(0,{"0":0,"1":1})
 
 
+def path_edges(text,rank=0):
+    # OpenSTA's JSON gives pin identity and SI timing. Its full text also
+    # supplies the transition sense at each pin, essential for XOR paths.
+    full=text.split("Startpoint:")[rank+1].split("data arrival time",1)[0]
+    return {pin:int(edge=="^") for edge,pin in re.findall(r" ([\^v]) (\S+) \(",full)}
+
+
 def transient_path(out, libfile, pdk, top, *, model, osdi=(), rank=0):
     lib=liberty.read(libfile)
     cfg=Conditions(lib)
     work=out/lib.label
     check=json.loads((work/"path.json").read_text())["checks"][rank]
     points=check["source_path"]
-    # OpenSTA's JSON gives pin identity and SI timing. Its full text also
-    # supplies the transition sense at each pin, essential for XOR paths.
-    full=(work/"path.txt").read_text().split("Startpoint:")[rank+1].split("data arrival time",1)[0]
-    edges={pin:int(edge=="^") for edge,pin in re.findall(r" ([\^v]) (\S+) \(",full)}
+    edges=path_edges((work/"path.txt").read_text(),rank)
     module=json.loads((out/"mapped.json").read_text())["modules"][top]
     cells=module["cells"]
     types={item.label:item for item in lib.groups("cell")}

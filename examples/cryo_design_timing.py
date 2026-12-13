@@ -18,6 +18,7 @@ import sys
 from electronsim import liberty
 from electronsim.characterize import Conditions
 from cryo_liberty import REFERENCE, library_name
+from cryo_design_path import path_edges
 
 
 def library_paths(pdk, folder, generate, threads):
@@ -104,15 +105,17 @@ yosys write_json mapped.json
     return sum(cells.values()),sum(area[name]*n for name,n in cells.items()),dict(cells)
 
 
-def path_excursions(lib, cfg, path, clock_slew):
+def path_excursions(lib, cfg, path, clock_slew, edges):
     """Check propagation and capture axes on the path that sets the period."""
     points=path["source_path"]
     excursions=[]
-    def check(src,dst,tables,values):
+    def check(src,dst,tables,values,types=None):
         ranges=set()
         pin=lib.group("cell",dst["cell"]).group("pin",dst["pin"].split("/")[-1])
         for arc in pin.groups("timing"):
             if arc.attr("related_pin")!=src["pin"].split("/")[-1]:
+                continue
+            if types and arc.attr("timing_type","combinational") not in types:
                 continue
             for name in tables:
                 for tab in arc.groups(name):
@@ -126,11 +129,14 @@ def path_excursions(lib, cfg, path, clock_slew):
     for i,dst in enumerate(points[::2]):
         src=points[2*i-1] if i else clk
         slew=src["slew"]/cfg.time if i else float(clock_slew[path["source_clock_edge"]])
-        check(src,dst,("cell_rise","cell_fall","rise_transition","fall_transition"),
+        edge="rise" if edges[dst["pin"]] else "fall"
+        check(src,dst,("cell_"+edge,edge+"_transition"),
               dict(input_net_transition=slew,total_output_net_capacitance=dst["capacitance"]/cfg.cap))
-    check(path["target_clock_path"][-1],points[-1],("rise_constraint","fall_constraint"),
+    edge="rise" if edges[points[-1]["pin"]] else "fall"
+    setup="setup_"+("rising" if path["target_clock_edge"]=="rise" else "falling")
+    check(path["target_clock_path"][-1],points[-1],(edge+"_constraint",),
           dict(constrained_pin_transition=points[-1]["slew"]/cfg.time,
-               related_pin_transition=float(clock_slew[path["target_clock_edge"]])))
+               related_pin_transition=float(clock_slew[path["target_clock_edge"]])),(setup,))
     return excursions
 
 
@@ -189,7 +195,7 @@ report_power -digits 9
     return dict(library=lib.label,voltage=cfg.vdd,temperature_k=float(lib.attr("nom_temperature"))+273.15,
                 setup_period_ps=1e12*seconds("PERIOD_SECONDS"),hold_slack_ps=1e12*seconds("HOLD_SLACK_SECONDS"),
                 power_w=dict(zip(("internal","switching","leakage","total"),map(float,powers.groups()))),
-                violations=violations,table_excursions=path_excursions(lib,cfg,path_info,slew),
+                violations=violations,table_excursions=path_excursions(lib,cfg,path_info,slew,path_edges((work/"path.txt").read_text())),
                 startpoint=path_info["startpoint"],endpoint=path_info["endpoint"])
 
 
