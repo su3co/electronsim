@@ -771,7 +771,7 @@ The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.
 ## What was checked
 
 - State-resolved internal energy passes the 10% OpenSTA check on all 16 typical 300 K sequential cells. The ten counters and ten whole accumulators pass their 15% target. [Power measurements](#counter-power-from-measured-switching-activity)
-- On the buffered PicoRV32, all thirteen libraries pass maximum load and slew checks. The five worst endpoints at each 4.2 K process corner agree with transistor delay within 2.91%.
+- On the buffered PicoRV32, all thirteen libraries pass maximum load and slew checks. The five worst endpoints at each 4.2 K process corner agree with transistor delay within 2.90%.
 - Ten generated libraries match all 1,199 propagation, transition and constraint tables in each applicable 84-cell reference. One 87-cell netlist runs against those ten and the three kit references. Its 4.2 K critical path agrees with transistor timing within 1.42% at the three process corners. [Design results](#a-design-through-synthesis-and-timing)
 - The 84-cell typical Liberty library round-trips, and a hand-written RC fixture recovers its input capacitance and output rise time at two loads using the reference units. Kit-conditional regressions cover gated clocks, asynchronous set/reset, three-state drivers and the corner reference operating points. [Library measurements](#characterising-cells-to-liberty)
 
