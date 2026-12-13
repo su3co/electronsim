@@ -63,7 +63,8 @@ def check_impulses(c,r,p,phase,nodes,kind):
     level=r[f"v({phase})"][0]
     # Establish the same rising crossing in an independent, settled
     # transient. Use its measured period when scheduling each impulse.
-    settling = 100 if kind=="lc" else 20
+    settling = 100 if kind=="lc" else 40
+    wait = 100 if kind=="lc" else 16
     tr=c.tran(h,settling*period,tstart=(settling-8)*period,tmax=h,uic=True)
     cross=crossings(tr.time,tr[f"v({phase})"],level)
     period=np.diff(cross).mean()
@@ -84,7 +85,7 @@ def check_impulses(c,r,p,phase,nodes,kind):
                 # source breakpoints, which cancel their timing error.
                 test=Circuit(c.netlist+f"\nIpert 0 {node} pulse(0 {sign*2*charge/width} {t} {width/2} {width/2} 0 1)\n",
                              title=False,osdi=c.osdi)
-                tr=test.tran(h,start+(settling+0.8)*period,tstart=start+(settling-4)*period,tmax=h,uic=True)
+                tr=test.tran(h,start+(wait+0.8)*period,tstart=start+(wait-4)*period,tmax=h,uic=True)
                 after.append(crossings(tr.time,tr[f"v({phase})"],level)[-3:])
             measured=np.mean(after[1]-after[0])/(2*charge)
             errors.append(abs(measured/u-1))

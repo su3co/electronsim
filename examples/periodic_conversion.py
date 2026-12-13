@@ -68,7 +68,7 @@ C2 z 0 100f
     bands = 15
     ac = gain(c.pac("vrf","lin",1,f,f,bands))
     noise = c.pnoise("y","vrf","lin",1,f,f,bands,output_band=-1,reference="z")
-    # Subtract the LO-only trajectory before projecting onto the IF.
+    # Opposite RF drives cancel the LO feedthrough before projection onto the IF.
     # Use two complete common periods of the LO and RF.
     amplitude = 1e-4
     traces=[]
