@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sequential Liberty power assigns hidden transitions to input pins and shares visible event energy among switching outputs. A traced power example checks individual cells and the whole accumulator. [Power measurements](docs/guide/device-simulation.md#counter-power-from-measured-switching-activity)
+
 - Cold transistor instances accept threshold and current-factor offsets. Seeded cell mismatch runs compare the kit’s PSP distribution with room-temperature and 4.2 K card delay spreads. [Mismatch results](docs/guide/device-simulation.md#threshold-and-current-factor-mismatch)
 
 - A Yosys and OpenSTA example maps Verilog against the common SG13G2 cells and times one netlist across libraries. It buffers overloaded nets across corners, reports load, slew and table limits, and reconstructs the five worst distinct-endpoint paths at 4.2 K at typical, slow and fast process corners with sensitised side inputs and fanout loads. [Accumulator results](docs/guide/device-simulation.md#a-design-through-synthesis-and-timing)

@@ -481,25 +481,47 @@ OpenSTA read all generated corners without library warnings. All eight compariso
 
 ### Counter power from measured switching activity
 
-OpenSTA reads a VCD built from interpolated half-supply crossings at all 43 counter ports and instance pins. The window spans 16 increments at 1 GHz after reset release, with 2 fF on each output bit. Reset duty comes from the trace. The transistor energy integrates VDD current over the same window and excludes the two ideal stimulus supplies. OpenSTA overestimates energy by 60.1% to 126.0% across the eleven measurements. Every corner misses the 15% target.
+A sequential cell's characterisation report lists each reachable input edge, its initial pin and stored state, the outputs that switch, and the unloaded supply energy at the first slew. A hidden edge has its own input-pin energy. A visible edge has zero input-pin energy. Each switching output carries its share of the unloaded event plus the change in internal energy when its load is attached. Charging the external load is accounted for in switching power. The generated conditional groups cover clock, data, scan and asynchronous controls on both clock phases.
 
-| Library | VDD (V) | T (K) | OpenSTA (fJ/cycle) | Transistor (fJ/cycle) | OpenSTA excess |
-|---|---:|---:|---:|---:|---:|
-| PSP TT | 1.20 | 300.00 | 340.02 | 174.78 | +94.5% |
-| PSP TT | 1.20 | 298.15 | 339.67 | 174.75 | +94.4% |
-| Card TT | 1.20 | 300.00 | 289.33 | 148.59 | +94.7% |
-| Card TT | 1.20 | 77.00 | 320.29 | 141.70 | +126.0% |
-| Card TT | 1.20 | 4.20 | 297.03 | 139.86 | +112.4% |
-| PSP SS | 1.08 | 398.15 | 274.77 | 138.88 | +97.8% |
-| Card SS | 1.08 | 77.00 | 235.90 | 111.27 | +112.0% |
-| Card SS | 1.08 | 4.20 | 245.44 | 109.92 | +123.3% |
-| PSP FF | 1.32 | 233.15 | 440.00 | 218.27 | +101.6% |
-| Card FF | 1.32 | 77.00 | 287.46 | 179.57 | +60.1% |
-| Card FF | 1.32 | 4.20 | 389.17 | 176.61 | +120.4% |
+OpenSTA reads measured pin activity over 16 counter increments at 1 GHz and 12 accumulator cycles at 125 MHz. Both fixtures drive 2 fF on each output. A seeded input sequence exercises the mapped 12-bit accumulator and its word is checked each cycle. Supply integration and VCD annotation use the same interval. Entries are OpenSTA / transistor energy in fJ per cycle.
 
-The largest OpenSTA term is internal power. For example, at 300 K the card library gives 271.69 fJ internal, 17.63 fJ switching and 0.0026 fJ leakage per clock. Conditional clock-pin and both complementary output-pin tables measure whole-cell supply energy in separate experiments. The accumulated internal energy is sensitive to that attribution and to state correlations. Separate branch-current probes locate the 300 K excess in the flip-flops. The four physical supplies consume 48.32, 32.04, 24.54 and 20.30 fJ per count, totalling 125.20 fJ. OpenSTA attributes 266.12 fJ to the sequential instances. The six combinational cells consume 23.39 fJ in the transient and 23.21 fJ in OpenSTA. Two active-clock conditions that change the stored bit have scalar zero input rise power in the kit. Measuring the complete supply event also on that input assigns energy already seen at its outputs. The full kit typical library, evaluated with the same 300 K card activity as a control, reports 375.17 fJ per count.
+| Library | Counter | Difference | Accumulator | Difference |
+|---|---:|---:|---:|---:|
+| card_300K | 139.49 / 148.59 | -6.13% | 651.63 / 710.73 | -8.31% |
+| card_4p2K | 128.52 / 139.86 | -8.11% | 610.55 / 659.60 | -7.44% |
+| card_77K | 157.51 / 141.70 | +11.16% | 602.50 / 670.69 | -10.17% |
+| card_ff_4p2K | 172.07 / 176.61 | -2.57% | 760.13 / 843.72 | -9.91% |
+| card_ff_77K | 144.68 / 179.57 | -19.43% | 777.01 / 857.16 | -9.35% |
+| card_ss_4p2K | 123.73 / 109.92 | +12.56% | 486.73 / 508.98 | -4.37% |
+| card_ss_77K | 121.18 / 111.27 | +8.91% | 496.39 / 516.69 | -3.93% |
+| psp_298p15K | 160.63 / 174.75 | -8.08% | 744.92 / 830.48 | -10.30% |
+| psp_ff_233p15K | 208.10 / 218.27 | -4.66% | 930.13 / 1034.94 | -10.13% |
+| psp_ss_398p15K | 129.00 / 138.88 | -7.12% | 598.30 / 662.35 | -9.67% |
 
-At 300 K a separate copy of the typical card library tested the effect of overlapping tables. Assigning the two switching clock events to the outputs alone reduced the OpenSTA result from 289.33 to 270.16 fJ. Sharing the unloaded event between the two complementary outputs reduced it to 227.31 fJ. Removing the unconditional clock and data fallback groups as well gave 123.53 fJ, against 148.59 fJ at transistor level. Applied to all ten full libraries, the combined changes still missed the 15% target in six. The reported libraries retain the measured tables and the reference grouping.
+All ten accumulator comparisons and nine counter comparisons meet the 15% target. The fast 77 K counter is 19.43% low. The kit typical tables previously gave 375.17 fJ on the 300 K card counter trace. The older generated typical card tables gave 289.33 fJ, including duplicate clock and complementary-output energy.
+
+The individual-cell test uses 32 clock cycles at 125 MHz, seed 17, a 50 ps full input ramp and a 2 fF load on each output. A single randomly selected input can change in either clock phase. The expected stored and output states are checked against the transient. The event sum evaluates the groups for the actual sequence and adds external charging energy. OpenSTA uses the VCD-derived activity and duty at each pin. These marginal activities lose the correlation between a particular input edge and the stored bit.
+
+| 300 K card cell | OpenSTA (fJ) | Event sum (fJ) | Transistor (fJ) | OpenSTA difference |
+|---|---:|---:|---:|---:|
+| dfrbp_1 | 25.50 | 31.15 | 31.29 | -18.49% |
+| dfrbp_2 | 26.15 | 33.41 | 33.58 | -22.13% |
+| dfrbpq_1 | 25.54 | 30.48 | 29.36 | -13.03% |
+| dfrbpq_2 | 25.44 | 31.09 | 30.36 | -16.20% |
+| dlhq_1 | 26.14 | 30.18 | 34.46 | -24.16% |
+| dlhr_1 | 20.57 | 26.78 | 33.31 | -38.26% |
+| dlhrq_1 | 21.05 | 23.85 | 26.30 | -19.94% |
+| dllr_1 | 31.84 | 42.44 | 34.04 | -6.48% |
+| dllrq_1 | 26.18 | 30.34 | 27.04 | -3.20% |
+| lgcp_1 | 35.41 | 31.51 | 32.69 | +8.33% |
+| sdfbbp_1 | 30.63 | 32.65 | 29.43 | +4.10% |
+| sdfrbp_1 | 30.49 | 34.81 | 34.95 | -12.75% |
+| sdfrbp_2 | 30.17 | 37.64 | 37.60 | -19.75% |
+| sdfrbpq_1 | 27.91 | 31.90 | 31.64 | -11.79% |
+| sdfrbpq_2 | 26.33 | 31.51 | 33.00 | -20.22% |
+| slgcp_1 | 39.00 | 31.33 | 32.15 | +21.33% |
+
+Four of 16 cells meet the 10% OpenSTA target. For the `dfrbp_1` flip-flop the event sum is within 0.5% of the supply transient. For the `dlhr_1` latch the event sum itself is 19.6% low. Tightening its maximum transistor timestep from 15 to 1 ps changes measured energy from 33.31 to 33.24 fJ. Isolated event characterisation and two independent output-load tables still leave errors for the latches. [Sequential power example](../../examples/cryo_design_power.py)
 
 ### Process corners
 
@@ -664,6 +686,7 @@ The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.
 
 ## What was checked
 
+- On the buffered PicoRV32, all thirteen libraries pass maximum load and slew checks. The five worst endpoints at each 4.2 K process corner agree with transistor delay within 2.91%.
 - Ten generated libraries match all 1,199 propagation, transition and constraint tables in each applicable 84-cell reference. One 87-cell netlist runs against those ten and the three kit references. Its 4.2 K critical path agrees with transistor timing within 1.42% at the three process corners. [Design results](#a-design-through-synthesis-and-timing)
 - The 84-cell typical Liberty library round-trips, and a hand-written RC fixture recovers its input capacitance and output rise time at two loads using the reference units. Kit-conditional regressions cover gated clocks, asynchronous set/reset, three-state drivers and the corner reference operating points. [Library measurements](#characterising-cells-to-liberty)
 
@@ -698,9 +721,9 @@ include raised source/drain and metal interconnect thermal meshes, process-speci
 
 The compact card represents a single drawn length. SG13 extraction includes two body biases, while the default 250 nm cards use zero body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. SG13G2 corners, narrow-device cold width dependence, junction dynamics and process-specific flicker noise require additional measurements. The SG13 wrapper models integrated layout charge and gate leakage empirically. The Verilog-A source accompanies the cards. Its compiled OSDI parity check awaits an OpenVAF build.
 
-OpenSTA counter energy exceeds the transistor measurements at every characterised process and temperature. At typical process and 300 K the discrepancy is concentrated in sequential internal power. [Counter energy measurements](#counter-power-from-measured-switching-activity)
+State-resolved power misses the 10% cell-level target on 12 of 16 sequential cells. The fast 77 K counter also exceeds its 15% error budget. [Counter energy measurements](#counter-power-from-measured-switching-activity)
 
-The synthesis example does not buffer high-fanout nets or size cells. A processor-sized netlist drives loads and slews beyond the characterised tables, and its periods are extrapolations. [PicoRV32 measurements](#a-design-through-synthesis-and-timing)
+Design timing assumes ideal clocks and zero wire parasitics. Some cold critical paths reach below the lowest characterised load or slew. [PicoRV32 measurements](#a-design-through-synthesis-and-timing)
 
 From Rust the same simulator is the crate `electronsim-device`. Use
 `electronsim_device::spec::run` for a typed specification or `run_json`
