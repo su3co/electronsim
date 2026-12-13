@@ -407,7 +407,7 @@ The inverter and NAND drive 5 fF at 1.2 V with 20 ps input edges. Delay uses the
 | Quantity | Measurement |
 |---|---|
 | Delay and output slew | Drive a linear input ramp at each specified input slew and output load. Measure input-to-output propagation at the library thresholds and output slew between its two slew thresholds. Evaluate all sensitising side-input and stored states consistent with the arc condition. Write the largest delay and largest slew independently. |
-| Pin capacitance | Integrate the driven input-source current across its full voltage ramp, remove quiescent current, divide by voltage swing and average across input states at the first slew/load corner. Store separate rising and falling values and their mean. With `--pin-charge-window settled`, include charge exchanged after the drive ramp while the output settles. |
+| Pin capacitance | Integrate the driven input-source current across its full voltage ramp, estimate quiescent input current from the endpoints, subtract it, divide by voltage swing and average across input states at the first slew/load corner. Store separate rising and falling values and their mean. With `--pin-charge-window settled`, include charge exchanged after the drive ramp while the output settles. |
 | Static power | For each reachable input and stored state, multiply the supply voltage by the total current delivered by VDD and the high input sources. For sequential cells, establish the stored state with a clock and solve DC again from that state. |
 | Internal switching energy | Integrate the VDD energy across the transition, remove initial and final static power over their respective intervals, then subtract Cload·VDD² for a charging output. A discharging output has no load-charge term. Average the signed energies of sensitising states. Input-pin power groups use the input transition direction. |
 | Setup, hold and recovery | Bisect the data or asynchronous-release offset about the active clock edge. An edge-triggered cell must switch in the correct direction within 110% of its unconstrained clock-to-Q delay. For a closing latch, check that the captured bit holds after the data changes. |
@@ -554,6 +554,21 @@ The individual-cell test uses 32 clock cycles at 125 MHz, seed 17, a 50 ps full 
 | slgcp_1 | 35.32 | 31.76 | 32.15 | +9.86% |
 
 All 16 typical 300 K cells pass the 10% OpenSTA target. The largest difference is 9.86% on the scan clock gate. Evaluating the groups on each known event agrees with integrated supply energy within 3.14% on every cell. OpenSTA averages rise and fall energy against the pin’s transition density. Conditioning an output group on its previous logic level leaves just one physical direction. Both directional tables therefore contain the same measured conditional energy. In an integrated clock gate the external gated-clock pin exposes the stored enable during the opaque phase. These conditions use activity on observable nets. [Sequential power example](../../examples/cryo_design_power.py)
+
+Across all ten libraries, 152 of the 160 individual-cell OpenSTA comparisons meet the 10% target. The eight misses all occur on the scan clock gate, `slgcp_1`. Its largest error is +11.40% at fast 4.2 K. The direct event sum follows every cell transient within 3.91%. Each library contains the full 1,764 reachable event records across its sequential cells.
+
+| Library | Cells within 10% | Largest OpenSTA error | Largest absolute event-sum error |
+|---|---:|---:|---:|
+| card_300K | 16/16 | +9.86% | 3.14% |
+| card_4p2K | 15/16 | +10.42% | 2.54% |
+| card_77K | 15/16 | +10.05% | 2.79% |
+| card_ff_4p2K | 15/16 | +11.40% | 2.14% |
+| card_ff_77K | 15/16 | +11.15% | 2.19% |
+| card_ss_4p2K | 15/16 | +10.38% | 2.20% |
+| card_ss_77K | 16/16 | +9.72% | 2.50% |
+| psp_298p15K | 15/16 | +10.81% | 3.24% |
+| psp_ff_233p15K | 15/16 | +11.31% | 2.77% |
+| psp_ss_398p15K | 15/16 | +10.43% | 3.91% |
 
 ### Process corners
 
@@ -754,7 +769,7 @@ include raised source/drain and metal interconnect thermal meshes, process-speci
 
 The compact card represents a single drawn length. SG13 extraction includes two body biases, while the default 250 nm cards use zero body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. SG13G2 corners, narrow-device cold width dependence, cold mismatch coefficients, junction dynamics and process-specific flicker noise require additional measurements. The SG13 wrapper models integrated layout charge and gate leakage empirically. The Verilog-A source accompanies the cards. Its compiled OSDI parity check awaits an OpenVAF build.
 
-OpenSTA uses per-pin activity and duty for sequential power. The event-by-event transistor comparison checks the effect of correlations that these summaries omit. [Counter energy measurements](#counter-power-from-measured-switching-activity)
+The scan clock gate exceeds the 10% individual-cell power target at eight of ten libraries, reaching +11.40% at fast 4.2 K. OpenSTA uses per-pin activity and duty, and the event-by-event transistor comparison gives the remaining difference after allowing for correlations. [Counter energy measurements](#counter-power-from-measured-switching-activity)
 
 Design timing assumes ideal clocks and zero wire parasitics. Some cold critical paths reach below the lowest characterised load or slew. [PicoRV32 measurements](#a-design-through-synthesis-and-timing)
 
