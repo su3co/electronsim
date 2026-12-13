@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Liberty input capacitance can include charge through output settling. The SG13G2 guide compares pin states, the integration window and routed-metal estimates across 199 input pins. [Capacitance controls](docs/guide/device-simulation.md#pin-charge-feedback-and-cell-wiring)
+
 - Sequential Liberty power assigns hidden transitions to input pins and shares visible event energy among switching outputs. A traced power example checks individual cells and the whole accumulator. [Power measurements](docs/guide/device-simulation.md#counter-power-from-measured-switching-activity)
 
 - Cold transistor instances accept threshold and current-factor offsets. Seeded cell mismatch runs compare the kit’s PSP distribution with room-temperature and 4.2 K card delay spreads. [Mismatch results](docs/guide/device-simulation.md#threshold-and-current-factor-mismatch)

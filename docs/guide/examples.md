@@ -27,6 +27,8 @@ curve and its switching into a second inverter.
 
 ## Standard-cell timing libraries
 
+Add `--pin-charge-window settled` to `cryo_liberty.py` to measure charge through output settling. [Pin-capacitance controls](device-simulation.md#pin-charge-feedback-and-cell-wiring)
+
 `cryo_design_power.py --pdk DIR --library FILE --out DIR` compares sequential-cell power with a seeded transistor trace. Pass `--cell NAME` for one cell or `--accumulator DESIGN` for the mapped 12-bit accumulator. [Power measurements](device-simulation.md#counter-power-from-measured-switching-activity)
 
 `cryo_design_timing.py --pdk DIR --design examples/data/sg13-cryo/accumulator.v --top accumulator --libraries OUTPUT --out DESIGN` synthesises the RTL with Yosys, reports register timing and power with OpenSTA and simulates the five worst 4.2 K register paths with distinct endpoints. Omit `--libraries` to generate the typical-process timing libraries first. For a local PicoRV32 source, pass `--design picorv32.v --top picorv32`. The example repairs overloaded nets across the selected libraries and reports OpenSTA violations and any lookup outside the critical path’s table axes. The 4.2 K path runs use the matching process substitutions under `--card-root`. [Design results](device-simulation.md#a-design-through-synthesis-and-timing)

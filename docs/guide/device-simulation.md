@@ -400,14 +400,14 @@ The inverter and NAND drive 5 fF at 1.2 V with 20 ps input edges. Delay uses the
 
 ## Characterising cells to Liberty
 
-`python examples/cryo_liberty.py --pdk DIR --out OUTPUT --threads 8` measures the typical PSP library at its reference temperature (25 °C) and writes card libraries at 300, 77 and 4.2 K. Use `--cells inv_1 nand2_1 dfrbp_1` to select cells, `--temperature 77` to select a card temperature or `--model psp --temperature 300` for PSP at exactly 300 K. Each corner has a named operating condition and a Celsius nominal temperature. Beside each Liberty file, a compressed CSV contains the measured and reference values at each table coordinate. The JSON gives per-cell and pooled percentiles, throughput and omissions. In the same output directory, the 300 K card report also compares common points with the measured 25 °C PSP library. [Generator](../../examples/cryo_liberty.py)
+`python examples/cryo_liberty.py --pdk DIR --out OUTPUT --threads 8` measures the typical PSP library at its reference temperature (25 °C) and writes card libraries at 300, 77 and 4.2 K. Use `--cells inv_1 nand2_1 dfrbp_1` to select cells, `--temperature 77` to select a card temperature or `--model psp --temperature 300` for PSP at exactly 300 K. Each corner has a named operating condition and a Celsius nominal temperature. Beside each Liberty file, a compressed CSV contains the measured and reference values at each table coordinate. The JSON gives per-cell and pooled percentiles, throughput, omissions and the sequential event inventory. New state-resolved energy coordinates have no directly comparable kit value in the CSV. In the same output directory, the 300 K card report also compares common points with the measured 25 °C PSP library. [Generator](../../examples/cryo_liberty.py)
 
 `electronsim.liberty.read` and `write` use a small, dependency-free parser. The group tree preserves the order of repeated arcs, conditions, unknown fields, table templates, numeric text and the initial license comment. The complete 84-cell kit library round-trips through this representation. The characteriser takes pin functions, arc types, conditions, table axes, thresholds, units and slew derating from this tree. Its input is a reference topology, one SPICE cell file and a model include.
 
 | Quantity | Measurement |
 |---|---|
 | Delay and output slew | Drive a linear input ramp at each specified input slew and output load. Measure input-to-output propagation at the library thresholds and output slew between its two slew thresholds. Evaluate all sensitising side-input and stored states consistent with the arc condition. Write the largest delay and largest slew independently. |
-| Pin capacitance | Integrate the driven input-source current across its full voltage ramp, remove quiescent current, divide by voltage swing and average across input states at the first slew/load corner. Store separate rising and falling values and their mean. |
+| Pin capacitance | Integrate the driven input-source current across its full voltage ramp, remove quiescent current, divide by voltage swing and average across input states at the first slew/load corner. Store separate rising and falling values and their mean. With `--pin-charge-window settled`, include charge exchanged after the drive ramp while the output settles. |
 | Static power | For each reachable input and stored state, multiply the supply voltage by the total current delivered by VDD and the high input sources. For sequential cells, establish the stored state with a clock and solve DC again from that state. |
 | Internal switching energy | Integrate the VDD energy across the transition, remove initial and final static power over their respective intervals, then subtract Cload·VDD² for a charging output. A discharging output has no load-charge term. Average the signed energies of sensitising states. Input-pin power groups use the input transition direction. |
 | Setup, hold and recovery | Bisect the data or asynchronous-release offset about the active clock edge. An edge-triggered cell must switch in the correct direction within 110% of its unconstrained clock-to-Q delay. For a closing latch, check that the captured bit holds after the data changes. |
@@ -417,7 +417,7 @@ The native batch releases the Python interpreter lock, parses each circuit once,
 
 ### Comparison with the typical library
 
-At 1.20 V and 25 °C, all 84 reference cells produced measurements. The full run made 117,734 initial-state and transient solves in 466.49 s on 24 threads (252/s), including constraint bisections. Planning and dispatch took 9.50 s, the native batch took 456.39 s and result reduction took 0.60 s. This timing ends before writing the output files. Relative errors below use absolute differences from the kit's nonzero reference values. The distribution pools points, so cells with more arcs contribute more observations. The JSON also reports each cell separately.
+At 1.20 V and 25 °C, all 84 reference cells produced measurements. The original run using the kit’s sequential power groups made 117,734 initial-state and transient solves in 466.49 s on 24 threads (252/s), including constraint bisections. Planning and dispatch took 9.50 s, the native batch took 456.39 s and result reduction took 0.60 s. This timing ends before writing the output files. Relative errors below use absolute differences from the kit's nonzero reference values. The distribution pools points, so cells with more arcs contribute more observations. The JSON also reports each cell separately.
 
 | Quantity | Compared points | Median absolute error | 95th percentile |
 |---|---:|---:|---:|
@@ -439,9 +439,41 @@ For a three-state enable, a 1 MΩ pull precharges the output to the opposite rai
 
 The typical PSP file retains every cell and timing arc. Eleven leakage conditions contradict the reachable outputs of the reset latch or scan flip-flops. They are listed in the report. Both antenna power edges now converge after enforcing current and stored-charge continuity at the diode breakdown crossover. Their seven slew points differ from the reference by roughly 483% in the median. The 77 and 4.2 K predictions rely on the extrapolated cards and room-temperature parasitic assumptions. The lowest supplied SG13G2 device measurement is 233 K.
 
+### Pin charge, feedback and cell wiring
+
+Across the 199 **input** pins of the typical PSP library, 95.5% of ramp-integrated capacitances are below the kit. The signal keeper’s bidirectional terminal is excluded here. The table compares the mean of rise and fall with the kit’s pin capacitance, giving equal weight to every pin. For the switching-only control, an edge with no output-switching state uses all reachable states.
+
+| States included | Integration interval | Median signed error | Median absolute error | P95 absolute error |
+|---|---|---:|---:|---:|
+| All | Input ramp | −14.32% | 14.32% | 27.77% |
+| Switching | Input ramp | −11.49% | 11.61% | 27.78% |
+| All | Through settling | −0.68% | 9.12% | 36.57% |
+| Switching | Through settling | +18.66% | 18.80% | 39.37% |
+
+Delayed feedback charge accounts for much of the systematic deficit. Selecting switching states alone leaves most of it. Using the middle reference slew and load (329.4 ps, 64.8 fF) gives a 12.18% median absolute error during the ramp and 10.10% through settling. None meets the 5% median absolute target.
+
+The kit includes schematic SPICE and CDL, LEF pin rectangles, routed GDS and layer capacitance estimates. We followed each input from its LEF port onto connected GDS metal polygons through vias and contacted gate poly. Summing merged metal area times `CPERSQDIST` and exposed perimeter times `EDGECAPACITANCE` gives a median 0.063 fF, compared with a 0.466 fF ramp deficit. The correlation between this metal estimate and the deficit is 0.39. The MUX4 select S0 deficit is 1.97 fF while its metal estimate is 0.059 fF. Adding the metal estimate to settled charge gives 8.56% median absolute error. These area and edge terms omit coupling to particular neighbouring signals. The remaining difference needs the reference measurement convention and an extracted cell netlist to apportion. [IHP GDS layer definitions](https://raw.githubusercontent.com/IHP-GmbH/IHP-Open-PDK/main/ihp-sg13g2/libs.tech/klayout/tech/sg13g2.lyp)
+
+The default uses ramp charge. The following control substitutes settled pin capacitances and their rise/fall ranges on the same two mapped designs. Each table entry gives the resulting period in ps. The last column counts maximum-load violations on PicoRV32. OpenSTA found zero maximum-slew violations in this control.
+
+| Generated library | PicoRV32 | Accumulator | PicoRV32 max load violations |
+|---|---:|---:|---:|
+| card_300K | 4821.39 | 1628.36 | 0 |
+| card_4p2K | 3583.41 | 1100.66 | 4 |
+| card_77K | 4047.19 | 1338.97 | 3 |
+| card_ff_4p2K | 2245.31 | 737.42 | 0 |
+| card_ff_77K | 2497.22 | 839.35 | 1 |
+| card_ss_4p2K | 6716.17 | 1978.51 | 9 |
+| card_ss_77K | 9052.90 | 2475.91 | 4 |
+| psp_298p15K | 5707.77 | 1875.89 | 0 |
+| psp_ff_233p15K | 3808.51 | 1235.19 | 1 |
+| psp_ss_398p15K | 9179.59 | 2964.28 | 0 |
+
+The typical PSP PicoRV32 period moves from 5,245.12 to 5,707.77 ps against the kit’s 5,480.45 ps. The sign of the period error changes with the integration window. In the regression fixture a 2 fF input to ground plus 1 fF of feedback on an inverting output gives 4 fF of settled input charge per volt. Both integration windows produce identical cell delay and slope tables. [Buffered design and transistor checks](#a-design-through-synthesis-and-timing)
+
 ### Timing with the cold cards
 
-The typical card libraries now contain all 84 cells at 300, 77 and 4.2 K. Each took 117,734 solves and omitted the same 11 unreachable leakage states as PSP. The original 130 nm-only card libraries included 75 cells. Six additional kit cells contain a transistor drawn at a length outside the 130 nm extraction. They are `decap_4`, `decap_8`, `dlygate4sd2_1`, `dlygate4sd3_1`, `o21ai_1` and `sighold`. The length-specific wrapper now selects a separate extracted card for each of these geometries. For the matched delay points, changing from 25 °C PSP to the 300 K cards costs 6.33% median / 17.04% P95 on rising delays and 8.51% / 16.58% on falling delays. Rising-slew differences are 11.90% / 16.93% and falling-slew differences 6.51% / 16.43%.
+The typical card libraries now contain all 84 cells at 300, 77 and 4.2 K. The original measurements using the kit’s power groups took 117,734 solves each and omitted the same 11 unreachable leakage states as PSP. The original 130 nm-only card libraries included 75 cells. Six additional kit cells contain a transistor drawn at a length outside the 130 nm extraction. They are `decap_4`, `decap_8`, `dlygate4sd2_1`, `dlygate4sd3_1`, `o21ai_1` and `sighold`. The length-specific wrapper now selects a separate extracted card for each of these geometries. For the matched delay points, changing from 25 °C PSP to the 300 K cards costs 6.33% median / 17.04% P95 on rising delays and 8.51% / 16.58% on falling delays. Rising-slew differences are 11.90% / 16.93% and falling-slew differences 6.51% / 16.43%.
 
 With the length-specific cards, all six additional cells run at 300, 77 and 4.2 K. The 300 K delay comparison below uses PSP at exactly 300 K, identical schematics, input slews and loads. The two decaps and the signal keeper have no propagation arcs. The longer delay gate exceeds the typical-cell delay differences on both edges. The rising-delay tail of the O21AI also exceeds the earlier 17.04% comparison.
 
@@ -527,7 +559,7 @@ Four of 16 cells meet the 10% OpenSTA target. For the `dfrbp_1` flip-flop the ev
 
 The kit names its timing files slow (1.08 V, 125 °C) and fast (1.32 V, −40 °C). The Liberty headers give the operating conditions. The local kit supplies no characterisation deck identifying the exact model include. An inverter sweep tested TT, SS, FF, SF and FS at each reference voltage and temperature. At the slow point, SS gave the lowest median errors on both edges (3.19% rise, 5.10% fall, versus 22.83% and 23.09% for TT). At the fast point, FF also gave the lowest values (3.16% and 4.29%, versus 17.47% and 12.43% for TT). The full-library comparisons use these matching sections. Select them with `cryo_liberty.py --process ss` or `--process ff`. The mixed SF and FS processes use the nominal 1.20 V supply and the typical file's axes because the kit supplies no mixed Liberty reference.
 
-All three full PSP libraries contain 84 cells. Each has 25,039 matched delay values, 25,039 slews, 400 pin capacitances, 2,364 constraints and 626 static-power values. The entries below are the median / 95th percentile absolute percentage differences from the matching kit Liberty. The energy group includes 27,706 matched points at SS, 27,682 at TT and 27,558 at FF. The slow and fast files omit the same 11 unreachable leakage states as typical.
+All three full PSP libraries contain 84 cells. Each has 25,039 matched delay values, 25,039 slews, 400 pin capacitances, 2,364 constraints and 626 static-power values. The entries below are the median / 95th percentile absolute percentage differences from the matching kit Liberty. The original reference-group energy comparison included 27,706 matched points at SS, 27,682 at TT and 27,558 at FF. The slow and fast files omit the same 11 unreachable leakage states as typical.
 
 | Quantity | SS, 1.08 V / 125 °C | TT, 1.20 V / 25 °C | FF, 1.32 V / −40 °C |
 |---|---:|---:|---:|
