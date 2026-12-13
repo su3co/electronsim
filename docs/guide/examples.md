@@ -21,6 +21,10 @@ curve and its switching into a second inverter.
 
 `cryo_inverter.py` uses extracted bulk cards in a 0.8 V inverter, five-stage ring oscillator, current mirror and differential pair at 300, 77, 4.2 and 1 K. The example returns the inverter transfer curve and reports switching point, gain, static currents, ring frequency, energy per transition and input-referred noise. [Results and geometry](device-simulation.md#circuits-with-an-extracted-card)
 
+## Re-centring an open kit
+
+`cryo_recenter.py --pdk DIR` runs the original SG13G2 inverter, NAND2 and four-bit counter with the extracted 130 nm cards and the kit's typical PSP model at 300, 77 and 4.2 K. Use `--baseline` for the measured warm sweeps, `--calibrate OUTPUT` for the 300 K grid calibration and held-out temperatures, and `--extract OUTPUT` to regenerate the cards and substitution file. [Measured errors, circuit results and limitations](device-simulation.md#re-centring-the-sg13g2-low-voltage-mosfets)
+
 ## Mismatch of a current mirror
 
 `bandgap_monte_carlo.py`: a 50 uA current mirror whose transistors have

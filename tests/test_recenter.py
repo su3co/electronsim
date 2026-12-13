@@ -150,12 +150,29 @@ def test_kit_layout_measurements_regenerate_the_substitution(pdk):
     assert script["substitution"](pdk,cards)==(data/"sg13_lv.spice").read_text()
 
 
-def test_unmodified_kit_counter_completes_a_cold_count(pdk, monkeypatch, capsys):
+def test_unmodified_kit_counter_completes_a_cold_count(pdk, monkeypatch):
     import runpy
     examples = Path(__file__).resolve().parents[1]/"examples"
     if not (pdk/"libs.ref/sg13g2_stdcell/spice/sg13g2_stdcell.spice").is_file():
         pytest.skip("SG13G2 cell library is absent")
     monkeypatch.syspath_prepend(str(examples))
     script = runpy.run_path(str(examples/"cryo_recenter.py"))
-    script["cells"](pdk,"card",4.2,"counter",examples/"data/sg13-cryo")
-    assert "correct True counts 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 0 1 2" in capsys.readouterr().out
+    result = script["cells"](pdk,"card",4.2,"counter",examples/"data/sg13-cryo")
+    assert result["counts"] == [(i+1)%16 for i in range(18)]
+
+
+
+@pytest.mark.parametrize("cell", ["inv_1","nand2_1","counter"])
+def test_room_temperature_cell_delays_and_static_supply_currents_meet_the_psp_targets(pdk, monkeypatch, cell):
+    import runpy
+    examples = Path(__file__).resolve().parents[1]/"examples"
+    if not (pdk/"libs.tech/ngspice/osdi/psp103.osdi").is_file() or not (pdk/"libs.ref/sg13g2_stdcell/spice/sg13g2_stdcell.spice").is_file():
+        pytest.skip("SG13G2 PSP 103 and cell libraries are required")
+    monkeypatch.syspath_prepend(str(examples))
+    simulate = runpy.run_path(str(examples/"cryo_recenter.py"))["cells"]
+    card, psp = [simulate(pdk,model,300.,cell,examples/"data/sg13-cryo") for model in ("card","PSP")]
+    np.testing.assert_allclose(card["delay_ps"],psp["delay_ps"],rtol=.15)
+    ratio = card["static_a"]/psp["static_a"]
+    assert np.all((ratio>=.5) & (ratio<=2.))
+    if cell=="counter":
+        assert card["counts"] == psp["counts"] == [(i+1)%16 for i in range(18)]

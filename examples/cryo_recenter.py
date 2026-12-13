@@ -1,6 +1,10 @@
 """Compare the SG13G2 low-voltage transistors with the kit's IC-CAP measurements.
 
     python examples/cryo_recenter.py --pdk DIR
+
+The default compares unchanged standard cells at 300, 77 and 4.2 K.
+Use --baseline for the typical PSP measurements, --calibrate OUTPUT for
+the warm device fit and holdouts, and --extract OUTPUT for the cold cards.
 """
 import argparse
 import json
@@ -450,9 +454,10 @@ def cells(pdk, model, temperature, name, card_directory):
         delays = clock_to_output(res.time, res["v(clk)"], outputs[-1])
         energy = supply_energy(res, 1.25*PERIOD, 17.25*PERIOD, 16)
         good = seen == [(k+1)%16 for k in range(periods)]
-        print(model,temperature,name,"mean clk-to-Q3 ps",float(np.mean(delays))*1e12 if len(delays) else "n/a",
+        mean_delay = float(np.mean(delays))*1e12 if len(delays) else float("nan")
+        print(model,temperature,name,"mean clk-to-Q3 ps",mean_delay,
               "fJ/increment",energy*1e15,"correct",good,"counts",*seen,flush=True)
-        return
+        return dict(delay_ps=np.array([mean_delay]), static_a=np.array([static]), energy_j=energy, counts=seen)
     lib = pdk/"libs.ref/sg13g2_stdcell/spice/sg13g2_stdcell.spice"
     pins = "y a" if name == "inv_1" else "y a vdd"
     circuit = f'{models}\n.include "{lib}"\n{temp}Vdd vdd 0 {VDD}\nXcell {pins} vdd 0 sg13g2_{name}\nCload y 0 5f\n'
@@ -463,11 +468,15 @@ def cells(pdk, model, temperature, name, card_directory):
     def delay(rising):
         inputs = crossings(res.time, res["v(a)"], rising=not rising)
         outputs = crossings(res.time, res["v(y)"], rising=rising)
-        if not len(inputs) or not np.any(outputs>inputs[0]):
+        following = outputs[(outputs>inputs[0]) & (outputs<inputs[0]+.5*PERIOD)] if len(inputs) else []
+        if not len(following):
             raise ValueError(f"missing 50% crossing, output range {min(res['v(y)']):.4g} to {max(res['v(y)']):.4g} V")
-        return (outputs[outputs>inputs[0]][0]-inputs[0])*1e12
-    print(model,temperature,name,"tPHL/tPLH ps",f"{delay(False):.4g}",f"{delay(True):.4g}",
-          "fJ/transition",f"{supply_energy(res,.15e-9,2.15e-9,4)*1e15:.4g}",flush=True)
+        return (following[0]-inputs[0])*1e12
+    delays = np.array([delay(False),delay(True)])
+    energy = supply_energy(res,.15e-9,2.15e-9,4)
+    print(model,temperature,name,"tPHL/tPLH ps",*(f"{x:.4g}" for x in delays),
+          "fJ/transition",f"{energy*1e15:.4g}",flush=True)
+    return dict(delay_ps=delays, static_a=np.array(static), energy_j=energy)
 
 
 def benchmark_cells(pdk, card_directory):
@@ -476,13 +485,22 @@ def benchmark_cells(pdk, card_directory):
         print("Skipping cell comparison. The standard-cell SPICE library is absent.")
         return
     for temperature in (300.,77.,4.2):
+        references = {}
         for model in ("card","PSP"):
             if model == "PSP" and not lib.is_file():
                 print("Skipping PSP comparison. The PSP 103 OSDI library is absent.")
                 continue
             for name in ("inv_1","nand2_1","counter"):
                 try:
-                    cells(pdk, model, temperature, name, card_directory)
+                    result = cells(pdk, model, temperature, name, card_directory)
+                    if temperature==300. and model=="card":
+                        references[name] = result
+                    elif temperature==300. and name in references:
+                        card = references[name]
+                        delay_error = max(abs(card["delay_ps"]/result["delay_ps"]-1))
+                        ratio = card["static_a"]/result["static_a"]
+                        print(name,"300 K worst delay error",f"{delay_error:.2%}",
+                              "static factor",f"{max(np.maximum(ratio,1/ratio)):.3f}")
                 except (RuntimeError, ValueError) as err:
                     print(model,temperature,name,"failed:",err,flush=True)
 

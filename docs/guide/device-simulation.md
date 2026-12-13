@@ -293,6 +293,14 @@ For each shipped card, the table gives the largest error across the 300, 77 and 
 | Bulk pMOS | 9.73% | 0.215 | 7.40% | 20.78% | 14.49% |
 | SOI nMOS | 8.78% | 0.280 | 8.59% | 21.06% | 12.58% |
 
+At |Vgs| = |Vds| = 0.8 V, independent centered 0.1 mV grid perturbations and compact drain derivatives agree within 17.2%. Across all qualifying saturation intervals, the 20% target fails at several gate and drain biases. The table gives relative RMS errors for those intervals.
+
+| 250 nm device | 300 K | 77 K | 4.2 K |
+|---|---:|---:|---:|
+| Bulk nMOS | 12.7% | 31.0% | 62.1% |
+| Bulk pMOS | 9.1% | 16.9% | 21.6% |
+| SOI nMOS | 41.4% | 34.8% | 36.8% |
+
 ## Re-centring the SG13G2 low-voltage MOSFETs
 
 The example reads the signed drain currents and recorded terminal biases in the kit's IC-CAP MDM files. The nominal 233, 300 and 398 K filenames correspond to −40, 27 and 125 °C in their headers. The typical PSP comparison includes each DUT's layout dimensions, finger count, junction areas and perimeters. Errors use fractional current above 100 nA/µm and decades below that. Measured currents below 10 pA per DUT or opposite to the applied drain bias are excluded and counted.
@@ -300,6 +308,50 @@ The example reads the signed drain currents and recorded terminal biases in the 
 Run `python examples/cryo_recenter.py --pdk DIR --calibrate OUTPUT` for the physical calibration. At 27 °C, the 10 µm long DUT sets substrate doping, a gate-work-function offset and surface-scatterer density. The 130 nm DUT adds a Gaussian channel implant 30 nm deep, effective length, junction depth, gate overlap and equal source/drain access resistances. The long-device doping and work function are shared with the short device. The oxide thicknesses are 2.65 nm (n) and 2.45 nm (p), from TGOXPW and TGOXNW in the process specification. The mobility law uses its published coefficients. Only room-temperature transfers at 50 mV and 1.2 V drain bias and zero and 0.6 V reverse body bias enter the fit. The validation includes every recorded transfer and output sweep on the same two DUTs at all three temperatures.
 
 `device.calibrate_mosfet(section, kelvin, volts, currents, knobs)` fits the bounded physical parameters with rmpfit. A section contains a MOSFET `structure`, `physics`, a gate `barrier_shift` (V) and `access_ohm_um` per terminal. Each knob specifies a name (`parameter`), initial value, bounds (`min`, `max`) and an absolute finite-difference `step`. During fitting the measured current sets the voltage drop at each contact. `device.grid_current(section, kelvin, volts)` independently solves both contact drops at each external D,G,S,B voltage row.
+
+The W = 10 µm, L = 0.13 µm devices give the following measured / grid values at |Vds| = 1.2 V and zero body bias. Threshold uses 100 nA/µm, swing spans 1–100 nA/µm, and on-current uses |Vgs| = 1.2 V. The colder and hotter rows use the 27 °C fit unchanged.
+
+| Device | Nominal K | Threshold magnitude (V) | Swing (mV/dec) | On-current magnitude (µA/µm) |
+|---|---:|---:|---:|---:|
+| nMOS | 233 | .324 / .372 | 63.5 / 55.4 | 481 / 439 |
+| nMOS | 300 | .268 / .308 | 78.8 / 72.1 | 443 / 417 |
+| nMOS | 398 | .177 / .204 | 105 / 100 | 390 / 386 |
+| pMOS | 233 | .355 / .365 | 63.5 / 59.5 | 204 / 176 |
+| pMOS | 300 | .291 / .304 | 79.5 / 76.4 | 193 / 164 |
+| pMOS | 398 | .193 / .208 | 107 / 104 | 180 / 149 |
+
+Across all short-device 300 K transfers, the strong-current RMS errors are 22.9% (n) and 12.4% (p), and the weak-current RMS errors are 3.44 and 3.29 decades. Both exceed the 10% / 0.3-decade targets. On output sweeps the errors are 20.5% / 0.65 decade (n) and 10.0% / 0.21 decade (p). The output records for the long devices meet both targets at 300 K. The full transfers include reverse gate bias, where leakage contributes to measured drain current. The grid omits oxide tunnelling and gate-induced drain leakage. Run `--baseline` for the typical PSP errors at every measured geometry.
+
+Run `python examples/cryo_recenter.py --pdk DIR --extract OUTPUT` after calibration to extract one card per polarity. A 3 meV mobile band tail and the peak and integrated in-gap density of localized edge states come from published 28 nm bulk nMOS measurements. Each exponential has a peak of 3.99 × 10¹³ cm⁻² eV⁻¹ and a decay energy of 12.53 meV. Transferring the parameters across processes and reflecting the states about the valence edge for pMOS are assumptions. The kit's lowest measurement temperature is 233 K. [Beckers, Jazaeri and Enz, Fig. 4](https://arxiv.org/abs/2309.13667)
+
+| Polarity | Grid temperature (K) | Threshold magnitude (V) | Swing (mV/dec) | On-current magnitude (µA/µm) |
+|---|---:|---:|---:|---:|
+| nMOS | 300 / 77 / 4.2 | .308 / .500 / .541 | 72.0 / 24.1 / 19.5 | 417 / 507 / 551 |
+| pMOS | 300 / 77 / 4.2 | .304 / .490 / .533 | 76.3 / 27.3 / 22.3 | 164 / 209 / 243 |
+
+In a measured 160 nm bulk nMOS, cooling from 300 to 4 K raised threshold from 0.40 to 0.55 V, reduced swing from 87.0 to 22.8 mV/dec and raised on-current from 1.5 to 2.0 mA at 1.8 V. The SG13 grid gives a larger threshold shift (+233 mV), a similar swing reduction (3.69×) and a similar fractional on-current increase (1.32×) at 1.2 V. The same paper’s 1.6 µm-long pMOS gives about 40 mV/dec at 4 K. Length, bias and extraction conventions differ. This comparison uses no cold data for fitting. At 4.2 K the compact cards give 15.1 / 17.3 mV/dec and 574 / 226 µA/µm (n / p). [Incandela et al., Table III and Fig. 14](https://doi.org/10.1109/JEDS.2018.2821763)
+
+At 77 K, measurements on the 130 nm SKY130 process also show larger maximum on-current for an 8 µm nMOS and a 2 µm pMOS at 1.85 V. The SG13 short-device grids give increases of 22% and 28% at 1.2 V. [Beall et al., Fig. 2](https://doi.org/10.1088/1748-0221/21/11/P11014)
+
+### Standard cells
+
+Run `python examples/cryo_recenter.py --pdk DIR` to compare the extracted cards and typical PSP in the kit's unchanged cells. The substitution scales the transistor by total width, corrects threshold for measured finger-width dependence, and adds area and perimeter junction charge, Miller fringe capacitance and empirical gate current. The corrections come from the 300 K transistor and junction fixtures and the process specification. Their temperature dependence below 233 K is unmeasured. [Substitution file and provenance](../../examples/data/sg13-cryo)
+
+| Cell and model | K | Falling / rising delay or clock-to-Q3 (ps) | Static supply current (pA, input low / high or counter reset) | Supply energy (fJ per transition or increment) |
+|---|---:|---:|---:|---:|
+| Inverter, PSP | 300 | 24.75 / 28.58 | 35.63 / 70.82 | 5.45 |
+| Inverter, card | 300 | 22.10 / 32.30 | 18.89 / 51.41 | 5.18 |
+| NAND2, PSP | 300 | 44.35 / 31.36 | 56.07 / 141.64 | 6.15 |
+| NAND2, card | 300 | 38.53 / 35.86 | 61.36 / 102.82 | 5.84 |
+| Counter, PSP / card | 300 | 193.62 / 170.21 | 2376 / 1796 | 174.78 / 149.36 |
+| Inverter, card | 77 | 19.60 / 25.24 | 18.20 / 44.36 | 5.11 |
+| NAND2, card | 77 | 32.51 / 27.83 | 60.68 / 88.72 | 5.76 |
+| Counter, card | 77 | 133.63 | 1649 | 142.22 |
+| Inverter, card | 4.2 | 18.15 / 24.24 | 18.20 / 44.36 | 5.08 |
+| NAND2, card | 4.2 | 29.17 / 26.71 | 60.68 / 88.72 | 5.74 |
+| Counter, card | 4.2 | 122.76 | 1649 | 140.66 |
+
+The inverter and NAND drive 5 fF at 1.2 V with 20 ps input edges. Delay uses the half-supply crossings, and switching energy integrates VDD current over two full periods. The NAND’s other input is held high. Static high inputs are tied to VDD. The four-bit counter uses the original 1 GHz clock, reset, and 2 fF on each bit. Its energy averages 16 increments and its delay averages the clock edges on which Q3 changes. All three card temperatures count correctly through wraparound. At 4.2 K, typical PSP gives inverter and NAND output minima of 1.163 and 1.200 V. Neither produces a falling transition. The PSP counter operating point fails with a singular matrix.
 
 ## Circuits with an extracted card
 
@@ -335,7 +387,8 @@ The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.
 
 The Rust device and core tests, Python tests and extraction example cover the following cases.
 
-- Synthetic multi-temperature I–V and C–V recover all 20 compact parameters within 1%. Each card meets the strong- and weak-current targets on its extraction curves down to 1e−15 A/µm. All three cards meet the interval gm/Id target at 300 K. Individual cold intervals exceed 10%. Although the inverter gains meet the 20% gate, output conductance close to the saturation knee can still miss by more than a factor of two.
+- At 300 K the SG13 inverter, NAND2 and counter delays agree with typical PSP within 14.4%; static currents agree within a factor of 1.89. The short-device physical calibration misses the full-transfer current targets. The 77 K and 4.2 K cell comparisons are extrapolations.
+- Synthetic multi-temperature I–V and C–V recover all 20 compact parameters within 1%. Each of the three 250 nm cards meets the strong- and weak-current targets on its extraction curves down to 1e−15 A/µm. All three cards meet the interval gm/Id target at 300 K. Individual cold intervals exceed 10%. Although the inverter gains meet the 20% gate, output conductance close to the saturation knee can still miss by more than a factor of two.
 - Four-terminal circuit DC sweeps agree with the evaluator to 1e−9 relative for both polarities. AC tests exercise all 16 charge derivatives, source/drain reversal interchanges charge and its derivatives, and integrated terminal currents recover the four charge changes. Channel noise gives 4kT gds at zero drain bias. The example circuits converge at 4.2 K and 1 K with default solver tolerances.
 - With the example exponential edge band and a 100 µs relaxation time, the 10 Hz edge-plus-oxide gate-voltage spectrum is 3.77e−10 V²/Hz at 300 K and 2.19e−13 V²/Hz at 4.2 K, both at 0.1 V above the constant-current threshold. The cold/warm ratio is 0.000581. Most of the edge states are filled at the cold bias. The measured bulk NMOS shows comparable levels at matched overdrive. Trap kinetics and densities in the example are illustrative. [Kiene et al., Figs. 7–8](https://arxiv.org/abs/2405.17685)
 - The 24 example sweeps took zero retried steps. The 0.1 K SOI sweep with a 3.5 meV tail went from 1,222 factorisations to 420. Median elapsed time over three pinned runs went from 13.61 s to 2.29 s.
@@ -359,9 +412,9 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 ## What it does not do yet
 
 The device solver covers silicon in two dimensions on the CPU. Open areas
-include raised source/drain and metal interconnect thermal meshes, process-specific calibration, multiband quantum wells, thermoelectric transport, tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.
+include raised source/drain and metal interconnect thermal meshes, process-specific cold validation, multiband quantum wells, thermoelectric transport, tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.
 
-The compact card is calibrated at one geometry and fixed body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. Calibration at additional lengths, foundry PDK re-centring and process-specific circuit flicker coefficients require additional data. The Verilog-A source accompanies the cards. Its compiled OSDI parity check awaits an OpenVAF build.
+The compact card represents a single drawn length. SG13 extraction includes two body biases, while the default 250 nm cards use zero body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. SG13G2 corners, narrow-device cold width dependence, junction dynamics and process-specific flicker noise require additional measurements. The SG13 wrapper models integrated layout charge and gate leakage empirically. The Verilog-A source accompanies the cards. Its compiled OSDI parity check awaits an OpenVAF build.
 
 From Rust the same simulator is the crate `electronsim-device`. Use
 `electronsim_device::spec::run` for a typed specification or `run_json`

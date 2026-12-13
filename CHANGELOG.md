@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- SG13G2 re-centring reads IC-CAP DC measurements, benchmarks typical PSP,
+  fits physical MOSFET cross-sections at room temperature and tests them at
+  233 and 398 K. Extracted 130 nm cards run the kit's inverter, NAND and
+  counter at 300, 77 and 4.2 K. The guide reports the measured device errors,
+  cell comparisons and assumptions below 233 K. [Re-centring](docs/guide/device-simulation.md#re-centring-the-sg13g2-low-voltage-mosfets)
+
 - Compact MOSFET extraction can fit saturation output conductance. The
   refitted bulk cards reproduce the grid inverter gain within 20% from 300 K to 4.2 K.
 
