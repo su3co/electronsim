@@ -496,6 +496,19 @@ The largest OpenSTA term is internal power. For example, at 300 K the card libra
 
 The kit names its timing files slow (1.08 V, 125 °C) and fast (1.32 V, −40 °C). The Liberty headers give the operating conditions. The local kit supplies no characterisation deck identifying the exact model include. An inverter sweep tested TT, SS, FF, SF and FS at each reference voltage and temperature. At the slow point, SS gave the lowest median errors on both edges (3.19% rise, 5.10% fall, versus 22.83% and 23.09% for TT). At the fast point, FF also gave the lowest values (3.16% and 4.29%, versus 17.47% and 12.43% for TT). The full-library comparisons use these matching sections. Select them with `cryo_liberty.py --process ss` or `--process ff`. The mixed SF and FS processes use the nominal 1.20 V supply and the typical file's axes because the kit supplies no mixed Liberty reference.
 
+All three full PSP libraries contain 84 cells. Each has 25,039 matched delay values, 25,039 slews, 400 pin capacitances, 2,364 constraints and 626 static-power values. The entries below are the median / 95th percentile absolute percentage differences from the matching kit Liberty. The energy group includes 27,706 matched points at SS, 27,682 at TT and 27,558 at FF. The slow and fast files omit the same 11 unreachable leakage states as typical.
+
+| Quantity | SS, 1.08 V / 125 °C | TT, 1.20 V / 25 °C | FF, 1.32 V / −40 °C |
+|---|---:|---:|---:|
+| Delay | 2.58 / 11.67 | 2.65 / 11.57 | 2.64 / 11.25 |
+| Slew | 1.01 / 14.86 | 1.41 / 14.95 | 1.88 / 15.17 |
+| Pin capacitance | 16.70 / 30.27 | 14.90 / 28.58 | 13.36 / 28.81 |
+| Constraints | 6.51 / 69.43 | 6.42 / 64.54 | 7.42 / 83.76 |
+| Internal energy | 61.78 / 260.80 | 59.62 / 292.50 | 51.62 / 257.14 |
+| Static power | 1.04 / 3.62 | 5.81 / 8.95 | 3.31 / 6.39 |
+
+The delay distributions meet the 5% median and 15% P95 targets at all three operating points. The fast slew tail exceeds the P95 target by 0.17 percentage points. Its falling-edge P95 reaches 16.22%. Capacitance misses the 5% target at all three.
+
 `cryo_process.py --pdk DIR --sections TYPICAL --out OUTPUT` transfers the four PSP process shifts to the calibrated nMOS and pMOS sections. At 300 K, the 130 nm × 10 µm devices use |VDS| = 1.20 V. Threshold is measured at 100 nA/µm and on-current at |VGS| = 1.20 V. The calibration matches the **absolute corner-minus-typical** shift of each quantity, retaining the measured typical-process calibration and its residual errors.
 
 The oxide thickness and external access resistance follow the corner-to-typical ratios of `toxo` and `rsw1`. An effective surface-implant density represents changes to PSP's surface-potential and electrostatic terms (`dphib*` and `ctl`). A multiplier of the silicon saturation velocity represents the residual change in high-field drive, including mobility and velocity terms (`themuo`, `thesat*` and width dependence). These two fitted quantities describe the 130 nm DUT and cannot uniquely identify changes to a fabricated implant or transport coefficient. The external junction area and perimeter capacitances follow `cjorbot`, `cjorsti` and `cjorgat`. The per-side Miller estimate scales inversely with `toxovo`. The gate leakage and the empirical narrow-width threshold correction retain their typical calibrations.
@@ -514,6 +527,23 @@ The 300 K comparisons below list PSP / physical grid at the same biases. The lar
 | ss | p | +78.69 / +78.17 | -41.69 / -41.68 | +0.001% | 1.86e+18 | 0.831 |
 
 All lengths and temperatures use the same physical changes. No cold SG13G2 process-corner device or timing measurements are available. The cold distributions are extrapolations. [Extraction example](../../examples/cryo_process.py)
+
+Across the eight 130 nm corner devices, the largest compact-card error relative to its own grid is 5.29 mV in threshold and 4.56% in on-current at 300 K. At 77 K the corresponding maxima are 1.14 mV and 2.04%, and at 4.2 K they are 6.00 mV and 5.28%. Comparing the cells at exactly 300 K gives the following median / P95 absolute delay differences (%) between card and PSP at the same process and voltage. Each edge uses all reference slews and loads. The FF comparison reaches 26.99% P95 for inverter falling delay.
+
+| Process | Cell | Points per edge | Rise median / P95 | Fall median / P95 |
+|---|---|---:|---:|---:|
+| FF | inv_1 | 49 | 6.03 / 21.03 | 8.02 / 26.99 |
+| FF | nand2_1 | 98 | 5.89 / 20.36 | 9.62 / 22.37 |
+| FF | dfrbp_1 | 147 | 7.40 / 18.54 | 10.69 / 20.04 |
+| FS | inv_1 | 49 | 10.00 / 23.14 | 7.81 / 31.22 |
+| FS | nand2_1 | 98 | 9.84 / 23.20 | 10.87 / 24.50 |
+| FS | dfrbp_1 | 147 | 8.12 / 19.60 | 11.92 / 23.07 |
+| SF | inv_1 | 49 | 8.69 / 24.85 | 3.91 / 10.00 |
+| SF | nand2_1 | 98 | 8.67 / 18.92 | 3.51 / 12.09 |
+| SF | dfrbp_1 | 147 | 6.38 / 13.43 | 9.26 / 16.49 |
+| SS | inv_1 | 49 | 8.91 / 16.70 | 3.05 / 7.34 |
+| SS | nand2_1 | 98 | 8.43 / 16.61 | 3.52 / 10.92 |
+| SS | dfrbp_1 | 147 | 6.58 / 13.03 | 9.85 / 15.59 |
 
 ### Threshold and current-factor mismatch
 
