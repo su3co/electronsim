@@ -699,23 +699,28 @@ fn cryo_instance(model:&RawModel, base:&Card, pairs:&[(String,String)], scope:&m
             serde_json::json!(x)
         };
     }
-    let card:Card=serde_json::from_value(fields)?;
-    card.validate()?;
+    let mut card:Card=serde_json::from_value(fields)?;
     let mut width=card.width_um*1e-6;
     let mut mult=1.;
     for (k,v) in pairs {
         let x=value(v,scope)?;
-        anyhow::ensure!(x.is_finite() && x>0.,"EKV {k} must be finite and positive");
+        anyhow::ensure!(x.is_finite(),"EKV {k} must be finite");
         match k.as_str() {
-            "w" => width=x,
-            "m" => mult=x,
-            "l" => {
+            // delvto shifts the magnitude of threshold for either polarity.
+            // factuo scales the current factor without scaling gate charge.
+            "delvto" => card.vth0+=x,
+            "factuo" if x>0. => card.beta0*=x,
+            "w" if x>0. => width=x,
+            "m" if x>0. => mult=x,
+            "l" if x>0. => {
                 let length=card.length_um.ok_or_else(|| anyhow!("EKV card has no reference length for instance L"))?*1e-6;
                 anyhow::ensure!((x-length).abs()<=1e-12*length,"EKV instance length differs from extracted length {length} m");
             }
+            "w"|"m"|"l"|"factuo" => bail!("EKV {k} must be finite and positive"),
             _ => bail!("unsupported EKV instance parameter {k}"),
         }
     }
+    card.validate()?;
     let scale=mult*(width/(card.width_um*1e-6));
     Ok(Kind::CryoEkv { nodes,card:Box::new(card),scale })
 }

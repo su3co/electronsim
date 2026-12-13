@@ -524,3 +524,28 @@ def test_process_saturation_velocity_scale_changes_high_field_drive():
         assert 0 < slow < typical
     with pytest.raises((RuntimeError,ValueError),match="saturation_velocity_scale"):
         device.grid_current(dict(section,physics=dict(saturation_velocity_scale=0.)),300.,v)
+
+
+@pytest.mark.parametrize("polarity", ["n","p"])
+def test_independent_instance_offsets_change_threshold_and_drive_only(polarity):
+    from electronsim import Circuit
+    root=Path(__file__).resolve().parents[1]/"examples/data/cryo-ekv"
+    card=json.loads((root/f"bulk-{polarity}.json").read_text())
+    sign=1 if polarity=="n" else -1
+    model=device.ekv_model("cold",card)
+    for temp in (300.,4.2):
+        circuit=Circuit(f""".temp {temp-273.15}
+{model}
+M1 d1 g 0 0 cold delvto=-.012 factuo=1.03
+M2 d2 g 0 0 cold
+Vg g 0 {sign*.65}
+V1 d1 0 {sign*.8}
+V2 d2 0 {sign*.8}
+""")
+        op=circuit.op()
+        shifted=dict(card,vth0=card["vth0"]-.012,beta0=card["beta0"]*1.03)
+        for source,params in (("v1",shifted),("v2",card)):
+            expected=device.evaluate_ekv(params,temp,[[sign*.8,sign*.65,0.,0.]])[0]["id"]
+            assert -op[f"i({source})"]==pytest.approx(expected,rel=1e-9,abs=1e-30)
+    with pytest.raises(RuntimeError,match="finite and positive"):
+        Circuit(model+"\nM1 d g 0 0 cold factuo=0")
