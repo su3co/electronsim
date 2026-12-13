@@ -11,8 +11,12 @@ members = [
 ]
 # The GPU kernel crate under kernels/ (cuda-oxide) is a separate standalone
 # project, compiled to PTX by scripts/build_kernels.sh.
-exclude = ["kernels"]
+exclude = ["kernels", "vendor/faer_gmres"]
 default-members = ["crates/electronsim-core", "crates/electronsim-cli"]
+
+# Upstream 0.6.0, with faer's default features disabled in its manifest.
+[patch.crates-io]
+faer_gmres = { path = "vendor/faer_gmres" }
 
 [workspace.package]
 version = "0.1.2"

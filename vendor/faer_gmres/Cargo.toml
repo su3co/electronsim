@@ -1,0 +1,24 @@
+[package]
+name = "faer_gmres"
+description = "GMRES implementation using faer"
+version = "0.6.0"
+edition = "2021"
+repository = "https://github.com/wgurecky/faer-gmres"
+homepage = "https://github.com/wgurecky/faer-gmres"
+keywords = ["faer", "math", "gmres", "sparse"]
+license = "MIT"
+readme = "readme.md"
+exclude = [".github/","examples/"]
+
+[lib]
+name = "faer_gmres"
+path = 'src/lib.rs'
+
+[dependencies]
+assert_approx_eq = "1.1.0"
+num-traits = "0.2.18"
+# The published 0.6.0 manifest enables faer defaults. The solver uses
+# linear algebra and its matrix-free interface, without I/O or random matrices.
+faer = { version = "0.24", default-features = false, features = ["std", "sparse-linalg", "unstable"] }
+faer-traits = "0.24.0"
+reborrow = "0.5.5"
