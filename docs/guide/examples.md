@@ -209,7 +209,8 @@ over the last 100 transient cycles. Set `IHP_PDK` and select `--model psp`
 or `--model card --temperature 4.2`. The 101-stage example uses
 `ring --stages 101`. `periodic_conversion.py ideal`, `sampler` and
 `passive` exercise commutating gain, folded switch noise and the four-FET
-kit mixer.
+kit mixer. `passive` also reports which noise contributions have not settled
+with the number of sidebands (PSP's induced gate noise in this circuit).
 
 `oscillator_phase_noise.py tank` checks the absolute resistor phase-noise
 level at three temperatures. Its `lc` and `ring` cases use the SG13G2

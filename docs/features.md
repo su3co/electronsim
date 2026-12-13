@@ -57,7 +57,7 @@ except its bipolar transistors, which are VBIC models.
 | Sensitivity, distortion | no |
 | Periodic steady state | Shooting for driven and autonomous charge-based lumped circuits |
 | Periodic AC and transfer | driven-orbit sideband gains |
-| Periodic noise | folded per-device spectra on a driven orbit |
+| Periodic noise | folded per-device spectra on a driven orbit; a compiled model's noise built on internal nodes (PSP induced gate noise) does not settle with sidebands in hard-switched circuits |
 | Oscillator phase noise | neutral Floquet adjoint, white and 1/f sources |
 | Driven harmonic balance | yes, one or two tones, including intermodulation |
 | Envelope analysis | no |

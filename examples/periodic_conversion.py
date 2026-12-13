@@ -89,6 +89,15 @@ C2 z 0 100f
     print(model,temp,"conversion",abs(ac),"transient",measured,"error dB",20*np.log10(abs(ac)/measured),
           "SSB NF dB",10*np.log10(noise["inoise"][0]/(4*K*temp*100)),"leading V^2/Hz",contrib,flush=True)
     print(model,temp,"seconds PAC, PNoise, two transients",ac_seconds,noise_seconds,transient_seconds,flush=True)
+    # A noise figure is a result only where every contribution has settled
+    # with the number of sidebands. Repeat with twice as many and name what moved.
+    finer = c.pnoise("y","vrf","lin",1,f,f,2*bands+1,output_band=-1,reference="z")
+    moved = [n for n in noise.names if n.startswith("onoise(") and noise[n][0]>0.01*noise["onoise"][0]
+             and abs(finer[n][0]/noise[n][0]-1)>0.1]
+    settled = finer["onoise"][0]-sum(finer[n][0] for n in moved)
+    print(model,temp,"SSB NF dB with",bands,"and",2*bands+1,"sidebands",10*np.log10(noise["inoise"][0]/(4*K*temp*100)),
+          10*np.log10(finer["inoise"][0]/(4*K*temp*100)),"not settled",moved,
+          "NF dB of the settled terms",10*np.log10(settled/finer["gain2"][0]/(4*K*temp*100)),flush=True)
 
 
 if __name__=="__main__":

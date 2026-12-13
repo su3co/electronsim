@@ -239,6 +239,21 @@ reported OSDI source as one modulated process. Noise integrals involving a
 DC flicker singularity need a physical low-frequency cutoff. Refine both
 the orbit mesh and the number of sidebands to check truncation error.
 
+Check each contribution, not only the total. In the hard-switched
+four-transistor mixer of `examples/periodic_conversion.py passive`, resistor
+and channel noise settle within 3% between 15 and 31 sidebands. With the
+kit's PSP model the `igig` source does not: from 1 to 63 sidebands its share
+of the output moves between 1.3e-17 and 6.6e-17 V²/Hz without settling. PSP
+builds induced gate noise on an internal node whose conductance and source
+density change by tens of orders of magnitude as the transistor turns off,
+and a truncated Fourier series cannot represent that network. The noise
+figure including that term (16.5 to 22.6 dB) is therefore not a result. The
+settled terms give 10.2 dB. The cards have no such source and give 10.3 dB at
+300 K and 8.5 dB at 4.2 K with 63 sidebands. The example repeats the analysis
+with twice the sidebands and names the contributions that moved by more
+than 10%. Oscillator phase noise projects every source in the time domain and
+does not have this limit.
+
 ## Oscillator phase noise
 
 Follow a free-running `.pss` with `.phasenoise offset [offset ...]`.
