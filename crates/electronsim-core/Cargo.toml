@@ -17,6 +17,7 @@ log.workspace = true
 faer.workspace = true
 libloading.workspace = true
 rustfft = "6"
-faer_gmres = "0.6"
+# Upstream solver with faer default features disabled in its manifest.
+faer_gmres = { path = "../../vendor/faer_gmres", version = "0.6.0" }
 rand = { version = "0.9", default-features = false, features = ["std_rng"] }
 rand_distr = "0.5"

@@ -22,3 +22,5 @@ num-traits = "0.2.18"
 faer = { version = "0.24", default-features = false, features = ["std", "sparse-linalg", "unstable"] }
 faer-traits = "0.24.0"
 reborrow = "0.5.5"
+
+[workspace]

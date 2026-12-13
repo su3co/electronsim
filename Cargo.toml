@@ -14,10 +14,6 @@ members = [
 exclude = ["kernels", "vendor/faer_gmres"]
 default-members = ["crates/electronsim-core", "crates/electronsim-cli"]
 
-# Upstream 0.6.0, with faer's default features disabled in its manifest.
-[patch.crates-io]
-faer_gmres = { path = "vendor/faer_gmres" }
-
 [workspace.package]
 version = "0.1.2"
 edition = "2024"
