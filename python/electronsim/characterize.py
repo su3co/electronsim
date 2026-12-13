@@ -660,6 +660,7 @@ class Cell:
         return dict(delay=None if mid is None else (mid-t)/self.c.time,
                     slew=None if hi is None or lo is None else abs(hi-lo)/self.c.time/self.c.derate,
                     power=(supply-(load*self.c.cap*self.c.vdd**2 if rise else 0.))/self.c.energy,
+                    settled_capacitance=charge(eg,pg0,pg1)*(1 if up else -1)/self.c.vdd/self.c.cap,
                     capacitance=-(pin_charge-(t-ramp_start)*pg0-(ramp_end-t)*pg1)*(1 if up else -1)/self.c.vdd/self.c.cap)
 
     @staticmethod
@@ -700,7 +701,7 @@ class Cell:
             raise ValueError("; ".join(reasons))
         return np.reshape(values, shape).tolist()
 
-    def finish(self,data):
+    def finish(self,data,pin_charge_window="ramp"):
         if self.power_events is not None:
             self.event_report=sequential_power.finish(self,data,self.power_events)
         self.runs=sum(r.get("runs",0) for st in data for r in st) + len(data)
@@ -713,7 +714,8 @@ class Cell:
                         values=[-sum(self.values(data,j))*self.c.vdd/self.c.leak for j in refs]
                         owner=arc
                     else:
-                        values=[self.quantities(data,j)["capacitance"] for j in refs]
+                        key="settled_capacitance" if pin_charge_window=="settled" else "capacitance"
+                        values=[self.quantities(data,j)[key] for j in refs]
                         owner=pin
                     if not values: raise ValueError("no reachable state")
                     avg=sum(values)/len(values)
@@ -763,10 +765,12 @@ class Cell:
             self.cell.items=[v for v in self.cell.items if v.name!="cell_leakage_power"]
 
 
-def characterize(reference, cell_file, model_include, temperature, *, osdi=(), cells=None, threads=1, name=None):
+def characterize(reference, cell_file, model_include, temperature, *, osdi=(), cells=None, threads=1, name=None, pin_charge_window="ramp"):
     """Return a Liberty group and measurement report. Temperature is in K."""
     if not (1 <= threads <= 32 and math.isfinite(temperature) and temperature>0):
         raise ValueError("positive temperature and 1 to 32 threads required")
+    if pin_charge_window not in ("ramp","settled"):
+        raise ValueError("pin_charge_window must be ramp or settled")
     start=time.perf_counter()
     lib=copy.deepcopy(reference)
     cfg=Conditions(lib)
@@ -801,7 +805,7 @@ def characterize(reference, cell_file, model_include, temperature, *, osdi=(), c
     result = json.loads(raw)
     records=[]; runs=0
     for plan,data in zip(active,result):
-        plan.finish(data); records+=plan.records; runs+=plan.runs
+        plan.finish(data,pin_charge_window); records+=plan.records; runs+=plan.runs
         if plan.errors:
             errors[plan.cell.label]=plan.errors
             if not plan.records:
@@ -810,4 +814,4 @@ def characterize(reference, cell_file, model_include, temperature, *, osdi=(), c
     return lib,dict(runs=runs,seconds=elapsed,planning_seconds=prepared-start,
                     native_seconds=solved-prepared,reduction_seconds=elapsed-(solved-start),
                     records=records,errors=errors,
-                    sequential_events={p.cell.label:p.event_report for p in active if p.power_events is not None})
+                    pin_charge_window=pin_charge_window,sequential_events={p.cell.label:p.event_report for p in active if p.power_events is not None})

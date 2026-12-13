@@ -84,6 +84,14 @@ def test_batched_slew_and_load_measurements_use_the_reference_units(tmp_path):
     import math
     assert (a,b)==pytest.approx((8*math.log(4),16*math.log(4)),rel=.02)
     assert len(report["records"])>=8
+    # A feedback capacitor sees twice the rail swing after the inverter settles.
+    spice.write_text(spice.read_text().replace("Cin A VSS 2f","Cin A VSS 2f\nCfeedback A Y 1f"))
+    ramp,_=characterize(ref,spice,"",77.)
+    settled,_=characterize(ref,spice,"",77.,pin_charge_window="settled")
+    a,b=(lib.group("cell","inv") for lib in (ramp,settled))
+    assert float(b.group("pin","A").attr("capacitance"))==pytest.approx(4.,rel=.01)
+    assert float(a.group("pin","A").attr("capacitance"))<3.5
+    assert a.group("pin","Y").groups("timing")==b.group("pin","Y").groups("timing")
 
 
 def test_one_bad_batch_point_does_not_stop_its_siblings():
