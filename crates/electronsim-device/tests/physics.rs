@@ -669,7 +669,7 @@ fn joule_heat_flows_through_the_lattice_and_the_contact_to_the_bath() {
     for t in [1.0,4.2,300.] {
         let m = Material::silicon(t,&Physics::default()).unwrap();
         let contacts = [("b".into(),0.01)].into_iter().collect();
-        let mut sim = Simulation::new(device.clone(),m,Controls {thermal:Some(ThermalControls {contacts,thin_film:false}),..Default::default()}).unwrap();
+        let mut sim = Simulation::new(device.clone(),m,Controls {thermal:Some(ThermalControls {contacts,thin_film:false,interface_resistivity:0.}),..Default::default()}).unwrap();
         sim.solve(&[0.005,0.]).unwrap();
         let heat = sim.heat.as_ref().unwrap();
         let hot = heat.temperature[0].unwrap();
@@ -694,7 +694,7 @@ fn the_heated_soi_channel_has_a_measured_scale_of_temperature_rise() {
         mosfet:Mosfet { gate_length:50e-7,well_length:70e-7,junction_spacing:3e-7,..Default::default() },..Default::default() };
     let contacts = ["source","drain","back"].map(|s|(s.to_string(),0.)).into_iter().collect();
     let spec = Spec {temperature:4.2,structure:Structure::Soi(film),physics:Physics::default(),bias:vec![],
-        controls:Controls { thermal:Some(ThermalControls {contacts,thin_film:true}),..Default::default() }};
+        controls:Controls { thermal:Some(ThermalControls {contacts,thin_film:true,interface_resistivity:0.}),..Default::default() }};
     let mut sim = simulation(&spec).unwrap();
     sim.solve(&[0.,0.18927,1.3,0.]).unwrap();
     let heat = sim.heat.as_ref().unwrap();
@@ -716,7 +716,7 @@ fn local_tail_statistics_agree_with_the_uniform_temperature_table() {
     cold.solve(&[0.001,0.]).unwrap();
     use electronsim_device::solve::thermal::ThermalControls;
     let contacts = [("a".into(),0.),("b".into(),0.)].into_iter().collect();
-    let mut hot = Simulation::new(d,spec(),Controls { thermal:Some(ThermalControls {contacts,thin_film:false}),..Default::default() }).unwrap();
+    let mut hot = Simulation::new(d,spec(),Controls { thermal:Some(ThermalControls {contacts,thin_film:false,interface_resistivity:0.}),..Default::default() }).unwrap();
     hot.solve(&[0.001,0.]).unwrap();
     assert!((hot.terminals()[0].current/cold.terminals()[0].current-1.).abs()<1e-3);
     assert!(hot.heat.unwrap().iterations>1);

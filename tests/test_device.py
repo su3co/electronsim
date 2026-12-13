@@ -192,3 +192,13 @@ def test_a_frozen_substrate_relaxes_on_its_own_time_scale():
             assert 0.35 < fraction < 0.45
         else:
             assert fraction == pytest.approx(1., rel=0.01)
+
+
+def test_a_silicon_oxide_heat_boundary_has_a_nonnegative_resistivity():
+    layers = [{"material": "silicon", "thickness": 1e-5, "donors": 1e18},
+              {"material": "oxide", "thickness": 1e-6}]
+    thermal = {"contacts": {"bottom": 0}, "interface_resistivity": 2e-4}
+    r = device.stack(4.2, layers, [{}], controls={"thermal": thermal})
+    np.testing.assert_allclose(r.lattice_temperature(), 4.2)
+    with pytest.raises(RuntimeError, match="interface_resistivity"):
+        device.stack(4.2, layers, [{}], controls={"thermal": dict(thermal, interface_resistivity=-1.)})

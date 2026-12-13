@@ -236,7 +236,8 @@ classical isothermal transport.
 |---|---|
 | `controls.thermal.contacts` | Map of electrode names to resistance to the temperature bath in K/W (K cm²/W for a stack). Zero fixes an electrode at the bath temperature. Other surfaces are adiabatic. |
 | `controls.thermal.thin_film` | Use the silicon film conductivity fit when true. The default uses high-purity bulk silicon. |
-| `result.lattice_temperature()` | Temperature in K with axes (bias, y, x). Void nodes are NaN. |
+| `controls.thermal.interface_resistivity` | Si/insulator boundary resistance times area (K cm²/W). Positive values allow a temperature jump across each interface. Zero, the default, gives a continuous temperature. |
+| `result.lattice_temperature()` | Temperature in K with axes (bias, y, x). Void nodes are NaN. At an interface the array reports the silicon-side temperature. |
 | `result.heat()` | Per-bias terminal electrical power, lattice dissipation and heat flow to each sink in W (W/cm² for stacks), outer iterations, and mean front-interface temperature under the gate when present. |
 
 The steady heat equation shares the electrical grid. Dissipation comes from each carrier's
@@ -247,7 +248,7 @@ uses a prescribed bath and covers lattice temperatures of 1–573 K.
 
 Bulk silicon uses log interpolation of the published high-purity conductivity table. Every insulating cell uses vitreous SiO₂ thermal conductivity, including a layer with custom electrical permittivity. The thin-film silicon fit was calibrated for a 6 nm film and
 extrapolated by its authors at low temperature. The 1 K point of the bulk silicon table is
-also an extrapolation. Contact resistances and boundary scattering depend on the process.
+also an extrapolation. A finite boundary conductance couples the two material temperatures through the interface length times device width. The oxide side conducts along the interface independently. Electrode resistances apply to the full device width. To use an area-specific source or drain value, divide it by the physical area of that contact. Contact resistances and boundary scattering depend on the process.
 [Bulk silicon, p. 394](https://doi.org/10.1063/1.3253100) ·
 [Vitreous SiO₂](https://doi.org/10.1103/PhysRevB.4.2029) ·
 [Thin-film silicon, Eq. 6](https://arxiv.org/abs/2309.04199)
@@ -268,12 +269,13 @@ also an extrapolation. Contact resistances and boundary scattering depend on the
 
 - Both channel polarities reproduce hand-interpolated constant-current and maximum-gm thresholds, gm/Id, swing and DIBL. The temperature-sweep test compares extracted values with independent runs at both drain biases.
 - Low-frequency electrode charge response reproduces the static capacitance matrix within 1%. A finite trap time of 100 µs produces dispersion around 1.59 kHz. A 10 mV gate step transfers 5.705 and 6.432 nC/cm² at 300 K and 4.2 K respectively, in agreement with the static gate-charge differences. The cold test includes minority densities below 10⁻³⁰⁰ cm⁻³.
-- The lattice heat balance passes at bath temperatures of 1, 4.2 and 300 K. In an 11 nm SOI film on 145 nm of buried oxide with source, drain and back held at 4.2 K, the calculated mean channel rise is 38.4 K at 0.100 mW/µm and 83.4 K at 0.501 mW/µm. The corresponding experimental rises are about 44 and 169 K. The ideal-contact model underestimates heating at the higher power. [Triantopoulos et al., Fig. 5(a)](https://doi.org/10.1109/TED.2019.2919924)
+- A silicon/oxide stack carrying a prescribed heat flux reproduces the analytical interface temperature jump to relative error below 1e-9.
+- The lattice heat balance passes at bath temperatures of 1, 4.2 and 300 K. In an 11 nm SOI film on 145 nm of buried oxide with source, drain and back held at 4.2 K, the calculated mean channel rise is 38.4 K at 0.100 mW/µm and 83.4 K at 0.501 mW/µm. The corresponding experimental rises are about 44 and 169 K. For the 10 µm-wide device, assigning each 45 nm-long source/drain contact 35,556 K/W, the back 488 K/W, and each internal Si/oxide interface 2e-4 K cm²/W gives rises of 41.1, 116.4 and 215.6 K at 0.1, 0.5 and 1 mW/µm. The measurements are 44, 169 and 255 K. The middle point misses the 25% target. The source/drain value uses an independently published UTBB contact resistivity. Its extrapolation to 4.2 K and the contact footprint are process assumptions. [Costa et al.](https://doi.org/10.29292/jics.v15i2.194) · [Triantopoulos et al., Fig. 5(a)](https://doi.org/10.1109/TED.2019.2919924)
 
 ## What it does not do yet
 
 The device solver covers silicon in two dimensions on the CPU. Open areas
-include process-specific calibration, multiband quantum wells, thermoelectric transport, tunnelling, impact ionisation and noise.
+include raised source/drain and metal interconnect thermal meshes, process-specific calibration, multiband quantum wells, thermoelectric transport, tunnelling, impact ionisation and noise.
 
 From Rust the same simulator is the crate `electronsim-device`. Use
 `electronsim_device::spec::run` for a typed specification or `run_json`

@@ -20,7 +20,8 @@
   support terminal admittance, complex electrode charge response, gate capacitance versus frequency, current-gain
   cutoff, finite trap response and adaptive second-order voltage-step transients.
   Optional self-consistent DC lattice heating reports the temperature field,
-  electrical dissipation and heat delivered to each thermal contact.
+  electrical dissipation and heat delivered to each thermal contact. An optional
+  area-specific Si/oxide thermal resistance resolves the interface temperature jump.
   Constant mobility remains selectable. Optional donor and acceptor
   interface states contribute sheet charge, and a normal subband solver
   adds quantum confinement. Results include effective mobility, contact

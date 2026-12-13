@@ -13,6 +13,10 @@ pub struct ThermalControls {
     /// Use the boundary-limited silicon conductivity of a thin SOI film.
     #[serde(default)]
     pub thin_film: bool,
+    /// Area-specific Si/insulator thermal boundary resistance in K cm²/W.
+    /// Zero enforces temperature continuity. The electrical grid is unchanged.
+    #[serde(default)]
+    pub interface_resistivity: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -51,7 +55,18 @@ fn oxide(t:f64) -> f64 {
         (123.,0.84),(173.,1.05),(273.,1.32),(298.,1.37),(373.,1.48),(473.,1.59),(573.,1.71)])
 }
 
+enum Conductor { Silicon, Oxide, Interface }
+
+struct ThermalLink {
+    a:usize,
+    b:usize,
+    factor:f64,
+    material:Conductor,
+}
+
 struct ThermalGrid {
+    links: Vec<ThermalLink>,
+    contact_of: Vec<usize>,
     index: Vec<usize>,
     contact: Vec<Option<(usize,f64)>>,
     matrix: Stamps,
@@ -60,7 +75,29 @@ struct ThermalGrid {
 impl ThermalGrid {
     fn new(sim:&Simulation, settings:&ThermalControls) -> Result<Self> {
         ensure!(!settings.contacts.is_empty(),"thermal conduction needs a bath contact");
-        let mut index = vec![NONE;sim.device.nodes()];
+        let rb = settings.interface_resistivity;
+        ensure!(rb.is_finite() && rb>=0., "interface_resistivity must be finite and nonnegative");
+        // On a resistive boundary, each material has its own temperature
+        // at the same position. Only the silicon side feeds the carriers.
+        let mut oxide_side:Vec<_> = (0..sim.device.nodes()).collect();
+        let mut contact_of = sim.contact_of.clone();
+        let mut links = Vec::new();
+        if rb>0. {
+            for (i,&face) in sim.geometry.interface_length.iter().enumerate().filter(|(_,face)| **face>0.) {
+                oxide_side[i] = contact_of.len();
+                let electrode = sim.contact_of[i];
+                if sim.device.contacts.get(electrode).is_some_and(|c| c.barrier.is_some()) {
+                    contact_of[i]=NONE;
+                    contact_of.push(electrode);
+                } else { contact_of.push(NONE); }
+                links.push(ThermalLink { a:i,b:oxide_side[i],factor:face*sim.device.width/rb,material:Conductor::Interface });
+            }
+        }
+        for e in &sim.geometry.edges {
+            if e.c_semi>0. { links.push(ThermalLink { a:e.a,b:e.b,factor:sim.device.width*e.c_semi,material:Conductor::Silicon }); }
+            if e.c_insulator>0. { links.push(ThermalLink { a:oxide_side[e.a],b:oxide_side[e.b],factor:sim.device.width*e.c_insulator,material:Conductor::Oxide }); }
+        }
+        let mut index = vec![NONE;contact_of.len()];
         let mut contact = vec![None;sim.bias.len()];
         let mut n = 0;
         for (name,&r) in &settings.contacts {
@@ -68,12 +105,12 @@ impl ThermalGrid {
             ensure!(r.is_finite() && r>=0.0,"invalid thermal resistance at {name}");
             let idx = if r==0.0 {NONE} else {n+=1; n-1};
             contact[k] = Some((idx,r));
-            for &i in &sim.device.contacts[k].nodes { index[i] = idx; }
         }
         for (i,id) in index.iter_mut().enumerate() {
-            if sim.geometry.exists[i] && contact.get(sim.contact_of[i]).copied().flatten().is_none() { *id=n; n+=1; }
+            if let Some((idx,_)) = contact.get(contact_of[i]).copied().flatten() { *id=idx; }
+            else if sim.geometry.exists.get(i).copied().unwrap_or(true) { *id=n; n+=1; }
         }
-        Ok(Self { index, contact, matrix:Stamps::new(n) })
+        Ok(Self { links, contact_of, index, contact, matrix:Stamps::new(n) })
     }
 
     fn conduction(&mut self, sim:&Simulation, rise:&[f64], watts:&[f64], film:bool) -> Result<(Vec<f64>, BTreeMap<String,f64>)> {
@@ -81,21 +118,21 @@ impl ThermalGrid {
         let mut leaving = vec![0.0;sim.bias.len()];
         for (i,&power) in watts.iter().enumerate() {
             if self.index[i]!=NONE { rhs[self.index[i]]+=power; }
-            if sim.contact_of[i]!=NONE { leaving[sim.contact_of[i]]+=power; }
+            if self.contact_of[i]!=NONE { leaving[self.contact_of[i]]+=power; }
         }
         self.matrix.begin();
-        for e in &sim.geometry.edges {
+        for e in &self.links {
             let (a,b) = (self.index[e.a],self.index[e.b]);
             // Midpoint conductivity integrates Fourier's law on each edge.
             // Adjacent silicon and oxide half faces conduct in parallel.
             let t = sim.material.t+0.5*(rise[e.a]+rise[e.b]);
-            let g = sim.device.width*(e.c_semi*silicon(t,film)+e.c_insulator*oxide(t));
+            let g = e.factor*match e.material { Conductor::Silicon => silicon(t,film), Conductor::Oxide => oxide(t), Conductor::Interface => 1. };
             for (i,j,from,to) in [(a,b,e.a,e.b),(b,a,e.b,e.a)] {
                 if i!=NONE && i!=j {
                     self.matrix.add(i,i,g);
                     if j!=NONE { self.matrix.add(i,j,-g); }
                 }
-                let k = sim.contact_of[from];
+                let k = self.contact_of[from];
                 if k!=NONE { leaving[k] += g*(rise[to]-rise[from]); }
             }
         }
@@ -104,7 +141,7 @@ impl ThermalGrid {
             if let Some((idx,r)) = *c {
                 let watts = if r>0.0 {
                     self.matrix.add(idx,idx,1.0/r);
-                    rise[sim.device.contacts[k].nodes[0]]/r
+                    rise[self.contact_of.iter().position(|&c| c==k).unwrap()]/r
                 } else { leaving[k] };
                 out.insert(sim.device.contacts[k].name.clone(),watts);
             }
@@ -181,12 +218,13 @@ impl Simulation {
         sim.bias.clone_from(&self.bias);
         sim.state.clone_from(&self.state);
         if !self.local.is_empty() { sim.lattice(&temp)?; }
+        rise.resize(grid.index.len(),0.0);
         let mut effort = sim.solve_bias(to)?;
         for iteration in 1..=sim.controls.max_iterations {
             let power = sim.power_density_boxes();
             let joule:f64 = power.iter().sum();
             let (target,out) = grid.conduction(&sim,&rise,&power,settings.thin_film)?;
-            let error = target.iter().zip(&rise).zip(&temp).map(|((a,b),t)| (a-b).abs()/t).fold(0.,f64::max);
+            let error = target.iter().zip(&rise).map(|(a,b)| (a-b).abs()/(sim.material.t+b)).fold(0.,f64::max);
             let lost:f64 = out.values().sum();
             // Retain the rise separately even when adding it to the bath
             // rounds to the bath itself.
@@ -200,9 +238,11 @@ impl Simulation {
             // Limit the first cold iteration when the hot conductivity will
             // be orders of magnitude larger than the bath conductivity.
             let damp = (0.6/error).min(0.65);
-            for ((r,t),target) in rise.iter_mut().zip(&mut temp).zip(target) {
+            for (r,target) in rise.iter_mut().zip(target) {
                 *r += damp*(target-*r);
-                *t = sim.material.t + *r;
+                }
+            for (t,r) in temp.iter_mut().zip(&rise) {
+                *t = sim.material.t + r;
             }
             sim.lattice(&temp)?;
             let before = sim.factorisations;
@@ -211,5 +251,31 @@ impl Simulation {
             sim.refresh_mobility();
         }
         bail!("electrical and thermal solutions did not settle")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::{Spec, simulation};
+
+    #[test]
+    fn a_heat_flux_produces_the_prescribed_interface_temperature_jump() {
+        let spec:Spec = serde_json::from_str(r#"{"temperature":300,"structure":{"stack":{"layers":[
+            {"material":"silicon","thickness":1e-5,"donors":1e18},{"material":"oxide","thickness":1e-6}]}},"bias":[]}"#).unwrap();
+        let sim = simulation(&spec).unwrap();
+        let rb = 2e-4;
+        let settings = ThermalControls { contacts:[("bottom".into(),0.)].into(),thin_film:false,interface_resistivity:rb };
+        let mut grid = ThermalGrid::new(&sim,&settings).unwrap();
+        let mut watts = vec![0.;sim.device.nodes()];
+        let flux = 123.;
+        for &i in &sim.device.contacts[0].nodes { watts[i]=0.5*flux; }
+        let cold = vec![0.;grid.index.len()];
+        let (rise,_) = grid.conduction(&sim,&cold,&watts,false).unwrap();
+        for e in grid.links.iter().filter(|e| matches!(e.material,Conductor::Interface)) {
+            assert!(((rise[e.a]-rise[e.b])/(rb*flux)-1.).abs()<1e-9);
+        }
+        let (_,out) = grid.conduction(&sim,&rise,&watts,false).unwrap();
+        assert!((out["bottom"]/flux-1.).abs()<0.001);
     }
 }
