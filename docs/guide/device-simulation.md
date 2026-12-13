@@ -350,6 +350,33 @@ In a measured 160 nm bulk nMOS, cooling from 300 to 4 K raised threshold from 0.
 
 At 77 K, measurements on the 130 nm SKY130 process also show larger maximum on-current for an 8 µm nMOS and a 2 µm pMOS at 1.85 V. The SG13 short-device grids give increases of 22% and 27% at 1.2 V. [Beall et al., Fig. 2](https://doi.org/10.1088/1748-0221/21/11/P11014)
 
+### Transfer of the process description across gate lengths
+
+After calibration, `--check-lengths OUTPUT` changes the grid gate length by the change in drawn length. This preserves the electrical-length offset, work function, doping profile, oxide, mobility and contact resistances. The nearest 10 µm-wide measurements for 150, 180, 250, 500, 700 and 1000 nm are respectively 150, 180, 180, 500, 500 and 1200 nm. The table compares identical inversion-polarity biases for the grid and typical PSP. Each entry gives strong-current RMS error (%) / weak-current RMS error (decades). The command also reports opposite-polarity leakage, exclusions and sample counts.
+
+| Nominal K | Measured L (nm) | MOS | Grid transfer | PSP transfer | Grid output | PSP output |
+|---:|---:|---|---:|---:|---:|---:|
+| 233 | 130 | n | 26.06 / 1.312 | 19.97 / 0.283 | 27.93 / 1.109 | 25.90 / 0.269 |
+| 233 | 130 | p | 18.48 / 0.763 | 14.57 / 0.244 | 15.18 / 0.231 | 18.52 / 0.299 |
+| 233 | 180 | n | 58.11 / 2.711 | 13.35 / 0.219 | 66.10 / 2.485 | 14.65 / 0.102 |
+| 233 | 180 | p | 54.12 / 2.424 | 21.26 / 0.298 | 59.74 / 2.033 | 24.53 / 0.361 |
+| 300 | 130 | n | 22.87 / 0.628 | 16.38 / 0.221 | 20.52 / 0.653 | 14.60 / 0.136 |
+| 300 | 130 | p | 13.35 / 0.209 | 13.39 / 0.158 | 11.02 / 0.168 | 17.27 / 0.224 |
+| 300 | 150 | n | 32.55 / 0.957 | 31.60 / 0.409 | 38.64 / 0.929 | 26.09 / 0.300 |
+| 300 | 150 | p | 38.64 / 1.048 | 21.76 / 0.221 | 41.70 / 0.989 | 25.37 / 0.329 |
+| 300 | 180 | n | 54.66 / 1.810 | 24.55 / 0.299 | 62.42 / 1.747 | 22.24 / 0.221 |
+| 300 | 180 | p | 53.28 / 1.669 | 22.92 / 0.235 | 58.60 / 1.573 | 26.29 / 0.323 |
+| 300 | 500 | n | 77.34 / 3.672 | 41.84 / 0.355 | 83.25 / 3.606 | 53.31 / 0.350 |
+| 300 | 500 | p | 68.55 / 2.608 | 10.43 / 0.230 | 75.47 / 2.466 | 13.42 / 0.265 |
+| 300 | 1200 | n | 81.17 / 4.204 | 34.13 / 0.384 | 85.54 / 4.075 | 50.47 / 0.357 |
+| 300 | 1200 | p | 70.25 / 2.810 | 5.06 / 0.193 | 74.85 / 2.566 | 5.41 / 0.181 |
+| 398 | 130 | n | 24.09 / 0.259 | 36.82 / 0.263 | 18.93 / 0.285 | 25.58 / 0.164 |
+| 398 | 130 | p | 10.19 / 0.099 | 8.35 / 0.288 | 8.81 / 0.113 | 8.77 / 0.079 |
+| 398 | 180 | n | 47.87 / 1.170 | 58.54 / 0.425 | 55.31 / 1.118 | 56.65 / 0.396 |
+| 398 | 180 | p | 51.16 / 1.202 | 15.48 / 0.351 | 56.32 / 1.152 | 18.68 / 0.154 |
+
+The laterally uniform channel implant increasingly overestimates the threshold as length grows. At 500 nm and 300 K the nMOS threshold at 1.2 V drain bias is 418 mV in the grid versus 199 mV measured, with 129 versus 255 µA/µm on-current. The short-device implant extends across the entire longer channel, while the independently calibrated 10 µm section uses the background doping. The measurements constrain the missing length dependence but do not determine a unique lateral dopant profile. The cold cards inherit this systematic error.
+
 ### Standard cells
 
 Run `python examples/cryo_recenter.py --pdk DIR` to compare the extracted cards and typical PSP in the kit's unchanged cells. The substitution scales the transistor by total width, corrects threshold for measured finger-width dependence, and adds area and perimeter junction charge, Miller fringe capacitance and empirical gate current. The corrections come from the 300 K transistor and junction fixtures and the process specification. Their temperature dependence below 233 K is unmeasured. [Substitution file and provenance](../../examples/data/sg13-cryo)
