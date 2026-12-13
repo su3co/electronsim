@@ -176,3 +176,14 @@ def test_room_temperature_cell_delays_and_static_supply_currents_meet_the_psp_ta
     assert np.all((ratio>=.5) & (ratio<=2.))
     if cell=="counter":
         assert card["counts"] == psp["counts"] == [(i+1)%16 for i in range(18)]
+
+
+def test_changing_drawn_length_keeps_the_calibrated_process():
+    import runpy
+    script = runpy.run_path(str(Path(__file__).resolve().parents[1]/"examples/cryo_recenter.py"))
+    short = dict(structure=dict(gate_length=70e-7, overlap=2e-7), barrier_shift=.05)
+    extended = script["section_at_length"](short, .25)
+    assert extended["structure"]["gate_length"] == pytest.approx(190e-7)
+    assert short["structure"]["gate_length"] == 70e-7
+    assert extended["structure"]["overlap"] == short["structure"]["overlap"]
+    assert extended["barrier_shift"] == short["barrier_shift"]

@@ -214,22 +214,48 @@ def transfer_figures(vg, ids, width, sign):
     return threshold, 500*(threshold-crossing(-9)), np.interp(1.2, gate, sign*ids/width)*1e6
 
 
-def validate(pdk, pol, sections):
+# Drawn lengths in the SG13G2 low-voltage standard-cell schematics (nm).
+CELL_LENGTHS = {"n": (130, 150, 180, 500, 700, 1000),
+                "p": (130, 150, 250, 500, 700, 1000)}
+
+
+def section_at_length(short, length_um):
+    """Keep the calibrated electrical-minus-drawn length offset, in cm."""
+    structure = short["structure"].copy()
+    structure["gate_length"] += (length_um - .13)*1e-4
+    return dict(short, structure=structure)
+
+
+def length_measurements(pdk, pol):
+    wide = [m for m in measurements(pdk, pol)
+            if np.isclose(m.width_um, 10.) and m.instance["ng"] == 1
+            and round(m.temperature) in (233, 300, 398)]
+    measured = {round(m.length_um, 6) for m in wide if round(m.temperature) == 300}
+    nearest = {min(measured, key=lambda l: (abs(l-nm/1000), l)) for nm in CELL_LENGTHS[pol]}
+    return [m for m in wide if round(m.length_um, 6) in nearest]
+
+
+def validate(pdk, pol, sections, *, lengths=False):
     """Predict the warm sweeps at their recorded external biases, without refitting."""
     sign = 1 if pol == "n" else -1
     totals = defaultdict(lambda: np.zeros(6))
     tasks = []
-    for t in (300, 233, 398):
-        for ref in reference_files(pdk, pol, t):
-            dut = ref.path.name.split("~")[1]
-            for path in sorted(ref.path.parent.glob(f"*~{dut}~dc_idv*~{t}K.mdm")):
-                m = read_mdm(path)
-                for c in m.curves:
-                    tasks.append((t, m, c))
+    if lengths:
+        files = length_measurements(pdk, pol)
+    else:
+        files = []
+        for t in (300, 233, 398):
+            for ref in reference_files(pdk, pol, t):
+                dut = ref.path.name.split("~")[1]
+                files.extend(read_mdm(path) for path in sorted(ref.path.parent.glob(f"*~{dut}~dc_idv*~{t}K.mdm")))
+    for m in files:
+        for c in m.curves:
+            tasks.append((round(m.temperature), m, c))
 
     def simulate(task):
         t, m, curve = task
-        section = sections["long" if m.length_um > 1 else "short"]
+        section = (section_at_length(sections["short"], m.length_um) if lengths
+                   else sections["long" if m.length_um > 1 else "short"])
         return device.grid_current(section, m.temperature, curve["volts"])
 
     library = pdk/"libs.tech/ngspice/osdi/psp103.osdi"
@@ -239,7 +265,7 @@ def validate(pdk, pol, sections):
             transfer = np.ptp(v[:, 1]) > 0
             kind = "transfer" if transfer else "output"
             predictions = {"grid": ids}
-            if t == 300 and library.is_file():
+            if (t == 300 or lengths) and library.is_file():
                 predictions["PSP"] = psp_current(pdk, library, m, curve)
             inversion = sign*(v[:, 1]-v[:, 2]) >= 0
             for region, mask in (("inversion", inversion), ("opposite", ~inversion)):
@@ -310,24 +336,24 @@ def cold_curves(section):
         return list(pool.map(simulate, jobs))
 
 
-def extract_card(curves, pol):
+def extract_card(curves, pol, length_um=.13):
     """Fit the 10 µm-wide reference with the standard cells' drawn length."""
     start = dict(polarity=pol, vth0=.5, tail_ev=.003, beta0=.04 if pol=="n" else .015,
                  cox_wl=1.7e-14, overlap=2e-15, dibl=.02)
-    fit = device.extract_ekv(curves, initial=start, width_um=10., length_um=.13, fit_gm_over_id=True)
+    fit = device.extract_ekv(curves, initial=start, width_um=10., length_um=length_um, fit_gm_over_id=True)
     if not fit["converged"]:
         raise RuntimeError(fit["termination"])
     # Strong drain coupling in a short channel can leave no output secant
     # below the extractor's 10% incremental/chord conductance criterion.
     try:
-        fit = device.extract_ekv(curves, initial=fit["card"], width_um=10., length_um=.13,
+        fit = device.extract_ekv(curves, initial=fit["card"], width_um=10., length_um=length_um,
                                  fit_gm_over_id=True, fit_gds=True)
     except RuntimeError as err:
         if "fit_gds needs saturation output intervals" not in str(err):
             raise
         print(pol, "No qualifying saturation secants. Retaining the current and Cgg fit.")
     if not fit["converged"] and fit["termination"] == "maximum number of iterations reached":
-        fit = device.extract_ekv(curves, initial=fit["card"], width_um=10., length_um=.13,
+        fit = device.extract_ekv(curves, initial=fit["card"], width_um=10., length_um=length_um,
                                  fit_gm_over_id=True, fit_gds=True)
     if not fit["converged"]:
         raise RuntimeError(fit["termination"])
@@ -566,15 +592,21 @@ if __name__ == "__main__":
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--baseline", action="store_true", help="compare all recorded warm sweeps with typical PSP")
     actions.add_argument("--calibrate", type=Path, metavar="DIR", help="fit the grid at 300 K and save its cross-sections in DIR")
+    actions.add_argument("--check-lengths", type=Path, metavar="DIR",
+                         help="check the same process at the nearest measured standard-cell lengths")
     actions.add_argument("--extract", type=Path, metavar="DIR", help="read section-n/p.json from DIR and fit 300/77/4.2 K cards there")
     actions.add_argument("--profile-trials", type=Path, metavar="DIR",
                          help="compare short-device implant profiles starting from the calibrated sections in DIR")
     args = parser.parse_args()
     pdk = args.pdk.resolve()
-    if not (args.extract or args.calibrate or args.baseline or args.profile_trials):
+    if not (args.extract or args.calibrate or args.baseline or args.profile_trials or args.check_lengths):
         benchmark_cells(pdk, Path(__file__).resolve().parent/"data/sg13-cryo")
     elif (pdk/"libs.doc/meas/MOS").is_dir():
-        if args.profile_trials:
+        if args.check_lengths:
+            for pol in ("n", "p"):
+                sections = json.loads((args.check_lengths/f"section-{pol}.json").read_text())
+                validate(pdk, pol, sections, lengths=True)
+        elif args.profile_trials:
             for pol, name, settings in (("n", "pocket", {"pocket": True}),
                                         ("p", "15nm", {"implant_nm": 15.}),
                                         ("p", "30nm", {"implant_nm": 30.})):
