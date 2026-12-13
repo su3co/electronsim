@@ -114,12 +114,10 @@ fn measure(circuit:&Circuit, bias:&[f64], indices:&[usize], p:&Point, offset:f64
             Some(Waveform::Pwl{points})=>points,None=>vec![(0.,src.dc)],_=>bail!("unexpected pulse source waveform")
         };
         let (t,r)=(pulse.center,pulse.ramp);
-        ensure!(offset>=0. && r>0. && points.last().unwrap().0<t-r/2. && points.last().unwrap().1==v(0.),"invalid pulse prefix");
+        ensure!(offset>=r && r>0. && points.last().unwrap().0<t-r/2. && points.last().unwrap().1==v(0.),"invalid full-swing pulse");
         points.push((t-r/2.,v(0.)));
-        if offset<=r {
-            points.push((t+offset/2.,v(0.5+offset/(2.*r))));
-        } else {
-            points.push((t+r/2.,v(1.)));
+        points.push((t+r/2.,v(1.)));
+        if offset>r {
             points.push((t+offset-r/2.,v(1.)));
         }
         points.push((t+offset+r/2.,v(0.)));
@@ -153,7 +151,11 @@ fn point(c:&Circuit,bias:&[f64],names:&[String],p:&Point,runs:&mut usize) -> Res
         return Ok(json!({"values":v,"runs":runs}));
     };
     ensure!(s.low<s.high && s.resolution>0., "invalid constraint bracket");
-    let (mut lo,mut hi)=(s.low,s.high);
+    // Two full-swing linear edges of specified slope require at least one
+    // ramp duration between their midpoints. Directly test that shortest
+    // pulse: if it captures, there is no shorter admissible waveform.
+    let (mut lo,mut hi)=(p.pulse.as_ref().map_or(s.low,|p|s.low.max(p.ramp)),s.high);
+    ensure!(lo<hi,"constraint bracket is shorter than the full-swing ramp");
     let reference=trial(hi)?;
     let delay=|v:&[Option<f64>]| Some(v.get(1).copied().flatten()? - v.first().copied().flatten()?);
     let limit=if s.quiet.is_some() {0.} else {
@@ -164,7 +166,10 @@ fn point(c:&Circuit,bias:&[f64],names:&[String],p:&Point,runs:&mut usize) -> Res
         v.first().copied().flatten().is_some_and(|x| sign*(x-threshold)>=0.)
     } else {delay(v).is_some_and(|d| d<=limit)};
     ensure!(passes(&reference),"safe end of constraint bracket failed");
-    ensure!(!passes(&trial(lo)?),"unsafe end of constraint bracket passed");
+    if passes(&trial(lo)?) {
+        ensure!(p.pulse.as_ref().is_some_and(|p|lo==p.ramp),"unsafe end of constraint bracket passed");
+        return Ok(json!({"values":[lo],"runs":runs}));
+    }
     while hi-lo>s.resolution {
         let mid=(hi+lo)*0.5;
         if mid==hi || mid==lo {break;}

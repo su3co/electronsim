@@ -335,8 +335,7 @@ class Cell:
                     try:
                         self.table(pin,arc,tab,src,kind,when)
                     except (ValueError,IndexError,KeyError) as e:
-                        self.report(name,src,str(e))
-                        self.dest.append((pin,arc,tab,[],None))
+                        self.dest.append((pin,arc,tab,str(e),None))
             if name in self.inputs:
                 for direction in ("rise","fall"):
                     refs=[]
@@ -523,6 +522,37 @@ class Cell:
             raise ValueError(item["error"])
         return item["values"]
 
+    def measured_table(self, data, tab, refs, shape):
+        constraint = tab.name.endswith("_constraint")
+        if tab.name.startswith("cell_"):
+            key = "delay"
+        elif tab.name.endswith("_transition"):
+            key = "slew"
+        else:
+            key = "power"
+        values, failures = [], {}
+        for k, experiments in enumerate(refs):
+            coord = divmod(k, shape[1])
+            try:
+                if not experiments:
+                    raise ValueError("no sensitising state")
+                if constraint:
+                    measured = [self.values(data,j)[0]/self.c.time for j in experiments]
+                else:
+                    measured = [self.quantities(data,j)[key] for j in experiments]
+                if any(x is None or not math.isfinite(x) for x in measured):
+                    raise ValueError("missing output crossing")
+                values.append(float(np.mean(measured)) if key == "power" and not constraint else max(measured))
+            except (ValueError, KeyError) as e:
+                failures.setdefault(str(e), []).append(coord)
+        if failures:
+            reasons = []
+            for why, points in failures.items():
+                where = f"all {len(refs)} points" if len(points) == len(refs) else "points " + ", ".join(map(str, points))
+                reasons.append(f"{where}: {why}")
+            raise ValueError("; ".join(reasons))
+        return np.reshape(values, shape).tolist()
+
     def finish(self,data):
         self.runs=sum(r.get("runs",0) for st in data for r in st) + len(data)
         remove=set()
@@ -547,34 +577,23 @@ class Cell:
                                 item.args=[format(min(values),".12g"),format(max(values),".12g")]
                     continue
                 if not shape:
-                    raise ValueError("table planning failed")
+                    raise ValueError(refs)
                 if refs=="unreachable":
                     tab.set_rows([[0.]])
                     continue
                 reference=tab.rows()
-                values=[]
-                for k,experiments in enumerate(refs):
-                    coord=divmod(k,shape[1])
-                    if not experiments: raise ValueError(f"no sensitising state at {coord}")
-                    key="delay" if tab.name.startswith("cell_") else "slew" if tab.name.endswith("_transition") else "power"
-                    try:
-                        if tab.name.endswith("_constraint"):
-                            measured=[self.values(data,j)[0]/self.c.time for j in experiments]
-                        else:
-                            measured=[self.quantities(data,j)[key] for j in experiments]
-                    except ValueError as e:
-                        raise ValueError(f"point {coord}: {e}") from e
-                    if any(x is None or not math.isfinite(x) for x in measured):
-                        raise ValueError(f"missing output crossing at point {k}")
-                    values.append(float(np.mean(measured)) if key=="power" and not tab.name.endswith("_constraint") else max(measured))
-                new=np.reshape(values,shape).tolist()
+                new=self.measured_table(data,tab,refs,shape)
                 for i,row in enumerate(new):
                     for j,x in enumerate(row):
                         self.records.append(Record(self.cell.label,name,arc.attr("related_pin",pin.label),arc.attr("when",""),
                                                    tab.name,i,j,reference[i][j],x,arc.attr("timing_type","")))
                 tab.set_rows(new)
             except (ValueError,KeyError) as e:
-                self.report(name,arc.attr("related_pin",name) if arc else name,f"{getattr(tab,'name',tab)}: {e}")
+                kind = arc.attr("timing_type", arc.name) if arc else "pin"
+                when = arc.attr("when") if arc else None
+                condition = f" when {when}" if when else ""
+                self.report(name,arc.attr("related_pin",name) if arc else name,
+                            f"{kind}{condition} {getattr(tab,'name',tab)}: {e}")
                 if isinstance(tab,liberty.Group) and arc.name=="internal_power":
                     arc.items=[v for v in arc.items if v is not tab]
                     if not any(isinstance(v,liberty.Group) for v in arc.items):
@@ -627,7 +646,10 @@ def characterize(reference, cell_file, model_include, temperature, *, osdi=(), c
             errors[cell.label]=[str(e)]
     lib.items=[g for g in lib.items if g.name!="cell" or g.label in keep]
     req=json.dumps([p.bench for p in active],allow_nan=False)
-    result=json.loads(_core.characterize_batch(req,list(map(str,osdi)),threads))
+    prepared = time.perf_counter()
+    raw = _core.characterize_batch(req,list(map(str,osdi)),threads)
+    solved = time.perf_counter()
+    result = json.loads(raw)
     records=[]; runs=0
     for plan,data in zip(active,result):
         plan.finish(data); records+=plan.records; runs+=plan.runs
@@ -636,4 +658,6 @@ def characterize(reference, cell_file, model_include, temperature, *, osdi=(), c
             if not plan.records:
                 lib.items=[v for v in lib.items if v is not plan.cell]
     elapsed=time.perf_counter()-start
-    return lib,dict(runs=runs,seconds=elapsed,records=records,errors=errors)
+    return lib,dict(runs=runs,seconds=elapsed,planning_seconds=prepared-start,
+                    native_seconds=solved-prepared,reduction_seconds=elapsed-(solved-start),
+                    records=records,errors=errors)

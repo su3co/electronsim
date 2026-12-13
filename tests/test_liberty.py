@@ -95,3 +95,53 @@ def test_one_bad_batch_point_does_not_stop_its_siblings():
     one,two=json.loads(_core.characterize_batch(json.dumps(body),[],2))[0][0]
     assert "not a capacitor" in one["error"]
     assert two["values"]==pytest.approx([1.])
+
+
+def test_cold_flip_flop_has_clock_reset_and_data_constraints_at_the_first_table_corner():
+    from electronsim.characterize import characterize
+
+    root = os.environ.get("IHP_PDK")
+    if not root:
+        pytest.skip("set IHP_PDK for the flip-flop fixture")
+    folder = Path(root)/"libs.ref/sg13g2_stdcell"
+    path = folder/"lib/sg13g2_stdcell_typ_1p20V_25C.lib"
+    netlist = folder/"spice/sg13g2_stdcell.spice"
+    if not path.is_file() or not netlist.is_file():
+        pytest.skip("standard-cell reference files absent")
+    ref = liberty.read(path)
+    cell = ref.group("cell", "sg13g2_dfrbp_1")
+    # One actual reference corner exercises every type of sequential search
+    # without running the characterization of a complete 7 x 7 library.
+    def first_corner(group):
+        for item in group.items:
+            if isinstance(item, liberty.Group):
+                first_corner(item)
+            elif isinstance(item, liberty.Call) and item.name in ("index_1", "index_2", "values"):
+                group.set_rows([[group.rows(item.name)[0][0]]], item.name)
+    first_corner(cell)
+    for template in ref.groups("lu_table_template") + ref.groups("power_lut_template"):
+        first_corner(template)
+    model = Path(__file__).resolve().parents[1]/"examples/data/sg13-cryo/sg13_lv.spice"
+    lib, report = characterize(ref, netlist, f'.include "{model}"', 77, cells=[cell.label], threads=2)
+    result = lib.group("cell", cell.label)
+    assert len(result.group("pin", "Q").groups("timing")) == 2
+    constraints = {r.timing_type for r in report["records"] if r.quantity.endswith("_constraint")}
+    assert constraints == {"setup_rising", "hold_rising", "min_pulse_width", "recovery_rising", "removal_rising"}
+    assert any(r.value > 0 for r in report["records"] if r.quantity == "cell_rise" and r.arc == "CLK")
+
+
+def test_minimum_width_preserves_the_specified_slope_and_full_voltage_swing():
+    import json
+    from electronsim import _core
+
+    ramp = 1e-9
+    pulse = dict(source="vclk", center=2*ramp, ramp=ramp, voltage=1., high=True)
+    # This receiver would recognize a 60% amplitude runt. A full-swing clock
+    # at this slope still needs one ramp between its half-supply crossings.
+    point = dict(stop=7*ramp, step=ramp/20, pulse=pulse,
+                 measures=[dict(signal="v(clk)", kind="max")],
+                 search=dict(low=0., high=3*ramp, resolution=ramp/200, quiet=[1., .6]))
+    body = [dict(netlist="clock pulse\nVclk clk 0 0\nR clk 0 1k\n",
+                 states=[dict(initial={}, points=[point])])]
+    got = json.loads(_core.characterize_batch(json.dumps(body), [], 1))[0][0][0]
+    assert got["values"] == pytest.approx([ramp], abs=1e-15)
