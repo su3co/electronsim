@@ -391,3 +391,29 @@ def test_cold_circuits_switch_oscillate_and_bias_with_the_default_solver():
         assert analog["mirror_gain"] == pytest.approx(1.,rel=.02)
         assert analog["pair_vout"] == pytest.approx(.6,abs=1e-4)
         assert analog["pair_gain"]>1 and min(analog["pair_input_psd"],analog["mirror_input_psd"])>0
+
+
+def test_compiled_verilog_a_matches_native_current_and_capacitance(tmp_path):
+    import shutil
+    import subprocess
+    from electronsim import Circuit
+    compiler = shutil.which("openvaf")
+    if compiler is None:
+        pytest.skip("openvaf is unavailable")
+    cards = Path(__file__).resolve().parents[1]/"examples/data/cryo-ekv"
+    library = tmp_path/"cryo_ekv.osdi"
+    subprocess.run([compiler,str(cards/"cryo_ekv.va"),"-o",str(library)],check=True)
+    for pol,sign in [("n",1),("p",-1)]:
+        card = json.loads((cards/f"bulk-{pol}.json").read_text())
+        native = device.ekv_model("cold",card)+"\nM1 d g s b cold w=2u"
+        params = " ".join(f"{k}={v}" for k,v in card.items() if k!="polarity")
+        external = f".model cold cryo_ekv polarity={sign} {params}\nN1 d g s b cold w=2u"
+        for t in [300.,77.,4.2]:
+            for vd in [0.,-.05,.05]:
+                common = f".temp {t-273.15}\nVd d 0 {vd*sign}\nVg g 0 {.6*sign} ac 1\nVs s 0 0\nVb b 0 0\n"
+                a,b = Circuit(common+native),Circuit(common+external,osdi=[library])
+                assert b.op()["i(vd)"] == pytest.approx(a.op()["i(vd)"],rel=1e-6,abs=1e-20)
+                names = [f"i(v{k})" for k in "dgsb"]
+                x,y = [c.ac("lin",1,1e6,1e6).signals(names) for c in (a,b)]
+                np.testing.assert_allclose(x.real,y.real,rtol=1e-6,atol=1e-18)
+                np.testing.assert_allclose(x.imag,y.imag,rtol=1e-6,atol=1e-18)

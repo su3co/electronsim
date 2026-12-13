@@ -1,0 +1,123 @@
+// Four-terminal geometry-specific EKV. DC, charge and noise equations
+// correspond to electronsim_core::models::cryo_ekv::Card.
+// The JSON polarity n/p is represented here by +1/-1. W and L are in m.
+`include "disciplines.vams"
+
+module cryo_ekv(d,g,s,b);
+    inout d,g,s,b;
+    electrical d,g,s,b;
+    parameter integer polarity=1 from [-1:1] exclude 0;
+    parameter real width_um=1 from (0:inf);
+    parameter real length_um=0 from [0:inf); // zero means unspecified
+    (* type="instance" *) parameter real w=width_um*1e-6 from (0:inf);
+    (* type="instance" *) parameter real l=length_um*1e-6 from [0:inf);
+    (* type="instance" *) parameter real m=1 from (0:inf);
+    parameter real vth0=.45, vth_linear=-.12, vth_gap=-.05;
+    parameter real slope=1.15 from [1:inf);
+    parameter real slope_room=1.15 from [1:inf);
+    parameter real tail_ev=.002 from [0:inf);
+    parameter real beta0=.004 from (0:inf);
+    parameter real phonon=1 from [0:inf);
+    parameter real phonon_power=1.5 from (0:inf);
+    parameter real coulomb=.5 from [0:inf);
+    parameter real theta=.5 from [0:inf);
+    parameter real theta_phonon=.5 from [0:inf);
+    parameter real roughness=1 from [0:inf);
+    parameter real velocity=1 from [0:inf);
+    parameter real dibl=.02 from [0:inf);
+    parameter real cox_wl=3.5e-15 from (0:inf);
+    parameter real overlap=1e-16 from [0:inf);
+    parameter real kf=0 from [0:inf); // gate voltage PSD at 1 Hz and width_um
+
+    analog function real log_charge;
+        input x;
+        real x,y,q2;
+        integer it;
+        begin
+            if (x<0) y=x;
+            else y=ln(.5*x+.5);
+            for (it=0; it<12; it=it+1) begin
+                q2=2*exp(y);
+                y=y-(q2+y-x)/(1+q2);
+            end
+            log_charge=y;
+        end
+    endfunction
+
+    // 1-exp(-x) for nonnegative x, including nearly equal end charges.
+    analog function real fraction;
+        input x;
+        real x;
+        begin
+            if (x<1e-4) fraction=x*(1-x*(.5-x*(1.0/6-x/24)));
+            else fraction=1-exp(-x);
+        end
+    endfunction
+
+    real t,tc,u,n,vth,vd,vg,vs,vds,mag,drive,phi,a,vp;
+    real ls,ld,qs,qd,h,delta,diff,ov,drop,rate,scale,ids;
+    real q,weight,z,pos,element,qsource,qdrain,qgate,qgs,qgd;
+    real qmean,gnoise,gm;
+    integer i;
+    analog begin
+        if (abs(l-length_um*1e-6)>1e-12*length_um*1e-6)
+            $fatal(1,"instance length differs from extracted EKV length");
+        t=$temperature/300;
+        tc=min($temperature,300);
+        u=sqrt(pow(8.617333262e-5*$temperature,2)+tail_ev*tail_ev);
+        n=slope+(slope_room-slope)*min(t,1);
+        vth=vth0+vth_linear*t+vth_gap*t*t*936/($temperature+636);
+        vd=polarity*(V(d)-V(b));
+        vg=polarity*(V(g)-V(b));
+        vs=polarity*(V(s)-V(b));
+        vds=vd-vs;
+        mag=sqrt(vds*vds+u*u)-u;
+        drive=vg-vth+dibl*mag;
+        phi=1.17-4.73e-4*tc*tc/(tc+636);
+        if (drive>0) begin
+            a=drive/(sqrt(drive/phi+n*n)+n);
+            vp=a*(2+a/phi);
+        end else vp=drive/n;
+        ls=log_charge((vp-vs)/u);
+        ld=log_charge((vp-vd)/u);
+        qs=exp(ls);
+        qd=exp(ld);
+        h=1+qs+qd;
+        delta=vds/u;
+        if (abs(delta)<1e-6) diff=delta*(qs+qd)*.5/h;
+        else if (delta>0) diff=qs*fraction(ls-ld);
+        else diff=-qd*fraction(ld-ls);
+        ov=n*u*(qs+qd);
+        drop=2*u*diff;
+        rate=1+phonon*pow(t,phonon_power)+coulomb/h+ov*(theta+theta_phonon*t)
+            +ov*ov*roughness+(sqrt(drop*drop+1e-18)-1e-9)*velocity*(1+.8*exp(tc/600))/1.8;
+        scale=m*w/(width_um*1e-6);
+        ids=polarity*scale*2*n*beta0*u*u*diff*h/rate;
+        I(d,s)<+ids;
+
+        qsource=0;
+        qdrain=0;
+        for (i=0; i<3; i=i+1) begin
+            z=.5+(i-1)*sqrt(.6)/2;
+            weight=(i==1) ? 4.0/9 : 5.0/18;
+            q=qd+(qs-qd)*z;
+            pos=(qs+q+1)*(1-z)/h;
+            element=-2*n*u*cox_wl*weight*q*(2*q+1)/h;
+            qdrain=qdrain+pos*element;
+            qsource=qsource+(1-pos)*element;
+        end
+        qgate=-(qdrain+qsource)/n+(drive-vp-mag*dibl*(1-1/n))*cox_wl;
+        qgd=(vg-vd)*overlap;
+        qgs=(vg-vs)*overlap;
+        // The return currents sum to the time derivative of Qb.
+        I(d,b)<+ddt(polarity*scale*(qdrain-qgd));
+        I(g,b)<+ddt(polarity*scale*(qgate+qgs+qgd));
+        I(s,b)<+ddt(polarity*scale*(qsource-qgs));
+
+        qmean=.5*(qs+qd)+(qs-qd)*(qs-qd)/(6*h);
+        gnoise=scale*2*n*beta0*u*qmean/rate;
+        gm=ddx(ids,V(g));
+        I(d,s)<+white_noise(4*1.380649e-23*$temperature*gnoise,"channel");
+        I(d,s)<+flicker_noise(kf*gm*gm/scale,1,"flicker");
+    end
+endmodule
