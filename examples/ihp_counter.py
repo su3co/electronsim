@@ -32,17 +32,17 @@ VDD = 1.2
 PERIOD = 1e-9
 
 
-def netlist(pdk, bits=4, periods=None, *, models=None, period=PERIOD, clock_ramp=50e-12, load=2e-15):
+def netlist(pdk, bits=4, periods=None, *, models=None, period=PERIOD, clock_ramp=50e-12, load=2e-15, vdd=VDD):
     """The counter of `bits` bits for `periods` clock periods (two more than a full round by default)."""
     pdk = Path(pdk)
     periods = periods or 2**bits + 2
     lines = [
         models or f'.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt',
         f'.include "{pdk}/libs.ref/sg13g2_stdcell/spice/sg13g2_stdcell.spice"',
-        f"Vdd vdd 0 {VDD}",
+        f"Vdd vdd 0 {vdd}",
         # the reset is let go a quarter of a period before the first rising edge
-        f"Vrst rb 0 pwl(0 0 {0.25 * period} 0 {0.25 * period + 50e-12} {VDD})",
-        f"Vclk clk 0 pulse(0 {VDD} {0.5 * period} {clock_ramp} {clock_ramp} {0.5 * period - clock_ramp} {period})",
+        f"Vrst rb 0 pwl(0 0 {0.25 * period} 0 {0.25 * period + 50e-12} {vdd})",
+        f"Vclk clk 0 pulse(0 {vdd} {0.5 * period} {clock_ramp} {clock_ramp} {0.5 * period - clock_ramp} {period})",
     ]
     for k in range(bits):
         lines.append(f"Xff{k} q{k} qn{k} clk d{k} rb vdd 0 sg13g2_dfrbp_1")
@@ -83,10 +83,10 @@ def crossings(t, v, level=VDD / 2, rising=None):
     return t[k] + (t[k + 1] - t[k]) * (-s[k]) / (s[k + 1] - s[k])
 
 
-def clock_to_output(time_, clk, q):
+def clock_to_output(time_, clk, q, level=VDD/2):
     """Delays from the rising clock edges to the changes of `q` that follow them."""
-    edges = crossings(time_, clk, rising=True)
-    sw = crossings(time_, q)
+    edges = crossings(time_, clk, level, rising=True)
+    sw = crossings(time_, q, level)
     return np.array([sw[sw > e][0] - e for e in edges if np.any((sw > e) & (sw < e + 0.5 * PERIOD))])
 
 

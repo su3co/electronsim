@@ -176,3 +176,22 @@ def test_special_cell_fixtures_measure_the_reference_arcs():
     records=report["records"]
     for kind in ("three_state_enable","three_state_disable","non_seq_hold_rising","non_seq_setup_rising"):
         assert any(r.timing_type==kind for r in records)
+
+
+def test_counter_activity_includes_simultaneous_pin_transitions(tmp_path, monkeypatch):
+    import runpy
+    import numpy as np
+    examples = Path(__file__).resolve().parents[1]/"examples"
+    monkeypatch.syspath_prepend(str(examples))
+    export = runpy.run_path(str(examples/"cryo_counter_timing.py"))["activity_vcd"]
+    class Count:
+        time = np.array([0., 1e-9, 2e-9])
+        def __getitem__(self, signal):
+            return [0.,1.2,0.] if signal=="v(q0)" else [0.,0.,0.]
+    path=tmp_path/"activity.vcd"
+    export(path,Count(),0.,2e-9,1.2)
+    body=path.read_text()
+    # q0 drives a top-level port, ff0/Q, xor1/B and and1/A.
+    assert body.count("#500000\n")==4
+    assert body.count("#1500000\n")==4
+    assert body.endswith("#2000000\n")

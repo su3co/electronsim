@@ -432,7 +432,9 @@ Both delay polarities meet the 5% median and 15% tail targets. For slew, the ris
 
 The inverter at 18.6 ps input slew and 1 fF load gives 4.337 and −1.248 fJ on rising and falling outputs. The corresponding kit values are 1.518 and 1.549 fJ. A complete cycle gives 3.089 versus 3.068 fJ. The agreement of the cycle total does not extend to the assignment of energy to each edge. The supplied SPICE view identifies itself as schematic. The snapshot supplies the typical Liberty file and process specification, but does not identify the reference characterisation simulator, extraction deck, per-pin charge window or energy allocation. The calculations here include the devices' declared junction geometry and omit extracted interconnect. Those differences can affect the comparison, and their individual contributions are unknown.
 
-The two integrated clock gates (`lgcp_1`, `slgcp_1`) require an internal state-table fixture. The scan flip-flop with both asynchronous set and reset (`sdfbbp_1`) requires dual-control preparation and checks. All three are absent. The six `ebufn` and `einvn` drive variants omit high-impedance enable/disable arcs and associated power; these require an external drive fixture. At 25 °C one input-power table for `antennanp` failed to converge. Six leakage conditions for `dllr_1` and one each for the four single-reset scan variants had no reachable state under their reference conditions. The counter flip-flop, single-reset scan flip-flops and latches have measured sequential timing. Each JSON identifies omissions specific to its corner.
+The two integrated clock gates use the transparent and held phases of the Liberty state table. Setup and hold challenge the enable at the closing clock edge. A short clock pulse must propagate when the gate is enabled, and a short transparent phase must capture a changed enable. On the dual-control scan flip-flop the conditioning waveform uses the specified priority for simultaneous set/reset. Non-sequential constraints sweep their release order with the clock held inactive. Its clock-to-output delays agree with the kit at 3.88% median / 7.37% P95. Its set/reset release-to-release hold and setup constraints have P95 errors of 104.25% and 48.99%. Clock-gate delays have P95 errors below 4.5%, while enable-hold P95 errors are 432% and 230%. Relative errors in short constraints are particularly sensitive to the pass criterion.
+
+For a three-state enable, a 1 MΩ pull precharges the output to the opposite rail. The external capacitance is the tabulated load less the declared output pin capacitance. For disable, a midpoint voltage clamp measures the loss of drive current between the conducting and high-impedance states. Delay and slew use the library threshold fractions of that current swing. The kit gives no clamp or turn-off current criterion. For the three buffer drives, enable delay differs by 21.33% median / 41.04% P95 and disable delay by 67.62% / 800.43%. The three inverter drives have rise-only enable and disable tables, with delay errors of 4.19% / 32.48% and 39.96% / 50.01% respectively. The kit's disable slew and delay tables are identical and almost independent of load. The measured discharge-current slew is a separate quantity.
 
 These are typical-process, reference-arc libraries. The 77 and 4.2 K predictions rely on the extrapolated cards and room-temperature parasitic assumptions. The lowest supplied SG13G2 device measurement is 233 K.
 
@@ -475,6 +477,19 @@ Add `--counter` to run OpenSTA and the matching transistor netlist. The example 
 | Card 4.2 K | 124.64 / 125.37 | 354.04 | 338.55 / 339.43 | 0.58% / 4.30% |
 
 OpenSTA read all generated corners without library warnings. All eight comparisons meet the 10% target against the corresponding transistor model. Period errors use the passing edge of the transient bracket. Agreement here tests the Liberty representation of each circuit model; cold silicon timing remains unmeasured.
+
+### Counter power from measured switching activity
+
+With `--counter`, OpenSTA reads a VCD built from interpolated half-supply crossings at every counter port and instance pin. The window spans 16 increments at 1 GHz after reset release. For power, reset duty comes from the trace. The transistor energy integrates VDD current over the same window and excludes the two ideal stimulus supplies. At 1.2 V with 2 fF on each bit, the 15% total-energy target is missed at every temperature.
+
+| Process and temperature | OpenSTA (fJ/cycle) | Transistor (fJ/cycle) |
+|---|---:|---:|
+| Typical PSP, 300 K | 340.02 | 174.78 |
+| Typical card, 300 K | 289.33 | 148.59 |
+| Typical card, 77 K | 320.29 | 141.70 |
+| Typical card, 4.2 K | 297.03 | 139.86 |
+
+The largest OpenSTA term is internal power. For example, at 300 K the card library gives 271.69 fJ internal, 17.63 fJ switching and 0.0026 fJ leakage per clock. Conditional clock-pin and both complementary output-pin tables measure whole-cell supply energy in separate experiments. The accumulated internal energy is sensitive to that attribution and to state correlations. Transistor measurements remain the reference for absolute power.
 
 ## Circuits with an extracted card
 

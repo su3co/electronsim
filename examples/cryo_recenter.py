@@ -524,14 +524,14 @@ def substitution(pdk, cards):
     return "\n".join(lines)+"\n"
 
 
-def supply_energy(result, start, end, events):
+def supply_energy(result, start, end, events, vdd=1.2):
     # Include both interpolated endpoints even on an adaptive time mesh.
     inside = result.time[(result.time>start) & (result.time<end)]
     times = np.r_[start,inside,end]
     if result.time[-1] < end:
         raise ValueError("transient ended before the energy window")
     current = np.interp(times, result.time, result["i(vdd)"])
-    return -1.2*np.sum((current[1:]+current[:-1])*np.diff(times)/2)/events
+    return -vdd*np.sum((current[1:]+current[:-1])*np.diff(times)/2)/events
 
 
 def cells(pdk, model, temperature, name, card_directory):
