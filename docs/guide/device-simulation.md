@@ -500,6 +500,19 @@ The kit names its timing files slow (1.08 V, 125 °C) and fast (1.32 V, −40 °
 
 The oxide thickness and external access resistance follow the corner-to-typical ratios of `toxo` and `rsw1`. An effective surface-implant density represents changes to PSP's surface-potential and electrostatic terms (`dphib*` and `ctl`). A multiplier of the silicon saturation velocity represents the residual change in high-field drive, including mobility and velocity terms (`themuo`, `thesat*` and width dependence). These two fitted quantities describe the 130 nm DUT and cannot uniquely identify changes to a fabricated implant or transport coefficient. The external junction area and perimeter capacitances follow `cjorbot`, `cjorsti` and `cjorgat`. The per-side Miller estimate scales inversely with `toxovo`. The gate leakage and the empirical narrow-width threshold correction retain their typical calibrations.
 
+The 300 K comparisons below list PSP / physical grid at the same biases. The largest threshold-shift discrepancy is 0.67 mV. The largest on-current-shift discrepancy is 0.062 µA/µm, or 0.064% of that PSP shift.
+
+| Process | MOS | Δ threshold magnitude (mV) | Δ on-current magnitude (µA/µm) | Grid current error vs target | Effective implant (cm⁻³) | Velocity factor |
+|---|---|---:|---:|---:|---:|---:|
+| ff | n | -57.71 / -57.44 | +101.47 / +101.47 | -0.000% | 1.19e+18 | 1.143 |
+| ff | p | -71.35 / -70.89 | +58.16 / +58.16 | -0.001% | 1.25e+18 | 1.305 |
+| fs | n | -28.81 / -28.67 | +49.03 / +49.03 | -0.000% | 1.28e+18 | 1.071 |
+| fs | p | +39.54 / +39.29 | -21.78 / -21.78 | +0.000% | 1.7e+18 | 0.918 |
+| sf | n | +34.53 / +34.20 | -51.65 / -51.65 | +0.000% | 1.47e+18 | 0.929 |
+| sf | p | -35.52 / -35.28 | +26.97 / +26.97 | -0.000% | 1.4e+18 | 1.139 |
+| ss | n | +68.64 / +67.97 | -96.89 / -96.83 | +0.019% | 1.57e+18 | 0.869 |
+| ss | p | +78.69 / +78.17 | -41.69 / -41.68 | +0.001% | 1.86e+18 | 0.831 |
+
 All lengths and temperatures use the same physical changes. No cold SG13G2 process-corner device or timing measurements are available. The cold distributions are extrapolations. [Extraction example](../../examples/cryo_process.py)
 
 ## Circuits with an extracted card
