@@ -226,9 +226,22 @@ a second drain bias is supplied. Rust exposes the same extraction in
 | `controls.transient` | `{"duration": 2e-10, "tolerance": 2e-5}`. The first bias is the DC initial condition. Subsequent bias vectors are ideal steps, each held for the specified number of seconds. Tolerance is the local potential error in volts. |
 | `result.transient()` | Accepted times, voltages, Gauss-law charges, instantaneous terminal currents and cumulative transferred charges. The initial displacement impulse is included in transferred charge. |
 
-The planar AC solver sums complex power over the finite-volume branches. The real diagonal at equilibrium therefore resolves dissipated power even when the drain current is many orders smaller than the local flux at the contact. The current-noise calculation solves the transpose equations independently. Each solve scales the branch coefficients by row in logarithms and corrects its residual using the original voltage differences. At 1 Hz on a short nMOS, all four diagonal conductances agree with their terminal noise divided by 4kT in weak and strong inversion on three meshes at 300, 77 and 4.2 K.
+At equilibrium, subtracting nearly equal carrier fluxes at a cold contact
+can lose the sign of its small conductance. The planar AC solver computes
+terminal current from the complex power summed over the finite-volume
+branches. Each resistive contribution to a diagonal is a conductance times
+a squared voltage drop. At 4.2 K and 0.4 V gate the short nMOS has a 1 Hz
+drain conductance of 4.1330, 4.7516 and 4.8390 aS on meshes with one, two
+and four subdivisions. Across four terminals, both gate biases and three
+temperatures (300, 77 and 4.2 K) the largest relative difference from
+the independently computed one-sided noise divided by 4kT is 1.70 × 10⁻¹¹.
 
-The frequency solver factors the complex continuity and Poisson system once per frequency.
+At each frequency the forward calculation factors the complex continuity
+and Poisson system for all terminal drives. Noise uses a separate adjoint
+factorization. Both solves scale branch coefficients by row in logarithms
+and correct residuals using voltage differences. Under bias the adjoint
+also scales each Poisson unknown by its local displacement admittance,
+which resolves the coupling between charge and current at low frequency.
 The `charge_response` matrix in each spectrum gives the complex electrode charge per volt.
 It approaches the static capacitance matrix at low frequency. At an insulating gate
 the current is entirely displacement current. An ohmic reservoir also supplies mobile
