@@ -39,6 +39,7 @@ use crate::material::{Carrier, Material, Q};
 use crate::stats::occupation;
 use crate::mobility::{self, MobilityModel};
 use anyhow::{Result, bail};
+use std::{collections::HashMap, sync::Arc};
 use electronsim_core::sparse::{General, Pattern};
 use serde::{Deserialize, Serialize};
 
@@ -295,7 +296,7 @@ pub struct Simulation {
     quantum_lines: Vec<crate::quantum::Line>,
     shift: Vec<[f64; 2]>,
     bulk_rate: Vec<[f64; 2]>,
-    impurity_tables: Vec<Vec<[f64; 2]>>,
+    impurity_tables: Vec<Arc<[[f64; 2]]>>,
     ion_slope: Vec<[f64; 3]>,
     rate_slope: Vec<[f64; 2]>,
     inversion: Vec<mobility::InversionScattering>,
@@ -419,7 +420,7 @@ impl Simulation {
             quantum_lines,
             shift: vec![[0.0; 2]; nn],
             bulk_rate: vec![[0.0; 2]; nn],
-            impurity_tables: vec![vec![]; nn],
+            impurity_tables: vec![Arc::from([]); nn],
             ion_slope: vec![[0.0; 3]; nn],
             rate_slope: vec![[0.0; 2]; nn],
             inversion: vec![Default::default(); nn],
@@ -450,9 +451,13 @@ impl Simulation {
             for matrix in &mut sim.continuity {matrix.groups=Some(carrier.clone());}
         }
         let start=std::time::Instant::now();
+        // At uniform temperature, equal dopant concentrations have the
+        // same neutrality equation on every plane of an extrusion.
+        let mut potentials=HashMap::new();
         for i in 0..nn {
             if sim.geometry.semi[i] {
-                sim.neutral[i] = sim.neutral_potential(i);
+                let key=(sim.device.donors[i].to_bits(),sim.device.acceptors[i].to_bits());
+                sim.neutral[i]=*potentials.entry(key).or_insert_with(|| sim.neutral_potential(i));
             }
         }
         sim.neutral_seconds=start.elapsed().as_secs_f64();
@@ -465,9 +470,19 @@ impl Simulation {
     }
 
     fn init_mobility(&mut self) {
+        let mut representative:HashMap<_,usize>=HashMap::new();
         for i in 0..self.device.nodes() {
             let m = self.local.get(i).unwrap_or(&self.material);
             if !self.geometry.semi[i] { continue; }
+            let key=(m.t.to_bits(),self.device.donors[i].to_bits(),self.device.acceptors[i].to_bits());
+            if let Some(&j)=representative.get(&key) {
+                self.inversion[i]=self.inversion[j];
+                self.bulk_rate[i]=self.bulk_rate[j];
+                self.acoustic[i]=self.acoustic[j];
+                self.impurity_tables[i]=self.impurity_tables[j].clone();
+                continue;
+            }
+            representative.insert(key,i);
             let psi = self.neutral[i];
             let eta = [psi / m.vt, (-psi - m.gap) / m.vt];
             let dop = [self.device.donors[i], self.device.acceptors[i]];
@@ -642,6 +657,7 @@ impl Simulation {
         let (mut lo, mut hi) = (-self.material.gap - 1.5, 1.5);
         for _ in 0..200 {
             let mid = 0.5 * (lo + hi);
+            if mid==lo || mid==hi {break;}
             let (plus, minus) = self.ln_charges(i, mid, 0.0, 0.0);
             if plus > minus { lo = mid } else { hi = mid }
         }
