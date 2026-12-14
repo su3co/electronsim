@@ -423,6 +423,15 @@ points across the Rayon pool before writing that polarity’s four rows. Set
 with `python examples/cryo_noise_cards.py --pol P --temperature 4.2 --check-mesh COARSE FINE`.
 The command reports each signed change above 5% and exits with status 1 when any value exceeds the limit.
 
+The eightfold 1.2 V nMOS row took 206 s with 16 workers. Extracting all
+eight rows took 820 s with eight workers. With the same diffusion source
+on both continuation paths, all five DC currents agreed within 7.73e−11
+relative to the earlier fine-grid ramp. At 0.4 V gate, the 1 Hz drain
+conductance changed sign at the 10⁻¹⁴ S scale and the white PSD changed
+by 15.54%. At 0.6 V gate the white PSD changed by 0.237%. Across the
+remaining three gates the current, conductance and spectra agreed within
+8.1e−10 relative.
+
 At 0.6 V gate and 1.2 V drain on nMOS, the ten largest nodes contribute
 53.04%, 93.55% and 67.03% of the embedded intrinsic 1 Hz PSD on the twofold,
 fourfold and eightfold meshes. This uses the corrected diffusion source and
