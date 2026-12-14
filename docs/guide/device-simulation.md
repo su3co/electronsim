@@ -342,6 +342,20 @@ kit itself includes an excess. The stand-alone include accepts
 On that grid the warm white card/PSP ratios are 0.57–1.14 (n) and
 0.42–0.75 (p).
 
+The measured white model below 100 K uses
+`F (2q |Id| + 4kT gds² |Vds/Id|)`, with the differential conductance taken
+at the drain end after source/drain exchange. At zero bias it uses 4kT gd0.
+The 180 nm nMOS data set fixes the temperature and drain dependence at
+0.8 V gate. The 120 nm nMOS data set supplies the relative gate dependence
+and the bias dependence above 0.2 V drain. Linear interpolation in bias and
+temperature joins the Fano factors. The outermost value extends beyond each
+axis. Between 100 and 300 K a linear blend of the predicted PSD and the
+PSP-calibrated thermal PSD reaches the kit at 300 K. The 130 nm card uses
+these data for both polarities. A cold SG13G2 measurement and an independent
+cold pMOS or gate-length law remain open. [Ohmori and Amakawa, EDTM 2023,
+Sec. IV.E and Fig. 7](https://doi.org/10.1109/EDTM55494.2023.10103124) ·
+[Ohmori and Amakawa, TED 2021, Eqs. 2 and 4 and Fig. 6](https://doi.org/10.1109/TED.2021.3059720)
+
 At 4.2 K and 0.8 V gate, 1.2 V drain, the typical nMOS grid gives only
 0.0050 times full shot noise. Its diffusion sources omit injection partition
 noise and hot-carrier transport in short saturated channels. The cold flicker

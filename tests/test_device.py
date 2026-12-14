@@ -595,3 +595,16 @@ def test_room_noise_calibration_keeps_equilibrium_and_the_device_grid():
             assert driven["white_drain_noise"]/(4*1.380649e-23*300*driven["noise_conductance"])==pytest.approx(factor)
         with pytest.raises(RuntimeError,match="noisemod"):
             device.evaluate_ekv(dict(card,noisemod=2),300,bias)
+
+
+def test_cold_white_noise_uses_the_measured_suppression_and_chord_resistance():
+    data=Path(__file__).resolve().parents[1]/"examples/data/sg13-cryo"
+    for pol,sign in [("n",1),("p",-1)]:
+        card=json.loads((data/f"{pol}mos.json").read_text())
+        for t,factor in [(4.,.29),(77.,.29+73/96*.07),(100.,.36)]:
+            eq,op,reverse=device.evaluate_ekv(card,t,sign*np.array([[0,.8,0,0],[.1,.8,0,0],[0,.8,.1,0]]))
+            thermal=4*1.380649e-23*t
+            assert eq["white_drain_noise"]==pytest.approx(thermal*eq["did_dv"][0],rel=1e-12,abs=0)
+            denom=2*1.602176634e-19*abs(op["id"])+thermal*op["did_dv"][0]**2*.1/abs(op["id"])
+            assert op["white_drain_noise"]/denom==pytest.approx(factor,rel=1e-12)
+            assert reverse["white_drain_noise"]==pytest.approx(op["white_drain_noise"],rel=1e-12,abs=0)

@@ -69,6 +69,31 @@ Hout out 0 Vd 1''',osdi=[pdk/"libs.tech/ngspice/osdi/psp103.osdi"])
     return rows
 
 
+def shot_table():
+    # Ohmori & Amakawa, EDTM 2023, Fig. 7: approximate ratios of
+    # the black points to the blue sum at Vg=0.8 V, L=180 nm. At 0.1 V
+    # use the three numbers in Sec. IV.E. The cold panel is labelled 5 K,
+    # the associated numerical factor in the text is labelled 4 K.
+    drain=np.array([0.,.01,.02,.05,.10,.20,.40,.80])
+    reference=[[1.,.36,.34,.33,.29,.25], [1.,.67,.49,.37,.36,.42], [1.,.85,.76,.54,.44,.41]]
+    # Room-temperature gate dependence at L=120 nm, TED 2021, Fig. 6.
+    # Use its relative shape to transfer between gate biases and beyond
+    # the 180 nm data at 0.2 V. Outside either axis hold the last ratio.
+    gate=[.5,.6,.7,.8]
+    measured_d=[0.,.02,.04,.06,.10,.20,.40,.80]
+    by_gate=[[1.,.88,.78,.82,.80,.90,.88,.96],
+             [1.,.76,.72,.68,.70,.78,.79,.81],
+             [1.,.75,.63,.58,.57,.63,.68,.67],
+             [1.,.75,.62,.55,.45,.49,.53,.58]]
+    shape=np.array([np.interp(drain,measured_d,row) for row in by_gate]).T
+    fano=[]
+    for row in reference:
+        base=np.interp(drain,drain[:6],row)
+        denominator=np.interp(np.minimum(drain,.2),drain,shape[:,-1])
+        fano.extend(np.minimum(1.,shape*(base/denominator)[:,None]).ravel().tolist())
+    return dict(temperature=[4.,100.,300.],drain=drain.tolist(),gate=gate,fano=fano)
+
+
 def extract(out, cards, pol, pdk):
     def read(t,d):
         return json.loads((out/f"{pol}-{t:g}-{d:g}.json").read_text())
@@ -114,6 +139,7 @@ def extract(out, cards, pol, pdk):
     table["room_white_ratio"]=room
     card["noise"]=table
     card["noisemod"]=1
+    card["shot"]=shot_table()
     path.write_text(json.dumps(card,indent=2,allow_nan=False)+"\n")
     from cryo_recenter import CELL_LENGTHS, card_filename, substitution
     family={p:{n:json.loads((cards/card_filename(p,n)).read_text()) for n in lengths}

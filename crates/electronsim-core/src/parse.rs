@@ -693,9 +693,9 @@ fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
 fn cryo_instance(model:&RawModel, base:&Card, pairs:&[(String,String)], scope:&mut Scope, nodes:[Node;4]) -> Result<Kind> {
     let mut fields=serde_json::to_value(base)?;
     for (k,v) in &model.params {
-        if let Some(axis)=k.strip_prefix("noise_") {
+        if let Some((group,axis))=k.split_once('_').filter(|(g,_)| matches!(*g,"noise"|"shot")) {
             let values=v.split(':').map(|x| value(x,scope)).collect::<Result<Vec<_>>>()?;
-            fields["noise"][axis]=serde_json::json!(values);
+            fields[group][axis]=serde_json::json!(values);
             continue;
         }
         fields[k]=if k=="polarity" { serde_json::Value::String(v.clone()) } else {

@@ -29,6 +29,50 @@ pub struct NoiseTable {
     pub room_white_ratio:Vec<f64>,
 }
 
+fn weights(axis:&[f64],v:f64) -> [(usize,f64);2] {
+    let hi=axis.partition_point(|x| *x<v).min(axis.len()-1);
+    let lo=hi.saturating_sub(1);
+    let b=if hi==lo {0.} else {((v-axis[lo])/(axis[hi]-axis[lo])).clamp(0.,1.)};
+    [(lo,1.-b),(hi,b)]
+}
+
+/// Suppression of shot noise relative to 2q|Id| plus the chord-resistance
+/// thermal term. The measured equilibrium factor is constrained to unity.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShotNoise {
+    pub temperature:Vec<f64>,
+    pub drain:Vec<f64>,
+    pub gate:Vec<f64>,
+    pub fano:Vec<f64>,
+}
+
+impl ShotNoise {
+    fn validate(&self) -> Result<()> {
+        let axes=[&self.temperature,&self.drain,&self.gate];
+        ensure!(axes.iter().all(|a| !a.is_empty() && a.iter().all(|x| x.is_finite()) && a.windows(2).all(|p| p[0]<p[1]))
+            && self.temperature.len()>=2 && self.temperature[0]>0. && self.temperature.last()==Some(&300.)
+            && self.drain[0]==0., "invalid EKV shot noise axes");
+        ensure!(axes.iter().try_fold(1usize,|n,a| n.checked_mul(a.len()))==Some(self.fano.len())
+            && self.fano.iter().all(|x| *x>0. && *x<=1.)
+            && self.fano.chunks_exact(self.gate.len()*self.drain.len()).all(|row| row[..self.gate.len()].iter().all(|x| *x==1.)),
+            "EKV shot noise needs a suppression factor in (0,1] per point and unity at equilibrium");
+        Ok(())
+    }
+
+    fn factor(&self,t:f64,vd:f64,vg:f64) -> f64 {
+        let mut f=0.;
+        for (i,a) in weights(&self.temperature,t) {
+            for (j,b) in weights(&self.drain,vd) {
+                for (l,c) in weights(&self.gate,vg) {
+                    f+=a*b*c*self.fano[(i*self.drain.len()+j)*self.gate.len()+l];
+                }
+            }
+        }
+        f
+    }
+}
+
 impl NoiseTable {
     fn validate(&self) -> Result<()> {
         let axes=[&self.temperature,&self.drain,&self.gate];
@@ -48,19 +92,13 @@ impl NoiseTable {
         Ok(())
     }
 
-    fn interpolate(&self, t:f64, vd:f64, vg:f64, measured:bool) -> (f64,f64) {
-        fn weights(axis:&[f64],v:f64) -> [(usize,f64);2] {
-            let hi=axis.partition_point(|x| *x<v).min(axis.len()-1);
-            let lo=hi.saturating_sub(1);
-            let b=if hi==lo {0.} else {((v-axis[lo])/(axis[hi]-axis[lo])).clamp(0.,1.)};
-            [(lo,1.-b),(hi,b)]
-        }
+    fn interpolate(&self, t:f64, vd:f64, vg:f64, measured:bool, shot:bool) -> (f64,f64) {
         let (mut w,mut k)=(0.,0.);
         for (i,a) in weights(&self.temperature,t) {
             for (j,b) in weights(&self.drain,vd) {
                 for (l,c) in weights(&self.gate,vg) {
                     let n=(i*self.drain.len()+j)*self.gate.len()+l;
-                    let white=if measured && i+1==self.temperature.len() {
+                    let white=if measured && (shot || i+1==self.temperature.len()) {
                         self.room_white_ratio[j*self.gate.len()+l]
                     } else { self.white_ratio[n] };
                     w+=a*b*c*white.ln();
@@ -86,6 +124,8 @@ pub struct Card {
     pub noisemod:f64,
     #[serde(skip_serializing_if="Option::is_none")]
     pub noise:Option<NoiseTable>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub shot:Option<ShotNoise>,
     /// Cold threshold and its linear and band-gap temperature shifts, in V.
     pub vth0:f64,
     pub vth_linear:f64,
@@ -128,7 +168,7 @@ fn is_zero(v:&f64) -> bool { *v==0. }
 
 impl Default for Card {
     fn default() -> Self {
-        Self { polarity:Polarity::N,width_um:1.,length_um:None,kf:0.,noisemod:0.,noise:None,vth0:0.45,vth_linear:-0.12,vth_gap:-0.05,slope:1.15,tail_ev:0.002,
+        Self { polarity:Polarity::N,width_um:1.,length_um:None,kf:0.,noisemod:0.,noise:None,shot:None,vth0:0.45,vth_linear:-0.12,vth_gap:-0.05,slope:1.15,tail_ev:0.002,
             beta0:0.004,phonon:1.,phonon_power:1.5,slope_room:1.15,coulomb:0.5,theta:0.5,theta_phonon:0.5,roughness:1.,velocity:1.,dibl:0.02,clm:0.,clm_thermal:0.,clm_voltage:0.2,cox_wl:3.5e-15,overlap:1e-16 }
     }
 }
@@ -160,6 +200,7 @@ fn log_charge(x:Dual<4>) -> Dual<4> {
 impl Card {
     pub fn validate(&self) -> Result<()> {
         if let Some(table)=&self.noise {table.validate()?;}
+        if let Some(table)=&self.shot {table.validate()?;}
         ensure!(self.noisemod==0. || (self.noisemod==1. &&
             self.noise.as_ref().is_some_and(|n| !n.room_white_ratio.is_empty())),
             "EKV noisemod must be 0 (grid) or 1 with a measured noise calibration");
@@ -177,8 +218,25 @@ impl Card {
     pub fn drain_noise(&self, t:f64, volts:[f64;4], op:&OperatingPoint) -> (f64,f64) {
         let sign=if self.polarity==Polarity::N {1.} else {-1.};
         let [d,g,s,_]=volts.map(|v| sign*v);
-        let (ratio,kf)=self.noise.as_ref().map_or((1.,self.kf),|table| table.interpolate(t,(d-s).abs(),g-d.min(s),self.noisemod==1.));
-        (4.*crate::circuit::BOLTZMANN*t*op.noise_conductance*ratio,kf*op.did_dv[1].powi(2))
+        let (vd,vg)=((d-s).abs(),g-d.min(s));
+        let measured=self.noisemod==1.;
+        let (ratio,kf)=self.noise.as_ref().map_or((1.,self.kf),|table| table.interpolate(t,vd,vg,measured,self.shot.is_some()));
+        let kt4=4.*crate::circuit::BOLTZMANN*t;
+        let mut white=kt4*op.noise_conductance*ratio;
+        if measured && t<300. && vd>0. && let Some(shot)=&self.shot {
+            // Ohmori & Amakawa, TED 68 (2021), Eqs. 2 and 4. Under
+            // reversal, differentiate at the higher signed end of the channel.
+            let g=op.did_dv[if d>s {0} else {2}].abs();
+            let chord=op.id.abs()/vd;
+            let thermal=if chord>0. {kt4*g*(g/chord)} else {kt4*op.noise_conductance};
+            let cold=shot.factor(t,vd,vg)*(2.*1.602176634e-19*op.id.abs()+thermal);
+            // The highest cold measurement is the last knot before 300 K.
+            // Join its source to the warm kit calibration continuously.
+            let last_cold=shot.temperature[shot.temperature.len()-2];
+            let warm=((t-last_cold)/(300.-last_cold)).clamp(0.,1.);
+            white=(1.-warm)*cold+warm*white;
+        }
+        (white,kf*op.did_dv[1].powi(2))
     }
 
     pub fn evaluate(&self, temperature:f64, volts:[f64;4]) -> Result<OperatingPoint> {
