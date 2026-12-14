@@ -76,7 +76,8 @@ the contacts `source`, `drain`, `gate` and `body`:
 | `well_doping`, `junction_depth`, `lateral_spread` | source and drain | 1e20, 50e-7, 0.7 |
 | `gate_barrier` | work function of the gate above the electron affinity of silicon (V) | doped polysilicon |
 | `width` | width of the transistor | 1e-4 |
-| `surface_spacing`, `junction_spacing`, `growth`, `coarsest` | the grid | |
+| `surface_spacing`, `junction_spacing`, `growth`, `coarsest` | the graded grid | |
+| `mesh_divisions` | Positive integer subdivisions of every cell in both directions, including the oxide. The original lines and contacts are preserved. | 1 |
 
 `device.soi(temperature, bias, **structure)` builds a film with contacts
 `source`, `drain`, `gate` and `back`. The source provides the reference
@@ -304,6 +305,16 @@ At |Vgs| = |Vds| = 0.8 V, independent centered 0.1 mV grid perturbations and com
 | SOI nMOS | 41.4% | 34.8% | 36.8% |
 
 ### Noise of the 130 nm typical cards
+
+All six library lengths per polarity carry both noise descriptions in TT, SS,
+FF, SF and FS. For devices beyond the typical 130 nm extraction, the grid
+white ratio scales the local thermal floor, and gate-referred grid flicker
+scales inversely with active gate area. The measured selection uses the 300 K
+PSP spectrum of each length and corner. Cold devices share the short-channel
+Fano table and use their own current and transconductance for the flicker
+transfer. This assumes the same suppression at longer lengths. Reproduce
+each polarity with `cryo_noise_cards.py --transfer-family DIR --pdk KIT --pol P`.
+
 
 The optional JSON `noise` table has temperature (K), drain magnitude (V) and
 gate-to-source voltage (V, polarity normalised) axes. The last axis varies

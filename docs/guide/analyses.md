@@ -422,8 +422,8 @@ SG13G2 LC and five-stage ring oscillators, with 8,192 and 32,768 steps.
 | ring | measured | 4.2 | -49.13 / -78.72 / -105.94 | 9.05e+03 | 213.806 | 0.00 / 9.84 / 90.16 |
 
 Use `--model card` for the measurement transfer and `--model grid` for the
-device calculation. The 300 K PSP reference gives −100.01 / −120.09 /
-−140.10 dBc/Hz (LC) and −47.66 / −77.49 / −106.05 dBc/Hz (ring).
+device calculation. The 300 K PSP reference gives −100.00 / −120.09 /
+−140.09 dBc/Hz (LC) and −47.66 / −77.48 / −106.00 dBc/Hz (ring).
 
 At 10 MHz and 100 kHz, cooling improves the measured-description LC by
 16.51 and 4.87 dB. The grid gives 27.61 and 22.35 dB. Gong's measured

@@ -146,6 +146,9 @@ def main():
                                   retry_from=json.loads(nominal.read_text()))
             except (RuntimeError,ValueError) as err:
                 raise RuntimeError(f"{corner} {pol}MOS {nm} nm: {err}") from err
+            from cryo_noise_cards import transfer_noise
+            reference=json.loads((nominal.parent/card_filename(pol,130)).read_text())
+            transfer_noise(pdk,reference,card,pol,nm,corner)
             (directory/card_filename(pol,nm)).write_text(json.dumps(card,indent=2)+"\n")
             return pol,nm,card
         jobs=[(p,nm) for p,lengths in CELL_LENGTHS.items() for nm in lengths]

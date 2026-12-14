@@ -137,21 +137,8 @@ def extract(out, cards, pol, pdk):
                 thermal=device.evaluate_ekv(card,300,[[sign*d,sign*g,0.,0.]])[0]["noise_conductance"]*4*K*300
                 room.append(spectra(pdk,cards,pol,"psp",g,d)[1]/thermal)
     table["room_white_ratio"]=room
-    # Kiene et al., Fig. 7(f,h), 40 nm bulk CMOS, W/L=1000/40 nm.
-    # Compare the two fits at matched Id/gm, as in Eq. 3. Their absolute
-    # noise belongs to the other process; only the ratio multiplies PSP.
-    flat_ratio,omega_rt,omega_cold=(3.8/3.1,2.,3.6) if pol=="n" else (5.7/5.4,29.9,10.1)
-    warm_kf=np.reshape(table["gate_flicker"],(len(TEMPERATURES),len(DRAINS),len(GATES)))[-1]
-    measured=[]
-    for t in TEMPERATURES:
-        cold=(300.-t)/(300.-4.2)
-        for j,d in enumerate(DRAINS):
-            v=sign*np.array([[max(d,DRAINS[1]),g,0,0] for g in GATES])
-            for k,op in enumerate(device.evaluate_ekv(card,t,v)):
-                gm,current=abs(op["did_dv"][1]),abs(op["id"])
-                ratio=flat_ratio*((gm+omega_cold*current)/(gm+omega_rt*current))**2
-                measured.append(warm_kf[j,k]*ratio**cold)
-    table["measured_gate_flicker"]=measured
+    warm_kf=np.asarray(table["gate_flicker"]).reshape(len(TEMPERATURES),len(DRAINS),len(GATES))[-1]
+    table["measured_gate_flicker"]=cold_flicker(card,pol,warm_kf)
     card["noise"]=table
     card["noisemod"]=1
     card["shot"]=shot_table()
@@ -162,15 +149,74 @@ def extract(out, cards, pol, pdk):
     (cards/"sg13_lv.spice").write_text(substitution(pdk,family))
 
 
-def spectra(pdk, cards, pol, model, vg, vd):
+def cold_flicker(card,pol,warm_kf):
+    sign=1 if pol=="n" else -1
+    # Kiene et al., Fig. 7(f,h), 40 nm bulk CMOS, W/L=1000/40 nm.
+    # Compare the two fits at matched Id/gm, as in Eq. 3. Their absolute
+    # noise belongs to the other process; only the ratio multiplies PSP.
+    flat_ratio,omega_rt,omega_cold=(3.8/3.1,2.,3.6) if pol=="n" else (5.7/5.4,29.9,10.1)
+    measured=[]
+    for t in TEMPERATURES:
+        cold=(300.-t)/(300.-4.2)
+        for j,d in enumerate(DRAINS):
+            v=sign*np.array([[max(d,DRAINS[1]),g,0,0] for g in GATES])
+            for k,op in enumerate(device.evaluate_ekv(card,t,v)):
+                gm,current=abs(op["did_dv"][1]),abs(op["id"])
+                ratio=flat_ratio*((gm+omega_cold*current)/(gm+omega_rt*current))**2
+                measured.append(warm_kf[j,k]*ratio**cold)
+    return measured
+
+def transfer_noise(pdk, reference, card, pol, nm, process):
+    # Use the short device's ratio to the local thermal floor. Grid oxide
+    # noise is input-referred and scales inversely with active gate area.
+    from copy import deepcopy
+    table=deepcopy(reference["noise"])
+    area=(reference["width_um"]*reference["length_um"])/(card["width_um"]*card["length_um"])
+    table["gate_flicker"]=(np.asarray(table["gate_flicker"])*area).tolist()
+    sign=1 if pol=="n" else -1
+    warm=[]
+    ratios=[]
+    for d in DRAINS:
+        row=[]
+        for g in GATES:
+            flicker,white=spectra(pdk,None,pol,"psp",g,max(d,DRAINS[1]),nm,process)
+            op=device.evaluate_ekv(card,300.,[[sign*d,sign*g,0.,0.]])[0]
+            ratios.append(white/(4*K*300*op["noise_conductance"]) if d else 1.)
+            row.append(float(flicker[0]))
+        warm.append(row)
+    table["room_white_ratio"]=ratios
+    table["measured_gate_flicker"]=cold_flicker(card,pol,np.asarray(warm))
+    card.update(noise=table,noisemod=1,shot=shot_table())
+    return card
+
+
+def transfer_family(pdk,cards,pol):
+    from cryo_recenter import CELL_LENGTHS, card_filename, substitution
+    from cryo_process import PROCESSES
+    reference=json.loads((cards/card_filename(pol,130)).read_text())
+    for process in ("tt",*PROCESSES):
+        directory=cards if process=="tt" else cards/process
+        family={p:{n:json.loads((directory/card_filename(p,n)).read_text()) for n in lengths}
+                for p,lengths in CELL_LENGTHS.items()}
+        for nm,card in family[pol].items():
+            if process=="tt" and nm==130:
+                continue
+            transfer_noise(pdk,reference,card,pol,nm,process)
+            (directory/card_filename(pol,nm)).write_text(json.dumps(card,indent=2,allow_nan=False)+"\n")
+        layout=None if process=="tt" else {p:json.loads((directory/f"shifts-{p}.json").read_text())["ratios"] for p in family}
+        (directory/"sg13_lv.spice").write_text(substitution(pdk,family,layout))
+        print(process,pol,"noise on",len(family[pol]),"lengths",flush=True)
+
+
+def spectra(pdk, cards, pol, model, vg, vd, nm=130, process="tt"):
     sign=1 if pol=="n" else -1
     head=(f'.include "{cards}/sg13_lv.spice"' if model=="card" else
-          f'.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt')
+          f'.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_{process}')
     c=Circuit(f'''{head}
 .temp 26.85
 Vd d 0 {sign*vd}
 Vg g 0 {sign*vg} ac 1
-X1 d g 0 0 sg13_lv_{pol}mos w=10u l=.13u
+X1 d g 0 0 sg13_lv_{pol}mos w=10u l={nm}n
 Hout out 0 Vd 1''',osdi=[] if model=="card" else [pdk/"libs.tech/ngspice/osdi/psp103.osdi"])
     r=c.noise("out","vg","dec",1,1.,1e5)
     flicker=sum(r[k] for k in r.names if ":flicker)" in k)
@@ -217,7 +263,11 @@ def bias_report(cards,pol):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--transfer-family",type=Path,metavar="CARDS",help="calibrate the other lengths and process corners from this typical card directory")
     p.add_argument("--sections",type=Path)
+    p.add_argument("--mesh-divisions",type=int,default=1,help="split every graded interval along both axes")
+    p.add_argument("--drain",type=float,choices=DRAINS,help="extract only this drain magnitude")
+    p.add_argument("--mesh-against",type=Path,help="compare output to the preceding coarser extraction")
     p.add_argument("--pdk",type=Path)
     p.add_argument("--out",type=Path)
     p.add_argument("--pol",choices=("n","p"),required=True)
@@ -234,6 +284,9 @@ if __name__=="__main__":
     if a.compare:
         compare(a.pdk.resolve(),CARDS,a.pol)
         raise SystemExit
+    if a.transfer_family:
+        transfer_family(a.pdk.resolve(),a.transfer_family,a.pol)
+        raise SystemExit
     if a.apply_to:
         if a.out is None:
             p.error("--apply-to requires --out")
@@ -242,10 +295,17 @@ if __name__=="__main__":
     if a.sections is None or a.out is None or a.temperature is None:
         p.error("grid extraction requires --sections, --out and --temperature")
     section=json.loads((a.sections/f"section-{a.pol}.json").read_text())["short"]
+    section["structure"]["mesh_divisions"]=a.mesh_divisions
     a.out.mkdir(parents=True,exist_ok=True)
-    for vd in DRAINS:
+    for vd in DRAINS if a.drain is None else [a.drain]:
         row=grid(section,a.pol,a.temperature,vd)
         if a.temperature==300 and vd>0:
             row["psp"]=psp(a.pdk.resolve(),a.pol,vd)
         (a.out/f"{a.pol}-{a.temperature:g}-{vd:g}.json").write_text(json.dumps(row,indent=2,allow_nan=False)+"\n")
         print(a.pol,a.temperature,vd,"white",row["white"],flush=True)
+        if a.mesh_against:
+            coarse=json.loads((a.mesh_against/f"{a.pol}-{a.temperature:g}-{vd:g}.json").read_text())
+            for key in ["white","oxide"] if vd else ["white"]:
+                delta=abs(np.asarray(row[key])/np.asarray(coarse[key])-1)
+                gate_index=np.unravel_index(np.argmax(delta),delta.shape)[0]
+                print(key,"maximum relative change",delta.max(),"at gate",GATES[gate_index],flush=True)

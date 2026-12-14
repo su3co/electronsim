@@ -623,3 +623,32 @@ def test_measured_flicker_transfers_the_input_referred_ratio_at_matched_inversio
             x=abs(op["id"]/op["did_dv"][1])
             ratio=flat*((1+cold*x)/(1+warm*x))**2
             assert coefficient(op)/coefficient(rt)==pytest.approx(ratio**((300-t)/295.8),rel=1e-12)
+
+
+def test_halving_the_mosfet_mesh_preserves_the_contacts_and_doubles_the_interval_counts():
+    spec=dict(physics=TEXTBOOK,coarsest=.3,growth=1.8,junction_spacing=8e-7,surface_spacing=4e-7)
+    base=device.mosfet(300.,[{}],**spec)
+    fine=device.mosfet(300.,[{}],mesh_divisions=2,**spec)
+    assert fine.contacts==base.contacts
+    assert fine.grid==tuple(2*(n-1)+1 for n in base.grid)
+    with pytest.raises(RuntimeError,match="mesh_divisions"):
+        device.mosfet(300.,[{}],mesh_divisions=0,**spec)
+
+
+def test_every_library_geometry_selects_two_noise_descriptions_and_preserves_equilibrium():
+    root=Path(__file__).resolve().parents[1]/"examples"/"data"/"sg13-cryo"
+    for folder in [root,*(root/p for p in ["ss","ff","sf","fs"])]:
+        paths=sorted(folder.glob("[np]mos*.json"))
+        assert len(paths)==12
+        for path in paths:
+            card=json.loads(path.read_text())
+            assert card["noisemod"]==1
+            sign=1 if card["polarity"]=="n" else -1
+            bias=[[0.,sign*.8,0.,0.],[sign*.6,sign*.8,0.,0.]]
+            values=[]
+            for mode in [0,1]:
+                at_zero,at_bias=device.evaluate_ekv(dict(card,noisemod=mode),4.2,bias)
+                assert at_zero["white_drain_noise"]/(4*1.380649e-23*4.2*at_zero["noise_conductance"])==pytest.approx(1.)
+                assert at_bias["flicker_drain_noise_1hz"]>0.
+                values.append(at_bias["white_drain_noise"])
+            assert abs(values[1]/values[0]-1.)>.01
