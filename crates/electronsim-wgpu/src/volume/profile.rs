@@ -14,7 +14,7 @@ impl Dispatch {
     fn name(&self) -> &'static str {
         match (self.kernel,self.params[7]) {
             (5,1)=>"coarse_substitute",(5,2)=>"direct_substitute",(5,_)=>"patch_substitute",
-            (k,_)=>NAMES[k],
+            (12..=14,_)=>"factor",(k,_)=>NAMES[k],
         }
     }
 }

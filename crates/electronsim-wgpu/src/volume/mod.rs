@@ -14,7 +14,7 @@ const INDIRECT_BYTES:u64=7*3*4;
 fn tiles(n:u64) -> u32 {n.div_ceil(256).min(512) as u32}
 
 const SHADER:&str=include_str!("volume.wgsl");
-const NAMES:[&str;12]=["scatter","factor","matvec","restrict_rhs","lift","substitute","rotate","schedule","partial_dot","finish_dot","project","publish_column"];
+const NAMES:[&str;15]=["scatter","factor","matvec","restrict_rhs","lift","substitute","rotate","schedule","partial_dot","finish_dot","project","publish_column","diagonal_tile","panel_tiles","trailing_tiles"];
 
 pub struct VolumeDevice {
     profile:bool, isolated:bool, gpu:Gpu, factor_pages:usize, layout:wgpu::BindGroupLayout, pipelines:Vec<wgpu::ComputePipeline>,
@@ -149,8 +149,21 @@ impl VolumeMatrix {
         enc.clear_buffer(&self.buffers[6],0,None);
         let mut times=Timings::default();
         let mut ops=vec![Dispatch::new(0,self.params(0,0,0,0),(a.len() as u32).div_ceil(128),None)];
-        for first in (0..l.longest.max(l.fields)).step_by(32) {
-            ops.push(Dispatch::new(1,self.params(0,first,first+32,0),l.patches+u32::from(l.fields>0),None));
+        let bandwidth=l.index[l.index[2] as usize+2];
+        if l.fields==0 && bandwidth>=8 && l.longest>=128 {
+            for first in (0..l.longest).step_by(16) {
+                let adjacent=bandwidth.min(l.longest.saturating_sub(first+16)).div_ceil(16);
+                let p=self.params(0,first,adjacent,0);
+                ops.push(Dispatch::new(12,p,1,None));
+                if adjacent>0 {
+                    ops.push(Dispatch::new(13,p,2*adjacent,None));
+                    ops.push(Dispatch::new(14,p,adjacent*adjacent,None));
+                }
+            }
+        } else {
+            for first in (0..l.longest.max(l.fields)).step_by(32) {
+                ops.push(Dispatch::new(1,self.params(0,first,first+32,0),l.patches+u32::from(l.fields>0),None));
+            }
         }
         times.record(self,&mut enc,&ops)?;
         gpu.queue.submit(Some(enc.finish()));

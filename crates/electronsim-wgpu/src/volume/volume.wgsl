@@ -285,3 +285,82 @@ fn publish_column(@builtin(global_invocation_id) id:vec3<u32>) {
 fn schedule(){
     if stopped(){for(var j=0u;j<7u;j++){atomicStore(&ctl[1u+3u*j],0u);}}
 }
+
+// A direct volume matrix is one long band. Eliminate a diagonal tile,
+// solve its two adjacent panels, then update the trailing band with many
+// workgroups. Tile x indexes a row, the contiguous direction in storage.
+const TILE=16u;
+var<workgroup> left_tile:array<f64,256>;
+var<workgroup> right_tile:array<f64,256>;
+fn band_slot(row:u32,col:u32,size:u32,bw:u32)->u32 {
+    if row>=size || col>=size || max(row,col)-min(row,col)>bw {return 0xffffffffu;}
+    return col*(2u*bw+1u)+bw+row-col;
+}
+fn band_value(row:u32,col:u32,size:u32,bw:u32)->f64 {
+    let slot=band_slot(row,col,size,bw);
+    if slot==0xffffffffu {return 0.0lf;}
+    return get_lu(slot);
+}
+@compute @workgroup_size(16,16)
+fn diagonal_tile(@builtin(local_invocation_id) lane:vec3<u32>) {
+    let size=p.n;let bw=desc(0u,2u);
+    let r=lane.x;let c=lane.y;let cell=r+TILE*c;
+    let i=p.first+r;let j=p.first+c;
+    left_tile[cell]=band_value(i,j,size,bw);
+    if i>=size && i==j {left_tile[cell]=1.0lf;}
+    workgroupBarrier();
+    for(var k=0u;k<TILE;k++) {
+        let pivot=left_tile[k+TILE*k];
+        if cell==0u && (pivot==0.0lf || bad(pivot)) {atomicStore(&ctl[0],2u);}
+        if c==k && r>k {left_tile[cell]/=pivot;}
+        workgroupBarrier();
+        if r>k && c>k {left_tile[cell]-=left_tile[r+TILE*k]*left_tile[k+TILE*c];}
+        workgroupBarrier();
+    }
+    let slot=band_slot(i,j,size,bw);
+    if slot!=0xffffffffu {set_lu(slot,left_tile[cell]);}
+}
+
+@compute @workgroup_size(16,16)
+fn panel_tiles(@builtin(workgroup_id) gid:vec3<u32>,@builtin(local_invocation_id) lane:vec3<u32>) {
+    let bw=desc(0u,2u);
+    let lower=gid.x>=p.last;
+    let start=p.first+TILE*(1u+gid.x%p.last);
+    let r=lane.x;let c=lane.y;let cell=r+TILE*c;
+    let i=select(p.first,start,lower)+r;
+    let j=select(start,p.first,lower)+c;
+    left_tile[cell]=band_value(p.first+r,p.first+c,p.n,bw);
+    right_tile[cell]=band_value(i,j,p.n,bw);
+    workgroupBarrier();
+    for(var k=0u;k<TILE;k++) {
+        if lower {
+            if c==k {right_tile[cell]/=left_tile[k+TILE*k];}
+            workgroupBarrier();
+            if c>k {right_tile[cell]-=right_tile[r+TILE*k]*left_tile[k+TILE*c];}
+        } else if r>k {
+            right_tile[cell]-=left_tile[r+TILE*k]*right_tile[k+TILE*c];
+        }
+        workgroupBarrier();
+    }
+    let slot=band_slot(i,j,p.n,bw);
+    if slot!=0xffffffffu {set_lu(slot,right_tile[cell]);}
+}
+
+@compute @workgroup_size(16,16)
+fn trailing_tiles(@builtin(workgroup_id) gid:vec3<u32>,@builtin(num_workgroups) dims:vec3<u32>,@builtin(local_invocation_id) lane:vec3<u32>) {
+    let block=gid.x+gid.y*dims.x;
+    if block>=p.last*p.last {return;}
+    let bw=desc(0u,2u);
+    let i=p.first+(1u+block%p.last)*TILE+lane.x;
+    let j=p.first+(1u+block/p.last)*TILE+lane.y;
+    let cell=lane.x+TILE*lane.y;
+    left_tile[cell]=band_value(i,p.first+lane.y,p.n,bw);
+    right_tile[cell]=band_value(p.first+lane.x,j,p.n,bw);
+    workgroupBarrier();
+    let slot=band_slot(i,j,p.n,bw);
+    if slot!=0xffffffffu {
+        var value=get_lu(slot);
+        for(var k=0u;k<TILE;k++) {value-=left_tile[lane.x+TILE*k]*right_tile[k+TILE*lane.y];}
+        set_lu(slot,value);
+    }
+}
