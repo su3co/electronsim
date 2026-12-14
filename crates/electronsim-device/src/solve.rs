@@ -105,7 +105,7 @@ impl Controls {
 
 impl Default for Controls {
     fn default() -> Controls {
-        Controls { device:"cpu".into(),patch_size:8,linear_solver:LinearSolver::Auto,profile:false,carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
+        Controls { device:"auto".into(),patch_size:8,linear_solver:LinearSolver::Auto,profile:false,carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
     }
 }
 
@@ -355,7 +355,14 @@ impl Simulation {
         Self::build(device, material, controls, false)
     }
 
-    fn build(device: Device, material: Material, controls: Controls, dynamic: bool) -> Result<Simulation> {
+    fn build(device: Device, material: Material, mut controls: Controls, dynamic: bool) -> Result<Simulation> {
+        if controls.device=="auto" {
+            controls.device="cpu".into();
+            #[cfg(feature="vulkan")]
+            if !device.z.is_empty() && device.nodes()>=1_000_000 && controls.linear_solver!=LinearSolver::Lu {
+                if let Some(id)=VolumeDevice::automatic() {controls.device=id;}
+            }
+        }
         if !device.z.is_empty() { controls.check_volume(material.physics.quantum)?; }
         if controls.device!="cpu" {
             anyhow::ensure!(!device.z.is_empty(),"device {} requires a volume grid",controls.device);

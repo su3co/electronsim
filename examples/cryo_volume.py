@@ -202,14 +202,12 @@ def cost(target,solver,backend="cpu",patch_size=8,largest_gib=None):
     spacing=min(spacings,key=lambda h:abs(wire_points(h)-target))
     if patch_size<1:
         raise ValueError("--patch-size must be positive")
-    controls=dict(profile=True,linear_solver=solver)
-    if backend!="cpu":
-        controls["device"]=backend
+    controls=dict(profile=True,linear_solver=solver,device=backend)
     if patch_size!=8:
         controls["patch_size"]=patch_size
     if largest_gib is not None:
-        if not np.isfinite(largest_gib) or largest_gib<=0 or backend=="cpu":
-            raise ValueError("--largest-gib requires a positive budget and a volume adapter")
+        if not np.isfinite(largest_gib) or largest_gib<=0 or backend in ("cpu","auto"):
+            raise ValueError("--largest-gib requires a positive budget and an explicit volume adapter")
         spacing=largest_wire_spacing(spacings,controls,patch_size,largest_gib*2**30)
         target=wire_points(spacing)
     start=perf_counter()
@@ -220,7 +218,7 @@ def cost(target,solver,backend="cpu",patch_size=8,largest_gib=None):
     stages["driver_seconds"]=start-PROCESS_START
     print("whole run",json.dumps(dict(wall=wall,accounted=sum(stages.values()),stages=stages,
           equilibrium=profile["equilibrium"],steps=profile["bias_steps"],device_buffers=profile.get("device_buffers",{}))),flush=True)
-    print("target",target,"device",backend,"grid",r.grid,"points",int(np.prod(r.grid)),"spacing nm",spacing,
+    print("target",target,"device",profile["device"],"grid",r.grid,"points",int(np.prod(r.grid)),"spacing nm",spacing,
           "solver requested",solver,"drain A",r.current("drain")[0],"seconds including equilibrium",perf_counter()-start,
           "bias profile",r.linear_profile()[0],flush=True)
 
@@ -234,7 +232,7 @@ if __name__=="__main__":
     p.add_argument("--temperature",type=float,nargs="+")
     p.add_argument("--compare-curves",nargs=2,metavar=("CPU_CSV","DEVICE_CSV"),help="compare two saved wire transfers at 1e-8 relative above 1e-30 A")
     p.add_argument("--curve",help="write the wire transfer points to CSV")
-    p.add_argument("--device",default="cpu",help="volume solver device (cpu or vulkan:N)")
+    p.add_argument("--device",default="auto",help="volume solver device (auto, cpu or vulkan:N)")
     p.add_argument("--target",type=int,default=10000)
     p.add_argument("--largest-gib",type=float,help="size the cost wire to the device solver buffer budget")
     p.add_argument("--patch-size",type=int,default=8,help="spatial nodes per axis in a GMRES patch")

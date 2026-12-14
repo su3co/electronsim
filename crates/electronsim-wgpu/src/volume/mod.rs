@@ -22,6 +22,18 @@ pub struct VolumeDevice {
 }
 
 impl VolumeDevice {
+    /// Automatic volume solves use a discrete, double-precision adapter.
+    /// A software or integrated device is still available by explicit ID.
+    pub fn automatic() -> Option<String> {
+        super::adapters(Api::Vulkan).iter().enumerate().find_map(|(index,a)| {
+            let features=wgpu::Features::SHADER_F64 | wgpu::Features::IMMEDIATES;
+            let limits=a.limits();
+            (a.get_info().device_type==wgpu::DeviceType::DiscreteGpu && a.features().contains(features)
+                && limits.max_storage_buffers_per_shader_stage>=8 && limits.max_immediate_size>=32)
+                .then(||format!("vulkan:{index}"))
+        })
+    }
+
     pub fn open(name:&str) -> Result<Arc<Self>> {
         let (api,id)=Api::parse(name).with_context(||format!("unknown volume device {name:?}, expected cpu or vulkan:N"))?;
         let mode=std::env::var("ELECTRONSIM_VOLUME_TIMESTAMPS").unwrap_or_default();
