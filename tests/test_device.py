@@ -745,3 +745,23 @@ def test_volume_sizing_checks_finer_meshes_after_an_over_budget_band(monkeypatch
     monkeypatch.setattr(device,"volume_solver_bytes",planned)
     controls=dict(device="vulkan:0",linear_solver="gmres")
     assert wire_points(largest_wire_spacing(spacings,controls,6,budget))==828
+
+
+def test_equilibrium_noise_equals_the_dissipative_admittance_on_each_terminal():
+    # Short junctions and the cold surface channel put the drain contact's
+    # local conductivity many orders above its weak-inversion conductance.
+    section=dict(structure=dict(gate_length=11.33e-6,width=1e-3,well_length=8e-6,
+                 oxide_thickness=2.65e-7,junction_depth=4.04e-6,overlap=2.63e-6,
+                 substrate_doping=1.76e17,channel_doping=1.36e18,implant_depth=3e-6,
+                 spacer=1.5e-6,surface_spacing=2e-8,junction_spacing=2e-7,growth=1.32,coarsest=.07),
+                 physics=dict(tail_width=.003,surface_scatterers=4e11,
+                              interface_traps=dict(acceptor=dict(edge=4e13,width=.0125))),
+                 barrier_shift=.0688)
+    for temperature in (300.,77.,4.2):
+        for divisions in (1,2,4):
+            section["structure"]["mesh_divisions"]=divisions
+            r=device.grid_spectrum(section,temperature,[[0.,.4,0.,0.],[0.,1.2,0.,0.]],[1.],noise={})
+            g=r.admittance()[:,0].real.diagonal(axis1=-2,axis2=-1)
+            thermal=r.noise()[:,0].real.diagonal(axis1=-2,axis2=-1)/(4*1.380649e-23*temperature)
+            assert np.all(g>0.)
+            np.testing.assert_allclose(g,thermal,rtol=1e-5,atol=0.)

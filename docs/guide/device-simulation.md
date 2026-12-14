@@ -224,6 +224,8 @@ a second drain bias is supplied. Rust exposes the same extraction in
 | `controls.transient` | `{"duration": 2e-10, "tolerance": 2e-5}`. The first bias is the DC initial condition. Subsequent bias vectors are ideal steps, each held for the specified number of seconds. Tolerance is the local potential error in volts. |
 | `result.transient()` | Accepted times, voltages, Gauss-law charges, instantaneous terminal currents and cumulative transferred charges. The initial displacement impulse is included in transferred charge. |
 
+The planar AC solver sums complex power over the finite-volume branches. The real diagonal at equilibrium therefore resolves dissipated power even when the drain current is many orders smaller than the local flux at the contact. The current-noise calculation solves the transpose equations independently. Each solve scales the branch coefficients by row in logarithms and corrects its residual using the original voltage differences. At 1 Hz on a short nMOS, all four diagonal conductances agree with their terminal noise divided by 4kT in weak and strong inversion on three meshes at 300, 77 and 4.2 K.
+
 The frequency solver factors the complex continuity and Poisson system once per frequency.
 The `charge_response` matrix in each spectrum gives the complex electrode charge per volt.
 It approaches the static capacitance matrix at low frequency. At an insulating gate

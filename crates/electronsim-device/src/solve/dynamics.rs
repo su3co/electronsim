@@ -3,6 +3,7 @@
 //! electrons and acceptor holes participate when the dopant charge changes.
 use super::*;
 pub mod noise;
+mod ac;
 use anyhow::ensure;
 use num_complex::Complex64 as Complex;
 use std::f64::consts::TAU;
@@ -62,10 +63,6 @@ struct Population {
 impl Population {
     fn scale(&self, rate: f64) -> f64 {
         self.slope.max(self.dopant_slope).max(self.trap_slope[0]).max(self.trap_slope[1]) + rate.ln()
-    }
-
-    fn trap_response(&self, factors:[Complex;2], scale:f64) -> Complex {
-        (0..2).map(|j| factors[j]*(self.trap_slope[j]-scale).exp()).sum()
     }
 
     fn trap_change(&self, old:&Self) -> f64 {
@@ -150,115 +147,92 @@ impl Simulation {
         }
     }
 
-    // Terminal particle current and charge exchanged by a held carrier.
-    // The coefficients multiply voltage differences, preserving common mode.
-    fn current_tangent(&self, pop:&Populations, iw:Complex, trap_factor:[[Complex;2];2], mut add:impl FnMut(usize,usize,usize,Complex)) {
-        let unit = Q*self.device.width;
+    // Physical KCL stamps. A term carries coefficient * (Va - Vb) from
+    // receiving row u to row v. Use differences even for the modulation of
+    // a nonzero drift current, so a common mode drops out on each edge.
+    fn ac_network(&self,pop:&Populations,iw:Complex,traps:[[Complex;2];2]) -> ac::Network {
+        let width=self.device.width;
+        let unit=(Q*width).ln();
+        let mut net=ac::Network::new(self.coupled.pattern.n,self.bias.len());
         for e in &self.geometry.edges {
-            let (a,b) = (self.contact_of[e.a],self.contact_of[e.b]);
-            if a==b || e.c_semi<=0.0 { continue; }
+            let (a,b)=(self.columns[e.a],self.columns[e.b]);
+            net.add(a[0],b[0],a[0],b[0],iw,(width*e.c_eps).ln());
+            if e.c_semi<=0. {continue;}
             for c in 0..2 {
-                if !self.solved[c] { continue; }
-                let (ln,m) = self.flux(c,e);
-                let cols = [self.columns[e.a][0],self.columns[e.b][0],self.columns[e.a][c+1],self.columns[e.b][c+1]];
-                let sign = if c==0 {-1.} else {1.};
-                let mut stamp = |col,derivative| {
-                    let amps = Complex::from(sign*unit*(ln.v.exp()*derivative));
-                    if a!=NONE { add(a,col,cols[0],amps); }
-                    if b!=NONE { add(b,col,cols[0],-amps); }
-                };
-                for (j,col) in cols.iter().enumerate() { stamp(*col,ln.d[j]*m.v+m.d[j]); }
-                self.mobility_derivatives(e,c,m.v,stamp);
-            }
-        }
-        // A carrier held in equilibrium throughout the device exchanges
-        // its charge directly with the selected reservoir.
-        for (i,p) in pop.iter().enumerate().filter(|(i,_)| self.phi_index[*i]!=NONE) {
-            for c in 0..2 {
-                if !self.solved[c] {
-                    add(self.reference[c],self.columns[i][0],self.columns[i][c+1], -iw*unit*(p[c].derivative(0.)+p[c].trap_response(trap_factor[c],0.)));
+                if !self.solved[c] {continue;}
+                let (ln,m)=self.flux(c,e);
+                let sign=if c==0 {-1.} else {1.};
+                let scale=ln.v+unit;
+                let d=|j:usize|sign*(m.d[j]+m.v*ln.d[j]);
+                let (fa,fb)=(a[c+1],b[c+1]);
+                net.add(fa,fb,fa,fb,Complex::from(-(d(1)+d(3))),scale);
+                if m.v!=0. {
+                    net.add(fa,fb,a[0],fa,Complex::from(d(0)),scale);
+                    net.add(fa,fb,b[0],fb,Complex::from(d(1)),scale);
+                    self.mobility_derivatives(e,c,m.v,|col,value| {
+                        if col!=NONE {net.add(fa,fb,col,fa,Complex::from(sign*value),scale);}
+                    });
                 }
             }
         }
+        for (i,pair) in pop.iter().enumerate().filter(|(i,_)|self.geometry.semi[*i]) {
+            let cols=self.columns[i];
+            for c in 0..2 {
+                let p=&pair[c];
+                for (coef,log) in [(iw,p.slope),(iw,p.dopant_slope),(iw*traps[c][0],p.trap_slope[0]),(iw*traps[c][1],p.trap_slope[1])] {
+                    net.add(cols[0],cols[c+1],cols[0],cols[c+1],coef,unit+log);
+                }
+            }
+            if self.recombines() && self.phi_index[i]!=NONE {
+                let (ln,m)=self.recombination(i);
+                let scale=ln.v+unit;
+                let d=|j:usize| -(m.d[j]+m.v*ln.d[j]);
+                net.add(cols[1],cols[2],cols[0],cols[1],Complex::from(d(0)),scale);
+                net.add(cols[1],cols[2],cols[1],cols[2],Complex::from(-d(2)),scale);
+            }
+        }
+        net
     }
 
     /// The complex short-circuit terminal admittance for frequencies in Hz.
     pub fn admittance(&self, frequencies: &[f64]) -> Result<Vec<Spectrum>> {
         ensure!(frequencies.iter().all(|f| f.is_finite() && *f>0.0) && frequencies.windows(2).all(|f| f[1]>f[0]),
             "frequencies must be positive, finite and strictly increasing");
-        let mut sim = self.dynamic_copy()?;
+        let sim = self.dynamic_copy()?;
         let pop = sim.populations();
-        let (_, steady_scale) = sim.coupled_equations(false,None);
-        let mut symbolic=None;
+        let n=sim.coupled.pattern.n;
+        let count=sim.bias.len();
+        let mut lift=vec![NONE;n];
+        for (k,region) in sim.region.iter().enumerate() {
+            for &i in region {
+                let majority=usize::from(sim.device.donors[i]<sim.device.acceptors[i]);
+                let c=sim.columns[i][majority+1];
+                if c<n {lift[c]=k;}
+            }
+        }
+        lift.extend(0..count);
+        let mut primal=None;
+        let mut adjoint=None;
         frequencies.iter().map(|&frequency| {
-            let w = TAU*frequency;
-            let iw = Complex::new(0.0,w);
-            let trap_factor = sim.trap_times().map(|times| times.map(|tau| 1.0/(1.0+iw*tau)));
-            let mut scales = steady_scale.clone();
-            sim.time_scales(&mut scales,&pop,w);
-            let mut re = sim.small_signal();
-            let mut im = sim.small_signal();
-            sim.assemble(true,Some(&scales),Some(&mut re));
-            for (i,p) in pop.iter().enumerate().filter(|(i,_)| sim.phi_index[*i]!=NONE) {
-                let cols = sim.columns[i];
-                for c in 0..2 {
-                    let sign = if c==0 {1.0} else {-1.0};
-                    let mut pair = |row, v: Complex| {
-                        re.add(row,cols[0],v.re); re.add(row,cols[c+1],-v.re);
-                        im.add(row,cols[0],v.im); im.add(row,cols[c+1],-v.im);
-                    };
-                    if sim.psi_index[i]!=NONE {
-                        pair(cols[0], Q/sim.diagonal[i]*p[c].trap_response(trap_factor[c].map(|f| f-1.),0.));
-                    }
-                    if sim.solved[c] {
-                        let scale = scales[c][i]-w.ln();
-                        pair(cols[c+1], Complex::i()*sign*(p[c].derivative(scale) + p[c].trap_response(trap_factor[c],scale)));
-                    }
-                }
-            }
-            let n = re.matrix.pattern.n;
-            let mut pattern = re.matrix.pattern.clone();
-            let mut values: Vec<Complex> = re.matrix.values.iter().map(|&v| v.into()).collect();
-            for (k,&(r,c)) in im.matrix.pattern.entries.iter().enumerate() {
-                let index = pattern.slot(r as usize,c as usize);
-                if index==values.len() { values.push(Complex::default()); }
-                values[index].im += im.matrix.values[k];
-            }
-            let count = sim.bias.len();
-            let mut result = Spectrum { frequency, noise:None, y:vec![vec![Complex::default();count];count],
-                charge_response:vec![vec![Complex::default();count];count] };
-            // The admittance and its balanced noise adjoint share the same
-            // sparsity. Reuse storage and ordering across the sweep, checking
-            // the slot order before reusing a previous symbolic analysis.
-            if symbolic.as_ref().is_none_or(|(entries,_)| *entries!=pattern.entries) {
-                symbolic=Some((pattern.entries.clone(),General::new(&pattern,false)?));
-            }
-            let lu=&mut symbolic.as_mut().unwrap().1;
-            if n>0 { lu.factor_unchecked(&values).map_err(|_| anyhow::anyhow!("singular AC system at {frequency} Hz"))?; }
-            let mut current = Vec::new();
-            sim.current_tangent(&pop,iw,trap_factor,|k,a,b,v| current.push((k,a,b,v)));
+            let iw=Complex::new(0.,TAU*frequency);
+            let traps=sim.trap_times().map(|times|times.map(|tau|1./(1.+iw*tau)));
+            let net=sim.ac_network(&pop,iw,traps);
+            let fields=net.solve(&lift,false,&mut primal)?;
+            let mut result=Spectrum {frequency,y:net.admittance(&fields),noise:None,
+                charge_response:vec![vec![Complex::default();count];count]};
             for drive in 0..count {
-                let mut x: Vec<_> = re.rhs[drive].iter().zip(&im.rhs[drive]).map(|(&r,&i)| Complex::new(r,i)).collect();
-                if n>0 { lu.solve(&mut x,false); }
-                ensure!(x.iter().all(|v| v.is_finite()),"nonfinite AC response at {frequency} Hz");
-                let part = |imag: bool| {
-                    let v: Vec<_> = x.iter().map(|v| if imag {v.im} else {v.re}).collect();
-                    sim.gauss_charges(Some((&v,&re.lift,if imag {NONE} else {drive})))
+                let (x,lift)=fields.voltage(drive);
+                let charges=|imag:bool| {
+                    let v=x.iter().map(|a|if imag {a.im} else {a.re}).collect::<Vec<_>>();
+                    sim.gauss_charges(Some((&v,lift,if imag {n+count} else {drive})))
                 };
-                for (k,(r,i)) in part(false).into_iter().zip(part(true)).enumerate() {
-                    result.charge_response[k][drive] = Complex::new(r,i);
-                    result.y[k][drive] = iw*Complex::new(r,i);
-                }
-                let drop = |a:usize,b:usize| {
-                    let base = i32::from(re.lift[a]==drive)-i32::from(re.lift[b]==drive);
-                    x.get(a).copied().unwrap_or_default()-x.get(b).copied().unwrap_or_default()+base as f64
-                };
-                for &(k,a,b,v) in &current {
-                    result.y[k][drive] += v*drop(a,b);
+                for (k,(r,i)) in charges(false).into_iter().zip(charges(true)).enumerate() {
+                    result.charge_response[k][drive]=Complex::new(r,i);
                 }
             }
-            if let Some(settings) = &sim.controls.noise {
-                result.noise = Some(sim.terminal_noise(settings,&result,&pattern,lu,&values,&current,&scales,&pop)?);
+            if let Some(cfg)=&sim.controls.noise {
+                let weight=net.solve(&lift,true,&mut adjoint)?;
+                result.noise=Some(sim.terminal_noise(cfg,&result,&weight,&pop)?);
             }
             Ok(result)
         }).collect()

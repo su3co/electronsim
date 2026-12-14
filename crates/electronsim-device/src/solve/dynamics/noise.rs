@@ -91,65 +91,16 @@ impl Noise {
 }
 
 impl Simulation {
-    pub(super) fn terminal_noise(&self, cfg:&NoiseControls, ac:&Spectrum, pattern:&Pattern,lu:&mut General<Complex>, values:&[Complex],
-        current:&[(usize,usize,usize,Complex)], scales:&[Vec<f64>;2], pop:&Populations) -> Result<Noise> {
-        let n = self.coupled.pattern.n;
-        let contacts = self.bias.len();
-        let w = TAU*ac.frequency;
-        let iw = Complex::new(0.,w);
-        let width = self.device.width;
-        let mut fields = vec![vec![Complex::default();n];contacts];
-        let mut add = |terminal:usize,a:usize,b:usize,d:Complex| {
-            if a<n { fields[terminal][a]+=d; }
-            if b<n { fields[terminal][b]-=d; }
-        };
-        for &(k,a,b,v) in current { add(k,a,b,v); }
-        for e in &self.geometry.edges {
-            let (a,b) = (self.contact_of[e.a],self.contact_of[e.b]);
-            if a==b { continue; }
-            let (u,v) = (self.columns[e.a][0],self.columns[e.b][0]);
-            let displacement = iw*(width*e.c_eps);
-            if a!=NONE { add(a,u,v,displacement); }
-            if b!=NONE { add(b,v,u,displacement); }
-        }
-        // All three potentials at an ohmic node are imposed. Its local
-        // Gauss charge thus has no columns among the internal unknowns.
-        // Solve for terminal current per physical source ampere. Transposing
-        // the voltage-scaled DC system directly would put the row scale into
-        // the adjoint itself: roundoff from another node could then exceed a
-        // minority field by thousands of decades. Restore physical current
-        // rows in logs, and scale each column before taking any exponential.
-        let mut row_scale = vec![0.;n];
-        for c in 0..2 {
-            if !self.solved[c] { continue; }
-            for i in 0..self.device.nodes() {
-                if self.phi_index[i]!=NONE { row_scale[self.columns[i][c+1]] = scales[c][i]+(Q*width).ln(); }
-            }
-        }
-        let mut column_scale = vec![f64::NEG_INFINITY;n];
-        for (&(r,c),v) in pattern.entries.iter().zip(values) {
-            column_scale[c as usize] = column_scale[c as usize].max(row_scale[r as usize]+v.norm().ln());
-        }
-        let balanced:Vec<_> = pattern.entries.iter().zip(values).map(|(&(r,c),&v)|
-            scaled(v,row_scale[r as usize]-column_scale[c as usize])).collect();
-        if n>0 {
-            lu.factor_unchecked(&balanced).map_err(|_| anyhow::anyhow!("singular noise adjoint"))?;
-            for h in &mut fields {
-                for (v,&scale) in h.iter_mut().zip(&column_scale) { *v=scaled(*v,-scale); }
-                lu.solve(h,true);
-                ensure!(h.iter().all(|v| v.is_finite()),"nonfinite adjoint noise field");
-            }
-        }
+    pub(super) fn terminal_noise(&self,cfg:&NoiseControls,ac:&Spectrum,fields:&ac::Fields,pop:&Populations) -> Result<Noise> {
+        let contacts=self.bias.len();
+        let w=TAU*ac.frequency;
+        let iw=Complex::new(0.,w);
+        let width=self.device.width;
         let matrix = vec![vec![Complex::default();contacts];contacts];
         let mut noise = Noise { current:matrix.clone(), gate_referred:None,
             nodes:if cfg.spatial { vec![matrix.clone();self.device.nodes()] } else { vec![] },
             sources:["electron_diffusion","hole_diffusion","bulk_recombination","interface_traps","band_edge_traps","oxide_traps"]
                 .map(|k|(k,matrix.clone())).into() };
-        let carrier_field = |k:usize,i:usize,c:usize,log_amp:f64| {
-            let row = self.columns[i][c+1];
-            if row<n { scaled(fields[k][row],log_amp+Q.ln()) }
-            else { Complex::default() }
-        };
         for e in self.geometry.edges.iter().filter(|e| e.c_semi>0.) {
             for c in 0..2 {
                 if !self.solved[c] { continue; }
@@ -166,9 +117,8 @@ impl Simulation {
                 let log_amp=0.5*(forward.v+(4.*width/g).ln()+mean.ln());
                 let sign = if c==0 {-1.} else {1.};
                 let h:Vec<_> = (0..contacts).map(|k| {
-                    let face = i32::from(self.contact_of[e.a]==k)-i32::from(self.contact_of[e.b]==k);
-                    scaled(Complex::from(f64::from(face)*Q*sign),log_amp)
-                        - carrier_field(k,e.a,c,log_amp) + carrier_field(k,e.b,c,log_amp)
+                    let (a,b)=(self.columns[e.a][c+1],self.columns[e.b][c+1]);
+                    scaled(sign*fields.drop(k,a,b),log_amp+Q.ln())
                 }).collect();
                 noise.add(if c==0 {"electron_diffusion"} else {"hole_diffusion"},&[e.a,e.b],&h);
             }
@@ -178,7 +128,8 @@ impl Simulation {
             if self.recombines() {
                 let (a,split) = self.recombination_terms(i);
                 let log_amp = 0.5*((2.*width).ln()+a.v+softplus(-split.v));
-                let h:Vec<_> = (0..contacts).map(|k| -carrier_field(k,i,0,log_amp)-carrier_field(k,i,1,log_amp)).collect();
+                let cols=self.columns[i];
+                let h:Vec<_>=(0..contacts).map(|k|scaled(fields.drop(k,cols[2],cols[1]),log_amp+Q.ln())).collect();
                 noise.add("bulk_recombination",&[i],&h);
             }
             let face = self.geometry.interface_length[i];
@@ -197,12 +148,8 @@ impl Simulation {
                     if log_psd==f64::NEG_INFINITY { continue; }
                     let amp = 0.5*log_psd;
                     let h:Vec<_> = (0..contacts).map(|k| {
-                        let electrostatic = self.psi_index[i];
-                        let charge = if electrostatic==NONE { Complex::default() }
-                            else { scaled(fields[k][electrostatic],amp)*(sign*Q/(width*self.diagonal[i])) };
-                        let exchange = if self.solved[c] { carrier_field(k,i,c,amp) }
-                            else if k==self.reference[c] { scaled(Complex::from(sign*Q),amp) } else { Complex::default() };
-                        -charge-iw*exchange
+                        let cols=self.columns[i];
+                        scaled(iw*sign*fields.drop(k,cols[0],cols[c+1]),amp+Q.ln())
                     }).collect();
                     noise.add(source,&[i],&h);
                 }
