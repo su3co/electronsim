@@ -4,7 +4,7 @@
 
 - Planar diffusion noise uses the biased Scharfetter–Gummel edge conductivity. The uniform-bar and long-channel examples check the absolute noise on nested meshes. Calibrated planar spectra can continue from a coarser solution and linearize at the converged series-resistance operating point.
 
-- Three-dimensional isothermal DC and quasi-static C–V for extruded MOSFETs, shallow trench isolation and rectangular gate-all-around silicon wires. Large volumes use a preconditioned Krylov solve and can report whole-run and per-step solver costs. Vulkan builds also support device-resident patch factorization and Krylov solves.
+- Three-dimensional isothermal DC and quasi-static C–V for extruded MOSFETs, shallow trench isolation and rectangular gate-all-around silicon wires. Large volumes use a preconditioned Krylov solve and can report whole-run and per-step solver costs. Vulkan builds also support device-resident patch factorization and Krylov solves. These match the CPU on a real card but are not yet faster.
 
 - Driven periodic noise and edge jitter use a matrix-free GMRES boundary solve above 200 MNA unknowns.
 

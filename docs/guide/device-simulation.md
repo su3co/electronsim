@@ -971,8 +971,38 @@ Each fresh process builds the wire at 300 K, finds equilibrium and applies 1 mV 
 | Software Vulkan | 1 | 11,368 | 8 | 1.34 | 1.42 | 235 | 2.90 | 0.21 |
 | Software Vulkan | 1 | 99,144 | 8 | 20.86 | 22.29 | 267 | 43.37 | 0.81 |
 | Software Vulkan | 1 | 99,144 | 6 | 137.07 | 130.70 | 256 | 268.64 | 0.71 |
+| RTX PRO 6000 | 16 | 11,368 | 8 | 0.93 | 0.87 | 235 | 2.61 | 0.39 |
+| RTX PRO 6000 | 16 | 99,144 | 8 | 3.47 | 3.48 | 267 | 7.34 | 0.65 |
+| RTX PRO 6000 | 16 | 99,144 | 6 | 3.12 | 3.16 | 256 | 6.65 | 0.66 |
+| RTX PRO 6000 | 16 | 1,012,564 | 8 | 89.68 | 60.87 | 347 | 155.23 | 3.57 |
+| RTX PRO 6000 | 16 | 1,012,564 | 6 | 49.50 | 52.64 | 314 | 104.76 | 3.60 |
+| RTX PRO 6000 | 1 | 1,012,564 | 6 | 60.63 | 52.91 | 314 | 115.96 | 3.61 |
 
-At 99,144 points, six-node GPU patches reduce factor storage from 273.3 MB to 161.6 MB. The requested-bias solve takes 256 iterations, versus 267 on the eight-node patches used by the CPU reference. In the patch-size comparison, six-node patches spent 0.14 s in assembly, 0.99 s in numeric setup and 14.20 s in GMRES. That run took 29.47 s on the example’s internal timer. The table gives an independent repeat with external wall and RSS measurements. It took 268.64 s with the same 256 bias iterations. These results motivate retaining the shared host assembly. The million-point software plan rejects its 256,147,584-byte Arnoldi basis because a binding is limited to 134,217,728 bytes. Real-card measurements are pending.
+At 99,144 points, six-node GPU patches reduce factor storage from 273.3 MB to 161.6 MB. The requested-bias solve takes 256 iterations, versus 267 on the eight-node patches used by the CPU reference. In the patch-size comparison, six-node patches spent 0.14 s in assembly, 0.99 s in numeric setup and 14.20 s in GMRES. That run took 29.47 s on the example’s internal timer. The table gives an independent repeat with external wall and RSS measurements. It took 268.64 s with the same 256 bias iterations. These results motivate retaining the shared host assembly. The million-point software plan rejects its 256,147,584-byte Arnoldi basis because a binding is limited to 134,217,728 bytes. The card rows below the software rows were measured on one NVIDIA RTX PRO 6000 Blackwell (Max-Q workstation edition) through its Vulkan driver.
+
+On that card the GPU solver is correct but not yet faster than the CPU. The
+parity sweeps pass with worst relative errors of 1.58e−12 in current and
+2.70e−11 in capacitance (ordinary) and 3.46e−11 and 7.11e−12 (saturation).
+The wire transfer agrees with the CPU curve within 1.28e−10 relative at
+0.1 K, with zero retries. At 1,012,564 points the requested-bias GMRES took
+45.13 s for 347 iterations on eight-node patches, against 20.35 s for the
+same iterations on 16 CPU threads, about 0.13 s per iteration. Six-node
+patches bring the whole run to 104.76 s, against 57.65 s on 16 threads.
+One host thread instead of 16 adds 11 s, so the time is spent on the
+adapter. Small grids are worse: the ordinary and saturation parity sweeps
+took 623 and 7,542 s on the card, against 55 and 187 s on one CPU thread and
+491 and 7,819 s on the software adapter. Time that hardly depends on the
+adapter points to serial dispatch and synchronization rather than
+arithmetic. The traffic table above names the serial parts: one workgroup
+reduces each Arnoldi dot product and runs the coarse substitution, and band
+elimination synchronizes after every pivot. The card does admit larger
+grids. `--largest-gib 16` chose a 5,013,288-point wire with 14.52 GiB of
+solver buffers, limited by the 2 GiB storage binding of the Arnoldi basis.
+It solved in 1,139.66 s (equilibrium 584.56 s, bias 551.42 s, 368
+iterations) and 18.74 GiB of host memory. Other work loaded the host CPUs
+during these card runs. That inflated host assembly (25.77 s for
+equilibrium at patch 8, against 6.45 s at patch 6), so the adapter's GMRES
+times are the reliable comparison. For grids of this size choose `cpu`.
 
 In the earlier CPU crossover measurement on one thread, forcing LU and GMRES on the same 11,368-point grid took
 0.87 and 0.98 s, respectively. At 99,144 points LU took 44.30 s and
@@ -984,6 +1014,8 @@ devices default to LU.
 ## What was checked
 
 `python examples/cryo_noise_limits.py resistor` checks a uniform constant-mobility silicon bar at 300 and 4.2 K on 9, 17 and 33 nodes, from equilibrium through 100 mV. Its one-sided terminal noise follows 4kT/R. `transistor` compares the saturated noise of a 2 µm Boltzmann MOSFET at 0.9 V gate and 0.8 V drain with the conductance measured at the same gate and zero drain. At 300 K the factors γ on the three meshes are 0.66545, 0.66425 and 0.66394. At 4.2 K they are 0.69409, 0.68821 and 0.68528. The finest cold mesh gives a saturated differential conductance of 0.00321 times the zero-drain value.
+
+`shot` biases the same transistor below threshold at 0.3 V drain: 0 and 0.1 V gate at 300 K and 0.2 V gate at 77 K. There the drain current crosses the source barrier by diffusion, and its white noise is full shot noise 2qI ([Sarpeshkar, Delbrück and Mead 1993](https://doi.org/10.1109/101.261888)). The finest mesh gives S/(2qI) = 0.99979 and 0.99581 at 300 K and 0.99992 at 77 K. The three meshes converge toward 1.
 
 `examples/cryo_volume.py parity` compares the full drain transfer and signed
 contact capacitance entries at 300, 77 and 4.2 K. The largest relative errors

@@ -40,12 +40,29 @@ def transistor(t,m):
     return abs(gamma/(2/3)-1)<.1
 
 
+def shot(t,m):
+    # Below threshold and in saturation the drain current is carried by
+    # diffusion over the source barrier, and its white noise is full shot
+    # noise 2qI (Sarpeshkar, Delbruck and Mead 1993).
+    gates={300.:[0.,.1],77.:[.2]}.get(t)
+    if gates is None:
+        print("shot",t,"K has no weak-inversion bias here: use 300 or 77",flush=True)
+        return False
+    r=device.mosfet(t,[dict(gate=g,drain=.3) for g in gates],gate_length=2e-4,mesh_divisions=m,
+                    physics=PHYSICS,controls=CONTROLS)
+    current=np.abs(r.current("drain"))
+    ratios=r.noise("drain")[:,0].real/(2*Q*current)
+    print("shot",t,"K mesh",r.grid,"gate V",gates,"drain A",current.tolist(),"S/(2qI)",ratios.tolist(),flush=True)
+    return np.max(abs(ratios-1))<.01
+
+
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("case",choices=("resistor","transistor"))
-    p.add_argument("--temperature",type=float,nargs="+",default=[300.,4.2])
+    p.add_argument("case",choices=("resistor","transistor","shot"))
+    p.add_argument("--temperature",type=float,nargs="+",help="kelvin (default 300 and 4.2; 300 and 77 for shot)")
     p.add_argument("--divisions",type=int,nargs="+",default=[1,2,4])
     a=p.parse_args()
-    run=resistor if a.case=="resistor" else transistor
-    passed=[run(t,m) for t in a.temperature for m in a.divisions]
+    run={"resistor":resistor,"transistor":transistor,"shot":shot}[a.case]
+    temperatures=a.temperature or ([300.,77.] if a.case=="shot" else [300.,4.2])
+    passed=[run(t,m) for t in temperatures for m in a.divisions]
     raise SystemExit(int(not all(passed)))

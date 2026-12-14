@@ -73,7 +73,7 @@ except its bipolar transistors, which are VBIC models.
 |---|---|
 | Sparse LU with recorded pivoting, for the matrices of circuits | yes |
 | Sparse LU by supernodes for meshes (power grids, extracted interconnect), from [faer](https://crates.io/crates/faer) | yes; the solver chooses from the pattern of the matrix, `.options solver=` overrides |
-| Three-dimensional drift–diffusion | Sparse LU below 20,000 volume points, then two-level preconditioned GMRES. A 1,012,564-point wire took 157.18 s on one CPU thread and 62.21 s on 16, including equilibrium. Peak RSS on 16 threads was 9.73 GiB. [Cost by solver stage](guide/device-simulation.md#cost-of-a-three-dimensional-bias-point) |
+| Three-dimensional drift–diffusion | Sparse LU below 20,000 volume points, then two-level preconditioned GMRES. A 1,012,564-point wire took 138.56 s on one CPU thread and 57.65 s on 16, including equilibrium. Peak RSS on 16 threads was 8.49 GiB. Vulkan builds can run the GMRES solve on a GPU with double precision. It matches the CPU, but on an RTX PRO 6000 it is still about twice as slow as 16 CPU threads. [Cost by solver stage](guide/device-simulation.md#cost-of-a-three-dimensional-bias-point) |
 | A circuit of linear elements solves each time step once and keeps its factorisation while the step is unchanged | yes |
 | Parallel batches | yes, one circuit per thread |
 | Parallel device evaluation within one circuit | yes for compiled models: from 48 devices on, the evaluations of one Newton iteration run on up to eight threads (`ELECTRONSIM_THREADS`), with the same numbers as on one |
