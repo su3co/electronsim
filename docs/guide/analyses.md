@@ -332,6 +332,9 @@ projection. With 112 independent runs of the measurement-transfer cards,
 the one-period measured/predicted variance ratios are 0.985 ± 0.015,
 1.007 ± 0.013 and 1.009 ± 0.013 at 300, 77 and 4.2 K. The corresponding
 sixteen-period ratios are 1.011 ± 0.073, 0.981 ± 0.045 and 0.992 ± 0.049.
+With `--fmax 1e8` and the same 112 runs per temperature, the one-period
+ratios are 0.987 ± 0.012, 0.993 ± 0.012 and 0.993 ± 0.012. Each uncertainty
+is one standard error across trajectories.
 
 The kit's PSP model routes correlated drain and gate noise through an internal
 current probe. Its compiled Jacobian retains the drain-current derivative,
