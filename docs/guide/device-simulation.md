@@ -351,7 +351,7 @@ in log space to the first calibrated point at 50 mV. This gives exactly
 kit itself includes an excess. The stand-alone include accepts
 `.param sg13_noisemod=0` after the include to select the original grid.
 On that grid the warm white card/PSP ratios are 0.57–1.14 (n) and
-0.42–0.75 (p).
+0.41–0.75 (p).
 
 The measured white model below 100 K uses
 `F (2q |Id| + 4kT gds² |Vds/Id|)`, with the differential conductance taken
@@ -379,7 +379,7 @@ random-telegraph peaks require separate data. [Kiene et al., Fig. 7(f,h)
 and Eq. 3](https://arxiv.org/abs/2405.17685)
 
 At 4.2 K and 0.8 V gate, 1.2 V drain, the typical nMOS grid gives only
-0.0051 times full shot noise. Its diffusion sources omit injection partition
+0.00466 times full shot noise. Its diffusion sources omit injection partition
 noise and hot-carrier transport in short saturated channels. The cold flicker
 coefficient carries the room-temperature trap population and Fermi occupancy
 to low temperature. The 1/f approximation uses the low-frequency level.
@@ -387,7 +387,7 @@ Cold minority-carrier and displacement responses can depart from it near
 cutoff. Spatial refinement also changes some strong-inversion cold source
 densities appreciably. Cold circuit tables quantify the model response.
 At a gate and drain bias of 0.8 and 0.1 V, the nMOS grid gives
-S/(2qI + 4kTgds) of 0.385, 0.162 and 0.00737 at 300, 100 and 4.2 K. Its
+S/(2qI + 4kTgds) of 0.372, 0.159 and 0.00750 at 300, 100 and 4.2 K. Its
 white noise falls with temperature as thermal noise does. Ohmori and
 Amakawa measured white noise dominated by shot noise from 300 K down to
 3 K, which depends on temperature far less. Measured low-frequency noise
@@ -413,7 +413,9 @@ The table gives 100 × (fine/coarse − 1) at terminal voltage magnitudes. White
 | p | 1.2 | 1.2 | -15.80% | — | — | — | — | — | — |
 
 Use `python examples/cryo_noise_cards.py --sections DIR --pdk KIT --temperature 4.2 --pol P --mesh-divisions M --out GRID`
-with P set to n or p and M to 4 or 8. Compare the two output directories
+with P set to n or p and M to 4 or 8. Add `--batch-drains` to share all 20
+points across the Rayon pool before writing that polarity’s four rows. Set
+`RAYON_NUM_THREADS` to the available worker count. Compare the two output directories
 with `python examples/cryo_noise_cards.py --pol P --temperature 4.2 --check-mesh COARSE FINE`.
 The command reports each signed change above 5% and exits with status 1 when any value exceeds the limit.
 
