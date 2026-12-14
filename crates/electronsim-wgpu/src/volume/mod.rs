@@ -200,7 +200,7 @@ impl VolumeMatrix {
         pass.set_bind_group(0,&self.group,&[]);
         pass
     }
-    fn record_factor(&self,values:&[f64],enc:&mut wgpu::CommandEncoder,times:&mut Timings) -> Result<()> {
+    fn record_factor(&self,values:&[f64],forward_rhs:bool,enc:&mut wgpu::CommandEncoder,times:&mut Timings) -> Result<()> {
         let l=&self.plan;
         ensure!(values.len()==l.slots.len(),"volume factor values must match the recorded matrix pattern");
         let mut a:Vec<_>=l.slots.iter().map(|&k|values[k]).collect();
@@ -215,7 +215,7 @@ impl VolumeMatrix {
         let mut ops=vec![Dispatch::new(0,self.params(0,0,0,0),(a.len() as u32).div_ceil(128),None)];
         if let Some(front)=&l.front {
             for (&(start,count),&(tiles,num_tiles)) in front.levels.iter().zip(&front.updates) {
-                ops.push(Dispatch::new(16,self.params(0,start,0,0),count,None));
+                ops.push(Dispatch::new(16,self.params(0,start,0,u32::from(forward_rhs)),count,None));
                 if num_tiles>0 {ops.push(Dispatch::new(18,self.params(0,tiles,num_tiles,0),num_tiles,None));}
             }
         } else {
@@ -244,7 +244,7 @@ impl VolumeMatrix {
         let gpu=&self.dev.gpu;
         let mut enc=self.encoder();
         let mut times=Timings::default();
-        self.record_factor(values,&mut enc,&mut times)?;
+        self.record_factor(values,false,&mut enc,&mut times)?;
         let status=self.submit_and_read(enc,&[(&self.buffers[6],0,4)])?;
         ensure!(status[0]==[0;4],"singular or nonfinite pivot in volume patch or coarse matrix on {}",gpu.info.name);
         times.report(self,"factor",0)
@@ -285,10 +285,12 @@ impl VolumeMatrix {
         let mut times=Timings::default();
         if l.fields==0 {
             gpu.queue.write_buffer(&self.buffers[3],bytes,bytes_of(&input));
-            if let Some(values)=values {self.record_factor(values,&mut enc,&mut times)?;}
+            if let Some(values)=values {self.record_factor(values,true,&mut enc,&mut times)?;}
             let mut ops=Vec::new();
             if let Some(front)=&l.front {
-                for &(start,count) in &front.levels {ops.push(Dispatch::new(17,self.params(0,start,0,0),count,None));}
+                if values.is_none() {
+                    for &(start,count) in &front.levels {ops.push(Dispatch::new(17,self.params(0,start,0,0),count,None));}
+                }
                 for &(start,count) in front.levels.iter().rev() {ops.push(Dispatch::new(17,self.params(1,start,0,0),count,None));}
             } else {self.substitutions(&mut ops,2,false);}
             times.record(self,&mut enc,&ops)?;

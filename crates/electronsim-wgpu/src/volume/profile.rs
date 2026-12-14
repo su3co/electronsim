@@ -14,7 +14,7 @@ impl Dispatch {
     fn name(&self) -> &'static str {
         match (self.kernel,self.params[7]) {
             (5,1)=>"coarse_substitute",(5,2)=>"direct_substitute",(5,_)=>"patch_substitute",
-            (12..=14,_)=>"factor",(17,_)=>"direct_substitute",(k,_)=>NAMES[k],
+            (12..=14,_)=>"factor",(16,1)=>"front_factor_forward",(17,_)=>"direct_substitute",(k,_)=>NAMES[k],
         }
     }
 }
@@ -109,7 +109,7 @@ impl Timings {
         eprintln!("volume_kernels stage={stage} mode={mode} rows={} nnz={} fields={} patches={} iterations={iterations} rhs_count={rhs_count} dispatches={} submissions={} waits={} seconds={:?}",
             m.plan.order.len(),m.plan.slots.len(),m.plan.fields,m.plan.patches,self.dispatches,1+self.extra_submits,1+self.extra_waits,self.seconds);
         let mut bytes=m.plan.traffic(stage,iterations);
-        if stage=="factor_solve" {
+        if stage=="factor_solve" && m.plan.front.is_none() {
             for (class,count) in m.plan.traffic("factor",0) {*bytes.entry(class).or_default()+=count;}
         }
         for count in bytes.values_mut() {*count*=rhs_count as u64;}

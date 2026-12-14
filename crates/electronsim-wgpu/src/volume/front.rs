@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 pub(super) struct Fronts {
     pub levels:Vec<(u32,u32)>, pub updates:Vec<(u32,u32)>, pub work:usize,
-    pub factor_bytes:u64, pub update_bytes:u64, pub solve_bytes:u64,
+    pub factor_bytes:u64, pub update_bytes:u64, pub forward_bytes:u64, pub backward_bytes:u64,
 }
 
 struct Front {
@@ -73,7 +73,8 @@ impl Fronts {
         let mut tiles=vec![vec![];levels.len()];
         let mut factor_bytes=0;
         let mut update_bytes=0;
-        let mut solve_bytes=0;
+        let mut forward_bytes=0;
+        let mut backward_bytes=0;
         for (id,f) in fronts.iter().enumerate() {
             let rows=f.variables.len() as u64;
             let width=f.width as u64;
@@ -94,10 +95,11 @@ impl Fronts {
                 update_bytes+=16*tail*tail+16*width*tail*tail.div_ceil(16);
             }
             let local_rhs=rows<=1024;
-            solve_bytes+=8*rows+if local_rhs {32*width} else {56*width};
-            solve_bytes+=20*width*(rows-width); // upper update from solved ancestors
+            forward_bytes+=8*rows+8*width;
+            backward_bytes+=if local_rhs {24*width} else {48*width};
+            backward_bytes+=20*width*(rows-width); // upper update from solved ancestors
             let upper=width*(width-1)/2;
-            solve_bytes+=if local_rhs {8*upper} else {24*upper};
+            backward_bytes+=if local_rhs {8*upper} else {24*upper};
             let vars=index.len();
             index.extend(&f.variables);
             let kids=index.len();
@@ -109,7 +111,7 @@ impl Fronts {
                 index.extend(cf.variables[cf.width..].iter().map(|v|f.variables.binary_search(v).unwrap() as u32));
                 let tail=(cf.variables.len()-cf.width) as u64;
                 factor_bytes+=if rows<=32 {16*tail*tail} else {32*tail*tail};
-                solve_bytes+=if local_rhs {12*tail} else {28*tail};
+                forward_bytes+=if local_rhs {12*tail} else {28*tail};
             }
             levels[f.level].push(id as u32);
             let size=f.variables.len();
@@ -121,7 +123,7 @@ impl Fronts {
                     let trailing=if tiled {(rows-width).pow(2)} else {0};
                     factor_bytes+=8+16*tail+32*(tail*tail-trailing);
                 }
-                solve_bytes+=if local_rhs {8*tail} else {24*tail};
+                forward_bytes+=if local_rhs {8*tail} else {24*tail};
             }
         }
         let ranges=levels.into_iter().map(|ids| {
@@ -142,7 +144,7 @@ impl Fronts {
             let col=f.variables.binary_search(&(c as u32)).unwrap();
             (f.base+col*f.variables.len()+row) as u32
         }));
-        let front=Fronts {levels:ranges,updates,work:workspace,factor_bytes,update_bytes,solve_bytes};
+        let front=Fronts {levels:ranges,updates,work:workspace,factor_bytes,update_bytes,forward_bytes,backward_bytes};
         Ok(Some(Layout {index,order,slots:(0..pattern.len()).collect(),coarse_slots:vec![],coarse_entries:0,
             longest:n as u32,patches:1,fields:0,factors,front:Some(front),inverse_tiles:0}))
     }

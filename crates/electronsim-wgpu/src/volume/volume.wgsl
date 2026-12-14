@@ -502,6 +502,14 @@ fn front_factor(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_in
     if size<=32u {
         for(var s=lane;s<size*size;s+=128u) {set_lu(base+s,window[s]);}
     }
+    // At a Newton step the right-hand side is already available. Its
+    // forward solve follows the same tree as factorization and a parent
+    // can consume both results after this level completes.
+    if p.mode==1u {
+        storageBarrier();
+        workgroupBarrier();
+        front_forward(d,0u,lane,128u);
+    }
 }
 
 // Form the Schur complement with each group owning one trailing tile.
@@ -537,6 +545,36 @@ fn rhs_barrier(local_rhs:bool) {
     if local_rhs {workgroupBarrier();} else {storageBarrier();}
 }
 
+fn front_forward(d:u32,rhs_base:u32,lane:u32,lanes:u32) {
+    let base=idx[d];let size=idx[d+1u];let w=idx[d+2u];
+    let first=idx[d+3u];let work=rhs_base+4u*p.n+idx[d+7u];
+    let fits=size<=1024u;
+    for(var i=lane;i<size;i+=lanes) {
+        var x=0.0lf;
+        if i<w {x=v[rhs_base+p.n+first+i];}
+        rhs_set(fits,work,i,x);
+    }
+    rhs_barrier(fits);
+    let kids=idx[d+5u];
+    for(var kid=0u;kid<idx[d+6u];kid++) {
+        let child=front_desc(idx[kids+2u*kid]);let map=idx[kids+2u*kid+1u];
+        let cw=idx[child+2u];let tail=idx[child+1u]-cw;let child_work=rhs_base+4u*p.n+idx[child+7u]+cw;
+        for(var i=lane;i<tail;i+=lanes) {
+            let row=idx[map+i];
+            rhs_set(fits,work,row,rhs_get(fits,work,row)+v[child_work+i]);
+        }
+        rhs_barrier(fits);
+    }
+    for(var k=0u;k<w;k++) {
+        let x=rhs_get(fits,work,k);
+        for(var i=k+1u+lane;i<size;i+=lanes) {rhs_set(fits,work,i,rhs_get(fits,work,i)-get_lu(base+k*size+i)*x);}
+        rhs_barrier(fits);
+    }
+    if fits {
+        for(var i=lane;i<size;i+=lanes) {v[work+i]=window[i];}
+    }
+}
+
 @compute @workgroup_size(64)
 fn front_substitute(@builtin(workgroup_id) id:vec3<u32>,@builtin(num_workgroups) dims:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
     let block=id.x+id.y*dims.x;
@@ -550,30 +588,7 @@ fn front_substitute(@builtin(workgroup_id) id:vec3<u32>,@builtin(num_workgroups)
     let first=idx[d+3u];let vars=idx[d+4u];let work=rhs_base+4u*p.n+idx[d+7u];
     let fits=size<=1024u;
     if p.k==0u {
-        for(var i=lane;i<size;i+=64u) {
-            var x=0.0lf;
-            if i<w {x=v[rhs_base+p.n+first+i];}
-            rhs_set(fits,work,i,x);
-        }
-        rhs_barrier(fits);
-        let kids=idx[d+5u];
-        for(var kid=0u;kid<idx[d+6u];kid++) {
-            let child=front_desc(idx[kids+2u*kid]);let map=idx[kids+2u*kid+1u];
-            let cw=idx[child+2u];let tail=idx[child+1u]-cw;let child_work=rhs_base+4u*p.n+idx[child+7u]+cw;
-            for(var i=lane;i<tail;i+=64u) {
-                let row=idx[map+i];
-                rhs_set(fits,work,row,rhs_get(fits,work,row)+v[child_work+i]);
-            }
-            rhs_barrier(fits);
-        }
-        for(var k=0u;k<w;k++) {
-            let x=rhs_get(fits,work,k);
-            for(var i=k+1u+lane;i<size;i+=64u) {rhs_set(fits,work,i,rhs_get(fits,work,i)-get_lu(base+k*size+i)*x);}
-            rhs_barrier(fits);
-        }
-        if fits {
-            for(var i=lane;i<size;i+=64u) {v[work+i]=window[i];}
-        }
+        front_forward(d,rhs_base,lane,64u);
     } else {
         for(var i=lane;i<w;i+=64u) {
             var x=v[work+i];

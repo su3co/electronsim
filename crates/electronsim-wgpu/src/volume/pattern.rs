@@ -59,8 +59,15 @@ impl Layout {
         let restarts=iterations.div_ceil(32).max(1) as u64;
         let applications=iterations as u64+restarts;
         if let Some(f)=&self.front {
-            if stage=="factor" {add("scatter",20*nnz);add("front_factor",f.factor_bytes);add("front_update",f.update_bytes);}
-            else {add("direct_substitute",f.solve_bytes);}
+            if stage=="factor" || stage=="factor_solve" {
+                add("scatter",20*nnz);
+                add("front_update",f.update_bytes);
+                if stage=="factor" {add("front_factor",f.factor_bytes);}
+                else {
+                    add("front_factor_forward",f.factor_bytes+f.forward_bytes);
+                    add("direct_substitute",f.backward_bytes);
+                }
+            } else {add("direct_substitute",f.forward_bytes+f.backward_bytes);}
             return out;
         }
         let start=self.index[2] as usize;
