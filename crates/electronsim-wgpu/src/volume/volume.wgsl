@@ -444,3 +444,95 @@ fn block_substitution(lane:u32,size:u32,bw:u32,base:u32,vecbase:u32) {
         if t>=pad {v[vecbase+select(t,stop-1u-t,reverse)]=window[t-p.first];}
     }
 }
+
+fn front_desc(id:u32)->u32 {return idx[7]+8u*id;}
+fn front_read(base:u32,size:u32,slot:u32)->f64 {
+    if size<=32u {return window[slot];}
+    return get_lu(base+slot);
+}
+fn front_write(base:u32,size:u32,slot:u32,x:f64) {
+    if size<=32u {window[slot]=x;} else {set_lu(base+slot,x);}
+}
+fn front_barrier(size:u32) {
+    if size<=32u {workgroupBarrier();} else {storageBarrier();}
+}
+
+@compute @workgroup_size(128)
+fn front_factor(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+    let d=front_desc(idx[p.first+id.x]);
+    let base=idx[d];let size=idx[d+1u];let w=idx[d+2u];
+    if size<=32u {
+        for(var s=lane;s<size*size;s+=128u) {window[s]=get_lu(base+s);}
+        workgroupBarrier();
+    }
+    let kids=idx[d+5u];
+    for(var kid=0u;kid<idx[d+6u];kid++) {
+        let child=front_desc(idx[kids+2u*kid]);let map=idx[kids+2u*kid+1u];
+        let cb=idx[child];let cs=idx[child+1u];let cw=idx[child+2u];let tail=cs-cw;
+        for(var s=lane;s<tail*tail;s+=128u) {
+            let r=s%tail;let c=s/tail;
+            let pos=idx[map+c]*size+idx[map+r];
+            front_write(base,size,pos,front_read(base,size,pos)+get_lu(cb+(c+cw)*cs+r+cw));
+        }
+        front_barrier(size);
+    }
+    for(var k=0u;k<w;k++) {
+        let pivot=front_read(base,size,k*size+k);
+        if lane==0u && (bad(pivot) || pivot==0.0lf) {atomicStore(&ctl[0],2u);}
+        let tail=size-k-1u;
+        for(var i=lane;i<tail;i+=128u) {
+            let slot=k*size+k+1u+i;
+            front_write(base,size,slot,front_read(base,size,slot)/pivot);
+        }
+        front_barrier(size);
+        for(var s=lane;s<tail*tail;s+=128u) {
+            let r=k+1u+s%tail;let c=k+1u+s/tail;
+            let value=front_read(base,size,c*size+r)-front_read(base,size,k*size+r)*front_read(base,size,c*size+k);
+            front_write(base,size,c*size+r,value);
+        }
+        front_barrier(size);
+    }
+    if size<=32u {
+        for(var s=lane;s<size*size;s+=128u) {set_lu(base+s,window[s]);}
+    }
+}
+
+@compute @workgroup_size(64)
+fn front_substitute(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+    let d=front_desc(idx[p.first+id.x]);
+    let base=idx[d];let size=idx[d+1u];let w=idx[d+2u];
+    let first=idx[d+3u];let vars=idx[d+4u];let work=4u*p.n+idx[d+7u];
+    if p.k==0u {
+        for(var i=lane;i<size;i+=64u) {
+            var x=0.0lf;
+            if i<w {x=v[p.n+first+i];}
+            v[work+i]=x;
+        }
+        storageBarrier();
+        let kids=idx[d+5u];
+        for(var kid=0u;kid<idx[d+6u];kid++) {
+            let child=front_desc(idx[kids+2u*kid]);let map=idx[kids+2u*kid+1u];
+            let cw=idx[child+2u];let tail=idx[child+1u]-cw;let child_work=4u*p.n+idx[child+7u]+cw;
+            for(var i=lane;i<tail;i+=64u) {v[work+idx[map+i]]+=v[child_work+i];}
+            storageBarrier();
+        }
+        for(var k=0u;k<w;k++) {
+            let x=v[work+k];
+            for(var i=k+1u+lane;i<size;i+=64u) {v[work+i]-=get_lu(base+k*size+i)*x;}
+            storageBarrier();
+        }
+    } else {
+        for(var i=lane;i<w;i+=64u) {
+            var x=v[work+i];
+            for(var c=w;c<size;c++) {x-=get_lu(base+c*size+i)*v[p.n+idx[vars+c]];}
+            v[work+i]=x;
+        }
+        storageBarrier();
+        for(var j=w;j>0u;j--) {
+            let k=j-1u;let x=v[work+k]/get_lu(base+k*size+k);
+            if lane==0u {v[p.n+first+k]=x;}
+            for(var i=lane;i<k;i+=64u) {v[work+i]-=get_lu(base+k*size+i)*x;}
+            storageBarrier();
+        }
+    }
+}

@@ -120,12 +120,16 @@ impl Pattern {
     /// `A + A^T` returns the count. The recorded program holds about as
     /// many (its pivot search follows the same rule).
     pub fn predicted_updates(&self) -> Result<f64> {
+        Ok(self.minimum_degree_order()?.1)
+    }
+    /// Symmetric fill-reducing permutation and the estimated LU update count.
+    pub fn minimum_degree_order(&self) -> Result<(Vec<usize>,f64)> {
         let n = self.n;
         let (structure, _) = self.columns();
         let (mut perm, mut inverse) = (vec![0usize; n], vec![0usize; n]);
         let mut work = MemBuffer::try_new(faer_amd::order_scratch::<usize>(n, self.len())).map_err(|e| anyhow!("ordering of {n} unknowns: {e:?}"))?;
         let count = faer_amd::order(&mut perm, &mut inverse, structure.as_ref(), Default::default(), MemStack::new(&mut work)).map_err(|e| anyhow!("ordering of {n} unknowns: {e:?}"))?;
-        Ok(count.n_mult_subs_lu)
+        Ok((perm,count.n_mult_subs_lu))
     }
 }
 

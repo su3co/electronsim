@@ -2,6 +2,7 @@
 //! Jacobian in row order. Coarse and patch factors, all Arnoldi vectors,
 //! rotations and convergence decisions stay on the selected adapter.
 mod pattern;
+mod front;
 mod profile;
 use profile::{Dispatch,Timings};
 use super::{Api,Gpu,bytes_of};
@@ -15,7 +16,7 @@ fn page_bytes(gpu:&Gpu) -> u64 {gpu.info.max_buffer.min(u64::from(u32::MAX)*8)/1
 fn tiles(n:u64) -> u32 {n.div_ceil(256).min(512) as u32}
 
 const SHADER:&str=include_str!("volume.wgsl");
-const NAMES:[&str;16]=["scatter","factor","matvec","restrict_rhs","lift","substitute","rotate","schedule","partial_dot","finish_dot","project","publish_column","diagonal_tile","panel_tiles","trailing_tiles","invert_diagonal"];
+const NAMES:[&str;18]=["scatter","factor","matvec","restrict_rhs","lift","substitute","rotate","schedule","partial_dot","finish_dot","project","publish_column","diagonal_tile","panel_tiles","trailing_tiles","invert_diagonal","front_factor","front_substitute"];
 
 pub struct VolumeDevice {
     profile:bool, isolated:bool, gpu:Gpu, factor_pages:usize, layout:wgpu::BindGroupLayout, pipelines:Vec<wgpu::ComputePipeline>,
@@ -85,7 +86,7 @@ impl VolumeMatrix {
         ensure!(factor_bytes<=page_bytes*dev.factor_pages as u64,
             "patch factors need {factor_bytes} bytes on {} ({} bindings of {page_bytes} bytes)",gpu.info.name,dev.factor_pages);
         let mut sizes=vec![plan.index.len() as u64*4,(p.len()+plan.coarse_entries) as u64*8,factor_bytes.min(page_bytes),
-            (4*n+u64::from(plan.fields))*8,if groups.is_some(){33*n*8}else{16},if groups.is_some(){(1221+33*u64::from(tiles(n)))*8}else{1187*8},4+INDIRECT_BYTES];
+            (4*n+u64::from(plan.fields)+plan.front.as_ref().map_or(0,|f|f.work as u64))*8,if groups.is_some(){33*n*8}else{16},if groups.is_some(){(1221+33*u64::from(tiles(n)))*8}else{1187*8},4+INDIRECT_BYTES];
         for (name,&size) in ["topology","Jacobian","patch and coarse factors","vectors","Arnoldi basis","Hessenberg matrix","status"].iter().zip(&sizes) {
             ensure!(size.next_multiple_of(16)<=gpu.info.max_buffer,
                 "{name} needs {size} bytes on {}, storage binding limit {} bytes",gpu.info.name,gpu.info.max_buffer);
@@ -161,27 +162,31 @@ impl VolumeMatrix {
         enc.clear_buffer(&self.buffers[6],0,None);
         let mut times=Timings::default();
         let mut ops=vec![Dispatch::new(0,self.params(0,0,0,0),(a.len() as u32).div_ceil(128),None)];
-        let bandwidth=l.index[l.index[2] as usize+2];
-        if l.fields==0 && bandwidth>=8 && l.longest>=128 {
-            for first in (0..l.longest).step_by(16) {
-                let adjacent=bandwidth.min(l.longest.saturating_sub(first+16)).div_ceil(16);
-                let p=self.params(0,first,adjacent,0);
-                ops.push(Dispatch::new(12,p,1,None));
-                if adjacent>0 {
-                    ops.push(Dispatch::new(13,p,2*adjacent,None));
-                    ops.push(Dispatch::new(14,p,adjacent*adjacent,None));
+        if let Some(front)=&l.front {
+            for &(start,count) in &front.levels {ops.push(Dispatch::new(16,self.params(0,start,0,0),count,None));}
+        } else {
+            let bandwidth=l.index[l.index[2] as usize+2];
+            if l.fields==0 && bandwidth>=8 && l.longest>=128 {
+                for first in (0..l.longest).step_by(16) {
+                    let adjacent=bandwidth.min(l.longest.saturating_sub(first+16)).div_ceil(16);
+                    let p=self.params(0,first,adjacent,0);
+                    ops.push(Dispatch::new(12,p,1,None));
+                    if adjacent>0 {
+                        ops.push(Dispatch::new(13,p,2*adjacent,None));
+                        ops.push(Dispatch::new(14,p,adjacent*adjacent,None));
+                    }
+                }
+            } else {
+                for first in (0..l.longest.max(l.fields)).step_by(32) {
+                    ops.push(Dispatch::new(1,self.params(0,first,first+32,0),l.patches+u32::from(l.fields>0),None));
                 }
             }
-        } else {
-            for first in (0..l.longest.max(l.fields)).step_by(32) {
-                ops.push(Dispatch::new(1,self.params(0,first,first+32,0),l.patches+u32::from(l.fields>0),None));
+            let tiles=l.longest.div_ceil(16);
+            ops.push(Dispatch::new(15,self.params(0,0,tiles,0),l.patches*tiles,None));
+            if l.fields!=0 {
+                let tiles=l.fields.div_ceil(16);
+                ops.push(Dispatch::new(15,self.params(0,0,tiles,1),tiles,None));
             }
-        }
-        let tiles=l.longest.div_ceil(16);
-        ops.push(Dispatch::new(15,self.params(0,0,tiles,0),l.patches*tiles,None));
-        if l.fields!=0 {
-            let tiles=l.fields.div_ceil(16);
-            ops.push(Dispatch::new(15,self.params(0,0,tiles,1),tiles,None));
         }
         times.record(self,&mut enc,&ops)?;
         let status=gpu.submit_and_read(enc,&[(&self.buffers[6],0,4)])?;
@@ -216,7 +221,10 @@ impl VolumeMatrix {
         let mut times=Timings::default();
         let mut ops=Vec::new();
         if direct {
-            self.substitutions(&mut ops,2,false);
+            if let Some(front)=&l.front {
+                for &(start,count) in &front.levels {ops.push(Dispatch::new(17,self.params(0,start,0,0),count,None));}
+                for &(start,count) in front.levels.iter().rev() {ops.push(Dispatch::new(17,self.params(1,start,0,0),count,None));}
+            } else {self.substitutions(&mut ops,2,false);}
             times.record(self,&mut enc,&ops)?;
         } else {
             enc.clear_buffer(&self.buffers[3],bytes,Some(bytes));

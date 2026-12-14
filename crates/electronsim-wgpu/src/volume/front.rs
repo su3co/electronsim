@@ -1,0 +1,114 @@
+//! Multifrontal LU for direct volume solves. A front owns a contiguous
+//! group of pivots and passes its Schur complement to its unique parent.
+//! All fronts at a tree height assemble and eliminate independently.
+use super::pattern::Layout;
+use anyhow::Result;
+use electronsim_core::sparse::Pattern;
+use std::collections::BTreeSet;
+
+pub(super) struct Fronts {
+    pub levels:Vec<(u32,u32)>, pub work:usize,
+    pub factor_bytes:u64, pub solve_bytes:u64,
+}
+
+struct Front {
+    first:usize, width:usize, variables:Vec<u32>, children:Vec<usize>,
+    level:usize, base:usize, vector:usize,
+}
+
+impl Fronts {
+    pub fn plan(pattern:&Pattern) -> Result<Option<Layout>> {
+        let n=pattern.n;
+        let (order,_)=pattern.minimum_degree_order()?;
+        let mut position=vec![0;n];
+        for (i,&v) in order.iter().enumerate() {position[v]=i;}
+        let mut columns=vec![BTreeSet::new();n];
+        for &(a,b) in &pattern.entries {
+            let (r,c)=(position[a as usize],position[b as usize]);
+            if r!=c {columns[r.min(c)].insert(r.max(c) as u32);}
+        }
+        // In the filled graph a column's later neighbors form a clique.
+        // Passing its tail to the first neighbor produces the same fill
+        // without inserting all pairs of tail vertices into the graph.
+        let mut filled=Vec::with_capacity(n);
+        for j in 0..n {
+            let col:Vec<_>=std::mem::take(&mut columns[j]).into_iter().collect();
+            if let Some((&parent,tail))=col.split_first() {columns[parent as usize].extend(tail);}
+            filled.push(col);
+        }
+        let mut fronts=Vec::new();
+        let mut owner=vec![0;n];
+        let (mut first,mut factors,mut workspace)=(0,0usize,0usize);
+        while first<n {
+            let mut last=first;
+            while last+1<n && last-first<15 && filled[last].first()==Some(&(last as u32+1))
+                && filled[last][1..]==filled[last+1] {last+=1;}
+            let width=last-first+1;
+            let mut variables:Vec<_>=(first as u32..=last as u32).collect();
+            variables.extend_from_slice(&filled[last]);
+            let size=variables.len();
+            // Retain the band solver for structures whose dense frontal
+            // workspace would exceed one GiB or the shader index range.
+            if size>4096 || factors as u64+(size as u64).pow(2)>1<<27 {return Ok(None);}
+            owner[first..=last].fill(fronts.len());
+            fronts.push(Front {first,width,variables,children:vec![],level:0,base:factors,vector:workspace});
+            factors+=size*size;
+            workspace+=size;
+            first=last+1;
+        }
+        for child in 0..fronts.len() {
+            let f=&fronts[child];
+            if let Some(&p)=f.variables.get(f.width) {
+                let parent=owner[p as usize];
+                let level=f.level+1;
+                fronts[parent].level=fronts[parent].level.max(level);
+                fronts[parent].children.push(child);
+            }
+        }
+        let mut index=vec![0;9];
+        let desc=index.len();
+        index[7]=desc as u32;
+        index.resize(desc+8*fronts.len(),0);
+        let mut levels=vec![vec![];1+fronts.iter().map(|f|f.level).max().unwrap()];
+        let mut factor_bytes=0;
+        let mut solve_bytes=0;
+        for (id,f) in fronts.iter().enumerate() {
+            let vars=index.len();
+            index.extend(&f.variables);
+            let kids=index.len();
+            index.resize(kids+2*f.children.len(),0);
+            for (i,&child) in f.children.iter().enumerate() {
+                let cf=&fronts[child];
+                index[kids+2*i]=child as u32;
+                index[kids+2*i+1]=index.len() as u32;
+                index.extend(cf.variables[cf.width..].iter().map(|v|f.variables.binary_search(v).unwrap() as u32));
+                factor_bytes+=16*((cf.variables.len()-cf.width) as u64).pow(2);
+            }
+            levels[f.level].push(id as u32);
+            let size=f.variables.len();
+            index[desc+8*id..desc+8*(id+1)].copy_from_slice(&[f.base as u32,size as u32,f.width as u32,
+                f.first as u32,vars as u32,kids as u32,f.children.len() as u32,f.vector as u32]);
+            for i in 1..=f.width {
+                let tail=(size-i) as u64;
+                factor_bytes+=8+16*tail+24*tail*tail;
+                solve_bytes+=32+32*tail;
+            }
+        }
+        let ranges=levels.into_iter().map(|ids| {
+            let range=(index.len() as u32,ids.len() as u32);
+            index.extend(ids);
+            range
+        }).collect();
+        index[3]=index.len() as u32;
+        index.extend(pattern.entries.iter().map(|&(r,c)| {
+            let (r,c)=(position[r as usize],position[c as usize]);
+            let f=&fronts[owner[r.min(c)]];
+            let row=f.variables.binary_search(&(r as u32)).unwrap();
+            let col=f.variables.binary_search(&(c as u32)).unwrap();
+            (f.base+col*f.variables.len()+row) as u32
+        }));
+        let front=Fronts {levels:ranges,work:workspace,factor_bytes,solve_bytes};
+        Ok(Some(Layout {index,order,slots:(0..pattern.len()).collect(),coarse_slots:vec![],coarse_entries:0,
+            longest:n as u32,patches:1,fields:0,factors,front:Some(front)}))
+    }
+}

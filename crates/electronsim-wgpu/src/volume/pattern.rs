@@ -1,6 +1,7 @@
 //! A spatial patch becomes a band matrix after bandwidth ordering. Its
 //! elimination stays inside the band, so equal-sized patches can execute
 //! the same pivot loop without storing an instruction for every update.
+use super::front::Fronts;
 use anyhow::{Result,ensure};
 use electronsim_core::sparse::Pattern;
 use std::collections::{BTreeMap,VecDeque};
@@ -8,7 +9,7 @@ use std::collections::{BTreeMap,VecDeque};
 pub(super) struct Layout {
     pub index:Vec<u32>, pub order:Vec<usize>, pub slots:Vec<usize>,
     pub coarse_slots:Vec<usize>, pub coarse_entries:usize,
-    pub longest:u32, pub patches:u32, pub fields:u32, pub factors:usize,
+    pub longest:u32, pub patches:u32, pub fields:u32, pub factors:usize, pub front:Option<Fronts>,
 }
 
 // Reverse Cuthill-McKee, separately in each connected component.
@@ -57,6 +58,11 @@ impl Layout {
         let mut add=|name,bytes|*out.entry(name).or_default()+=bytes;
         let restarts=iterations.div_ceil(32).max(1) as u64;
         let applications=iterations as u64+restarts;
+        if let Some(f)=&self.front {
+            if stage=="factor" {add("scatter",20*nnz);add("front_factor",f.factor_bytes);}
+            else {add("direct_substitute",f.solve_bytes);}
+            return out;
+        }
         let start=self.index[2] as usize;
         let num=self.patches as usize+usize::from(self.fields!=0);
         for (i,d) in self.index[start..start+4*num].chunks_exact(4).enumerate() {
@@ -100,6 +106,9 @@ impl Layout {
         let n=p.n;
         ensure!(n>0 && n<u32::MAX as usize/40 && p.len()<u32::MAX as usize,"volume matrix exceeds 32-bit shader indices");
         ensure!(groups.is_none_or(|g|g.len()==n),"volume patch groups must cover every matrix row");
+        if groups.is_none() && (128..=20000).contains(&n) {
+            if let Some(plan)=Fronts::plan(p)? {return Ok(plan);}
+        }
         let block=|i:usize|groups.map_or(0,|g|g[i]/3);
         let mut patches=BTreeMap::<usize,Vec<usize>>::new();
         let mut fields=BTreeMap::new();
@@ -178,6 +187,6 @@ impl Layout {
         append(&mut index,5,std::iter::once(0).chain(members.iter().map(|v| {start+=v.len() as u32;start})));
         append(&mut index,6,members.into_iter().flatten());
         ensure!(index.len()<u32::MAX as usize,"volume topology exceeds 32-bit indices");
-        Ok(Self {longest,index,order,slots,coarse_slots,coarse_entries:coarse.len(),patches:nb as u32,fields:nf as u32,factors:factors as usize})
+        Ok(Self {front:None,longest,index,order,slots,coarse_slots,coarse_entries:coarse.len(),patches:nb as u32,fields:nf as u32,factors:factors as usize})
     }
 }
