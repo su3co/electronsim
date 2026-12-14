@@ -283,8 +283,8 @@ observed voltage has power above 50 MHz. Integrating its spectrum to
 fan-out-of-four buffer, including receiver transistor loads at every stage.
 At 1 GHz its final rising edge has 263.2 fs of rms jitter with the kit's PSP
 model at 300 K. At 300, 77 and 4.2 K the measurement-transfer cards give
-253.9, 219.2 and 153.2 fs. The device-grid selection gives 211.0, 94.7 and
-20.2 fs (100 kHz to 500 MHz, 4,096 steps).
+253.9, 219.2 and 153.2 fs. The device-grid selection gives 208.8, 92.2 and
+19.3 fs (100 kHz to 500 MHz, 4,096 steps).
 
 ## Transient noise
 
@@ -436,12 +436,12 @@ SG13G2 LC and five-stage ring oscillators, with 8,192 and 32,768 steps.
 
 | Oscillator | Noise | K | L at 100 kHz / 1 MHz / 10 MHz (dBc/Hz) | Corner (kHz) | White period jitter (fs) | 1 MHz resistor / channel / flicker (%) |
 |---|---|---:|---|---:|---:|---|
-| lc | grid | 300 | -100.11 / -120.26 / -140.27 | 3.87 | 2.774 | 54.52 / 44.95 / 0.53 |
-| ring | grid | 300 | -46.82 / -76.71 / -105.69 | 3.3e+04 | 254.693 | 0.00 / 2.79 / 97.21 |
-| lc | grid | 77 | -108.08 / -131.13 / -151.60 | 128 | 0.750 | 51.76 / 36.76 / 11.47 |
-| ring | grid | 77 | -49.70 / -79.61 / -108.80 | 4.28e+04 | 116.160 | 0.00 / 2.15 / 97.84 |
-| lc | grid | 4.2 | -122.46 / -147.00 / -167.88 | 258 | 0.115 | 43.54 / 35.88 / 20.58 |
-| ring | grid | 4.2 | -61.16 / -91.06 / -120.21 | 4.04e+04 | 25.437 | 0.00 / 2.30 / 97.70 |
+| lc | grid | 300 | -100.15 / -120.30 / -140.32 | 3.91 | 2.759 | 55.08 / 44.38 / 0.53 |
+| ring | grid | 300 | -46.82 / -76.71 / -105.72 | 3.4e+04 | 251.009 | 0.00 / 2.70 / 97.29 |
+| lc | grid | 77 | -108.12 / -131.21 / -151.69 | 131 | 0.742 | 52.70 / 35.61 / 11.68 |
+| ring | grid | 77 | -49.70 / -79.62 / -108.86 | 4.62e+04 | 111.833 | 0.00 / 1.99 / 98.01 |
+| lc | grid | 4.2 | -122.49 / -147.08 / -167.98 | 264 | 0.113 | 44.36 / 34.66 / 20.98 |
+| ring | grid | 4.2 | -61.16 / -91.07 / -120.31 | 4.56e+04 | 23.950 | 0.00 / 2.03 / 97.97 |
 | lc | measured | 300 | -100.10 / -120.25 / -140.27 | 3.87 | 2.776 | 54.43 / 45.04 / 0.53 |
 | ring | measured | 300 | -46.82 / -76.63 / -105.10 | 2.03e+04 | 324.827 | 0.00 / 4.55 / 95.45 |
 | lc | measured | 77 | -103.33 / -127.94 / -148.84 | 265 | 1.024 | 24.79 / 53.99 / 21.22 |
@@ -454,13 +454,13 @@ device calculation. The 300 K PSP reference gives −100.00 / −120.09 /
 −140.09 dBc/Hz (LC) and −47.66 / −77.48 / −106.00 dBc/Hz (ring).
 
 At 10 MHz and 100 kHz, cooling improves the measured-description LC by
-16.51 and 4.87 dB. The grid gives 27.61 and 22.35 dB. Gong et al. report about 11 and
+16.51 and 4.87 dB. The grid gives 27.66 and 22.33 dB. Gong et al. report about 11 and
 3.7 dB improvement in normalized phase noise for their calibrated 40 nm LC
 at the respective offsets.
 At 4.2 K the transferred flicker contribution carries 63% of the 1 MHz
 LC spectrum. The modeled winding loss and transistor shot suppression
 still come from different technologies. The five-stage ring improves
-by 0.85 and 2.31 dB with the transfer, versus 14.52 and 14.33 dB on
+by 0.85 and 2.31 dB with the transfer, versus 14.59 and 14.33 dB on
 the grid. [Gong et al., Fig. 15 and Sec. V](https://doi.org/10.1109/TCSI.2022.3199997)
 
 The original device-grid 101-stage ring (`ring --model grid --stages 101
