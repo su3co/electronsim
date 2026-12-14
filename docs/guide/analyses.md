@@ -339,7 +339,11 @@ while its large-signal residual omits that term. The stochastic corrector
 uses the Jacobian column about the predicted probe current, including its
 charge contribution. In `examples/transient_noise.py psp-probe`, exciting
 only `igig` gives 0.977 ± 0.016 and 0.983 ± 0.016 of the ordinary AC drain
-and gate current spectra over 50–500 MHz (16 runs, 25 ps).
+and gate current spectra over 50–500 MHz (16 runs, 25 ps). On the PSP ring,
+256 trajectories give a one-period measured/predicted variance ratio of
+0.9857 ± 0.0096 across the full band and 0.9955 ± 0.0108 with the 100 MHz
+flicker cutoff. The PSP clock gives 263.8 ± 3.5 fs against 258.3 fs in
+112 runs of 32 periods, with 768 steps per period.
 
 ## Oscillator phase noise
 
