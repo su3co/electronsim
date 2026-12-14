@@ -86,7 +86,7 @@ impl VolumeDevice {
 
 pub struct VolumeMatrix {
     dev:Arc<VolumeDevice>,plan:Layout,buffers:Vec<wgpu::Buffer>,group:wgpu::BindGroup,
-    rhs_capacity:usize, rhs_stride:u32, indirect:wgpu::Buffer, restart_hint:AtomicUsize,
+    rhs_capacity:usize, rhs_stride:u32, indirect:wgpu::Buffer, restart_hint:AtomicUsize,fenced_submissions:AtomicUsize,
 }
 
 impl VolumeMatrix {
@@ -154,7 +154,7 @@ impl VolumeMatrix {
         let indirect=gpu.device.create_buffer(&wgpu::BufferDescriptor {label:Some("active GMRES dispatches"),size:INDIRECT_BYTES,
             usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::INDIRECT,mapped_at_creation:false});
         gpu.check().context("allocating volume solver")?;
-        Ok(Self {dev,plan,buffers,group,indirect,rhs_capacity,rhs_stride,restart_hint:AtomicUsize::new(4)})
+        Ok(Self {dev,plan,buffers,group,indirect,rhs_capacity,rhs_stride,restart_hint:AtomicUsize::new(4),fenced_submissions:AtomicUsize::new(0)})
     }
 
     pub fn memory(&self) -> BTreeMap<String,u64> {
@@ -165,6 +165,16 @@ impl VolumeMatrix {
         }
         sizes.insert("indirect".to_string(),self.indirect.size());
         sizes
+    }
+
+    /// Every volume submission producing a host result is synchronously
+    /// fenced. The isolated profiler also fences each individual dispatch.
+    pub fn fenced_submissions(&self) -> usize {self.fenced_submissions.load(Ordering::Relaxed)}
+    pub fn take_fenced_submissions(&self) -> usize {self.fenced_submissions.swap(0,Ordering::Relaxed)}
+
+    fn submit_and_read(&self,enc:wgpu::CommandEncoder,parts:&[(&wgpu::Buffer,u64,u64)]) -> Result<Vec<Vec<u8>>> {
+        self.fenced_submissions.fetch_add(1,Ordering::Relaxed);
+        self.dev.gpu.submit_and_read(enc,parts)
     }
 
     fn params(&self,k:u32,first:u32,last:u32,mode:u32) -> [u32;8] {
@@ -232,7 +242,7 @@ impl VolumeMatrix {
         let mut enc=self.encoder();
         let mut times=Timings::default();
         self.record_factor(values,&mut enc,&mut times)?;
-        let status=gpu.submit_and_read(enc,&[(&self.buffers[6],0,4)])?;
+        let status=self.submit_and_read(enc,&[(&self.buffers[6],0,4)])?;
         ensure!(status[0]==[0;4],"singular or nonfinite pivot in volume patch or coarse matrix on {}",gpu.info.name);
         times.report(self,"factor",0)
     }
@@ -279,7 +289,7 @@ impl VolumeMatrix {
                 for &(start,count) in front.levels.iter().rev() {ops.push(Dispatch::new(17,self.params(1,start,0,0),count,None));}
             } else {self.substitutions(&mut ops,2,false);}
             times.record(self,&mut enc,&ops)?;
-            let read=gpu.submit_and_read(enc,&[(&self.buffers[3],bytes,bytes),(&self.buffers[6],0,4)])?;
+            let read=self.submit_and_read(enc,&[(&self.buffers[3],bytes,bytes),(&self.buffers[6],0,4)])?;
             ensure!(read[1]==[0;4],"singular or nonfinite pivot in direct volume matrix on {}",gpu.info.name);
             self.unpack_solution(rhs,scale,&read[0])?;
             times.report(self,if values.is_some() {"factor_solve"} else {"solve"},0)?;
@@ -305,7 +315,7 @@ impl VolumeMatrix {
                 if self.dev.isolated && times.finished(self,&mut enc)? {break;}
             }
             first=end;
-            let read=gpu.submit_and_read(enc,&result)?;
+            let read=self.submit_and_read(enc,&result)?;
             let count=f64::from_ne_bytes(read[1][..].try_into()?) as usize;
             let status=u32::from_ne_bytes(read[2][..].try_into()?);
             if status!=0 || first==24 {break (read,count,status);}
@@ -359,7 +369,7 @@ impl VolumeMatrix {
             }
             let mut times=Timings::default();
             times.record(self,&mut enc,&ops)?;
-            let read=gpu.submit_and_read(enc,&ranges)?;
+            let read=self.submit_and_read(enc,&ranges)?;
             times.report_batch(self,"solve",0,chunk.len())?;
             for ((b,raw),scale) in chunk.iter_mut().zip(read).zip(scales) {
                 self.unpack_solution(b,scale,&raw)?;

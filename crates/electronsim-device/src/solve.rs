@@ -62,6 +62,7 @@ pub enum LinearSolver {#[default] Auto, Lu, Gmres}
 pub struct LinearProfile {
     pub assembly_seconds:f64, pub first_assembly_seconds:f64, pub symbolic_seconds:f64, pub factor_seconds:f64, pub solve_seconds:f64,
     pub linear_solves:usize, pub krylov_iterations:usize, pub newton_iterations:usize,
+    pub device_submissions:usize, pub device_host_waits:usize,
 }
 
 /// How a solution is sought.
@@ -1568,6 +1569,14 @@ impl Simulation {
             p.linear_solves+=m.profile.linear_solves;
             p.krylov_iterations+=m.profile.krylov_iterations;
             p.newton_iterations+=m.profile.newton_iterations;
+            p.device_submissions+=m.profile.device_submissions;
+            p.device_host_waits+=m.profile.device_host_waits;
+            #[cfg(feature="vulkan")]
+            if let Some(matrix)=&m.gpu {
+                let count=matrix.fenced_submissions();
+                p.device_submissions+=count;
+                p.device_host_waits+=count;
+            }
         }
         p
     }
@@ -1669,6 +1678,8 @@ impl Simulation {
         let p=self.linear_profile();
         for m in [&mut self.poisson,&mut self.coupled].into_iter().chain(self.continuity.iter_mut()) {
             m.profile=LinearProfile::default();
+            #[cfg(feature="vulkan")]
+            if let Some(matrix)=&m.gpu {matrix.take_fenced_submissions();}
         }
         p
     }
@@ -1733,6 +1744,8 @@ impl Simulation {
                 linear.linear_solves-=old.linear_solves;
                 linear.krylov_iterations-=old.krylov_iterations;
                 linear.newton_iterations-=old.newton_iterations;
+                linear.device_submissions-=old.device_submissions;
+                linear.device_host_waits-=old.device_host_waits;
                 let step=StepProfile {bias:target.clone(),requested:next==1.,accepted:solved.is_ok(),
                     seconds:start.elapsed().as_secs_f64(),linear};
                 if self.trace_steps {eprintln!("device step {}",serde_json::to_string(&step)?);}
@@ -1995,6 +2008,12 @@ impl Simulation {
             self.coupled.profile.solve_seconds+=ac.matrix.profile.solve_seconds;
             self.coupled.profile.krylov_iterations+=ac.matrix.profile.krylov_iterations;
             self.coupled.profile.linear_solves+=ac.matrix.profile.linear_solves;
+            #[cfg(feature="vulkan")]
+            if let Some(matrix)=&ac.matrix.gpu {
+                let count=matrix.take_fenced_submissions();
+                self.coupled.profile.device_submissions+=count;
+                self.coupled.profile.device_host_waits+=count;
+            }
         }
         for (j, rhs) in ac.rhs.iter().enumerate() {
             for (i, value) in self.gauss_charges(Some((rhs, &ac.lift, j))).into_iter().enumerate() { matrix[i][j] = value; }

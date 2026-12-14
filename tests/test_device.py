@@ -702,6 +702,7 @@ def test_the_wire_iterative_jacobian_reproduces_lu_currents_and_contact_capacita
 
     whole=iterated.run_profile()
     assert whole["device"]==direct.run_profile()["device"]=="cpu"
+    assert report["device_submissions"]==report["device_host_waits"]==0
     assert whole["equilibrium"]["linear_solves"]>0
     steps=whole["bias_steps"][0]
     assert any(not step["requested"] for step in steps) and steps[-1]["requested"]

@@ -55,6 +55,7 @@ impl Timings {
                 if m.dev.isolated || !timestamps {
                     let done=std::mem::replace(enc,m.encoder()).finish();
                     let index=gpu.queue.submit(Some(done));
+                    m.fenced_submissions.fetch_add(1,Ordering::Relaxed);
                     gpu.device.poll(wgpu::PollType::Wait {submission_index:Some(index),timeout:Some(super::super::CHUNK_WAIT)})?;
                     *self.host_seconds.entry(op.name()).or_default()+=start.elapsed().as_secs_f64();
                     self.extra_submits+=1;
@@ -74,7 +75,7 @@ impl Timings {
     // Only the isolated diagnostic run polls between restart cycles. It
     // measures submit-through-fence time alongside the pass timestamps.
     pub fn finished(&mut self,m:&VolumeMatrix,enc:&mut wgpu::CommandEncoder) -> Result<bool> {
-        let status=m.dev.gpu.submit_and_read(std::mem::replace(enc,m.encoder()),&[(&m.buffers[6],0,4)])?;
+        let status=m.submit_and_read(std::mem::replace(enc,m.encoder()),&[(&m.buffers[6],0,4)])?;
         self.extra_submits+=1;
         self.extra_waits+=1;
         Ok(status[0]!=[0;4])
@@ -91,8 +92,8 @@ impl Timings {
         let gpu=&m.dev.gpu;
         let mode=if self.batches.is_empty() {"submit_wait"} else {"timestamp"};
         if !self.batches.is_empty() {
-            let parts=self.batches.iter().map(|(_,b)|(b,b.size())).collect::<Vec<_>>();
-            let read=gpu.read(&parts)?;
+            let parts=self.batches.iter().map(|(_,b)|(b,0,b.size())).collect::<Vec<_>>();
+            let read=m.submit_and_read(m.encoder(),&parts)?;
             self.extra_submits+=1;
             self.extra_waits+=1;
             for ((names,_),raw) in self.batches.iter().zip(read) {
