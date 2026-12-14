@@ -419,10 +419,12 @@ points across the Rayon pool before writing that polarity’s four rows. Set
 with `python examples/cryo_noise_cards.py --pol P --temperature 4.2 --check-mesh COARSE FINE`.
 The command reports each signed change above 5% and exits with status 1 when any value exceeds the limit.
 
-At 0.6 V gate and 1.2 V drain on nMOS, the ten largest spatial contributions
-account for 53.04% of the intrinsic noise at 1 Hz on the twofold mesh and
-93.55% on the fourfold mesh with the corrected diffusion source and no oxide-trap source. The source becomes more concentrated as the
-grid resolves this bias.
+At 0.6 V gate and 1.2 V drain on nMOS, the ten largest nodes contribute
+53.04%, 93.55% and 67.03% of the embedded intrinsic 1 Hz PSD on the twofold,
+fourfold and eightfold meshes. This uses the corrected diffusion source and
+excludes oxide traps and the series resistors’ own noise. On the eightfold
+mesh all ten nodes lie 5.61–6.74 nm beyond the nominal drain end of the
+channel, within 0.15 nm of the silicon surface under the gate overlap.
 
 ## Re-centring the SG13G2 low-voltage MOSFETs
 
