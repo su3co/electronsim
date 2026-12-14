@@ -885,6 +885,9 @@ over five gate biases on the 31 × 22 × 3 grid are 7.89e−13 in drain current
 and 2.30e−11 in capacitance. Each signed derivative uses its own planar
 reference, including screened-body terms as small as 10⁻²⁹ F. The direct
 solve uses one compensated residual correction for each drive contact.
+A second extraction compares a 0.37 µm wide, four-plane pMOS against a
+1 µm planar reference after dividing both results by width. Its maximum
+relative errors are 1.36e−13 in current and 2.01e−11 in capacitance.
 
 The 30 nm gate surrounds an 8 nm square wire with 1 nm of oxide. At 300 K
 the simulated swing is 60.19 mV/dec, 0.68% above the 59.79 mV/dec estimate

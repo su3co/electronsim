@@ -9,23 +9,27 @@ SECTION=dict(growth=1.55,coarsest=.20,oxide_lines=2,surface_spacing=1e-7,junctio
 PHYSICS=dict(tail_width=.0035)
 
 
-def parity():
+def parity(polarity, width_um, planes):
+    # Keep the reference at 1 µm so the second geometry also tests the
+    # conversion from box face areas to physical terminal currents and charges.
+    sign=1 if polarity=="n" else -1
     for t in (300.,77.,4.2):
-        args=dict(**SECTION,width=1e-4,controls=dict(capacitance=True,tolerance=2e-8),physics=PHYSICS)
-        bias=[dict(drain=.05,gate=g) for g in (.3,.5,.7,.9,1.1)]
-        xy=device.mosfet(t,bias,**args)
-        xyz=device.extruded_mosfet(t,bias,planes=3,**args)
-        if xyz.contacts!=xy.contacts or xyz.grid!=(*xy.grid,3):
+        args=dict(**SECTION,polarity=polarity,controls=dict(capacitance=True,tolerance=2e-8),physics=PHYSICS)
+        bias=[dict(drain=sign*.05,gate=sign*g) for g in (.3,.5,.7,.9,1.1)]
+        xy=device.mosfet(t,bias,width=1e-4,**args)
+        xyz=device.extruded_mosfet(t,bias,width=width_um*1e-4,planes=planes,**args)
+        if xyz.contacts!=xy.contacts or xyz.grid!=(*xy.grid,planes):
             raise ValueError("extrusion changed the contact order or the planar mesh")
-        planar,volume=xy.current("drain"),xyz.current("drain")
+        planar,volume=xy.current("drain"),xyz.current("drain")/width_um
         np.testing.assert_allclose(volume,planar,rtol=1e-6,atol=0.,equal_nan=False)
         current=np.max(abs(volume/planar-1))
-        a,b=np.array(xy.capacitance()),np.array(xyz.capacitance())
+        a,b=np.array(xy.capacitance()),np.array(xyz.capacitance())/width_um
         np.testing.assert_allclose(b,a,rtol=1e-6,atol=0.,equal_nan=False)
         errors=np.divide(abs(b-a),abs(a),out=np.zeros_like(a),where=a!=0)
         point,charge,drive=np.unravel_index(np.argmax(errors),errors.shape)
-        print(t,"K",xy.grid,xyz.grid,"max relative drain current",current,"capacitance matrix",errors.max(),
-              "at gate V",bias[point]["gate"],"charge",xy.contacts[charge],"drive",xy.contacts[drive],flush=True)
+        print(polarity,t,"K",xy.grid,xyz.grid,"width um",width_um,"max relative drain current",current,
+              "capacitance matrix",errors.max(),"at gate V",bias[point]["gate"],
+              "charge",xy.contacts[charge],"drive",xy.contacts[drive],flush=True)
 
 
 def narrow(planes,temp,solver):
@@ -108,7 +112,8 @@ if __name__=="__main__":
     p.add_argument("--solver",choices=("auto","lu","gmres"),default="auto")
     a=p.parse_args()
     if a.case=="parity":
-        parity()
+        parity("n",1.,3)
+        parity("p",.37,4)
     elif a.case=="width":
         narrow(a.planes,a.temperature or [300.,4.2],a.solver)
     elif a.case=="cost":
