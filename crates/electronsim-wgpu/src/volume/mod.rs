@@ -203,16 +203,31 @@ impl VolumeMatrix {
     fn record_factor(&self,values:&[f64],forward_rhs:bool,enc:&mut wgpu::CommandEncoder,times:&mut Timings) -> Result<()> {
         let l=&self.plan;
         ensure!(values.len()==l.slots.len(),"volume factor values must match the recorded matrix pattern");
-        let mut a:Vec<_>=l.slots.iter().map(|&k|values[k as usize]).collect();
-        let nnz=a.len();
-        a.resize(nnz+l.coarse_entries,0.);
-        for (&slot,&val) in l.coarse_slots.iter().zip(values) {a[nnz+slot as usize]+=val;}
         let gpu=&self.dev.gpu;
-        gpu.queue.write_buffer(&self.buffers[1],0,bytes_of(&a));
+        let entries=values.len()+l.coarse_entries;
+        if l.front.is_some() {
+            // Frontal scatter consumes the original host slot order.
+            gpu.queue.write_buffer(&self.buffers[1],0,bytes_of(values));
+        } else if let Some(size)=wgpu::BufferSize::new(entries as u64*8) {
+            // Gather the fine coefficients straight into the upload. A
+            // full second host copy of the reordered Jacobian can exceed
+            // one hundred megabytes at a single Newton iteration.
+            let mut upload=gpu.queue.write_buffer_with(&self.buffers[1],0,size)
+                .context("staging the volume Jacobian")?;
+            let mut tile=[0.;256];
+            for (i,slots) in l.slots.chunks(tile.len()).enumerate() {
+                for (dest,&slot) in tile.iter_mut().zip(slots) {*dest=values[slot as usize];}
+                let offset=i*tile.len()*8;
+                upload.slice(offset..offset+slots.len()*8).copy_from_slice(bytes_of(&tile[..slots.len()]));
+            }
+            let mut sums=vec![0.;l.coarse_entries];
+            for (&slot,&val) in l.coarse_slots.iter().zip(values) {sums[slot as usize]+=val;}
+            if !sums.is_empty() {upload.slice(values.len()*8..).copy_from_slice(bytes_of(&sums));}
+        }
         enc.clear_buffer(&self.buffers[2],0,None);
         for b in &self.buffers[7..] {enc.clear_buffer(b,0,None);}
         enc.clear_buffer(&self.buffers[6],0,None);
-        let mut ops=vec![Dispatch::new(0,self.params(0,0,0,0),(a.len() as u32).div_ceil(128),None)];
+        let mut ops=vec![Dispatch::new(0,self.params(0,0,0,0),(entries as u32).div_ceil(128).max(1),None)];
         if let Some(front)=&l.front {
             for (&(start,count),&(tiles,num_tiles)) in front.levels.iter().zip(&front.updates) {
                 ops.push(Dispatch::new(16,self.params(0,start,0,u32::from(forward_rhs)),count,None));
