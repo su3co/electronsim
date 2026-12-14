@@ -87,6 +87,16 @@ pub struct Controls {
     pub newton_iterations: usize,
 }
 
+const VOLUME_ANALYSES:&str = "the 3-D box solver supports classical isothermal DC and quasi-static capacitance";
+
+impl Controls {
+    pub(crate) fn check_volume(&self, quantum:bool) -> Result<()> {
+        anyhow::ensure!(!quantum && self.transient.is_none() && self.thermal.is_none() &&
+            self.frequencies.is_empty() && self.noise.is_none(), VOLUME_ANALYSES);
+        Ok(())
+    }
+}
+
 impl Default for Controls {
     fn default() -> Controls {
         Controls { linear_solver:LinearSolver::Auto,profile:false,carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
@@ -293,6 +303,7 @@ impl Simulation {
     }
 
     fn build(device: Device, material: Material, controls: Controls, dynamic: bool) -> Result<Simulation> {
+        if !device.z.is_empty() { controls.check_volume(material.physics.quantum)?; }
         let geometry = device.geometry(material.eps);
         let nn = device.nodes();
         let mut contact_of = vec![NONE; nn];
@@ -1397,6 +1408,8 @@ impl Simulation {
         if to.len() != self.bias.len() {
             bail!("{} voltages for {} contacts", to.len(), self.bias.len());
         }
+        // Rust callers can change controls between operating points.
+        if !self.device.z.is_empty() { self.controls.check_volume(self.material.physics.quantum)?; }
         if let Some(settings) = self.controls.thermal.clone() {
             return self.solve_thermal(to,&settings);
         }

@@ -90,6 +90,7 @@ type Populations = Vec<[Population;2]>;
 
 impl Simulation {
     fn dynamic_copy(&self) -> Result<Self> {
+        ensure!(self.device.z.is_empty(), VOLUME_ANALYSES);
         ensure!(self.heat.is_none(), "dynamic transport requires an isothermal operating point");
         ensure!(!self.material.physics.quantum, "dynamic transport currently requires classical carrier statistics without quantum confinement");
         let mut sim = Self::build(self.device.clone(), self.material.clone(), self.controls.clone(), true)?;

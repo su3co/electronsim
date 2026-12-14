@@ -21,6 +21,23 @@ fn textbook() -> Physics {
 }
 
 #[test]
+fn direct_volume_calls_reject_unsupported_physics_before_solving() {
+    use electronsim_device::device::Wire;
+    use electronsim_device::solve::dynamics::TransientControls;
+    let wire = Wire::default().build().unwrap();
+    let quantum = Material::silicon(300., &Physics { quantum:true, ..Physics::default() }).unwrap();
+    assert!(Simulation::new(wire.clone(), quantum, Controls::default()).is_err());
+
+    let classical = Material::silicon(300., &Physics::default()).unwrap();
+    let mut sim = Simulation::new(wire, classical, Controls::default()).unwrap();
+    let step = TransientControls { duration:1e-9, tolerance:1e-6 };
+    assert!(sim.admittance(&[1e6]).unwrap_err().to_string().contains("classical isothermal"));
+    assert!(sim.transient(&[vec![0.;3]], &step).unwrap_err().to_string().contains("classical isothermal"));
+    sim.controls.transient = Some(step);
+    assert!(sim.solve(&[0.;3]).unwrap_err().to_string().contains("classical isothermal"));
+}
+
+#[test]
 fn a_resistor_obeys_ohm() {
     let m = Material::silicon(300.0, &textbook()).unwrap();
     let d = stack(vec![layer("silicon", 1e-4, 1e17, 0.0)], "a", "b").build().unwrap();

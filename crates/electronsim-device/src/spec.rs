@@ -79,9 +79,7 @@ pub struct Output {
 pub fn simulation(spec: &Spec) -> Result<Simulation> {
     let material = Material::silicon(spec.temperature, &spec.physics)?;
     if matches!(spec.structure,Structure::ExtrudedMosfet(_)|Structure::Wire(_)) {
-        anyhow::ensure!(!spec.physics.quantum && spec.controls.transient.is_none() && spec.controls.thermal.is_none() &&
-            spec.controls.frequencies.is_empty() && spec.controls.noise.is_none(),
-            "the 3-D box solver supports classical isothermal DC and quasi-static capacitance");
+        spec.controls.check_volume(spec.physics.quantum)?;
     }
     let device = match &spec.structure {
         Structure::Mosfet(m) => m.build(material.gap)?,
