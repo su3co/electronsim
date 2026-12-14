@@ -906,6 +906,48 @@ normal for surface mobility. Volumes support classical isothermal DC and
 quasi-static capacitance. Requests for quantum confinement, AC, noise,
 electrothermal or transient volume solutions raise an error.
 
+#### Cost of a three-dimensional bias point
+
+The large-volume solver uses restarted GMRES with one coarse degree of freedom
+per active field on each 8 × 8 × 8 patch. A coarse solve communicates between
+patches. Sparse LU solves on the patches correct the remaining residual and
+can run in parallel. `RAYON_NUM_THREADS` sets the available worker count.
+
+Run `/usr/bin/time -v python examples/cryo_volume.py cost --target N --solver auto`
+for N = 10000, 100000 and 1000000. Set `RAYON_NUM_THREADS` to 1 or 16 and
+give the process that many physical CPU cores. The grid preserves interfaces,
+so its actual point count differs slightly from the target.
+
+Each run starts a fresh process, finds equilibrium at 300 K and then applies
+1 mV to the drain of the same 30 nm gated wire with its other terminals at
+zero. The three timed stages and iteration count cover five linear solves
+at the requested bias. Factor time measures numeric LU or preconditioner
+setup. Solve time measures substitution or GMRES. Whole-process wall time
+and peak resident memory include startup and equilibrium.
+
+| Available threads | Tensor points | Solver | Assembly (s) | Factor or setup (s) | Linear solve (s) | Krylov iterations | Process wall (s) | Peak RSS (GiB) |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | 11,368 | LU | 0.012 | 0.214 | 0.012 | 0 | 0.81 | 0.231 |
+| 1 | 99,144 | GMRES | 0.129 | 0.894 | 3.586 | 267 | 11.42 | 0.940 |
+| 1 | 1,012,564 | GMRES | 1.571 | 11.015 | 54.795 | 347 | 157.18 | 9.719 |
+| 16 | 11,368 | LU | 0.012 | 0.209 | 0.012 | 0 | 0.80 | 0.229 |
+| 16 | 99,144 | GMRES | 0.136 | 0.084 | 1.033 | 267 | 4.77 | 0.960 |
+| 16 | 1,012,564 | GMRES | 1.557 | 0.893 | 15.684 | 347 | 62.21 | 9.732 |
+
+The million-point run needed 347 Krylov iterations with either thread count.
+Its whole-process speedup was 2.53×. With 16 threads the five Krylov
+solves took 15.68 s, compared with 0.89 s for preconditioner setup
+and 1.56 s for assembly. Patch factorizations and local
+substitutions run in parallel. The coarse solve and Krylov orthogonalization
+run serially.
+
+On one thread, forcing LU and GMRES on the same 11,368-point grid took
+0.87 and 0.98 s, respectively. At 99,144 points LU took 44.30 s and
+6.07 GiB, while GMRES took 11.68 s and 0.94 GiB. Their drain currents
+agreed within 7.2e−15 relative at that size. The automatic policy switches
+to GMRES at 20,000 volume points, inside this measured interval. Planar
+devices default to LU.
+
 ## What was checked
 
 `examples/cryo_volume.py parity` compares the full drain transfer and signed
@@ -945,14 +987,6 @@ the simulated room-temperature drop is 18.3 mV. Red circles in the IMEC
 The simulation reproduces the direction and about one quarter of that
 drop. The cold column is a prediction for the simulated geometry.
 [IMEC/ESA report, p. 18, Fig. 8a](https://escies.org/download/webDocumentFile?id=842)
-
-The large-volume solver uses restarted GMRES with one coarse degree of freedom
-per active field on each 8 × 8 × 8 patch. A coarse solve communicates between
-patches. Sparse LU solves on the patches correct the remaining residual and
-can run in parallel. `RAYON_NUM_THREADS` sets the available worker count.
-`python examples/cryo_volume.py cost --target 100000` times a 1 mV drain
-bias on a 30 nm gated wire after equilibrium. `--solver` allows the two
-solvers to be compared on the same geometry.
 
 The nested-mesh regression doubles the number of intervals on both axes and
 preserves the contact list. The library regression checks equilibrium and both

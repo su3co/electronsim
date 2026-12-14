@@ -30,9 +30,10 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | Resistor whose value is a formula of voltages; capacitor from its geometry and a model (`cj`, `cjsw`) | yes |
 | Bipolar transistor, Gummel-Poon | yes, without base-resistance modulation and bias-dependent transit time |
 | MOSFET level 1 | Meyer capacitances by default, conserved terminal charges with `capmod=1` |
-| Cryogenic four-terminal MOSFET | `CRYOEKV` with JSON cards, charge-conserving transient, AC, and selectable grid or measurement-transferred channel and flicker noise for all committed library lengths and corners. [Cold circuits](guide/device-simulation.md#circuits-with-an-extracted-card) |
+| Cryogenic four-terminal MOSFET | `CRYOEKV` with JSON cards, charge-conserving transient, AC, and selectable grid or measurement-transferred channel and flicker noise for all committed library lengths and corners. The 4.2 K device-grid extraction exceeds the 5% refinement limit at eight biases. [Cold circuits](guide/device-simulation.md#circuits-with-an-extracted-card) · [Mesh comparison](guide/device-simulation.md#42-k-spatial-convergence) |
 | MOSFET levels 2, 3; BSIM3, BSIM4 built in | no |
 | Three-dimensional silicon device simulation | Classical isothermal Poisson and drift–diffusion on CPU tensor grids, including interface traps, band tails, surface mobility and quasi-static contact capacitances. Extruding a planar MOSFET reproduces every signed capacitance entry within 2.30e−11 relative over the tested transfer curves. [Volume devices](guide/device-simulation.md#three-dimensional-devices) |
+| Trench-isolated MOSFET and gate-all-around wire | Reducing active width from 1 µm to 150 nm lowers the simulated threshold by 25.1 mV at 300 K and 53.1 mV at 4.2 K. The gated wire with a 3.5 meV band tail gives 8.416 mV/dec at 0.1 K over a transfer with zero retried steps. [Device checks](guide/device-simulation.md#what-was-checked) |
 | Compact models compiled from Verilog-A (OSDI 0.3 and 0.4: PSP, BSIM-BULK, BSIM-CMG, BSIM-SOI, HiSIM, HICUM, ...) | yes; checked against ngspice on the IHP SG13G2 open kit, whose transistors, resistors and varactors are PSP 103, r3_cmc and MOSVAR models compiled by OpenVAF (within 0.03 % in DC, small-signal, transient and noise analyses, [validation](validation.md)), and on a hand-written library; other model families go through the same interface and have not been run |
 | Temperature dependence | partly: saturation currents, gain, mobility |
 
@@ -72,6 +73,7 @@ except its bipolar transistors, which are VBIC models.
 |---|---|
 | Sparse LU with recorded pivoting, for the matrices of circuits | yes |
 | Sparse LU by supernodes for meshes (power grids, extracted interconnect), from [faer](https://crates.io/crates/faer) | yes; the solver chooses from the pattern of the matrix, `.options solver=` overrides |
+| Three-dimensional drift–diffusion | Sparse LU below 20,000 volume points, then two-level preconditioned GMRES. A 1,012,564-point wire took 157.18 s on one CPU thread and 62.21 s on 16, including equilibrium. Peak RSS on 16 threads was 9.73 GiB. [Cost by solver stage](guide/device-simulation.md#cost-of-a-three-dimensional-bias-point) |
 | A circuit of linear elements solves each time step once and keeps its factorisation while the step is unchanged | yes |
 | Parallel batches | yes, one circuit per thread |
 | Parallel device evaluation within one circuit | yes for compiled models: from 48 devices on, the evaluations of one Newton iteration run on up to eight threads (`ELECTRONSIM_THREADS`), with the same numbers as on one |
