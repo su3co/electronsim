@@ -418,8 +418,8 @@ with `python examples/cryo_noise_cards.py --pol P --temperature 4.2 --check-mesh
 The command reports each signed change above 5% and exits with status 1 when any value exceeds the limit.
 
 At 0.6 V gate and 1.2 V drain on nMOS, the ten largest spatial contributions
-account for 56.26% of the intrinsic white noise on the twofold mesh and
-93.81% on the fourfold mesh. The source becomes more concentrated as the
+account for 53.04% of the intrinsic noise at 1 Hz on the twofold mesh and
+93.55% on the fourfold mesh with the corrected diffusion source and no oxide-trap source. The source becomes more concentrated as the
 grid resolves this bias.
 
 ## Re-centring the SG13G2 low-voltage MOSFETs
