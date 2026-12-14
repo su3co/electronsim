@@ -862,6 +862,12 @@ The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.
 
 ## What was checked
 
+The nested-mesh regression doubles the number of intervals on both axes and
+preserves the contact list. The library regression checks equilibrium and both
+noise selections for all 60 committed transistor cards. The cold extraction
+supports `--check-mesh COARSE FINE`, which compares every saved white and
+gate-referred flicker value and returns failure above 5% change.
+
 - The kit's five-stage ring and cross-coupled LC oscillator were checked against long transients with PSP at 300 K and the cards at 300, 77 and 4.2 K. On the 300 K cards, charge pulses at 16 phases on each of two nodes agreed with the oscillator phase vector within 0.063% for the ring and 0.0084% for the LC. [Periodic analyses](analyses.md#oscillator-phase-noise)
 
 - State-resolved internal energy passes the 10% OpenSTA check on all 16 typical 300 K sequential cells. The ten counters and ten whole accumulators pass their 15% target. [Power measurements](#counter-power-from-measured-switching-activity)

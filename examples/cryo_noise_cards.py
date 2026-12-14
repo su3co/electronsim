@@ -261,12 +261,30 @@ def bias_report(cards,pol):
                 print(pol,name,t,vd,"white",white,"F",factor,"gate flicker at 1 Hz",flicker)
 
 
+def mesh_change(coarse, fine, drain):
+    gates=np.asarray(fine["gate"])
+    if not np.array_equal(gates,coarse["gate"]):
+        raise ValueError("mesh comparisons need matching gate biases")
+    worst=0.
+    for key in ["white","oxide"] if drain else ["white"]:
+        a,b=np.asarray(coarse[key]),np.asarray(fine[key])
+        if a.shape!=b.shape or not np.all(a>0) or not np.all(b>0):
+            raise ValueError(f"invalid {key} spectra for mesh comparison")
+        delta=abs(b/a-1)
+        index=np.unravel_index(np.argmax(delta),delta.shape)
+        worst=max(worst,float(delta[index]))
+        print(key,"maximum relative change",delta[index],"gate",gates[index[0]],"drain",drain,
+              "Hz",FREQ[index[1]] if key=="oxide" else FREQ[0],"coarse",a[index],"fine",b[index],flush=True)
+    return worst
+
+
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--transfer-family",type=Path,metavar="CARDS",help="calibrate the other lengths and process corners from this typical card directory")
     p.add_argument("--sections",type=Path)
     p.add_argument("--mesh-divisions",type=int,default=1,help="split every graded interval along both axes")
     p.add_argument("--drain",type=float,choices=DRAINS,help="extract only this drain magnitude")
+    p.add_argument("--check-mesh",nargs=2,type=Path,metavar=("COARSE","FINE"),help="check saved spectra against the 5 percent halving gate")
     p.add_argument("--mesh-against",type=Path,help="compare output to the preceding coarser extraction")
     p.add_argument("--pdk",type=Path)
     p.add_argument("--out",type=Path)
@@ -276,6 +294,16 @@ if __name__=="__main__":
     p.add_argument("--compare",action="store_true",help="compare the committed card with the kit's PSP model at 300 K")
     p.add_argument("--bias-report",action="store_true",help="print both noise descriptions at |Vgs|=0.8 V")
     a=p.parse_args()
+    if a.check_mesh:
+        if a.temperature is None:
+            p.error("--check-mesh requires --temperature")
+        worst=0.
+        for d in DRAINS if a.drain is None else [a.drain]:
+            filename=f"{a.pol}-{a.temperature:g}-{d:g}.json"
+            coarse,fine=(json.loads((directory/filename).read_text()) for directory in a.check_mesh)
+            worst=max(worst,mesh_change(coarse,fine,d))
+        print("largest change",worst,"limit",.05)
+        raise SystemExit(int(worst>.05))
     if a.bias_report:
         bias_report(CARDS,a.pol)
         raise SystemExit
@@ -305,7 +333,4 @@ if __name__=="__main__":
         print(a.pol,a.temperature,vd,"white",row["white"],flush=True)
         if a.mesh_against:
             coarse=json.loads((a.mesh_against/f"{a.pol}-{a.temperature:g}-{vd:g}.json").read_text())
-            for key in ["white","oxide"] if vd else ["white"]:
-                delta=abs(np.asarray(row[key])/np.asarray(coarse[key])-1)
-                gate_index=np.unravel_index(np.argmax(delta),delta.shape)[0]
-                print(key,"maximum relative change",delta.max(),"at gate",GATES[gate_index],flush=True)
+            mesh_change(coarse,row,vd)
