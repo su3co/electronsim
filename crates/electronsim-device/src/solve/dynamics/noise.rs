@@ -156,10 +156,15 @@ impl Simulation {
                 if !self.solved[c] { continue; }
                 let t = self.edge_terms::<0>(c,e);
                 let g = t.enhancement;
+                let delta=t.delta.v.abs();
                 let (forward,m) = Self::net_flux(t);
-                // Add the two directional rates. The compressibility factor
-                // 1/g gives the equilibrium conductivity for a Fermi gas.
-                let log_amp = 0.5*(forward.v+(2.*width*(2.-m.v.abs())/g).ln());
+                // The Langevin diffusion strength is 4 kT times the edge
+                // conductivity. The SG edge carries I = G (Fb - Fa), so G
+                // uses the logarithmic mean of its two directional rates.
+                // Their arithmetic mean would add a mesh-dependent factor
+                // (delta/2) coth(delta/2) even in a uniform biased bar.
+                let mean=if delta==0. {1.} else {m.v.abs()/delta};
+                let log_amp=0.5*(forward.v+(4.*width/g).ln()+mean.ln());
                 let sign = if c==0 {-1.} else {1.};
                 let h:Vec<_> = (0..contacts).map(|k| {
                     let face = i32::from(self.contact_of[e.a]==k)-i32::from(self.contact_of[e.b]==k);

@@ -706,3 +706,29 @@ def test_volume_device_selection_rejects_an_unavailable_adapter():
         device.wire(300.,[{}],controls=dict(device="vulkan:999999"))
     with pytest.raises(RuntimeError,match="requires a volume grid"):
         device.mosfet(300.,[{}],controls=dict(device="vulkan:0"))
+
+
+@pytest.mark.parametrize("t",[300.,4.2])
+def test_biased_uniform_bar_noise_is_independent_of_the_mesh(t):
+    length=2.**-13
+    conductance=Q*400.*1e17/length
+    for segments in (8,16,32):
+        dx=length/segments
+        layer=dict(material="silicon",donors=1e17,thickness=length,spacing=dx,max_spacing=dx)
+        r=device.stack(t,[layer],device.sweep("top",[0.,.02,.1,-.1]),physics=TEXTBOOK,
+                       controls=dict(carriers="n",frequencies=[1.],noise={}))
+        assert r.grid==(2,segments+1)
+        np.testing.assert_allclose(r.noise("top")[:,0].real,4*1.380649e-23*t*conductance,rtol=.01,atol=0.)
+
+
+def test_refined_noise_linearizes_the_loaded_terminal_voltages():
+    section=dict(structure=dict(mesh_divisions=2,width=1e-4,growth=1.6,coarsest=.22,oxide_lines=2,
+                                junction_spacing=5e-7,surface_spacing=2e-7),physics=TEXTBOOK,
+                 access_ohm_um=20.,barrier_shift=.035)
+    external=.12
+    r=device.grid_spectrum(section,300.,[[external,.65,0.,0.]],[1.],noise={})
+    shift=20.*r.current("drain")[0]
+    bias=dict(drain=external-shift,source=shift,gate=.65-section["barrier_shift"])
+    direct=device.mosfet(300.,[bias],**section["structure"],physics=TEXTBOOK,controls=dict(frequencies=[1.],noise={}))
+    np.testing.assert_allclose(r.current("drain"),direct.current("drain"),rtol=1e-6)
+    np.testing.assert_allclose(r.noise("drain"),direct.noise("drain"),rtol=1e-6,atol=0.)
