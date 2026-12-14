@@ -980,7 +980,6 @@ devices default to LU.
 
 `python examples/cryo_noise_limits.py resistor` checks a uniform constant-mobility silicon bar at 300 and 4.2 K on 9, 17 and 33 nodes, from equilibrium through 100 mV. Its one-sided terminal noise follows 4kT/R. `transistor` compares the saturated noise of a 2 µm Boltzmann MOSFET at 0.9 V gate and 0.8 V drain with the conductance measured at the same gate and zero drain. At 300 K the factors γ on the three meshes are 0.66545, 0.66425 and 0.66394. At 4.2 K they are 0.69409, 0.68821 and 0.68528. The finest cold mesh gives a saturated differential conductance of 0.00321 times the zero-drain value.
 
-
 `examples/cryo_volume.py parity` compares the full drain transfer and signed
 contact capacitance entries at 300, 77 and 4.2 K. The largest relative errors
 over five gate biases on the 31 × 22 × 3 grid are 7.89e−13 in drain current
@@ -993,7 +992,10 @@ relative errors are 1.36e−13 in current and 2.01e−11 in capacitance.
 `examples/cryo_volume.py parity --saturation` repeats the comparison at 0.6 and
 1.2 V drain (gates 0.4, 0.8 and 1.2 V) on five planes of a 0.6 µm device,
 for both polarities with the constant and the surface mobility model. The
-largest relative errors are 2.23e−11 in current and 7.84e−12 in capacitance.
+largest relative errors are 2.23e−11 in current and 7.84e−12 in capacitance. With the
+software Vulkan adapter, all six ordinary and all twelve saturation rows
+pass the same comparisons. The saturation maxima are 3.46e−11 in current
+and 7.49e−12 in capacitance.
 
 The 30 nm gate surrounds an 8 nm square wire with 1 nm of oxide. At 300 K
 the simulated swing is 60.19 mV/dec, 0.68% above the 59.79 mV/dec estimate
@@ -1002,7 +1004,10 @@ from its 2.45 nm electrostatic natural length. At 4.2 K, the swing is
 The same tail gives 8.416 mV/dec at 0.1 K. All slopes use the drain-current
 window from 10⁻¹³ to 10⁻¹⁰ A at 10 mV drain bias. The 106-point 0.1 K
 transfer took zero retried steps from −0.25 to 0.80 V on the gate. Run
-`python examples/cryo_volume.py wire --curve wire.csv` for all four curves.
+`python examples/cryo_volume.py wire --curve wire.csv` for all four curves. Save a second file with `--device vulkan:0`
+and run `wire --compare-curves cpu.csv gpu.csv`. Including the refined
+swing points, 433 signed currents above 10⁻³⁰ A agree with the CPU
+within 6.09e−11 relative. All 619 points have zero retries.
 
 The isolated nMOS has a 250 nm gate and two 50 nm side trenches. The
 threshold uses a drain current of 100 nA × W/L at 50 mV drain bias. Run
