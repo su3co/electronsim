@@ -90,6 +90,7 @@ impl Timings {
         // readback once, and blocks once on the readback.
         eprintln!("volume_kernels stage={stage} mode={mode} rows={} nnz={} fields={} patches={} iterations={iterations} dispatches={} submissions={} waits={} seconds={:?}",
             m.plan.order.len(),m.plan.slots.len(),m.plan.fields,m.plan.patches,self.dispatches,2+self.extra_submits,1+self.extra_waits,self.seconds);
+        eprintln!("volume_operand_bytes stage={stage} rows={} bytes={:?}",m.plan.order.len(),m.plan.traffic(stage,iterations));
         Ok(())
     }
 }

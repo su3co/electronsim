@@ -47,6 +47,45 @@ fn append(index:&mut Vec<u32>,slot:usize,words:impl IntoIterator<Item=u32>) {
 }
 
 impl Layout {
+    /// Operand bytes, counting the three operands of each band update. A
+    /// cache hit still counts here. These are algorithmic rates, not DRAM
+    /// counters. Exclude inactive columns and empty indirect dispatches.
+    pub(super) fn traffic(&self,stage:&str,iterations:usize) -> BTreeMap<&'static str,u64> {
+        let n=self.order.len() as u64;
+        let nnz=self.slots.len() as u64;
+        let mut out=BTreeMap::new();
+        let mut add=|name,bytes|*out.entry(name).or_default()+=bytes;
+        let restarts=iterations.div_ceil(32).max(1) as u64;
+        let applications=iterations as u64+restarts;
+        let start=self.index[2] as usize;
+        let num=self.patches as usize+usize::from(self.fields!=0);
+        for (i,d) in self.index[start..start+4*num].chunks_exact(4).enumerate() {
+            let size=u64::from(d[1]);
+            let bw=u64::from(d[2]);
+            let tail=(size-bw)*bw + bw*bw.saturating_sub(1)/2;
+            if stage=="factor" {
+                let square=(size-bw)*bw*bw + bw*bw.saturating_sub(1)*(2*bw).saturating_sub(1)/6;
+                add("factor",8*size+16*tail+24*square);
+            } else {
+                let name=if self.fields==0 {"direct_substitute"} else if i==self.patches as usize {"coarse_substitute"} else {"patch_substitute"};
+                add(name,(40*size+48*tail)*if self.fields==0 {1} else {applications});
+            }
+        }
+        if stage=="factor" {
+            let entries=nnz+self.coarse_entries as u64;
+            let start=self.index[3] as usize;
+            let kept=self.index[start..start+entries as usize].iter().filter(|&&i|i!=u32::MAX).count();
+            add("scatter",4*entries+16*kept as u64);
+        } else if self.fields>0 {
+            add("matvec",(20*nnz+16*n)*applications+8*n*restarts);
+            add("restrict_rhs",(12*n+16*u64::from(self.fields))*applications);
+            add("lift",(24*nnz+24*n)*applications);
+            let dots=(0..iterations).map(|i|(i%32+1) as u64).sum::<u64>();
+            add("arnoldi",n*(52*applications+40*dots+8*iterations as u64+16*restarts));
+        }
+        out
+    }
+
     pub fn new(p:&Pattern,groups:Option<&[usize]>) -> Result<Self> {
         let n=p.n;
         ensure!(n>0 && n<u32::MAX as usize/40 && p.len()<u32::MAX as usize,"volume matrix exceeds 32-bit shader indices");
