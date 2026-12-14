@@ -9,6 +9,21 @@ var<immediate> p:Params;
 @group(0) @binding(4) var<storage,read_write> q:array<f64>;
 @group(0) @binding(5) var<storage,read_write> h:array<f64>;
 @group(0) @binding(6) var<storage,read_write> ctl:array<atomic<u32>>;
+// FACTOR_PAGES
+fn get_lu(i:u32)->f64 {
+    let slot=i%idx[7];
+    switch i/idx[7] {
+        // READ_PAGES
+        default: {return lu[slot];}
+    }
+}
+fn set_lu(i:u32,value:f64) {
+    let slot=i%idx[7];
+    switch i/idx[7] {
+        // WRITE_PAGES
+        default: {lu[slot]=value;}
+    }
+}
 // v: b, x, A*q (or b-A*x), preconditioned work vector, coarse RHS/solution.
 const CS=1056u;
 const SN=1088u;
@@ -21,10 +36,11 @@ fn bad(x:f64)->bool {return !(abs(x)<=1.7976931348623157e308lf);}
 fn desc(b:u32,i:u32)->u32{return idx[idx[2]+4u*b+i];}
 
 @compute @workgroup_size(128)
-fn scatter(@builtin(global_invocation_id) id:vec3<u32>) {
-    if id.x<p.entries {
-        let dest=idx[idx[3]+id.x];
-        if dest!=0xffffffffu {lu[dest]=coeff[id.x];}
+fn scatter(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) dims:vec3<u32>) {
+    let i=id.x+id.y*dims.x*128u;
+    if i<p.entries {
+        let dest=idx[idx[3]+i];
+        if dest!=0xffffffffu {set_lu(dest,coeff[i]);}
     }
 }
 
@@ -36,13 +52,13 @@ fn factor(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_index) l
     let size=desc(b,1u);let bw=desc(b,2u);let base=desc(b,3u);let stride=2u*bw+1u;
     for(var k=p.first;k<min(p.last,size);k++){
         let diag=base+k*stride+bw;
-        let pivot=lu[diag];
+        let pivot=get_lu(diag);
         if lane==0u && (pivot==0.0lf || bad(pivot)) {atomicStore(&ctl[0],2u);}
         for(var i=k+1u+lane;i<min(size,k+bw+1u);i+=64u){
             let slot=base+i*stride+bw+k-i;
-            let m=lu[slot]/pivot;
-            lu[slot]=m;
-            for(var j=1u;j<=min(bw,size-1u-k);j++) {lu[slot+j]-=m*lu[diag+j];}
+            let m=get_lu(slot)/pivot;
+            set_lu(slot,m);
+            for(var j=1u;j<=min(bw,size-1u-k);j++) {set_lu(slot+j,get_lu(slot+j)-m*get_lu(diag+j));}
         }
         storageBarrier();
     }
@@ -93,13 +109,13 @@ fn substitute(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_inde
         let k=select(t,size-1u-t,p.k==1u);
         let diag=base+k*stride+bw;
         if p.k==1u {
-            if lane==0u {v[vecbase+k]/=lu[diag];}
+            if lane==0u {v[vecbase+k]/=get_lu(diag);}
             storageBarrier();
         }
         let pivot=v[vecbase+k];
         for(var d=1u+lane;d<=bw;d+=64u){
             let i=select(k+d,k-d,p.k==1u);
-            if i<size {v[vecbase+i]-=pivot*lu[base+i*stride+bw+k-i];}
+            if i<size {v[vecbase+i]-=pivot*get_lu(base+i*stride+bw+k-i);}
         }
         storageBarrier();
     }

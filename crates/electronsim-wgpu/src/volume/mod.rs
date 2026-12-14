@@ -12,7 +12,7 @@ const SHADER:&str=include_str!("volume.wgsl");
 const NAMES:[&str;8]=["scatter","factor","matvec","restrict_rhs","lift","substitute","arnoldi","schedule"];
 
 pub struct VolumeDevice {
-    gpu:Gpu, layout:wgpu::BindGroupLayout, pipelines:Vec<wgpu::ComputePipeline>,
+    gpu:Gpu, factor_pages:usize, layout:wgpu::BindGroupLayout, pipelines:Vec<wgpu::ComputePipeline>,
 }
 
 impl VolumeDevice {
@@ -20,9 +20,22 @@ impl VolumeDevice {
         let (api,id)=Api::parse(name).with_context(||format!("unknown volume device {name:?}, expected cpu or vulkan:N"))?;
         let gpu=Gpu::new(api,id)?;
         let device=&gpu.device;
-        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some("volume GMRES"),source:wgpu::ShaderSource::Wgsl(SHADER.into())});
+        // A storage binding can be much smaller than device memory. Factor
+        // pages span bindings; the same pivot indices still address the LU.
+        let factor_pages=(gpu.info.max_storage_buffers as usize-6).min(4);
+        let mut source=SHADER.to_string();
+        let mut declarations=String::new();
+        let mut read=String::new();
+        let mut write=String::new();
+        for page in 1..factor_pages {
+            declarations+=&format!("@group(0) @binding({}) var<storage,read_write> lu{page}:array<f64>;\n",6+page);
+            read+=&format!("case {page}u: {{return lu{page}[slot];}}");
+            write+=&format!("case {page}u: {{lu{page}[slot]=value;}}");
+        }
+        source=source.replace("// FACTOR_PAGES",&declarations).replace("// READ_PAGES",&read).replace("// WRITE_PAGES",&write);
+        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some("volume GMRES"),source:wgpu::ShaderSource::Wgsl(source.into())});
         gpu.check().context("volume shader")?;
-        let entries=(0..7).map(|i|wgpu::BindGroupLayoutEntry {binding:i,visibility:wgpu::ShaderStages::COMPUTE,
+        let entries=(0..(6+factor_pages as u32)).map(|i|wgpu::BindGroupLayoutEntry {binding:i,visibility:wgpu::ShaderStages::COMPUTE,
             ty:wgpu::BindingType::Buffer {ty:wgpu::BufferBindingType::Storage {read_only:i<2},has_dynamic_offset:false,min_binding_size:None},count:None}).collect::<Vec<_>>();
         let layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:Some("volume matrices"),entries:&entries});
         let pl=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {label:None,bind_group_layouts:&[Some(&layout)],immediate_size:32});
@@ -32,7 +45,7 @@ impl VolumeDevice {
                 entry_point:Some(name),compilation_options:Default::default(),cache:None}));
             gpu.check().with_context(|| format!("volume pipeline {name}"))?;
         }
-        Ok(Arc::new(Self {gpu,layout,pipelines}))
+        Ok(Arc::new(Self {gpu,factor_pages,layout,pipelines}))
     }
 }
 
@@ -43,20 +56,28 @@ pub struct VolumeMatrix {
 
 impl VolumeMatrix {
     pub fn new(dev:Arc<VolumeDevice>,p:&Pattern,groups:Option<&[usize]>) -> Result<Self> {
-        let plan=Layout::new(p,groups)?;
+        let mut plan=Layout::new(p,groups)?;
         let n=p.n as u64;
         let gpu=&dev.gpu;
-        let sizes=[plan.index.len() as u64*4,(p.len()+plan.coarse_entries) as u64*8,plan.factors as u64*8,
+        let page_bytes=gpu.info.max_buffer.min(u64::from(u32::MAX)*8)/16*16;
+        plan.index[7]=(page_bytes/8) as u32;
+        let factor_bytes=plan.factors as u64*8;
+        ensure!(factor_bytes<=page_bytes*dev.factor_pages as u64,
+            "patch factors need {factor_bytes} bytes on {} ({} bindings of {page_bytes} bytes)",gpu.info.name,dev.factor_pages);
+        let sizes=[plan.index.len() as u64*4,(p.len()+plan.coarse_entries) as u64*8,factor_bytes.min(page_bytes),
             (4*n+u64::from(plan.fields))*8,if groups.is_some(){33*n*8}else{16},1187*8,13*4];
         for (name,&size) in ["topology","Jacobian","patch and coarse factors","vectors","Arnoldi basis","Hessenberg matrix","status"].iter().zip(&sizes) {
             ensure!(size.next_multiple_of(16)<=gpu.info.max_buffer,
                 "{name} needs {size} bytes on {}, storage binding limit {} bytes",gpu.info.name,gpu.info.max_buffer);
         }
-        ensure!(n.div_ceil(128)<=u64::from(gpu.info.max_workgroups) && plan.patches<gpu.info.max_workgroups &&
-            (p.len()+plan.coarse_entries).div_ceil(128)<=gpu.info.max_workgroups as usize,"volume exceeds compute dispatch limits on {}",gpu.info.name);
+        ensure!(n.div_ceil(128)<=u64::from(gpu.info.max_workgroups) && plan.patches<gpu.info.max_workgroups,"volume exceeds compute dispatch limits on {}",gpu.info.name);
         let mut buffers=vec![];
         for (i,&bytes) in sizes.iter().enumerate() {
             buffers.push(gpu.buffer(bytes,(i==0).then(||bytes_of(&plan.index)))?);
+        }
+        for page in 1..dev.factor_pages {
+            let size=factor_bytes.saturating_sub(page as u64*page_bytes).min(page_bytes);
+            buffers.push(gpu.buffer(size,None)?);
         }
         let entries=buffers.iter().enumerate().map(|(i,b)|wgpu::BindGroupEntry {binding:i as u32,resource:b.as_entire_binding()}).collect::<Vec<_>>();
         let group=gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&dev.layout,entries:&entries});
@@ -69,6 +90,9 @@ impl VolumeMatrix {
     pub fn memory(&self) -> BTreeMap<String,u64> {
         let mut sizes:BTreeMap<_,_>=["topology","jacobian","band_factors","work_vectors","arnoldi","hessenberg","status"].into_iter()
             .zip(&self.buffers).map(|(name,b)|(name.to_string(),b.size())).collect();
+        for (page,b) in self.buffers[7..].iter().enumerate() {
+            sizes.insert(format!("band_factors_page_{}",page+2),b.size());
+        }
         sizes.insert("indirect".to_string(),self.indirect.size());
         sizes
     }
@@ -83,7 +107,10 @@ impl VolumeMatrix {
         pass.set_pipeline(&self.dev.pipelines[kernel]);
         pass.set_immediates(0,bytes_of(&params));
         if let Some(offset)=indirect {pass.dispatch_workgroups_indirect(&self.indirect,offset);}
-        else {pass.dispatch_workgroups(groups,1,1);}
+        else {
+            let width=groups.min(self.dev.gpu.info.max_workgroups);
+            pass.dispatch_workgroups(width,groups.div_ceil(width),1);
+        }
     }
     fn pass<'a>(&self,enc:&'a mut wgpu::CommandEncoder) -> wgpu::ComputePass<'a> {
         let mut pass=enc.begin_compute_pass(&wgpu::ComputePassDescriptor {label:None,timestamp_writes:None});
@@ -100,6 +127,7 @@ impl VolumeMatrix {
         gpu.queue.write_buffer(&self.buffers[1],0,bytes_of(&a));
         let mut enc=self.encoder();
         enc.clear_buffer(&self.buffers[2],0,None);
+        for b in &self.buffers[7..] {enc.clear_buffer(b,0,None);}
         enc.clear_buffer(&self.buffers[6],0,None);
         {
             let mut pass=self.pass(&mut enc);
