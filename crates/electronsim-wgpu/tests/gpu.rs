@@ -123,7 +123,8 @@ fn volume_patches_and_coarse_correction_solve_a_nonsymmetric_system() {
         name=d.id();
     }
     let dev=VolumeDevice::open(&name).unwrap();
-    let n=146;
+    // Span several workgroups, including a partial tile in every dot.
+    let n=521;
     let mut p=Pattern::new(n);
     for i in 0..n {
         p.slot(i,i);

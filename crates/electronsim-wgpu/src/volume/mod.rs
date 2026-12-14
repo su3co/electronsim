@@ -10,8 +10,11 @@ use electronsim_core::sparse::Pattern;
 use pattern::Layout;
 use std::{collections::BTreeMap,sync::Arc};
 
+const INDIRECT_BYTES:u64=7*3*4;
+fn tiles(n:u64) -> u32 {n.div_ceil(256).min(512) as u32}
+
 const SHADER:&str=include_str!("volume.wgsl");
-const NAMES:[&str;8]=["scatter","factor","matvec","restrict_rhs","lift","substitute","arnoldi","schedule"];
+const NAMES:[&str;12]=["scatter","factor","matvec","restrict_rhs","lift","substitute","rotate","schedule","partial_dot","finish_dot","project","publish_column"];
 
 pub struct VolumeDevice {
     profile:bool, isolated:bool, gpu:Gpu, factor_pages:usize, layout:wgpu::BindGroupLayout, pipelines:Vec<wgpu::ComputePipeline>,
@@ -70,7 +73,7 @@ impl VolumeMatrix {
         ensure!(factor_bytes<=page_bytes*dev.factor_pages as u64,
             "patch factors need {factor_bytes} bytes on {} ({} bindings of {page_bytes} bytes)",gpu.info.name,dev.factor_pages);
         let mut sizes=vec![plan.index.len() as u64*4,(p.len()+plan.coarse_entries) as u64*8,factor_bytes.min(page_bytes),
-            (4*n+u64::from(plan.fields))*8,if groups.is_some(){33*n*8}else{16},1187*8,13*4];
+            (4*n+u64::from(plan.fields))*8,if groups.is_some(){33*n*8}else{16},if groups.is_some(){(1221+33*u64::from(tiles(n)))*8}else{1187*8},4+INDIRECT_BYTES];
         for (name,&size) in ["topology","Jacobian","patch and coarse factors","vectors","Arnoldi basis","Hessenberg matrix","status"].iter().zip(&sizes) {
             ensure!(size.next_multiple_of(16)<=gpu.info.max_buffer,
                 "{name} needs {size} bytes on {}, storage binding limit {} bytes",gpu.info.name,gpu.info.max_buffer);
@@ -84,7 +87,7 @@ impl VolumeMatrix {
     /// Persistent buffers plus the largest synchronous result readback.
     pub fn planned_bytes(dev:&VolumeDevice,p:&Pattern,groups:Option<&[usize]>) -> Result<(u64,u64)> {
         let (_,sizes)=Self::layout(dev,p,groups)?;
-        Ok((48+sizes.iter().map(|v|v.max(&16).next_multiple_of(16)).sum::<u64>(),p.n as u64*8+12))
+        Ok((INDIRECT_BYTES+sizes.iter().map(|v|v.max(&16).next_multiple_of(16)).sum::<u64>(),p.n as u64*8+12))
     }
     pub fn new(dev:Arc<VolumeDevice>,p:&Pattern,groups:Option<&[usize]>) -> Result<Self> {
         let (plan,sizes)=Self::layout(&dev,p,groups)?;
@@ -95,7 +98,7 @@ impl VolumeMatrix {
         }
         let entries=buffers.iter().enumerate().map(|(i,b)|wgpu::BindGroupEntry {binding:i as u32,resource:b.as_entire_binding()}).collect::<Vec<_>>();
         let group=gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&dev.layout,entries:&entries});
-        let indirect=gpu.device.create_buffer(&wgpu::BufferDescriptor {label:Some("active GMRES dispatches"),size:48,
+        let indirect=gpu.device.create_buffer(&wgpu::BufferDescriptor {label:Some("active GMRES dispatches"),size:INDIRECT_BYTES,
             usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::INDIRECT,mapped_at_creation:false});
         gpu.check().context("allocating volume solver")?;
         Ok(Self {dev,plan,buffers,group,indirect})
@@ -174,7 +177,8 @@ impl VolumeMatrix {
         let input:Vec<_>=l.order.iter().map(|&i|rhs[i]/scale).collect();
         let bytes=u64::from(n)*8;
         let direct=l.fields==0;
-        let dims=[0,n.div_ceil(128),1,1,l.fields.div_ceil(64),1,1,l.patches,1,1,1,1,1];
+        let tiles=tiles(u64::from(n));
+        let dims=[0,n.div_ceil(128),1,1,l.fields.div_ceil(64),1,1,l.patches,1,1,1,1,1,tiles,32,1,32,1,1,tiles,1,1];
         gpu.queue.write_buffer(&self.buffers[6],0,bytes_of(&dims));
         gpu.queue.write_buffer(&self.buffers[3],if direct {bytes} else {0},bytes_of(&input));
         let mut enc=self.encoder();
@@ -187,7 +191,7 @@ impl VolumeMatrix {
         } else {
             enc.clear_buffer(&self.buffers[3],bytes,Some(bytes));
             for cycle in 0..24 {
-                enc.copy_buffer_to_buffer(&self.buffers[6],4,&self.indirect,0,48);
+                enc.copy_buffer_to_buffer(&self.buffers[6],4,&self.indirect,0,INDIRECT_BYTES);
                 ops.clear();
                 for k in std::iter::once(32).chain(0..32) {
                     let p=self.params(k,cycle,0,0);
@@ -196,7 +200,19 @@ impl VolumeMatrix {
                     self.substitutions(&mut ops,1,true);
                     ops.push(Dispatch::new(4,p,0,Some(0)));
                     self.substitutions(&mut ops,0,true);
+                    let p=self.params(k,cycle,tiles,0);
+                    if k==32 {
+                        ops.push(Dispatch::new(10,p,0,Some(72)));
+                    } else {
+                        for reorth in 0..2 {
+                            let p=self.params(k,cycle,tiles,reorth);
+                            ops.push(Dispatch::new(8,p,0,Some(48)));
+                            ops.push(Dispatch::new(9,p,0,Some(60)));
+                            ops.push(Dispatch::new(10,p,0,Some(72)));
+                        }
+                    }
                     ops.push(Dispatch::new(6,p,0,Some(36)));
+                    ops.push(Dispatch::new(11,p,0,Some(0)));
                 }
                 ops.push(Dispatch::new(7,self.params(0,0,0,0),1,None));
                 times.record(self,&mut enc,&ops)?;

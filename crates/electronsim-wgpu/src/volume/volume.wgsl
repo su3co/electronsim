@@ -135,30 +135,71 @@ fn reduce_sum(x:f64,lane:u32)->f64{
     workgroupBarrier();
     return acc;
 }
+// Two classical Gram-Schmidt passes. Each dot is partitioned across
+// workgroups. Only its partial sums and the small Hessenberg column
+// are shared between dispatches.
+const DOT=1187u;
+const UPDATED=1219u;
+const NORM=1220u;
+const PART=1221u;
+fn work_value(i:u32)->f64 {
+    if p.mode==0u {return v[3u*p.n+i]+v[4u*p.n+idx[idx[4]+i]];}
+    return v[3u*p.n+i];
+}
+
 @compute @workgroup_size(128)
-fn arnoldi(@builtin(local_invocation_index) lane:u32) {
+fn partial_dot(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+    let col=id.y;
+    if stopped() || col>p.k {return;}
+    var acc=0.0lf;
+    for(var i=128u*id.x+lane;i<p.n;i+=128u*p.last) {
+        acc+=q[col*p.n+i]*work_value(i);
+    }
+    let sum=reduce_sum(acc,lane);
+    if lane==0u {h[PART+col*p.last+id.x]=sum;}
+}
+
+@compute @workgroup_size(128)
+fn finish_dot(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+    let col=id.x;
+    if stopped() || col>p.k {return;}
+    var acc=0.0lf;
+    for(var i=lane;i<p.last;i+=128u) {acc+=h[PART+col*p.last+i];}
+    let sum=reduce_sum(acc,lane);
+    if lane==0u {
+        h[DOT+col]=sum;
+        let slot=33u*p.k+col;
+        if p.mode==0u {h[slot]=sum;} else {h[slot]+=sum;}
+    }
+}
+
+@compute @workgroup_size(128)
+fn project(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+    if stopped() {return;}
+    var ss=0.0lf;
+    for(var i=128u*id.x+lane;i<p.n;i+=128u*p.last) {
+        var x=work_value(i);
+        if p.k!=32u {
+            for(var j=0u;j<=p.k;j++) {x-=h[DOT+j]*q[j*p.n+i];}
+        }
+        v[3u*p.n+i]=x;
+        ss+=x*x;
+    }
+    if p.k==32u || p.mode==1u {
+        let sum=reduce_sum(ss,lane);
+        if lane==0u {h[PART+32u*p.last+id.x]=sum;}
+    }
+}
+
+@compute @workgroup_size(128)
+fn rotate(@builtin(local_invocation_index) lane:u32) {
     if stopped(){return;}
     let k=p.k;
-    for(var i=lane;i<p.n;i+=128u){
-        v[3u*p.n+i]+=v[4u*p.n+idx[idx[4]+i]];
-    }
-    storageBarrier();
-    if k!=32u {
-        for(var j=0u;j<=k;j++){
-            var acc=0.0lf;
-            for(var i=lane;i<p.n;i+=128u){acc+=q[j*p.n+i]*v[3u*p.n+i];}
-            let dot=reduce_sum(acc,lane);
-            if lane==0u {h[33u*k+j]=dot;}
-            for(var i=lane;i<p.n;i+=128u){v[3u*p.n+i]-=dot*q[j*p.n+i];}
-            storageBarrier();
-        }
-    }
     var ss=0.0lf;
-    for(var i=lane;i<p.n;i+=128u) {let a=v[3u*p.n+i];ss+=a*a;}
+    for(var i=lane;i<p.last;i+=128u) {ss+=h[PART+32u*p.last+i];}
     let norm=sqrt(reduce_sum(ss,lane));
-    let column=select(k+1u,0u,k==32u);
-    for(var i=lane;i<p.n;i+=128u){q[column*p.n+i]=select(0.0lf,v[3u*p.n+i]/norm,norm>0.0lf);}
     if lane==0u {
+        h[NORM]=norm;
         if k==32u {
             h[BETA]=norm;
             if p.first==0u {h[REF]=norm;}
@@ -181,6 +222,7 @@ fn arnoldi(@builtin(local_invocation_index) lane:u32) {
             h[TOTAL]+=1.0lf;
             let finished=abs(h[BETA+k+1u])<=2e-11lf*h[REF];
             if finished || k==31u {
+                h[UPDATED]=f64(1u+p.first*33u+k);
                 for(var j=k+1u;j>0u;j--){
                     let i=j-1u;var a=h[BETA+i];
                     for(var l=i+1u;l<=k;l++){a-=h[33u*l+i]*h[Y+l];}
@@ -191,13 +233,24 @@ fn arnoldi(@builtin(local_invocation_index) lane:u32) {
             if bad(denom) || denom==0.0lf || bad(h[BETA+k+1u]) {atomicStore(&ctl[0],3u);}
         }
     }
-    storageBarrier();
-    if k!=32u && (atomicLoad(&ctl[0])==1u || k==31u){
-        for(var i=lane;i<p.n;i+=128u){
-            var dx=0.0lf;
-            for(var j=0u;j<=k;j++){dx+=q[j*p.n+i]*h[Y+j];}
-            v[p.n+i]+=dx;
-        }
+}
+
+@compute @workgroup_size(128)
+fn publish_column(@builtin(global_invocation_id) id:vec3<u32>) {
+    let i=id.x;
+    let k=p.k;
+    if i>=p.n {return;}
+    // A convergence decision belongs to this column only. Later empty
+    // columns in the final restart must not add the same correction twice.
+    let update=h[UPDATED]==f64(1u+p.first*33u+k);
+    if stopped() && !update {return;}
+    let column=select(k+1u,0u,k==32u);
+    let norm=h[NORM];
+    q[column*p.n+i]=select(0.0lf,v[3u*p.n+i]/norm,norm>0.0lf);
+    if update {
+        var dx=0.0lf;
+        for(var j=0u;j<=k;j++){dx+=q[j*p.n+i]*h[Y+j];}
+        v[p.n+i]+=dx;
     }
 }
 
@@ -205,5 +258,5 @@ fn arnoldi(@builtin(local_invocation_index) lane:u32) {
 // A completed solve makes all subsequent restart dispatches empty.
 @compute @workgroup_size(1)
 fn schedule(){
-    if stopped(){for(var j=0u;j<4u;j++){atomicStore(&ctl[1u+3u*j],0u);}}
+    if stopped(){for(var j=0u;j<7u;j++){atomicStore(&ctl[1u+3u*j],0u);}}
 }

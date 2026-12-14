@@ -81,7 +81,13 @@ impl Layout {
             add("restrict_rhs",(12*n+16*u64::from(self.fields))*applications);
             add("lift",(24*nnz+24*n)*applications);
             let dots=(0..iterations).map(|i|(i%32+1) as u64).sum::<u64>();
-            add("arnoldi",n*(52*applications+40*dots+8*iterations as u64+16*restarts));
+            let tiles=u64::from(super::tiles(n));
+            let it=iterations as u64;
+            add("partial_dot",(44*n+16*tiles)*dots);
+            add("finish_dot",(16*tiles+48)*dots);
+            add("project",28*n*applications+16*n*it+16*n*dots+8*tiles*applications);
+            add("rotate",8*tiles*applications);
+            add("publish_column",16*n*applications+8*n*it+16*n*restarts);
         }
         out
     }
