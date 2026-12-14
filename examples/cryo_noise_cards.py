@@ -17,13 +17,14 @@ FREQ=np.logspace(0,5,6)
 CARDS=Path(__file__).resolve().parent/"data"/"sg13-cryo"
 
 
-def grid_rows(section,pol,t,drains):
+def grid_rows(section,pol,t,drains,gates=None):
+    gates=GATES if gates is None else np.asarray(gates)
     sign=1 if pol=="n" else -1
     # Pass independent drain and gate biases through the same bounded Rayon
     # pool. Starting the high drain rows first leaves more work to share.
-    v=np.zeros((len(drains)*len(GATES),4))
-    v[:,0]=sign*np.repeat(drains,len(GATES))
-    v[:,1]=sign*np.tile(GATES,len(drains))
+    v=np.zeros((len(drains)*len(gates),4))
+    v[:,0]=sign*np.repeat(drains,len(gates))
+    v[:,1]=sign*np.tile(gates,len(drains))
     resistance=section["access_ohm_um"]/(section["structure"]["width"]*1e4)
     # The broad constant DOS is a unit response. Its density multiplies
     # each local spectrum linearly, so calibration needs no new DC solve.
@@ -49,8 +50,8 @@ def grid_rows(section,pol,t,drains):
     gm=yext[:,:,drain,gate]
     kf=np.divide(psd,abs(gm)**2,out=np.zeros_like(psd),where=abs(gm)>0)*FREQ
     for index,vd in enumerate(drains):
-        points=slice(index*len(GATES),(index+1)*len(GATES))
-        yield vd,dict(gate=GATES.tolist(),current=current[points].tolist(),white=white[points,0].tolist(),
+        points=slice(index*len(gates),(index+1)*len(gates))
+        yield vd,dict(gate=gates.tolist(),current=current[points].tolist(),white=white[points,0].tolist(),
                       gd=yext[points,0,drain,drain].real.tolist(),oxide=kf[points].tolist())
 
 
@@ -58,10 +59,10 @@ def grid(section,pol,t,vd):
     return next(grid_rows(section,pol,t,[vd]))[1]
 
 
-def psp(pdk,pol,vd):
+def psp(pdk,pol,vd,gates=None):
     sign=1 if pol=="n" else -1
     rows=[]
-    for vg in GATES:
+    for vg in GATES if gates is None else gates:
         # A current-controlled voltage source reads the short-circuit drain
         # current. Dividing its flicker contribution by gain² refers it to the gate.
         c=Circuit(f'''.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt
@@ -301,6 +302,7 @@ if __name__=="__main__":
     p.add_argument("--mesh-window",nargs=4,metavar=("XMIN_NM","XMAX_NM","DEPTH_NM","DIVISIONS"),
                    help="subdivide graded intervals intersecting this surface window")
     p.add_argument("--drain",type=float,choices=DRAINS,help="extract only this drain magnitude")
+    p.add_argument("--gate",type=float,choices=GATES,help="extract a single gate to a separate point file for local refinement")
     p.add_argument("--batch-drains",action="store_true",help="share all drain and gate points across one Rayon pool before writing rows")
     p.add_argument("--check-mesh",nargs=2,type=Path,metavar=("COARSE","FINE"),help="check saved spectra against the 5 percent halving gate")
     p.add_argument("--mesh-against",type=Path,help="compare output to the preceding coarser extraction")
@@ -312,6 +314,8 @@ if __name__=="__main__":
     p.add_argument("--compare",action="store_true",help="compare the committed card with the kit's PSP model at 300 K")
     p.add_argument("--bias-report",action="store_true",help="print both noise descriptions at |Vgs|=0.8 V")
     a=p.parse_args()
+    if a.gate is not None and (a.mesh_against or a.check_mesh):
+        p.error("mesh comparison takes complete gate rows")
     if a.profile:
         os.environ["ELECTRONSIM_DEVICE_STEP_LOG"]="1"
     if a.check_mesh:
@@ -349,11 +353,13 @@ if __name__=="__main__":
         section["structure"]["mesh_window"]=dict(x=[x0*1e-7,x1*1e-7],depth=depth*1e-7,divisions=int(a.mesh_window[3]))
     a.out.mkdir(parents=True,exist_ok=True)
     drains=DRAINS if a.drain is None else [a.drain]
+    gates=GATES if a.gate is None else np.array([a.gate])
+    suffix="" if a.gate is None else f"-g{a.gate:g}"
     batches=[list(reversed(drains))] if a.batch_drains else [[d] for d in drains]
-    for vd,row in (point for batch in batches for point in grid_rows(section,a.pol,a.temperature,batch)):
+    for vd,row in (point for batch in batches for point in grid_rows(section,a.pol,a.temperature,batch,gates)):
         if a.temperature==300 and vd>0:
-            row["psp"]=psp(a.pdk.resolve(),a.pol,vd)
-        path=a.out/f"{a.pol}-{a.temperature:g}-{vd:g}.json"
+            row["psp"]=psp(a.pdk.resolve(),a.pol,vd,gates)
+        path=a.out/f"{a.pol}-{a.temperature:g}-{vd:g}{suffix}.json"
         data=json.dumps(row,indent=2,allow_nan=False)+"\n"
         # Readers can open a completed row while another extraction is running.
         with NamedTemporaryFile(mode="w",dir=a.out,suffix=".tmp",delete=False) as tmp:
