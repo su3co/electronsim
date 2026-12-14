@@ -632,6 +632,10 @@ def test_halving_the_mosfet_mesh_preserves_the_contacts_and_doubles_the_interval
     local=device.mosfet(300.,[{}],overlap_divisions=2,**spec)
     assert local.contacts==fine.contacts==base.contacts
     assert all(a<b<c for a,b,c in zip(base.grid,local.grid,fine.grid))
+    window=device.mosfet(300.,[{}],mesh_window=dict(x=[1e-5,1.01e-5],depth=1e-8,divisions=2),**spec)
+    assert all(a<b for a,b in zip(base.grid,window.grid))
+    with pytest.raises(RuntimeError,match="mesh_window"):
+        device.mosfet(300.,[{}],mesh_window=dict(x=[0.,1.],depth=1e-8,divisions=2),**spec)
     with pytest.raises(RuntimeError,match="overlap_divisions"):
         device.mosfet(300.,[{}],overlap_divisions=0,**spec)
     assert fine.grid==tuple(2*(n-1)+1 for n in base.grid)

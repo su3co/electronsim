@@ -298,6 +298,8 @@ if __name__=="__main__":
     p.add_argument("--profile",action="store_true",help="print the time, factor and Newton counts of each bias attempt")
     p.add_argument("--mesh-divisions",type=int,default=1,help="split every graded interval along both axes")
     p.add_argument("--overlap-divisions",type=int,default=1,help="minimum subdivisions of the contact overlaps and near-surface silicon intervals")
+    p.add_argument("--mesh-window",nargs=4,metavar=("XMIN_NM","XMAX_NM","DEPTH_NM","DIVISIONS"),
+                   help="subdivide graded intervals intersecting this surface window")
     p.add_argument("--drain",type=float,choices=DRAINS,help="extract only this drain magnitude")
     p.add_argument("--batch-drains",action="store_true",help="share all drain and gate points across one Rayon pool before writing rows")
     p.add_argument("--check-mesh",nargs=2,type=Path,metavar=("COARSE","FINE"),help="check saved spectra against the 5 percent halving gate")
@@ -342,6 +344,9 @@ if __name__=="__main__":
         p.error("grid extraction requires --sections, --out and --temperature")
     section=json.loads((a.sections/f"section-{a.pol}.json").read_text())["short"]
     section["structure"].update(mesh_divisions=a.mesh_divisions,overlap_divisions=a.overlap_divisions)
+    if a.mesh_window:
+        x0,x1,depth=map(float,a.mesh_window[:3])
+        section["structure"]["mesh_window"]=dict(x=[x0*1e-7,x1*1e-7],depth=depth*1e-7,divisions=int(a.mesh_window[3]))
     a.out.mkdir(parents=True,exist_ok=True)
     drains=DRAINS if a.drain is None else [a.drain]
     batches=[list(reversed(drains))] if a.batch_drains else [[d] for d in drains]
