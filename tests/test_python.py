@@ -517,3 +517,12 @@ def test_dense_and_iterated_phase_vectors_give_the_same_folded_ring_spectrum():
     assert np.max(abs(x-y))/np.max(abs(y))<1e-6
     np.testing.assert_allclose(10**((a["l"]-b["l"])/10),1.,rtol=1e-6)
     assert a.meta["white_period_jitter"]==pytest.approx(b.meta["white_period_jitter"],rel=1e-6,abs=0)
+
+
+def test_one_transient_noise_source_drives_only_its_own_branch():
+    c=es.Circuit("R1 x 0 1k\nR2 y 0 1k")
+    r=c.transient_noise(1e-6,1e-4,source="r2:thermal")
+    assert not np.any(r["v(x)"])
+    assert np.std(r["v(y)"])>0
+    with pytest.raises(RuntimeError,match="unknown transient noise source"):
+        c.transient_noise(1e-6,1e-4,source="r3:thermal")

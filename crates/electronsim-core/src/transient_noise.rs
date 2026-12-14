@@ -18,6 +18,8 @@ pub struct TransientNoise {
     #[serde(default="first_seed")] pub seed:u64,
     pub fmin:Option<f64>,
     pub fmax:Option<f64>,
+    /// Optionally excite just one device:kind, using its ordinary noise label.
+    pub source:Option<String>,
 }
 
 fn first_seed() -> u64 {1}
@@ -104,6 +106,11 @@ impl Engine {
             self.start_transient(&op.x,gmin); op.x
         };
         let mut sources=self.transient_sources(&x,low,high)?;
+        let selected=if let Some(name)=&o.source {
+            let i=sources.iter().position(|s| format!("{}:{}",s.device,s.kind).eq_ignore_ascii_case(name))
+                .ok_or_else(|| anyhow::anyhow!("unknown transient noise source {name:?}"))?;
+            i..i+1
+        } else {0..sources.len()};
         let mut noise=Generator::new(o.seed,h,low,high,sources.len());
         let mut rhs=vec![0.;self.n];
         let mut tr=TranResult {time:vec![],x:vec![],accepted:0,rejected:0,iterations:0};
@@ -121,7 +128,8 @@ impl Engine {
                 sources=self.transient_sources(&x,low,high)?;
             }
             rhs.fill(0.);
-            for (i,s) in sources.iter().enumerate() {
+            for i in selected.clone() {
+                let s=&sources[i];
                 ensure!(s.white.is_finite() && s.white>=0. && s.flicker.is_finite() && s.flicker>=0.,
                     "{} {} has invalid transient noise density",s.device,s.kind);
                 let v=noise.current(i,s.white,s.flicker,h);

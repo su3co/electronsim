@@ -141,9 +141,49 @@ def clock(temp, model, runs, cycles, steps):
           "periodic analysis %.3f" % (reference*1e15), flush=True)
 
 
+def psp_probe(runs, step):
+    # The ideal gate supply absorbs induced gate current. The sense source
+    # in the drain branch sees both the correlated drain path of igig and
+    # the uncorrelated idid generator. Each is excited separately.
+    kit=Path(os.environ["IHP_PDK"]).resolve()
+    net=f''' .lib "{kit}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt
+.temp 26.85
+Vdd supply 0 1.2
+Rload supply x 200
+Vsense x d 0
+Vg g 0 .8 ac 1
+X1 d g 0 0 sg13_lv_nmos w=10u l=.13u
+Hout out 0 Vsense 1
+Hgate gateout 0 Vg 1'''
+    c=Circuit(net.strip(),osdi=[kit/"libs.tech/ngspice/osdi/psp103.osdi"])
+    n=2048
+    bins=np.fft.rfftfreq(n,step)
+    band=(bins>=50e6)&(bins<=500e6)
+    def reference(node):
+        return c.noise(node,"vg","lin",int(band.sum()),bins[band][0],bins[band][-1])
+    drain,gate=reference("out"),reference("gateout")
+    print("stationary PSP, drain V",float(c.op()["v(d)"]),"step s",step,"runs",runs)
+    for k in drain.names:
+        if not k.startswith("onoise(") or not np.any(drain[k]>0):
+            continue
+        source=k[7:-1]
+        signals=["v(out)"]
+        if source.endswith(":igig"):
+            signals.append("v(gateout)")
+        batch=c.noise_ensemble(runs,step,(8*n+128)*step,signals=signals,seed=924,tstart=128*step,
+                               fmin=1e4,source=source)
+        if batch.failed:
+            raise ValueError(batch.failed[:3])
+        for node,ref in zip(signals,[drain,gate]):
+            _,levels=welch(batch[node],step,n)
+            ratios=np.mean(levels[:,band]/ref[k],axis=1)
+            print(source,node,"50–500 MHz PSD ratio %.4f +- %.4f" % summary(ratios),
+                  "mean reference PSD",np.mean(ref[k]),flush=True)
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("case", choices=("rc", "spectra", "hold", "ring", "clock"))
+    p.add_argument("case", choices=("rc", "spectra", "hold", "ring", "clock", "psp-probe"))
     p.add_argument("--model", choices=("card", "grid", "psp"), default="card")
     p.add_argument("--temperature", type=float, default=300.)
     p.add_argument("--runs", type=int, default=32)
@@ -151,9 +191,12 @@ if __name__ == "__main__":
     p.add_argument("--steps", type=int, help="time steps in each period (ring 384, clock 768)")
     p.add_argument("--fmin", type=float, default=1e5, help="lowest flicker corner of the ring runs, Hz")
     p.add_argument("--fmax", type=float, help="highest flicker corner of the ring runs, Hz (default: half the sampling rate)")
+    p.add_argument("--step",type=float,default=25e-12,help="stationary PSP probe time step in seconds")
     a = p.parse_args()
-    if a.case in ("ring", "clock") and not os.environ.get("IHP_PDK"):
+    if a.case in ("ring", "clock", "psp-probe") and not os.environ.get("IHP_PDK"):
         print("Skipped: set IHP_PDK to the SG13G2 kit directory.")
+    elif a.case == "psp-probe":
+        psp_probe(a.runs,a.step)
     elif a.case == "ring":
         ring(a.temperature, a.model, a.runs, a.cycles or 128, a.steps or 384, a.fmin, a.fmax)
     elif a.case == "clock":

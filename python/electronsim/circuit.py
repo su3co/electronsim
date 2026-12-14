@@ -360,10 +360,10 @@ class Circuit:
         return self._run(dict(type="pnoise", input="", output=output, reference=reference, sweep=sweep,
                               points=points, fstart=fstart, fstop=fstop, sample={edge:threshold}, orbit=orbit))
 
-    def transient_noise(self, tstep, tstop, seed=1, tstart=0., uic=False, fmin=None, fmax=None):
-        """Fixed-step transient with independent white and finite-band flicker generators."""
+    def transient_noise(self, tstep, tstop, seed=1, tstart=0., uic=False, fmin=None, fmax=None, source=None):
+        """Fixed-step noise transient. source selects one device:kind from a noise analysis."""
         return self._run(dict(type="tran_noise", tstep=tstep, tstop=tstop, seed=seed, tstart=tstart,
-                              uic=uic, fmin=fmin, fmax=fmax))
+                              uic=uic, fmin=fmin, fmax=fmax, source=source))
 
     def noise_ensemble(self, runs, tstep, tstop, signals=(), seed=1, **options):
         """Run consecutive independent noise seeds on one circuit using the CPU batch executor."""
