@@ -134,7 +134,7 @@ def clock(temp, model, runs, cycles, steps):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("case", choices=("rc", "spectra", "hold", "ring", "clock"))
-    p.add_argument("--model", choices=("card", "psp"), default="card")
+    p.add_argument("--model", choices=("card", "grid", "psp"), default="card")
     p.add_argument("--temperature", type=float, default=300.)
     p.add_argument("--runs", type=int, default=32)
     p.add_argument("--cycles", type=int, help="periods kept in each run (ring 128, clock 32)")

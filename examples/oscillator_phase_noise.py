@@ -50,6 +50,11 @@ def kit(pdk,model,temp,kind,steps,impulses,stages=5):
     print(kind,model,temp,"steps",steps,"frequency",r.frequency,"normalization",p.meta["normalization_error"],
           "L",*p["l"],"corner",p.meta["corner"],"white jitter",white,"W",supply,"FoM",*fom,
           "top linear L at 1 MHz",contributions[:3],flush=True)
+    shares={}
+    for density,key in contributions:
+        kind_name=key.rsplit(":",1)[-1].removesuffix(")")
+        shares[kind_name]=shares.get(kind_name,0.)+density
+    print("1 MHz source shares (%)",{k:100*v/sum(shares.values()) for k,v in shares.items()},flush=True)
     print("phase vector",p.meta["phase_method"],"adjoint periods",p.meta["adjoint_periods"],
           "seconds PSS plus phase noise",noise_seconds,flush=True)
     if kind=="ring" and model=="card":
@@ -103,7 +108,7 @@ def check_impulses(c,r,p,phase,nodes,kind):
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("kind",choices=("tank","lc","ring"))
-    p.add_argument("--model",choices=("psp","card"),default="card")
+    p.add_argument("--model",choices=("psp","card","grid"),default="card")
     p.add_argument("--temperature",type=float,default=300)
     p.add_argument("--steps",type=int,default=2048)
     p.add_argument("--impulses",action="store_true")

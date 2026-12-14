@@ -181,6 +181,7 @@ Hout out 0 Vd 1''',osdi=[] if model=="card" else [pdk/"libs.tech/ngspice/osdi/ps
 def compare(pdk, cards, pol):
     # The finished card against the kit's PSP model at 300 K, on the extraction
     # grid and between its points: gate-referred flicker and white drain noise.
+    worst=np.zeros(2)
     for label,gates,drains in (("grid",GATES,DRAINS[1:]),("between",[.5,.7,.9,1.1],[.1,.3,.9])):
         rows=[]
         for vd in drains:
@@ -189,21 +190,47 @@ def compare(pdk, cards, pol):
                 rows.append((np.max(abs(10*np.log10(a[0]/b[0]))),a[1]/b[1],vg))
         rows=np.array(rows)
         strong=rows[rows[:,2]>=.6]
-        print(pol,label,"worst white error dB",np.max(abs(10*np.log10(rows[:,1]))))
+        white=np.max(abs(10*np.log10(rows[:,1])))
+        worst=np.maximum(worst,[white,rows[:,0].max()])
+        print(pol,label,"worst white error dB",white)
         print(pol,label,"worst flicker difference dB %.2f, white card/PSP %.3f to %.3f (%.3f to %.3f at |Vg| >= 0.6 V)"
               %(rows[:,0].max(),rows[:,1].min(),rows[:,1].max(),strong[:,1].min(),strong[:,1].max()),flush=True)
+
+    return worst
+
+
+def bias_report(cards,pol):
+    sign=1 if pol=="n" else -1
+    base=json.loads((cards/f"{pol}mos.json").read_text())
+    for t in (300.,100.,77.,4.2):
+        for vd in (0.,.1,.6,1.2):
+            for mode,name in [(0,"grid"),(1,"measured")]:
+                op=device.evaluate_ekv(dict(base,noisemod=mode),t,[[sign*vd,sign*.8,0.,0.]])[0]
+                kt4=4*K*t
+                gd=op["did_dv"][0]
+                thermal=kt4*gd if vd==0 else kt4*gd*gd*vd/abs(op["id"])
+                white=op["white_drain_noise"]
+                factor=white/(thermal+2*Q*abs(op["id"]))
+                flicker=op["flicker_drain_noise_1hz"]/op["did_dv"][1]**2 if vd else None
+                print(pol,name,t,vd,"white",white,"F",factor,"gate flicker at 1 Hz",flicker)
 
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--sections",type=Path)
-    p.add_argument("--pdk",type=Path,required=True)
+    p.add_argument("--pdk",type=Path)
     p.add_argument("--out",type=Path)
     p.add_argument("--pol",choices=("n","p"),required=True)
     p.add_argument("--temperature",type=float)
     p.add_argument("--apply-to",type=Path,help="assemble the completed grid runs into an existing card directory")
     p.add_argument("--compare",action="store_true",help="compare the committed card with the kit's PSP model at 300 K")
+    p.add_argument("--bias-report",action="store_true",help="print both noise descriptions at |Vgs|=0.8 V")
     a=p.parse_args()
+    if a.bias_report:
+        bias_report(CARDS,a.pol)
+        raise SystemExit
+    if a.pdk is None:
+        p.error("--pdk is required for comparison and extraction")
     if a.compare:
         compare(a.pdk.resolve(),CARDS,a.pol)
         raise SystemExit

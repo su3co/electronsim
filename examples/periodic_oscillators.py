@@ -23,6 +23,8 @@ def oscillator(pdk, model, temp, kind, stages=5):
     models = (f'.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt'
               if model=="psp" else f'.include "{CARDS}/sg13_lv.spice"')
     osdi = [pdk/"libs.tech/ngspice/osdi/psp103.osdi"] if model=="psp" else []
+    if model=="grid":
+        models+="\n.param sg13_noisemod=0"
     body = [models, f".temp {temp-273.15:.12g}", "Vdd dd 0 1.2"]
     if kind=="lc":
         # Parallel equivalent of winding loss at resonance, R = Q sqrt(L/C).
@@ -80,7 +82,7 @@ def measure(pdk,model,temp,kind,steps,stages,method):
 if __name__=="__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("kind",choices=("lc","ring"))
-    p.add_argument("--model",choices=("psp","card"),default="card")
+    p.add_argument("--model",choices=("psp","card","grid"),default="card")
     p.add_argument("--temperature",type=float,default=300)
     p.add_argument("--steps",type=int,default=2048)
     p.add_argument("--stages",type=int,default=5)

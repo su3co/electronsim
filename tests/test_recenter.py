@@ -352,3 +352,15 @@ def test_scaled_delay_spread_is_paired_only_at_the_selected_temperature(pdk,tmp_
             assert sigma==pytest.approx(0.,abs=1e-9)
         else:
             assert sigma>0.
+
+
+@pytest.mark.parametrize("pol",["n","p"])
+def test_warm_card_spectra_match_psp_on_and_between_the_extraction_biases(pdk,pol,monkeypatch):
+    examples=Path(__file__).resolve().parents[1]/"examples"
+    monkeypatch.syspath_prepend(str(examples))
+    from cryo_noise_cards import compare
+    if not (pdk/"libs.tech/ngspice/osdi/psp103.osdi").is_file():
+        pytest.skip("SG13G2 PSP model is absent")
+    white,flicker=compare(pdk,examples/"data/sg13-cryo",pol)
+    assert white < 1
+    assert flicker < 3

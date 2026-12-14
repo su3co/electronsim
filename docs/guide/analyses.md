@@ -273,8 +273,9 @@ observed voltage has power above 50 MHz. Integrating its spectrum to
 `examples/driven_clock_noise.py` constructs the four-stage
 fan-out-of-four buffer, including receiver transistor loads at every stage.
 At 1 GHz its final rising edge has 263.2 fs of rms jitter with the kit's PSP
-model at 300 K and 211.0, 94.7 and 20.2 fs with the cards at 300, 77 and
-4.2 K (100 kHz to 500 MHz, 4,096 steps).
+model at 300 K. At 300, 77 and 4.2 K the measurement-transfer cards give
+253.9, 219.2 and 153.2 fs. The device-grid selection gives 211.0, 94.7 and
+20.2 fs (100 kHz to 500 MHz, 4,096 steps).
 
 ## Transient noise
 
@@ -312,14 +313,14 @@ and 4.2 K. A resistor's spectrum is 1.0008 ± 0.0017 of 4kTR between 1 and
 of its level and a slope of −0.985 ± 0.009. The end-of-hold variance of the
 switched capacitor is 0.962 ± 0.045 of the sampled-noise result. For the
 clock buffer above, ensembles on a 768-step mesh give 213.4 ± 5.5, 95.5 ± 1.9
-and 21.2 ± 0.5 fs with the cards at 300, 77 and 4.2 K. Edge jitter on the same
+and 21.2 ± 0.5 fs with the device-grid selection at 300, 77 and 4.2 K. Edge jitter on the same
 mesh gives 211.1, 94.1 and 20.4 fs. With PSP on a 1,024-step mesh the ensemble
 gives 251.6 ± 4.3 fs against 261.8 fs, 2.4 standard errors low.
 
 The `ring` case measures the timing error the five-stage ring accumulates
 over 1 to 16 periods. Oscillator phase noise predicts the number of periods
 times the squared white period jitter, plus the integral of its 1/f part over
-the generator's band. With 112 runs and the cards, the variance after one
+the generator's band. With 112 runs and the device-grid selection, the variance after one
 period is 1.035 ± 0.019, 1.065 ± 0.019 and 1.057 ± 0.018 times the prediction
 at 300, 77 and 4.2 K. After 16 periods it is 1.02 ± 0.08 times at each
 temperature. Limiting the flicker band to 100 MHz (`--fmax 1e8`) gives
@@ -402,29 +403,37 @@ with square-root loss scaling above 10 GHz. [Patra et al., Fig. 4](https://doi.o
 `examples/oscillator_phase_noise.py` gives these single-sideband levels for the
 SG13G2 LC and five-stage ring oscillators, with 8,192 and 32,768 steps.
 
-| Oscillator | Model | K | f0, GHz | dBc/Hz at 100 kHz / 1 MHz / 10 MHz | 1/f³ corner | White period jitter, fs |
-|---|---|---:|---:|---|---:|---:|
-| LC | PSP | 300 | 4.946 | −100.01 / −120.09 / −140.10 | 2.19 kHz | 2.84 |
-| LC | card | 300 | 4.960 | −100.12 / −120.27 / −140.28 | 3.88 kHz | 2.77 |
-| LC | card | 77 | 4.951 | −108.08 / −131.14 / −151.61 | 128 kHz | 0.750 |
-| LC | card | 4.2 | 4.939 | −122.46 / −147.00 / −167.89 | 258 kHz | 0.115 |
-| Ring | PSP | 300 | 2.021 | −47.66 / −77.49 / −106.05 | 21.9 MHz | 307.0 |
-| Ring | card | 300 | 2.131 | −46.82 / −76.71 / −105.74 | 34.8 MHz | 248.0 |
-| Ring | card | 77 | 2.645 | −49.70 / −79.61 / −108.84 | 45.3 MHz | 112.9 |
-| Ring | card | 4.2 | 3.080 | −61.16 / −91.07 / −120.25 | 42.4 MHz | 24.8 |
+| Oscillator | Noise | K | L at 100 kHz / 1 MHz / 10 MHz (dBc/Hz) | Corner (kHz) | White period jitter (fs) | 1 MHz resistor / channel / flicker (%) |
+|---|---|---:|---|---:|---:|---|
+| lc | grid | 300 | -100.12 / -120.27 / -140.28 | 3.88 | 2.772 | 54.60 / 45.02 / 0.39 |
+| ring | grid | 300 | -46.82 / -76.71 / -105.74 | 3.48e+04 | 248.031 | 0.00 / 2.79 / 97.21 |
+| lc | grid | 77 | -108.08 / -131.14 / -151.61 | 128 | 0.750 | 51.83 / 36.81 / 11.36 |
+| ring | grid | 77 | -49.70 / -79.61 / -108.84 | 4.53e+04 | 112.872 | 0.00 / 2.15 / 97.84 |
+| lc | grid | 4.2 | -122.46 / -147.00 / -167.89 | 258 | 0.115 | 43.58 / 35.91 / 20.51 |
+| ring | grid | 4.2 | -61.16 / -91.07 / -120.25 | 4.24e+04 | 24.842 | 0.00 / 2.30 / 97.69 |
+| lc | measured | 300 | -100.11 / -120.26 / -140.27 | 3.87 | 2.774 | 54.51 / 45.10 / 0.39 |
+| ring | measured | 300 | -46.82 / -76.63 / -105.14 | 2.09e+04 | 319.630 | 0.00 / 4.55 / 95.44 |
+| lc | measured | 77 | -103.34 / -127.95 / -148.86 | 266 | 1.022 | 24.86 / 54.14 / 21.00 |
+| ring | measured | 77 | -49.19 / -78.66 / -105.38 | 6.95e+03 | 303.996 | 0.00 / 12.57 / 87.43 |
+| lc | measured | 4.2 | -104.97 / -133.20 / -156.81 | 1.68e+03 | 0.385 | 1.82 / 35.45 / 62.74 |
+| ring | measured | 4.2 | -49.13 / -78.73 / -105.97 | 9.15e+03 | 212.617 | 0.00 / 9.85 / 90.15 |
 
-At 300 K the cards and PSP agree within 0.9 dB on both oscillators. The cold
-rows are the response of the extracted model, with the limits below. The
-101-stage ring (`ring --stages 101 --steps 16384`) takes 118 s and 1.0 GB with
-the iterated phase vector and gives −85.77, −114.03 and −137.69 dBc/Hz. Its
-normalization error is 9.4e-5 at 16,384 steps and 2.3e-3 at 4,096.
+Use `--model card` for the measurement transfer and `--model grid` for the
+device calculation. The 300 K PSP reference gives −100.01 / −120.09 /
+−140.10 dBc/Hz (LC) and −47.66 / −77.49 / −106.05 dBc/Hz (ring).
 
-With the typical cards, the mesh-refined circuit model gives a 27.61 dB
-reduction at 10 MHz and 22.34 dB at 100 kHz on cooling from 300 to 4.2 K.
-Gong et al. measured about 11 and 3.7 dB respectively in a 40 nm oscillator.
-The simulated improvement is much larger. The short-channel grid lacks
-the measured shot-noise floor, and the room-temperature oxide calibration
-does not establish the cryogenic flicker level. [Gong et al., Sec. V](https://doi.org/10.1109/TCSI.2022.3199997)
+At 10 MHz and 100 kHz, cooling improves the measured-description LC by
+16.54 and 4.86 dB. The grid gives 27.61 and 22.34 dB. Gong's measured
+40 nm LC improved by about 11 and 3.7 dB at the respective offsets.
+At 4.2 K the transferred flicker contribution carries 63% of the 1 MHz
+LC spectrum. The modeled winding loss and transistor shot suppression
+still come from different technologies. The five-stage ring improves
+by 0.83 and 2.31 dB with the transfer, versus 14.51 and 14.33 dB on
+the grid. [Gong et al., Fig. 15 and Sec. V](https://doi.org/10.1109/TCSI.2022.3199997)
+
+The original device-grid 101-stage ring (`ring --model grid --stages 101
+--steps 16384`) took 118 s and 1.0 GB with the iterated phase vector.
+Its normalization error was 9.4e-5 at 16,384 steps.
 
 ## Harmonic balance
 

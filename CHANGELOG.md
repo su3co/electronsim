@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- The typical 130 nm cards offer a PSP-calibrated 300 K white-noise surface and their original device-grid noise.
+- The typical 130 nm cards default to PSP-calibrated warm noise and cold shot and flicker noise transferred from measurements. The original device-grid spectra remain selectable.
 
 - Optional level-1 terminal charges (`capmod=1`) and iterative oscillator phase vectors.
 

@@ -10,9 +10,11 @@ CARDS = Path(__file__).resolve().parent/"data"/"sg13-cryo"
 
 def chain(temp, model, steps):
     kit=Path(os.environ["IHP_PDK"]).resolve()
-    models=(f'.include "{CARDS}/sg13_lv.spice"' if model=="card" else
+    models=(f'.include "{CARDS}/sg13_lv.spice"' if model!="psp" else
             f'.lib "{kit}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt')
-    osdi=[] if model=="card" else [kit/"libs.tech/ngspice/osdi/psp103.osdi"]
+    osdi=[] if model!="psp" else [kit/"libs.tech/ngspice/osdi/psp103.osdi"]
+    if model=="grid":
+        models+="\n.param sg13_noisemod=0"
     net=[models,f'.include "{kit}/libs.ref/sg13g2_stdcell/spice/sg13g2_stdcell.spice"',
          f".temp {temp-273.15:.12g}","Vdd dd 0 1.2","Vclk q0 0 pulse(0 1.2 0 20p 20p 480p 1n)"]
     for i in range(1,5):
@@ -24,7 +26,7 @@ def chain(temp, model, steps):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--model",choices=("card","psp"),default="card")
+    p.add_argument("--model",choices=("card","grid","psp"),default="card")
     p.add_argument("--temperature",type=float,default=300.)
     p.add_argument("--steps",type=int,default=2048)
     p.add_argument("--points",type=int,default=24,help="frequency samples per decade")
