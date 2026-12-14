@@ -219,7 +219,7 @@ integration bandwidth in the example and reports each device's fraction
 of jitter variance. Use `--model psp --temperature 300` for the kit model.
 `cryo_noise_cards.py` extracts terminal white noise and calibrates oxide traps
 after the DC and charge extraction. Its `--compare` option sets the finished
-card against the kit's PSP model at 300 K. [Card extraction](device-simulation.md#noise-of-the-130-nm-typical-cards)
+card against the kit's PSP model at 300 K. Use `--bias-report` to compare the two white and flicker noise descriptions without the kit. [Card extraction](device-simulation.md#noise-of-the-130-nm-typical-cards)
 
 `transient_noise.py` runs seeded ensembles and reports each result with its
 standard error. `rc` checks kT/C at three temperatures, `spectra` a resistor

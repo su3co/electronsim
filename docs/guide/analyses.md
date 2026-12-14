@@ -317,16 +317,13 @@ and 21.2 ± 0.5 fs with the device-grid selection at 300, 77 and 4.2 K. Edge jit
 mesh gives 211.1, 94.1 and 20.4 fs. With PSP on a 1,024-step mesh the ensemble
 gives 251.6 ± 4.3 fs against 261.8 fs, 2.4 standard errors low.
 
-The `ring` case measures the timing error the five-stage ring accumulates
-over 1 to 16 periods. Oscillator phase noise predicts the number of periods
-times the squared white period jitter, plus the integral of its 1/f part over
-the generator's band. With 112 runs and the device-grid selection, the variance after one
-period is 1.035 ± 0.019, 1.065 ± 0.019 and 1.057 ± 0.018 times the prediction
-at 300, 77 and 4.2 K. After 16 periods it is 1.02 ± 0.08 times at each
-temperature. Limiting the flicker band to 100 MHz (`--fmax 1e8`) gives
-0.981 ± 0.015 and 0.979 ± 0.015 after one period at 300 and 4.2 K. The excess
-with the full band is flicker noise around the oscillation frequency and its
-harmonics, which oscillator phase noise does not include.
+The `ring` case measures timing error over one to sixteen periods. The
+prediction integrates the generator's finite-band spectrum through the
+window for that number of periods, shifted to each harmonic of the phase
+projection. With 112 independent runs of the measurement-transfer cards,
+the one-period measured/predicted variance ratios are 0.985 ± 0.015,
+1.007 ± 0.013 and 1.009 ± 0.013 at 300, 77 and 4.2 K. The corresponding
+sixteen-period ratios are 1.011 ± 0.073, 0.981 ± 0.045 and 0.992 ± 0.049.
 
 With the kit's PSP model the ensembles come out low. The ring at 300 K with
 256 runs gives 0.988 ± 0.011 after one period with the full flicker band and
@@ -412,30 +409,30 @@ SG13G2 LC and five-stage ring oscillators, with 8,192 and 32,768 steps.
 
 | Oscillator | Noise | K | L at 100 kHz / 1 MHz / 10 MHz (dBc/Hz) | Corner (kHz) | White period jitter (fs) | 1 MHz resistor / channel / flicker (%) |
 |---|---|---:|---|---:|---:|---|
-| lc | grid | 300 | -100.12 / -120.27 / -140.28 | 3.88 | 2.772 | 54.60 / 45.02 / 0.39 |
-| ring | grid | 300 | -46.82 / -76.71 / -105.74 | 3.48e+04 | 248.031 | 0.00 / 2.79 / 97.21 |
-| lc | grid | 77 | -108.08 / -131.14 / -151.61 | 128 | 0.750 | 51.83 / 36.81 / 11.36 |
-| ring | grid | 77 | -49.70 / -79.61 / -108.84 | 4.53e+04 | 112.872 | 0.00 / 2.15 / 97.84 |
-| lc | grid | 4.2 | -122.46 / -147.00 / -167.89 | 258 | 0.115 | 43.58 / 35.91 / 20.51 |
-| ring | grid | 4.2 | -61.16 / -91.07 / -120.25 | 4.24e+04 | 24.842 | 0.00 / 2.30 / 97.69 |
-| lc | measured | 300 | -100.11 / -120.26 / -140.27 | 3.87 | 2.774 | 54.51 / 45.10 / 0.39 |
-| ring | measured | 300 | -46.82 / -76.63 / -105.14 | 2.09e+04 | 319.630 | 0.00 / 4.55 / 95.44 |
-| lc | measured | 77 | -103.34 / -127.95 / -148.86 | 266 | 1.022 | 24.86 / 54.14 / 21.00 |
-| ring | measured | 77 | -49.19 / -78.66 / -105.38 | 6.95e+03 | 303.996 | 0.00 / 12.57 / 87.43 |
-| lc | measured | 4.2 | -104.97 / -133.20 / -156.81 | 1.68e+03 | 0.385 | 1.82 / 35.45 / 62.74 |
-| ring | measured | 4.2 | -49.13 / -78.73 / -105.97 | 9.15e+03 | 212.617 | 0.00 / 9.85 / 90.15 |
+| lc | grid | 300 | -100.11 / -120.26 / -140.27 | 3.87 | 2.774 | 54.52 / 44.95 / 0.53 |
+| ring | grid | 300 | -46.82 / -76.71 / -105.69 | 3.3e+04 | 254.693 | 0.00 / 2.79 / 97.21 |
+| lc | grid | 77 | -108.08 / -131.13 / -151.60 | 128 | 0.750 | 51.76 / 36.76 / 11.47 |
+| ring | grid | 77 | -49.70 / -79.61 / -108.80 | 4.28e+04 | 116.160 | 0.00 / 2.15 / 97.84 |
+| lc | grid | 4.2 | -122.46 / -147.00 / -167.88 | 258 | 0.115 | 43.54 / 35.88 / 20.58 |
+| ring | grid | 4.2 | -61.16 / -91.06 / -120.21 | 4.04e+04 | 25.437 | 0.00 / 2.30 / 97.70 |
+| lc | measured | 300 | -100.10 / -120.25 / -140.27 | 3.87 | 2.776 | 54.43 / 45.04 / 0.53 |
+| ring | measured | 300 | -46.82 / -76.63 / -105.10 | 2.03e+04 | 324.827 | 0.00 / 4.55 / 95.45 |
+| lc | measured | 77 | -103.33 / -127.94 / -148.84 | 265 | 1.024 | 24.79 / 53.99 / 21.22 |
+| ring | measured | 77 | -49.19 / -78.66 / -105.35 | 6.89e+03 | 305.441 | 0.00 / 12.56 / 87.44 |
+| lc | measured | 4.2 | -104.97 / -133.19 / -156.78 | 1.67e+03 | 0.386 | 1.81 / 35.33 / 62.86 |
+| ring | measured | 4.2 | -49.13 / -78.72 / -105.94 | 9.05e+03 | 213.806 | 0.00 / 9.84 / 90.16 |
 
 Use `--model card` for the measurement transfer and `--model grid` for the
 device calculation. The 300 K PSP reference gives −100.01 / −120.09 /
 −140.10 dBc/Hz (LC) and −47.66 / −77.49 / −106.05 dBc/Hz (ring).
 
 At 10 MHz and 100 kHz, cooling improves the measured-description LC by
-16.54 and 4.86 dB. The grid gives 27.61 and 22.34 dB. Gong's measured
+16.51 and 4.87 dB. The grid gives 27.61 and 22.35 dB. Gong's measured
 40 nm LC improved by about 11 and 3.7 dB at the respective offsets.
 At 4.2 K the transferred flicker contribution carries 63% of the 1 MHz
 LC spectrum. The modeled winding loss and transistor shot suppression
 still come from different technologies. The five-stage ring improves
-by 0.83 and 2.31 dB with the transfer, versus 14.51 and 14.33 dB on
+by 0.85 and 2.31 dB with the transfer, versus 14.52 and 14.33 dB on
 the grid. [Gong et al., Fig. 15 and Sec. V](https://doi.org/10.1109/TCSI.2022.3199997)
 
 The original device-grid 101-stage ring (`ring --model grid --stages 101
