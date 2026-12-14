@@ -141,7 +141,9 @@ fn tail_occupied(eta: f64, w: f64, rule: &[(f64, f64)]) -> (f64, f64, f64) {
 /// The Fermi-Dirac integral and its derivative at the knots of the table.
 fn fermi_knots() -> &'static (Vec<f64>, Vec<f64>) {
     static TABLE: OnceLock<(Vec<f64>, Vec<f64>)> = OnceLock::new();
-    TABLE.get_or_init(|| (0..KNOTS).into_par_iter().map(|k| fermi_half(LO + k as f64 * STEP)).unzip())
+    // A Rayon worker may already be waiting here from another device.
+    // Scheduling pool work inside OnceLock can re-enter the same initializer.
+    TABLE.get_or_init(|| (0..KNOTS).map(|k| fermi_half(LO + k as f64 * STEP)).unzip())
 }
 
 /// The statistics of one band at one temperature.

@@ -91,7 +91,7 @@ impl Noise {
 }
 
 impl Simulation {
-    pub(super) fn terminal_noise(&self, cfg:&NoiseControls, ac:&Spectrum, pattern:&Pattern, values:&[Complex],
+    pub(super) fn terminal_noise(&self, cfg:&NoiseControls, ac:&Spectrum, pattern:&Pattern,lu:&mut General<Complex>, values:&[Complex],
         current:&[(usize,usize,usize,Complex)], scales:&[Vec<f64>;2], pop:&Populations) -> Result<Noise> {
         let n = self.coupled.pattern.n;
         let contacts = self.bias.len();
@@ -133,7 +133,6 @@ impl Simulation {
         let balanced:Vec<_> = pattern.entries.iter().zip(values).map(|(&(r,c),&v)|
             scaled(v,row_scale[r as usize]-column_scale[c as usize])).collect();
         if n>0 {
-            let mut lu = General::new(pattern,false)?;
             lu.factor_unchecked(&balanced).map_err(|_| anyhow::anyhow!("singular noise adjoint"))?;
             for h in &mut fields {
                 for (v,&scale) in h.iter_mut().zip(&column_scale) { *v=scaled(*v,-scale); }

@@ -189,6 +189,7 @@ impl Simulation {
         let mut sim = self.dynamic_copy()?;
         let pop = sim.populations();
         let (_, steady_scale) = sim.coupled_equations(false,None);
+        let mut symbolic=None;
         frequencies.iter().map(|&frequency| {
             let w = TAU*frequency;
             let iw = Complex::new(0.0,w);
@@ -226,7 +227,13 @@ impl Simulation {
             let count = sim.bias.len();
             let mut result = Spectrum { frequency, noise:None, y:vec![vec![Complex::default();count];count],
                 charge_response:vec![vec![Complex::default();count];count] };
-            let mut lu = General::new(&pattern,false)?;
+            // The admittance and its balanced noise adjoint share the same
+            // sparsity. Reuse storage and ordering across the sweep, checking
+            // the slot order before reusing a previous symbolic analysis.
+            if symbolic.as_ref().is_none_or(|(entries,_)| *entries!=pattern.entries) {
+                symbolic=Some((pattern.entries.clone(),General::new(&pattern,false)?));
+            }
+            let lu=&mut symbolic.as_mut().unwrap().1;
             if n>0 { lu.factor_unchecked(&values).map_err(|_| anyhow::anyhow!("singular AC system at {frequency} Hz"))?; }
             let mut current = Vec::new();
             sim.current_tangent(&pop,iw,trap_factor,|k,a,b,v| current.push((k,a,b,v)));
@@ -251,7 +258,7 @@ impl Simulation {
                 }
             }
             if let Some(settings) = &sim.controls.noise {
-                result.noise = Some(sim.terminal_noise(settings,&result,&pattern,&values,&current,&scales,&pop)?);
+                result.noise = Some(sim.terminal_noise(settings,&result,&pattern,lu,&values,&current,&scales,&pop)?);
             }
             Ok(result)
         }).collect()

@@ -25,15 +25,14 @@ pub struct CrossSection {
 }
 
 impl CrossSection {
-    fn build(&self,t:f64,controls:Controls) -> Result<Simulation> {
+    fn build(&self,mat:Material,controls:Controls) -> Result<Simulation> {
         ensure!(self.access_ohm_um.is_finite() && self.access_ohm_um>=0. && self.barrier_shift.is_finite(),"invalid access resistance or gate barrier");
-        let mat=Material::silicon(t,&self.physics)?;
         let mut mos=self.structure.clone();
         mos.gate_barrier=Some(mos.gate_barrier.unwrap_or(if mos.channel=="p" {mat.gap} else {0.})+self.barrier_shift);
         Simulation::new(mos.build(mat.gap)?,mat,controls)
     }
     fn simulation(&self,t:f64) -> Result<Simulation> {
-        let mut sim=self.build(t,Controls::default())?;
+        let mut sim=self.build(Material::silicon(t,&self.physics)?,Controls::default())?;
         sim.solve(&[0.;4])?;
         Ok(sim)
     }
@@ -92,16 +91,18 @@ pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],n
     let divisions=section.structure.mesh_divisions;
     ensure!(divisions>0,"mesh_divisions must be positive");
     let r=section.access_ohm_um/(section.structure.width*1e4);
+    let material=Material::silicon(t,&section.physics)?;
     let result=volts.par_iter().map(|&v| -> Result<_> {
         let begin=std::time::Instant::now();
         let mut model=section.clone();
         model.structure.mesh_divisions=1;
-        let mut sim=model.simulation(t)?;
+        let mut sim=model.build(material.clone(),Controls::default())?;
+        sim.solve(&[0.;4])?;
         let mut effort=Effort::default();
         let (_,mut drop)=loaded(&mut sim,v,r,0.,&mut effort)?;
         while model.structure.mesh_divisions<divisions {
             model.structure.mesh_divisions=model.structure.mesh_divisions.saturating_mul(2).min(divisions);
-            let mut fine=model.build(t,Controls::default())?;
+            let mut fine=model.build(material.clone(),Controls::default())?;
             fine.start_from_section(&sim);
             drop=loaded(&mut fine,v,r,drop,&mut effort)?.1;
             sim=fine;
