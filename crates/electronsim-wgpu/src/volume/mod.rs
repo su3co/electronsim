@@ -73,7 +73,7 @@ impl VolumeDevice {
 
 pub struct VolumeMatrix {
     dev:Arc<VolumeDevice>,plan:Layout,buffers:Vec<wgpu::Buffer>,group:wgpu::BindGroup,
-    indirect:wgpu::Buffer, restart_hint:AtomicUsize,
+    rhs_capacity:usize, rhs_stride:u32, indirect:wgpu::Buffer, restart_hint:AtomicUsize,
 }
 
 impl VolumeMatrix {
@@ -103,8 +103,21 @@ impl VolumeMatrix {
         Ok((INDIRECT_BYTES+sizes.iter().map(|v|v.max(&16).next_multiple_of(16)).sum::<u64>(),p.n as u64*8+12))
     }
     pub fn new(dev:Arc<VolumeDevice>,p:&Pattern,groups:Option<&[usize]>) -> Result<Self> {
-        let (plan,sizes)=Self::layout(&dev,p,groups)?;
+        Self::with_rhs_capacity(dev,p,groups,1)
+    }
+
+    /// Reserve independent frontal work vectors for contact excitations.
+    /// Split batches that would cross a storage binding or shader index limit.
+    pub fn with_rhs_capacity(dev:Arc<VolumeDevice>,p:&Pattern,groups:Option<&[usize]>,requested:usize) -> Result<Self> {
+        let (plan,mut sizes)=Self::layout(&dev,p,groups)?;
         let gpu=&dev.gpu;
+        let stride=sizes[3]/8;
+        let capacity=if plan.front.is_some() {
+            (gpu.info.max_buffer/sizes[3]).min(u64::from(u32::MAX)/stride) as usize
+        } else {1};
+        let rhs_capacity=requested.max(1).min(capacity.max(1));
+        let rhs_stride=stride as u32;
+        sizes[3]*=rhs_capacity as u64;
         let mut buffers=vec![];
         for (i,&bytes) in sizes.iter().enumerate() {
             buffers.push(gpu.buffer(bytes,(i==0).then(||bytes_of(&plan.index)))?);
@@ -114,7 +127,7 @@ impl VolumeMatrix {
         let indirect=gpu.device.create_buffer(&wgpu::BufferDescriptor {label:Some("active GMRES dispatches"),size:INDIRECT_BYTES,
             usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::INDIRECT,mapped_at_creation:false});
         gpu.check().context("allocating volume solver")?;
-        Ok(Self {dev,plan,buffers,group,indirect,restart_hint:AtomicUsize::new(4)})
+        Ok(Self {dev,plan,buffers,group,indirect,rhs_capacity,rhs_stride,restart_hint:AtomicUsize::new(4)})
     }
 
     pub fn memory(&self) -> BTreeMap<String,u64> {
@@ -262,6 +275,48 @@ impl VolumeMatrix {
         ensure!(rhs.iter().all(|v|v.is_finite()),"nonfinite volume solution on {}",gpu.info.name);
         times.report(self,"solve",count)?;
         Ok(count)
+    }
+
+    /// Solve independent terminal drives together against the same factors.
+    pub fn solve_many(&self,rhs:&mut [Vec<f64>]) -> Result<usize> {
+        if self.rhs_capacity==1 || rhs.len()<2 {
+            return rhs.iter_mut().try_fold(0,|count,b|Ok(count+self.solve(b)?));
+        }
+        let front=self.plan.front.as_ref().expect("batched frontal workspace");
+        let n=self.plan.order.len();
+        ensure!(rhs.iter().all(|b|b.len()==n && b.iter().all(|v|v.is_finite())),"invalid volume RHS batch");
+        let gpu=&self.dev.gpu;
+        for chunk in rhs.chunks_mut(self.rhs_capacity) {
+            let mut ranges=Vec::with_capacity(chunk.len());
+            let mut scales=Vec::with_capacity(chunk.len());
+            for (j,b) in chunk.iter().enumerate() {
+                let scale=b.iter().fold(0.0f64,|m,v|m.max(v.abs()));
+                let scale=if scale>0. {scale} else {1.};
+                scales.push(scale);
+                let offset=(j as u64*u64::from(self.rhs_stride)+n as u64)*8;
+                let input:Vec<_>=self.plan.order.iter().map(|&i|b[i]/scale).collect();
+                gpu.queue.write_buffer(&self.buffers[3],offset,bytes_of(&input));
+                ranges.push((&self.buffers[3],offset,n as u64*8));
+            }
+            let mut enc=self.encoder();
+            let mut ops=Vec::new();
+            for (direction,&(start,count)) in front.levels.iter().map(|l|(0,l)).chain(front.levels.iter().rev().map(|l|(1,l))) {
+                let mut params=self.params(direction,start,count,chunk.len() as u32);
+                params[3]=self.rhs_stride;
+                ops.push(Dispatch::new(17,params,count*chunk.len() as u32,None));
+            }
+            let mut times=Timings::default();
+            times.record(self,&mut enc,&ops)?;
+            let read=gpu.submit_and_read(enc,&ranges)?;
+            times.report_batch(self,"solve",0,chunk.len())?;
+            for ((b,raw),scale) in chunk.iter_mut().zip(read).zip(scales) {
+                for (&i,v) in self.plan.order.iter().zip(raw.chunks_exact(8)) {
+                    b[i]=scale*f64::from_ne_bytes(v.try_into()?);
+                }
+                ensure!(b.iter().all(|x|x.is_finite()),"nonfinite volume solution on {}",gpu.info.name);
+            }
+        }
+        Ok(0)
     }
 
     fn restart(&self,enc:&mut wgpu::CommandEncoder,times:&mut Timings,cycle:u32,tiles:u32) -> Result<()> {

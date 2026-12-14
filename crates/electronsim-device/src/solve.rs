@@ -131,12 +131,14 @@ struct Stamps {
     adapter:Option<Arc<VolumeDevice>>,
     #[cfg(feature="vulkan")]
     gpu:Option<VolumeMatrix>,
+    #[cfg(feature="vulkan")]
+    rhs_capacity:usize,
     profile:LinearProfile,
 }
 
 impl Stamps {
     fn new(n:usize,volume:bool) -> Stamps {
-        Stamps { #[cfg(feature="vulkan")] adapter:None, #[cfg(feature="vulkan")] gpu:None, pattern:if volume {Pattern::stencil(n)} else {Pattern::new(n)}, plan: vec![], values: vec![], cursor: 0, lu: None, groups:None,gmres:None,profile:LinearProfile::default() }
+        Stamps { #[cfg(feature="vulkan")] adapter:None, #[cfg(feature="vulkan")] gpu:None, #[cfg(feature="vulkan")] rhs_capacity:1, pattern:if volume {Pattern::stencil(n)} else {Pattern::new(n)}, plan: vec![], values: vec![], cursor: 0, lu: None, groups:None,gmres:None,profile:LinearProfile::default() }
     }
     fn recording(&self) -> bool {
         #[cfg(feature="vulkan")]
@@ -171,7 +173,7 @@ impl Stamps {
         #[cfg(feature="vulkan")]
         if let Some(dev)=&self.adapter {
             if self.gpu.is_none() {
-                self.gpu=Some(VolumeMatrix::new(dev.clone(),&self.pattern,self.groups.as_deref())?);
+                self.gpu=Some(VolumeMatrix::with_rhs_capacity(dev.clone(),&self.pattern,self.groups.as_deref(),self.rhs_capacity)?);
                 self.profile.symbolic_seconds+=start.elapsed().as_secs_f64();
             }
             let start=std::time::Instant::now();
@@ -1899,7 +1901,7 @@ impl Simulation {
         lift.extend(0..count);
         let matrix=Stamps::new(n,!self.device.z.is_empty());
         #[cfg(feature="vulkan")]
-        let matrix={let mut m=matrix;m.adapter=self.coupled.adapter.clone();m};
+        let matrix={let mut m=matrix;m.adapter=self.coupled.adapter.clone();m.rhs_capacity=count;m};
         SmallSignal { lift, matrix, rhs: vec![vec![0.0; n]; count] }
     }
 
@@ -1924,35 +1926,51 @@ impl Simulation {
         if n>0 {
             ac.matrix.groups=self.coupled.groups.clone();
             ac.matrix.factor()?;
-            for rhs in &mut ac.rhs {
-                let original=ac.matrix.groups.is_none().then(|| rhs.clone());
-                ac.matrix.backsolve(rhs)?;
-                if let Some(original)=original {
+            let original=ac.matrix.groups.is_none().then(||ac.rhs.clone());
+            #[cfg(feature="vulkan")]
+            let on_gpu=ac.matrix.gpu.is_some();
+            #[cfg(not(feature="vulkan"))]
+            let on_gpu=false;
+            if on_gpu {
+                #[cfg(feature="vulkan")]
+                {
                     let start=std::time::Instant::now();
-                    if let Some(lu)=&ac.matrix.lu {lu.refine_solution(&original,rhs);}
-                    #[cfg(feature="vulkan")]
-                    if let Some(gpu)=&ac.matrix.gpu {
-                        // A screened terminal may move far less than the
-                        // normwise rounding error of a triangular solve.
-                        let mut residual=original;
-                        let mut error=vec![0.;n];
-                        for (&(r,c),&a) in ac.matrix.pattern.entries.iter().zip(&ac.matrix.values) {
-                            let r=r as usize;let x=rhs[c as usize];let product= -a*x;
-                            let sum=residual[r]+product;
-                            error[r]+=(-a).mul_add(x,-product)+if residual[r].abs()>=product.abs() {
-                                (residual[r]-sum)+product
-                            } else {(product-sum)+residual[r]};
-                            residual[r]=sum;
+                    let gpu=ac.matrix.gpu.as_ref().unwrap();
+                    ac.matrix.profile.krylov_iterations+=gpu.solve_many(&mut ac.rhs)?;
+                    ac.matrix.profile.linear_solves+=count;
+                    if let Some(mut residuals)=original {
+                        // Screened terminal responses can be smaller than the
+                        // normwise roundoff in the first triangular solve.
+                        for (residual,rhs) in residuals.iter_mut().zip(&ac.rhs) {
+                            let mut error=vec![0.;n];
+                            for (&(r,c),&a) in ac.matrix.pattern.entries.iter().zip(&ac.matrix.values) {
+                                let r=r as usize;let x=rhs[c as usize];let product= -a*x;
+                                let sum=residual[r]+product;
+                                error[r]+=(-a).mul_add(x,-product)+if residual[r].abs()>=product.abs() {
+                                    (residual[r]-sum)+product
+                                } else {(product-sum)+residual[r]};
+                                residual[r]=sum;
+                            }
+                            for (r,e) in residual.iter_mut().zip(error) {*r+=e;}
                         }
-                        for (r,e) in residual.iter_mut().zip(error) {*r+=e;}
-                        gpu.solve(&mut residual)?;
-                        for (x,dx) in rhs.iter_mut().zip(residual) {*x+=dx;}
+                        gpu.solve_many(&mut residuals)?;
+                        for (rhs,dx) in ac.rhs.iter_mut().zip(residuals) {
+                            for (x,d) in rhs.iter_mut().zip(dx) {*x+=d;}
+                        }
+                        ac.matrix.profile.linear_solves+=count;
                     }
-                    anyhow::ensure!(rhs.iter().all(|v| v.is_finite()),"nonfinite refined capacitance response");
                     ac.matrix.profile.solve_seconds+=start.elapsed().as_secs_f64();
-                    ac.matrix.profile.linear_solves+=1;
+                }
+            } else {
+                for rhs in &mut ac.rhs {ac.matrix.backsolve(rhs)?;}
+                if let (Some(original),Some(lu))=(original,&ac.matrix.lu) {
+                    let start=std::time::Instant::now();
+                    for (orig,rhs) in original.iter().zip(&mut ac.rhs) {lu.refine_solution(orig,rhs);}
+                    ac.matrix.profile.linear_solves+=count;
+                    ac.matrix.profile.solve_seconds+=start.elapsed().as_secs_f64();
                 }
             }
+            anyhow::ensure!(ac.rhs.iter().flatten().all(|v|v.is_finite()),"nonfinite refined capacitance response");
             self.coupled.profile.assembly_seconds+=ac.matrix.profile.assembly_seconds;
             self.coupled.profile.first_assembly_seconds+=ac.matrix.profile.first_assembly_seconds;
             self.coupled.profile.symbolic_seconds+=ac.matrix.profile.symbolic_seconds;

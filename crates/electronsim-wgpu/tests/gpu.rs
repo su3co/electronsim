@@ -151,6 +151,19 @@ fn volume_patches_and_coarse_correction_solve_a_nonsymmetric_system() {
             assert_eq!(count>0,group.is_some());
             assert!(b.iter().zip(x).all(|(v,w)|(v-w).abs()<1e-9));
         }
+        if group.is_none() {
+            let batch=VolumeMatrix::with_rhs_capacity(dev.clone(),&p,None,2).unwrap();
+            let a:Vec<_>=p.entries.iter().map(|&(r,c)|if r==c {4.7} else {-0.7}).collect();
+            batch.factor(&a).unwrap();
+            let x:Vec<_>=(0..n).map(|i|(i as f64*0.37).sin()).collect();
+            let mut b=vec![0.;n];
+            for (&(r,c),v) in p.entries.iter().zip(a) {b[r as usize]+=v*x[c as usize];}
+            let mut loads=vec![b.clone(),b.iter().map(|v|1e-60*v).collect(),vec![0.;n]];
+            assert_eq!(batch.solve_many(&mut loads).unwrap(),0);
+            for (result,scale) in loads.iter().zip([1.,1e-60,0.]) {
+                assert!(result.iter().zip(&x).all(|(a,b)|(a-scale*b).abs()<=1e-10*scale));
+            }
+        }
         assert!(m.factor(&vec![0.;p.len()]).is_err());
     }
 }
