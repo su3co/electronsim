@@ -377,21 +377,12 @@ impl Simulation {
     }
 
     fn build(device: Device, material: Material, mut controls: Controls, dynamic: bool) -> Result<Simulation> {
-        if controls.device=="auto" {
-            controls.device="cpu".into();
-            #[cfg(feature="vulkan")]
-            if !device.z.is_empty() && device.nodes()>=1_000_000 && controls.linear_solver!=LinearSolver::Lu {
-                if let Some(id)=VolumeDevice::automatic() {controls.device=id;}
-            }
-        }
         if !device.z.is_empty() { controls.check_volume(material.physics.quantum)?; }
-        if controls.device!="cpu" {
+        if controls.device!="auto" && controls.device!="cpu" {
             anyhow::ensure!(!device.z.is_empty(),"device {} requires a volume grid",controls.device);
             #[cfg(not(feature="vulkan"))]
             bail!("this build has no Vulkan volume support, build with --features vulkan");
         }
-        #[cfg(feature="vulkan")]
-        let adapter=(controls.device!="cpu").then(||VolumeDevice::open(&controls.device)).transpose()?;
         let geometry = device.geometry(material.eps);
         let nn = device.nodes();
         let mut contact_of = vec![NONE; nn];
@@ -464,6 +455,15 @@ impl Simulation {
         }).collect();
         let quantum_lines = if material.physics.quantum { crate::quantum::Line::build(&device, &geometry) } else { vec![] };
         let volume=!device.z.is_empty();
+        if controls.device=="auto" {
+            controls.device="cpu".into();
+            #[cfg(feature="vulkan")]
+            if volume && nn>=1_000_000 && controls.linear_solver!=LinearSolver::Lu {
+                if let Some(id)=VolumeDevice::automatic(n) {controls.device=id;}
+            }
+        }
+        #[cfg(feature="vulkan")]
+        let adapter=(controls.device!="cpu").then(||VolumeDevice::open(&controls.device)).transpose()?;
         let mut sim = Simulation {
             selected_device:controls.device.clone(),interpolated:false,trace_steps:std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some(),
             step_profiles:vec![],neutral_seconds:0.,mobility_table_seconds:0.,

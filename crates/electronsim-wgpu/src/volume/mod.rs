@@ -25,12 +25,15 @@ pub struct VolumeDevice {
 impl VolumeDevice {
     /// Automatic volume solves use a discrete, double-precision adapter.
     /// A software or integrated device is still available by explicit ID.
-    pub fn automatic() -> Option<String> {
+    pub fn automatic(rows:usize) -> Option<String> {
+        let basis=(rows as u64).checked_mul(33*8)?.next_multiple_of(16);
         super::adapters(Api::Vulkan).iter().enumerate().find_map(|(index,a)| {
             let features=wgpu::Features::SHADER_F64 | wgpu::Features::IMMEDIATES;
             let limits=a.limits();
             (a.get_info().device_type==wgpu::DeviceType::DiscreteGpu && a.features().contains(features)
-                && limits.max_storage_buffers_per_shader_stage>=8 && limits.max_immediate_size>=32)
+                && limits.max_storage_buffers_per_shader_stage>=8 && limits.max_immediate_size>=32
+                && basis<=limits.max_buffer_size.min(limits.max_storage_buffer_binding_size)
+                && rows.div_ceil(128)<=limits.max_compute_workgroups_per_dimension as usize)
                 .then(||format!("vulkan:{index}"))
         })
     }
