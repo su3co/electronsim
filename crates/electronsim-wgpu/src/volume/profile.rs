@@ -23,6 +23,7 @@ impl Dispatch {
 pub(super) struct Timings {
     batches:Vec<(Vec<&'static str>,wgpu::Buffer)>,
     seconds:BTreeMap<&'static str,f64>,
+    host_seconds:BTreeMap<&'static str,f64>,
     dispatches:usize, extra_submits:usize, extra_waits:usize,
 }
 
@@ -51,11 +52,11 @@ impl Timings {
                 let mut pass=m.pass(enc,writes);
                 m.dispatch(&mut pass,op.kernel,op.params,op.groups,op.indirect);
                 drop(pass);
-                if !timestamps {
+                if m.dev.isolated || !timestamps {
                     let done=std::mem::replace(enc,m.encoder()).finish();
                     let index=gpu.queue.submit(Some(done));
                     gpu.device.poll(wgpu::PollType::Wait {submission_index:Some(index),timeout:Some(super::super::CHUNK_WAIT)})?;
-                    *self.seconds.entry(op.name()).or_default()+=start.elapsed().as_secs_f64();
+                    *self.host_seconds.entry(op.name()).or_default()+=start.elapsed().as_secs_f64();
                     self.extra_submits+=1;
                     self.extra_waits+=1;
                 }
@@ -68,6 +69,16 @@ impl Timings {
             }
         }
         Ok(())
+    }
+
+    // Only the isolated diagnostic run polls between restart cycles. It
+    // measures submit-through-fence time alongside the pass timestamps.
+    pub fn finished(&mut self,m:&VolumeMatrix,enc:&mut wgpu::CommandEncoder) -> Result<bool> {
+        m.dev.gpu.queue.submit(Some(std::mem::replace(enc,m.encoder()).finish()));
+        let status=m.dev.gpu.read(&[(&m.buffers[6],4)])?;
+        self.extra_submits+=2;
+        self.extra_waits+=1;
+        Ok(status[0]!=[0;4])
     }
 
     pub fn report(mut self,m:&VolumeMatrix,stage:&str,iterations:usize) -> Result<()> {
@@ -86,6 +97,8 @@ impl Timings {
                 }
             }
         }
+        if mode=="submit_wait" {self.seconds.clone_from(&self.host_seconds);}
+        if m.dev.isolated {eprintln!("volume_fences stage={stage} rows={} seconds={:?}",m.plan.order.len(),self.host_seconds);}
         // Each ordinary factor or backsolve submits the work once and its
         // readback once, and blocks once on the readback.
         eprintln!("volume_kernels stage={stage} mode={mode} rows={} nnz={} fields={} patches={} iterations={iterations} dispatches={} submissions={} waits={} seconds={:?}",

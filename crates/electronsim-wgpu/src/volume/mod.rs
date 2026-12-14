@@ -14,13 +14,15 @@ const SHADER:&str=include_str!("volume.wgsl");
 const NAMES:[&str;8]=["scatter","factor","matvec","restrict_rhs","lift","substitute","arnoldi","schedule"];
 
 pub struct VolumeDevice {
-    profile:bool, gpu:Gpu, factor_pages:usize, layout:wgpu::BindGroupLayout, pipelines:Vec<wgpu::ComputePipeline>,
+    profile:bool, isolated:bool, gpu:Gpu, factor_pages:usize, layout:wgpu::BindGroupLayout, pipelines:Vec<wgpu::ComputePipeline>,
 }
 
 impl VolumeDevice {
     pub fn open(name:&str) -> Result<Arc<Self>> {
         let (api,id)=Api::parse(name).with_context(||format!("unknown volume device {name:?}, expected cpu or vulkan:N"))?;
-        let profile=std::env::var_os("ELECTRONSIM_VOLUME_TIMESTAMPS").is_some_and(|v|v=="1");
+        let mode=std::env::var("ELECTRONSIM_VOLUME_TIMESTAMPS").unwrap_or_default();
+        let isolated=mode=="isolated";
+        let profile=mode=="1" || isolated;
         let gpu=Gpu::open(api,id,profile)?;
         let device=&gpu.device;
         // A storage binding can be much smaller than device memory. Factor
@@ -48,7 +50,7 @@ impl VolumeDevice {
                 entry_point:Some(name),compilation_options:Default::default(),cache:None}));
             gpu.check().with_context(|| format!("volume pipeline {name}"))?;
         }
-        Ok(Arc::new(Self {profile,gpu,factor_pages,layout,pipelines}))
+        Ok(Arc::new(Self {profile,isolated,gpu,factor_pages,layout,pipelines}))
     }
 }
 
@@ -198,6 +200,7 @@ impl VolumeMatrix {
                 }
                 ops.push(Dispatch::new(7,self.params(0,0,0,0),1,None));
                 times.record(self,&mut enc,&ops)?;
+                if self.dev.isolated && times.finished(self,&mut enc)? {break;}
             }
         }
         gpu.queue.submit(Some(enc.finish()));
