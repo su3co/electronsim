@@ -95,7 +95,9 @@ def ring(temp, model, runs, cycles, steps, fmin, fmax):
     from periodic_oscillators import oscillator
     c, estimate, node = oscillator(Path(os.environ["IHP_PDK"]), model, temp, "ring")
     p = c.phase_noise([1e6], orbit=dict(period=estimate, phase=node, tstab=16*estimate, oscillator=True, steps=2048))
-    period, white, corner = p.meta["period"], p.meta["white_period_jitter"]**2, p.meta["corner"] or 0.
+    period=p.meta["period"]
+    white=.5*period*p.meta["projected_white"]
+    harmonics=np.asarray(p.meta["flicker_harmonics"])
     step = period/steps
     fmax = fmax or .5/step
     rows = []
@@ -105,12 +107,20 @@ def ring(temp, model, runs, cycles, steps, fmin, fmax):
         rows.extend(crossings(t, v)[:cycles+1] for v in x)
     a = np.asarray(rows)
     f = np.geomspace(fmin*1e-3, .5/step, 20001)
-    print("ring", model, temp, "K period ps", period*1e12, "white period jitter fs", np.sqrt(white)*1e15, "1/f^3 corner MHz", corner*1e-6)
+    source_spectrum=lorentzians(f,fmin,fmax)
+    print("ring", model, temp, "K",runs,"runs, period ps", period*1e12,
+          "white period jitter fs", p.meta["white_period_jitter"]*1e15, "1/f^3 corner MHz",(p.meta["corner"] or 0.)*1e-6)
     for m in (1, 2, 4, 8, 16):
         d = np.diff(a[:, ::m], axis=1)
         mean, se = summary(np.mean((d-d.mean())**2, axis=1))
         tau = m*period
-        flicker = 2*m*m*white*period*corner*np.trapezoid(lorentzians(f, fmin, fmax)*np.sinc(f*tau)**2, f)
+        # Integrate at the source frequency. Each harmonic shifts the
+        # rectangular observation window to both signs of k*f0.
+        window=harmonics[0]*np.sinc(f*tau)**2
+        for k,power in enumerate(harmonics[1:],1):
+            if power:
+                window+=.5*power*(np.sinc(f*tau-k*m)**2+np.sinc(f*tau+k*m)**2)
+        flicker=tau*tau*np.trapezoid(source_spectrum*window,f)
         print(f"  {m:2d} periods: variance fs^2 measured {mean*1e30:.1f} +- {se*1e30:.1f}, predicted white {m*white*1e30:.1f}"
               f" + flicker {flicker*1e30:.1f}, measured / predicted {mean/(m*white+flicker):.4f} +- {se/(m*white+flicker):.4f}", flush=True)
 

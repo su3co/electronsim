@@ -370,22 +370,29 @@ of sweeps in `adjoint_periods`, and an empty right-mode list. Select either
 method explicitly with `.phasenoise 100k 1meg iterative` or Python
 `phase_noise(offsets, method="dense")`.
 
-For a one-sided white current density S, the contribution to time-derivative
-noise is the cycle mean of `S (u_p-u_n)²`. For a slow flicker generator with
-density K/f, its coefficient is the square of the cycle mean of
-`sqrt(K) (u_p-u_n)`. OSDI source densities are checked for the white-plus-1/f
-form at 1, 10 and 100 Hz. These give the small-phase, far-from-linewidth
-SSB spectrum `(f0/df)² (W + F/df)/2`, corner `F/W`, white period jitter
-`sqrt(T W/2)` in seconds, and angular phase diffusion
-`D = (2π f0)² W/4` under the convention Var[φ(t)] = 2Dt. A flicker jitter
-integral needs an observation bandwidth. [Demir, Mehrotra and Roychowdhury
-(2000)](https://doi.org/10.1109/81.847872), [Demir (2002)](https://doi.org/10.1109/TCSI.2002.805707)
+For a one-sided white current density S the phase projection contributes
+the cycle mean of `S (u_p-u_n)²` to the PSD of timing-error rate. For each
+1/f source the solver takes the Fourier coefficients `a[k]` of the signed
+amplitude `sqrt(K) (u_p-u_n)` over one cycle. At offset f its contribution
+is the sum of `|a[k]|² / |f + k f0|` over the resolved positive and
+negative harmonics, including zero. Compiled sources use the same projection
+after a white-plus-1/f check at 1, 10 and 100 Hz. Near the carrier the
+zero harmonic gives the 1/f³ region. The other harmonics add
+`sum(|a[k]|² / |k f0|)` to the effective white floor W. At offsets
+comparable to f0 the two translated frequencies are retained separately.
+An offset exactly at a nonzero folded 1/f pole requires a finite-band
+source model and raises an error.
 
-The flicker coefficient keeps only the cycle mean of each modulated source,
-the part that converts noise near DC. Flicker noise around the oscillation
-frequency and its harmonics diffuses the phase like a white source and is
-not included. In the five-stage card ring it adds 4 to 9% to the white part,
-measured with transient ensembles. [Transient noise](#transient-noise)
+The SSB spectrum is half the timing-rate PSD times `(f0/f)²`. Its
+asymptotic corner is the sum of `|a[0]|²` divided by W. White period
+jitter is `sqrt(T W/2)` and angular phase diffusion is `(2π f0)² W/4`
+under the convention Var[φ(t)] = 2Dt. In the result metadata,
+`projected_white` contains the white-source term alone.
+`flicker_harmonics[k]` sums projected power across sources and both
+signs of harmonic k. These coefficients also allow integration over a
+specified source bandwidth, as in the seeded ring example.
+[Demir, Mehrotra and Roychowdhury (2000)](https://doi.org/10.1109/81.847872),
+[Demir (2002)](https://doi.org/10.1109/TCSI.2002.805707)
 
 For a sinusoidal parallel tank with peak voltage A, phase is the polar
 angle of voltage and scaled inductor current. Injecting charge dq changes

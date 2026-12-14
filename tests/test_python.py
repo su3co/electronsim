@@ -483,3 +483,37 @@ def test_harmonic_balance_keeps_a_line_and_a_measured_network_in_the_frequency_d
         r=c.hb(5e8,3)
         assert r.coefficient("v(y)",1)==pytest.approx(-.5j*gain,rel=1e-10)
         assert r.coefficient("v(y)",-1)==pytest.approx((-.5j*gain).conjugate(),rel=1e-10)
+
+
+def test_oscillator_folds_each_flicker_sideband_at_its_physical_frequency():
+    # af=0 makes the diode's flicker coefficient independent of the orbit.
+    # A phase projection with zero mean still has a strong first harmonic.
+    c=es.Circuit("L1 x 0 1n\nC1 x 0 1p\nR1 x 0 3162.27766\n"
+                 "B1 x 0 i=(-1.1*v(x)+0.1333333333*v(x)**3)/3162.27766\n"
+                 "Vbias b 0 -2\nD1 b x md\n.model md d(is=1e-14 kf=1e-16 af=0)\n.ic v(x)=1")
+    offsets=np.array([1e5,1e9])
+    p=c.phase_noise(offsets,orbit=dict(period=2e-10,oscillator=True,phase="x",steps=512))
+    u=p.ppv("v(b)")-p.ppv("v(x)")
+    coeff=np.abs(np.fft.rfft(u)/len(u))**2*1e-16
+    coeff[1:-1]*=2
+    np.testing.assert_allclose(p.meta["flicker_harmonics"],coeff,atol=coeff.max()*1e-20,rtol=1e-10)
+    assert coeff[1]>1e3*coeff[0]
+    f0=1/p.meta["period"]
+    h=np.arange(1,len(coeff))*f0
+    w=p.meta["projected_white"]
+    for f,level in zip(offsets,p["l"]):
+        colored=coeff[0]/f+np.sum(.5*coeff[1:]*(1/(h+f)+1/abs(h-f)))
+        assert level==pytest.approx(10*np.log10(.5*(f0/f)**2*(w+colored)),abs=1e-9)
+    assert p.meta["white_period_jitter"]**2==pytest.approx(.5/f0*(w+sum(coeff[1:]/h)),rel=1e-10,abs=0)
+
+
+@pytest.mark.skipif(not os.environ.get("IHP_PDK"),reason="set IHP_PDK for SG13G2 ring")
+def test_dense_and_iterated_phase_vectors_give_the_same_folded_ring_spectrum():
+    from periodic_oscillators import oscillator
+    c,period,node=oscillator(Path(os.environ["IHP_PDK"]),"card",300.,"ring")
+    orbit=dict(period=period,oscillator=True,phase=node,tstab=16*period,steps=2048)
+    a,b=[c.phase_noise([1e5,1e6,1e7],orbit=orbit,method=m) for m in ("iterative","dense")]
+    x,y=(np.asarray(r.meta["ppv"]) for r in (a,b))
+    assert np.max(abs(x-y))/np.max(abs(y))<1e-6
+    np.testing.assert_allclose(10**((a["l"]-b["l"])/10),1.,rtol=1e-6)
+    assert a.meta["white_period_jitter"]==pytest.approx(b.meta["white_period_jitter"],rel=1e-6,abs=0)

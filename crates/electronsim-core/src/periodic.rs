@@ -459,7 +459,8 @@ impl Engine {
         for u in &mut ppv { for v in u { *v /= norm; } }
         let sources = self.noise_sources(&orbit.x[0]);
         let mut white = vec![0.;sources.len()];
-        let mut flicker_amplitude = white.clone();
+        // Allocate a trace only for sources with nonzero flicker on the orbit.
+        let mut traces=vec![Vec::<Complex64>::new();sources.len()];
         for (j,u) in ppv.iter().enumerate() {
             let local = self.noise_sources(&orbit.x[j]);
             let a = self.model_noise(1.);
@@ -477,22 +478,52 @@ impl Engine {
                     (sw,kf)
                 } else { (s.white,s.flicker) };
                 white[i] += projection.powi(2)*sw/steps as f64;
-                flicker_amplitude[i] += projection*kf.sqrt()/steps as f64;
+                if kf>0. {
+                    if traces[i].is_empty() {traces[i].resize(steps,Complex64::default());}
+                    traces[i][j].re=projection*kf.sqrt()/steps as f64;
+                }
             }
         }
-        let total_white = white.iter().sum::<f64>();
-        let total_flicker = flicker_amplitude.iter().map(|a| a*a).sum::<f64>();
-        let f0 = 1.0/orbit.period;
-        let mut names = vec!["l".into()];
-        let mut data = vec![offsets.iter().map(|f| 10.*(0.5*(f0/f).powi(2)*(total_white+total_flicker/f)).log10()).collect()];
-        for (i,s) in sources.iter().enumerate() {
+        let f0=1./orbit.period;
+        let fft=rustfft::FftPlanner::new().plan_fft_forward(steps);
+        let mut harmonics=vec![0.;steps/2+1];
+        let mut total_density=vec![0.;offsets.len()];
+        let source_white=white.iter().sum::<f64>();
+        let mut folded_white=0.;
+        let mut names=vec!["l".into()];
+        let mut data=vec![vec![]];
+        for (i,mut trace) in traces.into_iter().enumerate() {
+            let mut density=vec![white[i];offsets.len()];
+            if !trace.is_empty() {
+                fft.process(&mut trace);
+                for k in 0..harmonics.len() {
+                    // Pair the two signs of each harmonic. The Nyquist bin
+                    // is present only once and is shared between the signs.
+                    let pair=if k==0 || 2*k==steps {1.} else {2.};
+                    let power=pair*trace[k].norm_sqr();
+                    if power==0. {continue;}
+                    harmonics[k]+=power;
+                    let hz=k as f64*f0;
+                    if k>0 {folded_white+=power/hz;}
+                    for (&offset,d) in offsets.iter().zip(&mut density) {
+                        ensure!(offset!=hz,"phase-noise offset coincides with a folded 1/f pole at {hz} Hz");
+                        *d+=power*if k==0 {1./offset} else {0.5*((hz+offset).recip()+(hz-offset).abs().recip())};
+                    }
+                }
+            }
+            for (d,sum) in density.iter().zip(&mut total_density) {*sum+=d;}
+            let s=&sources[i];
             names.push(format!("l({}:{})",s.device,s.kind));
-            data.push(offsets.iter().map(|f| 0.5*(f0/f).powi(2)*(white[i]+flicker_amplitude[i].powi(2)/f)).collect());
+            data.push(density.iter().zip(offsets).map(|(d,f)| 0.5*(f0/f).powi(2)*d).collect());
         }
+        let total_white=source_white+folded_white;
+        let total_flicker=harmonics[0];
+        data[0]=total_density.iter().zip(offsets).map(|(d,f)| 10.*(0.5*(f0/f).powi(2)*d).log10()).collect();
         Ok(crate::run::Table {kind:"phasenoise".into(),sweep_name:"offset".into(),sweep:offsets.to_vec(),names,data,imag:None,
             meta:serde_json::json!({"period":orbit.period,"time": &orbit.time[..steps],"ppv_names":self.names,"ppv":ppv,
                 "adjoint_periods":adjoint_periods,"phase_method":if iterative {"iterative"} else {"dense"},
                 "normalization_error":normalization_error,"multipliers":multipliers,"modes":modes,
+                "projected_white":source_white,"flicker_harmonics":harmonics,
                 "corner": if total_white>0. {Some(total_flicker/total_white)} else {None},
                 "white_period_jitter":(0.5*orbit.period*total_white).sqrt(),
                 "phase_diffusion":0.25*(std::f64::consts::TAU*f0).powi(2)*total_white}) })

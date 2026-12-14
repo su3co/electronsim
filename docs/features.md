@@ -59,7 +59,7 @@ except its bipolar transistors, which are VBIC models.
 | Periodic steady state | Shooting for driven and autonomous charge-based lumped circuits |
 | Periodic AC and transfer | driven-orbit sideband gains |
 | Periodic noise | time-domain adjoint and Fourier folding with per-source spectra. The time-domain solver resolves induced gate noise in the switched PSP mixer |
-| Oscillator phase noise | dense modes or an iterated neutral adjoint, white and 1/f sources. Flicker enters through its cycle mean. Flicker noise converted from around the oscillation harmonics is not included |
+| Oscillator phase noise | dense modes or an iterated neutral adjoint, white and 1/f sources. Flicker folds from each resolved oscillation harmonic, including for compiled sources |
 | Driven harmonic balance | yes, one or two tones, including intermodulation |
 | Envelope analysis | no |
 | Monte Carlo | yes, in parallel on CPU cores |
