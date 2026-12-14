@@ -15,14 +15,17 @@ def parity():
         bias=[dict(drain=.05,gate=g) for g in (.3,.5,.7,.9,1.1)]
         xy=device.mosfet(t,bias,**args)
         xyz=device.extruded_mosfet(t,bias,planes=3,**args)
-        current=np.max(abs(xyz.current("drain")/xy.current("drain")-1))
+        if xyz.contacts!=xy.contacts or xyz.grid!=(*xy.grid,3):
+            raise ValueError("extrusion changed the contact order or the planar mesh")
+        planar,volume=xy.current("drain"),xyz.current("drain")
+        np.testing.assert_allclose(volume,planar,rtol=1e-6,atol=0.,equal_nan=False)
+        current=np.max(abs(volume/planar-1))
         a,b=np.array(xy.capacitance()),np.array(xyz.capacitance())
-        cap=np.max(np.divide(abs(b-a),abs(a),out=np.zeros_like(a),where=a!=0))
-        if np.any((a==0)&(b!=0)):
-            raise ValueError("an exactly zero planar capacitance changed on extrusion")
-        print(t,"K",xy.grid,xyz.grid,"max relative drain current",current,"capacitance matrix",cap,flush=True)
-        if max(current,cap)>1e-6:
-            raise ValueError("the extruded device does not reproduce the planar solution")
+        np.testing.assert_allclose(b,a,rtol=1e-6,atol=0.,equal_nan=False)
+        errors=np.divide(abs(b-a),abs(a),out=np.zeros_like(a),where=a!=0)
+        point,charge,drive=np.unravel_index(np.argmax(errors),errors.shape)
+        print(t,"K",xy.grid,xyz.grid,"max relative drain current",current,"capacitance matrix",errors.max(),
+              "at gate V",bias[point]["gate"],"charge",xy.contacts[charge],"drive",xy.contacts[drive],flush=True)
 
 
 def narrow(planes,temp,solver):

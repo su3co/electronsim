@@ -880,9 +880,11 @@ electrothermal or transient volume solutions raise an error.
 ## What was checked
 
 `examples/cryo_volume.py parity` compares the full drain transfer and signed
-contact capacitance entries at 300, 77 and 4.2 K. On the 31 × 22 × 3 grid the
-maximum current error is below 9e-13. One compensated residual correction
-resolves the small screened-body capacitances in the direct solve.
+contact capacitance entries at 300, 77 and 4.2 K. The largest relative errors
+over five gate biases on the 31 × 22 × 3 grid are 7.89e−13 in drain current
+and 2.30e−11 in capacitance. Each signed derivative uses its own planar
+reference, including screened-body terms as small as 10⁻²⁹ F. The direct
+solve uses one compensated residual correction for each drive contact.
 The gate-all-around wire gives 60.19 mV/dec at 300 K against 59.79 mV/dec
 from its perimeter-capacitance natural length. With 3.5 meV tails it gives
 8.415 and 8.416 mV/dec at 4.2 and 0.1 K. The 106-point 0.1 K transfer ran
