@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The typical 130 nm cards offer a PSP-calibrated 300 K white-noise surface and their original device-grid noise.
+
 - Optional level-1 terminal charges (`capmod=1`) and iterative oscillator phase vectors.
 
 - Typical 130 nm SG13G2 cards carry bias- and temperature-dependent device-grid noise, with room-temperature flicker calibration against PSP.

@@ -579,3 +579,19 @@ def test_extracted_channel_spectra_scale_with_width_and_reverse_with_the_drain()
         r=c.noise("out","vg","lin",1,100.,100.)
         assert r["onoise(m1:channel)"][0] == pytest.approx(2*a["white_drain_noise"],rel=1e-9,abs=0)
         assert r["onoise(m1:flicker)"][0] == pytest.approx(2*a["flicker_drain_noise_1hz"]/100,rel=1e-9,abs=0)
+
+
+def test_room_noise_calibration_keeps_equilibrium_and_the_device_grid():
+    data=Path(__file__).resolve().parents[1]/"examples/data/sg13-cryo"
+    for pol,sign in [("n",1),("p",-1)]:
+        card=json.loads((data/f"{pol}mos.json").read_text())
+        bias=np.array([[0,.8,0,0],[.6,.8,0,0]])*sign
+        for mode,table in [(0,"white_ratio"),(1,"room_white_ratio")]:
+            eq,driven=device.evaluate_ekv(dict(card,noisemod=mode),300,bias)
+            assert eq["white_drain_noise"]==pytest.approx(4*1.380649e-23*300*eq["did_dv"][0],rel=1e-12,abs=0)
+            noise=card["noise"]
+            ratios=np.asarray(noise[table]).reshape(-1,len(noise["drain"]),len(noise["gate"]))
+            factor=ratios[-1,noise["drain"].index(.6),noise["gate"].index(.8)]
+            assert driven["white_drain_noise"]/(4*1.380649e-23*300*driven["noise_conductance"])==pytest.approx(factor)
+        with pytest.raises(RuntimeError,match="noisemod"):
+            device.evaluate_ekv(dict(card,noisemod=2),300,bias)

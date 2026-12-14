@@ -507,6 +507,8 @@ def substitution(pdk, cards, layout_ratios=None, *, mismatch=False, mismatch_sca
             raise ValueError("Mismatch requires two finite nonnegative coefficient scales")
         threshold_scale,current_factor_scale=mismatch_scales
     lines = ["* SG13G2 LV cold substitution from calibrated device grids and 300 K layout C-V"]
+    if any(card.get("noisemod")==1 for family in cards.values() for card in family.values()):
+        lines.append(".param sg13_noisemod=1")
     for pol, lengths in cards.items():
         _, short = reference_files(pdk,pol,300)
         forward, reverse = gate_leakage(short)
@@ -530,7 +532,8 @@ def substitution(pdk, cards, layout_ratios=None, *, mismatch=False, mismatch_sca
             area, sidewall, fringe = layout_capacitances(pdk, pol, card, (layout_ratios or {}).get(pol))
             parameters = dict(card)
             threshold = parameters.pop("vth0")
-            lines.append(device.ekv_model(name,parameters).removesuffix(")") + f" vth0={{{threshold}+dwth}})")
+            selection=" noisemod={sg13_noisemod}" if parameters.pop("noisemod",0)==1 else ""
+            lines.append(device.ekv_model(name,parameters).removesuffix(")") + selection + f" vth0={{{threshold}+dwth}})")
             instances[nm] = [f"Mc d g s b {name} w={{w}} l={{l}} m={{m}}"]
             if mismatch:
                 instances[nm][0]+=" delvto={delvto+dv_mm} factuo={factuo*gain_mm}"

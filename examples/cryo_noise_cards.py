@@ -100,7 +100,20 @@ def extract(out, cards, pol, pdk):
             table["gate_flicker"].extend(kf.tolist())
             print(pol,t,d,"S/(4kT gd0)",white/(4*K*t*gd0),"S/2qI",
                   white/(2*Q*np.abs(r["current"])) if d else "equilibrium")
+    # The short-circuit PSP drain PSD includes the kit's p-channel excess.
+    # Anchor equilibrium to this card's own conductance. Log interpolation
+    # joins unity to the first finite-bias correction at 50 mV.
+    room=[]
+    for d in DRAINS:
+        for g in GATES:
+            if d==0:
+                room.append(1.)
+            else:
+                thermal=device.evaluate_ekv(card,300,[[sign*d,sign*g,0.,0.]])[0]["noise_conductance"]*4*K*300
+                room.append(spectra(pdk,cards,pol,"psp",g,d)[1]/thermal)
+    table["room_white_ratio"]=room
     card["noise"]=table
+    card["noisemod"]=1
     path.write_text(json.dumps(card,indent=2,allow_nan=False)+"\n")
     from cryo_recenter import CELL_LENGTHS, card_filename, substitution
     family={p:{n:json.loads((cards/card_filename(p,n)).read_text()) for n in lengths}
@@ -108,31 +121,34 @@ def extract(out, cards, pol, pdk):
     (cards/"sg13_lv.spice").write_text(substitution(pdk,family))
 
 
-def compare(pdk, cards, pol):
-    # The finished card against the kit's PSP model at 300 K, on the extraction
-    # grid and between its points: gate-referred flicker and white drain noise.
+def spectra(pdk, cards, pol, model, vg, vd):
     sign=1 if pol=="n" else -1
-    def spectra(model,vg,vd):
-        head=(f'.include "{cards}/sg13_lv.spice"' if model=="card" else
-              f'.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt')
-        c=Circuit(f'''{head}
+    head=(f'.include "{cards}/sg13_lv.spice"' if model=="card" else
+          f'.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt')
+    c=Circuit(f'''{head}
 .temp 26.85
 Vd d 0 {sign*vd}
 Vg g 0 {sign*vg} ac 1
 X1 d g 0 0 sg13_lv_{pol}mos w=10u l=.13u
 Hout out 0 Vd 1''',osdi=[] if model=="card" else [pdk/"libs.tech/ngspice/osdi/psp103.osdi"])
-        r=c.noise("out","vg","dec",1,1.,1e5)
-        flicker=sum(r[k] for k in r.names if ":flicker)" in k)
-        white=sum(r[k][-1] for k in r.names if k.startswith("onoise(") and ":flicker)" not in k)
-        return flicker/r["gain2"],white
+    r=c.noise("out","vg","dec",1,1.,1e5)
+    flicker=sum(r[k] for k in r.names if ":flicker)" in k)
+    white=sum(r[k][-1] for k in r.names if k.startswith("onoise(") and ":flicker)" not in k)
+    return flicker/r["gain2"],white
+
+
+def compare(pdk, cards, pol):
+    # The finished card against the kit's PSP model at 300 K, on the extraction
+    # grid and between its points: gate-referred flicker and white drain noise.
     for label,gates,drains in (("grid",GATES,DRAINS[1:]),("between",[.5,.7,.9,1.1],[.1,.3,.9])):
         rows=[]
         for vd in drains:
             for vg in gates:
-                a,b=spectra("card",vg,vd),spectra("psp",vg,vd)
+                a,b=spectra(pdk,cards,pol,"card",vg,vd),spectra(pdk,cards,pol,"psp",vg,vd)
                 rows.append((np.max(abs(10*np.log10(a[0]/b[0]))),a[1]/b[1],vg))
         rows=np.array(rows)
         strong=rows[rows[:,2]>=.6]
+        print(pol,label,"worst white error dB",np.max(abs(10*np.log10(rows[:,1]))))
         print(pol,label,"worst flicker difference dB %.2f, white card/PSP %.3f to %.3f (%.3f to %.3f at |Vg| >= 0.6 V)"
               %(rows[:,0].max(),rows[:,1].min(),rows[:,1].max(),strong[:,1].min(),strong[:,1].max()),flush=True)
 

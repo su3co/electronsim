@@ -331,15 +331,16 @@ for each polarity.
 `examples/cryo_noise_cards.py --pdk KIT --pol n --compare` sets the finished
 card against the kit's PSP model at 300 K. Between the grid points (gate 0.5
 to 1.1 V, drain 0.1 to 0.9 V) the flicker spectra differ by up to 1.38 dB (n)
-and 2.37 dB (p). White drain noise was not calibrated. On the grid the nMOS
-card gives 0.57 to 1.14 times the PSP white noise (0.80 to 1.14 at gate
-voltages of 0.6 V and above) and the pMOS card 0.42 to 0.75 times. The kit's
-pMOS model multiplies its thermal noise by 1.85 (`fnto`), which gives 1.89
-times 4kT gd0 at zero drain bias. The device grid has no such factor and
-returns 4kT gd0 there. Circuits limited by pMOS white noise are therefore
-quieter with the cards than with PSP at 300 K: the clock buffer of
-`examples/driven_clock_noise.py` has 211 fs of edge jitter with the cards
-and 263 fs with PSP.
+and 2.37 dB (p). With the measured selection (`noisemod=1`), the
+warm white correction is PSP's white drain-current PSD divided by the EKV thermal
+PSD. The largest errors at the independent intermediate biases are 0.61 dB
+(nMOS) and 0.51 dB (pMOS). The ratio is one at zero drain bias and interpolates
+in log space to the first calibrated point at 50 mV. This gives exactly
+4kT gd0 at equilibrium for either polarity, including pMOS for which the
+kit itself includes an excess. The stand-alone include accepts
+`.param sg13_noisemod=0` after the include to select the original grid.
+On that grid the warm white card/PSP ratios are 0.57–1.14 (n) and
+0.42–0.75 (p).
 
 At 4.2 K and 0.8 V gate, 1.2 V drain, the typical nMOS grid gives only
 0.0050 times full shot noise. Its diffusion sources omit injection partition
