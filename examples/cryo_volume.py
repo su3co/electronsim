@@ -11,7 +11,7 @@ SECTION=dict(growth=1.55,coarsest=.20,oxide_lines=2,surface_spacing=1e-7,junctio
 PHYSICS=dict(tail_width=.0035)
 
 
-def parity(polarity, width_um, planes, drains=(.05,), gates=(.3,.5,.7,.9,1.1), mobility="surface"):
+def parity(polarity, width_um, planes, drains=(.05,), gates=(.3,.5,.7,.9,1.1), mobility="surface",backend="cpu"):
     # Keep the reference at 1 µm so the second geometry also tests the
     # conversion from box face areas to physical terminal currents and charges.
     sign=1 if polarity=="n" else -1
@@ -20,6 +20,7 @@ def parity(polarity, width_um, planes, drains=(.05,), gates=(.3,.5,.7,.9,1.1), m
                   physics=dict(**PHYSICS,mobility_model=mobility))
         bias=[dict(drain=sign*d,gate=sign*g) for d in drains for g in gates]
         xy=device.mosfet(t,bias,width=1e-4,**args)
+        args["controls"]["device"]=backend
         xyz=device.extruded_mosfet(t,bias,width=width_um*1e-4,planes=planes,**args)
         if xyz.contacts!=xy.contacts or xyz.grid!=(*xy.grid,planes):
             raise ValueError("extrusion changed the contact order or the planar mesh")
@@ -35,18 +36,18 @@ def parity(polarity, width_um, planes, drains=(.05,), gates=(.3,.5,.7,.9,1.1), m
               "charge",xy.contacts[charge],"drive",xy.contacts[drive],flush=True)
 
 
-def narrow(planes,temp,solver):
+def narrow(planes,temp,solver,backend="cpu"):
     for t in temp:
         for w in (1.,.5,.22,.15):
             start=perf_counter()
             bias=device.sweep("gate",np.arange(.05,1.151,.025),drain=.05)
             r=device.extruded_mosfet(t,bias,physics=PHYSICS,width=w*1e-4,gate_length=.25e-4,
-                planes=planes,trench_width=5e-6,controls=dict(linear_solver=solver),**SECTION)
+                planes=planes,trench_width=5e-6,controls=dict(linear_solver=solver,device=backend),**SECTION)
             vt=r.threshold(current=1e-7*w/.25)
             print(t,"K active width um",w,"grid",r.grid,"Vth V at 100 nA W/L",vt,"seconds",perf_counter()-start,flush=True)
 
 
-def wire(temp,curve=None):
+def wire(temp,curve=None,backend="cpu"):
     rows=[]
     for t in temp:
         for tail in ([0.,.0035] if t==4.2 else [.0035] if t<4.2 else [0.]):
@@ -59,7 +60,7 @@ def wire(temp,curve=None):
             coupling=1.-1./np.cosh(length/(2*scale))
             gate=np.arange(-.25,.801,.01)
             r=device.wire(t,device.sweep("gate",gate,drain=.01),physics=dict(tail_width=tail),
-                          gate_length=length,width=width,height=height,oxide_thickness=tox)
+                          gate_length=length,width=width,height=height,oxide_thickness=tox,controls=dict(device=backend))
             logs=r.log10_current("drain")
             window=(logs>-13)&(logs<-10)
             if window.sum()<5:
@@ -69,7 +70,7 @@ def wire(temp,curve=None):
                 hi=min(len(gate)-1,np.searchsorted(logs,-10.))
                 fine=np.linspace(gate[lo],gate[hi],65)
                 local=device.wire(t,device.sweep("gate",fine,drain=.01),physics=dict(tail_width=tail),
-                                  gate_length=length,width=width,height=height,oxide_thickness=tox)
+                                  gate_length=length,width=width,height=height,oxide_thickness=tox,controls=dict(device=backend))
                 x,y=local.log10_current("drain"),fine
                 inside=(x>-13)&(x<-10)
             else:
@@ -88,7 +89,7 @@ def wire(temp,curve=None):
         np.savetxt(curve,rows,delimiter=",",header="K,tail_eV,Vgate,log10_abs_Id_A,retries",comments="")
 
 
-def cost(target,solver):
+def cost(target,solver,backend="cpu"):
     # All three axes are refined. Pick the closest near-isotropic spacing
     # for the same physical wire and report its actual tensor point count.
     def count(h):
@@ -98,14 +99,16 @@ def cost(target,solver):
         return axial*transverse**2
     spacing=min(np.geomspace(.05,3.,2049),key=lambda h:abs(count(h)-target))
     start=perf_counter()
-    r=device.wire(300.,[dict(drain=.001)],spacing=spacing*1e-7,
-                  controls=dict(profile=True,linear_solver=solver))
+    controls=dict(profile=True,linear_solver=solver)
+    if backend!="cpu":
+        controls["device"]=backend
+    r=device.wire(300.,[dict(drain=.001)],spacing=spacing*1e-7,controls=controls)
     profile=r.run_profile()
     wall=perf_counter()-PROCESS_START
     stages={k:v for k,v in profile.items() if k.endswith("_seconds")}
     stages["driver_seconds"]=start-PROCESS_START
     print("whole run",json.dumps(dict(wall=wall,accounted=sum(stages.values()),stages=stages,
-          equilibrium=profile["equilibrium"],steps=profile["bias_steps"])),flush=True)
+          equilibrium=profile["equilibrium"],steps=profile["bias_steps"],device_buffers=profile.get("device_buffers",{}))),flush=True)
     print("target",target,"grid",r.grid,"points",int(np.prod(r.grid)),"spacing nm",spacing,
           "solver requested",solver,"drain A",r.current("drain")[0],"seconds including equilibrium",perf_counter()-start,
           "bias profile",r.linear_profile()[0],flush=True)
@@ -119,19 +122,20 @@ if __name__=="__main__":
     p.add_argument("--planes",type=int,default=9,help="transverse planes in the active silicon of the isolated device")
     p.add_argument("--temperature",type=float,nargs="+")
     p.add_argument("--curve",help="write the wire transfer points to CSV")
+    p.add_argument("--device",default="cpu",help="volume solver device (cpu or vulkan:N)")
     p.add_argument("--target",type=int,default=10000)
     p.add_argument("--solver",choices=("auto","lu","gmres"),default="auto")
     a=p.parse_args()
     if a.case=="parity" and a.saturation:
         for polarity in "np":
             for mobility in ("constant","surface"):
-                parity(polarity,.6,5,drains=(.6,1.2),gates=(.4,.8,1.2),mobility=mobility)
+                parity(polarity,.6,5,drains=(.6,1.2),gates=(.4,.8,1.2),mobility=mobility,backend=a.device)
     elif a.case=="parity":
-        parity("n",1.,3)
-        parity("p",.37,4)
+        parity("n",1.,3,backend=a.device)
+        parity("p",.37,4,backend=a.device)
     elif a.case=="width":
-        narrow(a.planes,a.temperature or [300.,4.2],a.solver)
+        narrow(a.planes,a.temperature or [300.,4.2],a.solver,a.device)
     elif a.case=="cost":
-        cost(a.target,a.solver)
+        cost(a.target,a.solver,a.device)
     else:
-        wire(a.temperature or [300.,4.2,.1],a.curve)
+        wire(a.temperature or [300.,4.2,.1],a.curve,a.device)

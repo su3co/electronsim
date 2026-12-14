@@ -699,3 +699,10 @@ def test_the_wire_iterative_jacobian_reproduces_lu_currents_and_contact_capacita
     assert sum(step["accepted"] for step in steps)==iterated.points[0]["effort"]["steps"]
     assert sum(step["linear"]["newton_iterations"] for step in steps)==report["newton_iterations"]
     assert sum(step["seconds"] for step in steps)<=whole["bias_seconds"]
+
+
+def test_volume_device_selection_rejects_an_unavailable_adapter():
+    with pytest.raises(RuntimeError,match="Vulkan volume support|was requested"):
+        device.wire(300.,[{}],controls=dict(device="vulkan:999999"))
+    with pytest.raises(RuntimeError,match="requires a volume grid"):
+        device.mosfet(300.,[{}],controls=dict(device="vulkan:0"))

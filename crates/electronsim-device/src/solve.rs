@@ -43,6 +43,9 @@ use std::{collections::HashMap, sync::Arc};
 use electronsim_core::sparse::{General, Pattern};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature="vulkan")]
+use electronsim_wgpu::volume::{VolumeDevice,VolumeMatrix};
+
 mod krylov;
 pub mod dynamics;
 pub mod thermal;
@@ -70,6 +73,7 @@ pub struct Controls {
     /// the carriers of the channel of a MOSFET.
     pub carriers: Option<String>,
     pub linear_solver:LinearSolver,
+    pub device:String,
     pub profile:bool,
     /// Report quasi-static differential contact charges at each requested bias.
     pub capacitance: bool,
@@ -100,7 +104,7 @@ impl Controls {
 
 impl Default for Controls {
     fn default() -> Controls {
-        Controls { linear_solver:LinearSolver::Auto,profile:false,carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
+        Controls { device:"cpu".into(),linear_solver:LinearSolver::Auto,profile:false,carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
     }
 }
 
@@ -122,19 +126,28 @@ struct Stamps {
     lu: Option<General<f64>>,
     groups:Option<Vec<usize>>,
     gmres:Option<krylov::Krylov>,
+    #[cfg(feature="vulkan")]
+    adapter:Option<Arc<VolumeDevice>>,
+    #[cfg(feature="vulkan")]
+    gpu:Option<VolumeMatrix>,
     profile:LinearProfile,
 }
 
 impl Stamps {
     fn new(n: usize) -> Stamps {
-        Stamps { pattern: Pattern::new(n), plan: vec![], values: vec![], cursor: 0, lu: None, groups:None,gmres:None,profile:LinearProfile::default() }
+        Stamps { #[cfg(feature="vulkan")] adapter:None, #[cfg(feature="vulkan")] gpu:None, pattern: Pattern::new(n), plan: vec![], values: vec![], cursor: 0, lu: None, groups:None,gmres:None,profile:LinearProfile::default() }
+    }
+    fn recording(&self) -> bool {
+        #[cfg(feature="vulkan")]
+        if self.gpu.is_some() {return false;}
+        self.gmres.is_none() && self.lu.is_none()
     }
     fn begin(&mut self) {
         self.cursor = 0;
         self.values.iter_mut().for_each(|v| *v = 0.0);
     }
     fn add(&mut self, r: usize, c: usize, v: f64) {
-        if self.lu.is_none() && self.gmres.is_none() {
+        if self.recording() {
             let s = self.pattern.slot(r, c);
             self.plan.push(s);
             if s == self.values.len() {
@@ -149,12 +162,23 @@ impl Stamps {
     fn record_assembly(&mut self,start:std::time::Instant,matrix:bool) {
         let elapsed=start.elapsed().as_secs_f64();
         self.profile.assembly_seconds+=elapsed;
-        if matrix && self.lu.is_none() && self.gmres.is_none() {self.profile.first_assembly_seconds+=elapsed;}
+        if matrix && self.recording() {self.profile.first_assembly_seconds+=elapsed;}
     }
 
     fn factor(&mut self) -> Result<()> {
         let start=std::time::Instant::now();
-        if self.gmres.is_none() && self.lu.is_none() {
+        #[cfg(feature="vulkan")]
+        if let Some(dev)=&self.adapter {
+            if self.gpu.is_none() {
+                self.gpu=Some(VolumeMatrix::new(dev.clone(),&self.pattern,self.groups.as_deref())?);
+                self.profile.symbolic_seconds+=start.elapsed().as_secs_f64();
+            }
+            let start=std::time::Instant::now();
+            self.gpu.as_ref().unwrap().factor(&self.values)?;
+            self.profile.factor_seconds+=start.elapsed().as_secs_f64();
+            return Ok(());
+        }
+        if self.recording() {
             if let Some(groups)=&self.groups { self.gmres=Some(krylov::Krylov::new(&self.pattern,groups)?); }
             else { self.lu=Some(General::new(&self.pattern,false)?); }
             self.profile.symbolic_seconds+=start.elapsed().as_secs_f64();
@@ -173,7 +197,13 @@ impl Stamps {
     fn backsolve(&mut self,rhs:&mut [f64]) -> Result<()> {
         let start=std::time::Instant::now();
         if let Some(solver)=&self.gmres {self.profile.krylov_iterations+=solver.solve(rhs)?;}
-        else {self.lu.as_ref().unwrap().solve(rhs,false);}
+        else if let Some(lu)=&self.lu {lu.solve(rhs,false);}
+        else {
+            #[cfg(feature="vulkan")]
+            {self.profile.krylov_iterations+=self.gpu.as_ref().expect("factored matrix").solve(rhs)?;}
+            #[cfg(not(feature="vulkan"))]
+            unreachable!("factored matrix");
+        }
         self.profile.solve_seconds+=start.elapsed().as_secs_f64();
         self.profile.linear_solves+=1;
         if rhs.iter().any(|x| !x.is_finite()) {bail!("the equations of the device have no finite solution");}
@@ -323,6 +353,13 @@ impl Simulation {
 
     fn build(device: Device, material: Material, controls: Controls, dynamic: bool) -> Result<Simulation> {
         if !device.z.is_empty() { controls.check_volume(material.physics.quantum)?; }
+        if controls.device!="cpu" {
+            anyhow::ensure!(!device.z.is_empty(),"device {} requires a volume grid",controls.device);
+            #[cfg(not(feature="vulkan"))]
+            bail!("this build has no Vulkan volume support, build with --features vulkan");
+        }
+        #[cfg(feature="vulkan")]
+        let adapter=(controls.device!="cpu").then(||VolumeDevice::open(&controls.device)).transpose()?;
         let geometry = device.geometry(material.eps);
         let nn = device.nodes();
         let mut contact_of = vec![NONE; nn];
@@ -430,6 +467,8 @@ impl Simulation {
             psi_index,
             phi_index,
         };
+        #[cfg(feature="vulkan")]
+        for m in [&mut sim.poisson,&mut sim.coupled].into_iter().chain(sim.continuity.iter_mut()) {m.adapter=adapter.clone();}
         let iterative=sim.controls.linear_solver==LinearSolver::Gmres ||
             sim.controls.linear_solver==LinearSolver::Auto && !sim.device.z.is_empty() && nn>=KRYLOV_VOLUME_POINTS;
         if iterative {
@@ -1210,7 +1249,8 @@ impl Simulation {
             let (mut r, tops) = self.coupled_equations(true, None);
             let before = size(&r);
             r.iter_mut().for_each(|x| *x = -*x);
-            if self.coupled.solve(&mut r).is_err() {
+            if let Err(error)=self.coupled.solve(&mut r) {
+                if self.controls.device!="cpu" {return Err(error);}
                 break;
             }
             self.factorisations += 1;
@@ -1441,6 +1481,16 @@ impl Simulation {
             p.newton_iterations+=m.profile.newton_iterations;
         }
         p
+    }
+
+    pub(crate) fn device_buffers(&self) -> std::collections::BTreeMap<String,u64> {
+        #[allow(unused_mut)]
+        let mut sizes=std::collections::BTreeMap::new();
+        #[cfg(feature="vulkan")]
+        for (name,m) in [("poisson",&self.poisson),("coupled",&self.coupled),("electron",&self.continuity[0]),("hole",&self.continuity[1])] {
+            if let Some(gpu)=&m.gpu {for (k,v) in gpu.memory() {sizes.insert(format!("{name}.{k}"),v);}}
+        }
+        sizes
     }
 
     pub(crate) fn take_linear_profile(&mut self) -> LinearProfile {
@@ -1681,7 +1731,10 @@ impl Simulation {
             }
         }
         lift.extend(0..count);
-        SmallSignal { lift, matrix: Stamps::new(n), rhs: vec![vec![0.0; n]; count] }
+        let matrix=Stamps::new(n);
+        #[cfg(feature="vulkan")]
+        let matrix={let mut m=matrix;m.adapter=self.coupled.adapter.clone();m};
+        SmallSignal { lift, matrix, rhs: vec![vec![0.0; n]; count] }
     }
 
     /// Quasi-static dQ_i/dV_j, including the signs of the mutual entries.
@@ -1698,11 +1751,29 @@ impl Simulation {
             ac.matrix.groups=self.coupled.groups.clone();
             ac.matrix.factor()?;
             for rhs in &mut ac.rhs {
-                let original=ac.matrix.lu.as_ref().map(|_| rhs.clone());
+                let original=ac.matrix.groups.is_none().then(|| rhs.clone());
                 ac.matrix.backsolve(rhs)?;
-                if let (Some(lu),Some(original))=(&ac.matrix.lu,original) {
+                if let Some(original)=original {
                     let start=std::time::Instant::now();
-                    lu.refine_solution(&original,rhs);
+                    if let Some(lu)=&ac.matrix.lu {lu.refine_solution(&original,rhs);}
+                    #[cfg(feature="vulkan")]
+                    if let Some(gpu)=&ac.matrix.gpu {
+                        // A screened terminal may move far less than the
+                        // normwise rounding error of a triangular solve.
+                        let mut residual=original;
+                        let mut error=vec![0.;n];
+                        for (&(r,c),&a) in ac.matrix.pattern.entries.iter().zip(&ac.matrix.values) {
+                            let r=r as usize;let x=rhs[c as usize];let product= -a*x;
+                            let sum=residual[r]+product;
+                            error[r]+=(-a).mul_add(x,-product)+if residual[r].abs()>=product.abs() {
+                                (residual[r]-sum)+product
+                            } else {(product-sum)+residual[r]};
+                            residual[r]=sum;
+                        }
+                        for (r,e) in residual.iter_mut().zip(error) {*r+=e;}
+                        gpu.solve(&mut residual)?;
+                        for (x,dx) in rhs.iter_mut().zip(residual) {*x+=dx;}
+                    }
                     anyhow::ensure!(rhs.iter().all(|v| v.is_finite()),"nonfinite refined capacitance response");
                     ac.matrix.profile.solve_seconds+=start.elapsed().as_secs_f64();
                     ac.matrix.profile.linear_solves+=1;

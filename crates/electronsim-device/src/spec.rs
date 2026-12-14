@@ -67,6 +67,7 @@ pub struct Point {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RunProfile {
+    pub device_buffers:BTreeMap<String,u64>,
     pub grid_seconds:f64, pub initialization_seconds:f64, pub neutral_seconds:f64, pub mobility_table_seconds:f64, pub equilibrium_seconds:f64,
     pub equilibrium:crate::solve::LinearProfile, pub bias_steps:Vec<Vec<crate::solve::StepProfile>>,
     pub bias_seconds:f64, pub observables_seconds:f64, pub release_seconds:f64,
@@ -111,7 +112,7 @@ fn prepare(spec:&Spec) -> Result<(Simulation,Option<RunProfile>)> {
     let zeros = vec![0.0; sim.bias.len()];
     sim.solve(&zeros).context("the device at equilibrium")?;
     let equilibrium_seconds=start.elapsed().as_secs_f64();
-    let profile=spec.controls.profile.then(|| RunProfile {grid_seconds,initialization_seconds:initialization_seconds-sim.neutral_seconds-sim.mobility_table_seconds,
+    let profile=spec.controls.profile.then(|| RunProfile {device_buffers:BTreeMap::new(),grid_seconds,initialization_seconds:initialization_seconds-sim.neutral_seconds-sim.mobility_table_seconds,
         neutral_seconds:sim.neutral_seconds,mobility_table_seconds:sim.mobility_table_seconds,equilibrium_seconds,
         equilibrium:sim.take_linear_profile(),bias_steps:vec![],bias_seconds:0.,observables_seconds:0.,release_seconds:0.});
     sim.step_profiles.clear();
@@ -156,6 +157,7 @@ pub fn run(spec: &Spec) -> Result<Output> {
     let mut grid=vec![sim.device.nx(),sim.device.ny()];
     if !sim.device.z.is_empty() {grid.push(sim.device.z.len());}
     let start=Instant::now();
+    if let Some(p)=&mut profile {p.device_buffers=sim.device_buffers();}
     drop(sim);
     if let Some(p)=&mut profile {p.release_seconds=start.elapsed().as_secs_f64();}
     Ok(Output { run_profile:profile, temperature:spec.temperature, grid, points, transient:trace })

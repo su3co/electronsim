@@ -7,7 +7,11 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+vulkan = ["dep:electronsim-wgpu"]
+
 [dependencies]
+electronsim-wgpu = { path = "../electronsim-wgpu", optional = true }
 electronsim-core = { path = "../electronsim-core" }
 serde.workspace = true
 serde_json.workspace = true

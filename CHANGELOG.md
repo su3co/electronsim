@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Three-dimensional isothermal DC and quasi-static C–V for extruded MOSFETs, shallow trench isolation and rectangular gate-all-around silicon wires. Large volumes use a preconditioned Krylov solve and can report whole-run and per-step solver costs.
+- Three-dimensional isothermal DC and quasi-static C–V for extruded MOSFETs, shallow trench isolation and rectangular gate-all-around silicon wires. Large volumes use a preconditioned Krylov solve and can report whole-run and per-step solver costs. Vulkan builds also support device-resident patch factorization and Krylov solves.
 
 - Driven periodic noise and edge jitter use a matrix-free GMRES boundary solve above 200 MNA unknowns.
 

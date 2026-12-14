@@ -13,7 +13,8 @@ cryo_joint_lengths.py with the process kit and calibrated warm sections.
 
 For transverse isolation and gate-all-around wires run cryo_volume.py.
 Its cost case times the whole process, including construction, equilibrium
-and the requested drain bias, with --solver lu or --solver gmres for a comparison.
+and the requested drain bias. Select the solver with --solver and the
+volume adapter with --device.
 """
 
 import json

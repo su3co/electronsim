@@ -295,6 +295,7 @@ version = "0.1.2"
 dependencies = [
  "anyhow",
  "electronsim-core",
+ "electronsim-wgpu",
  "faer",
  "faer_gmres",
  "num-complex",

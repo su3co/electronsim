@@ -896,6 +896,7 @@ The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.
 | `device.extruded_mosfet(T, bias, planes=N, **structure)` | Planar MOSFET with N active-width planes, optional oxide on both sides using `trench_width` and `trench_depth` in cm. The default trench depth is the junction depth. |
 | `device.wire(T, bias, **structure)` | Rectangular silicon nMOS wire with an outer oxide and gate on four faces. Set `width`, `height`, `gate_length`, `extension`, `spacing` and `oxide_thickness` in cm. |
 | `controls.linear_solver` | `auto` uses sparse LU below 20,000 volume grid points and on planar sections. Volumes at or above that threshold use restarted GMRES. Set `lu` or `gmres` to select explicitly for the DC and quasi-static Jacobians. |
+| `controls.device` | The volume solver runs on `cpu` by default. Vulkan-enabled builds accept the same `vulkan:N` identifiers as `electronsim.devices()`. The adapter needs shader double precision and storage buffers large enough for the selected grid. |
 | `controls.profile`, `result.linear_profile()` | Per-bias assembly (including the first stamp pattern), symbolic analysis, numeric factorization and solve times in seconds, with Newton and Krylov counts. `result.run_profile()` also times construction, equilibrium, each accepted or retried ramp step, observables and teardown. Step and linear times break down the enclosing stages. |
 | `result.grid` | Returns (nx, ny, nz) for a volume. Currents are in A and capacitances in F for the complete device. |
 

@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 [features]
 default = []
 # GPUs with double precision through Vulkan (vulkan:N): batches of small-signal systems
-vulkan = ["dep:electronsim-wgpu", "electronsim-cli/vulkan"]
+vulkan = ["dep:electronsim-wgpu", "electronsim-cli/vulkan", "electronsim-device/vulkan"]
 
 [dependencies]
 electronsim-core = { path = "../electronsim-core" }
