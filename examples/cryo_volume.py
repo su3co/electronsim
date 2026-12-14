@@ -99,7 +99,6 @@ def cost(target,solver,backend="cpu",patch_size=8,largest_gib=None):
         return axial*transverse**2
     spacings=np.geomspace(.05,3.,2049)
     spacing=min(spacings,key=lambda h:abs(count(h)-target))
-    start=perf_counter()
     controls=dict(profile=True,linear_solver=solver)
     if backend!="cpu":
         controls["device"]=backend
@@ -127,7 +126,8 @@ def cost(target,solver,backend="cpu",patch_size=8,largest_gib=None):
             raise ValueError("the smallest benchmark mesh exceeds the budget")
         while hi<len(choices) and fits(choices[hi]):
             lo=hi
-            hi=min(hi*2,len(choices))
+            next_count=1.5*count(choices[lo])
+            hi=next((i for i in range(lo+1,len(choices)) if count(choices[i])>=next_count),len(choices))
         while hi-lo>1:
             mid=(lo+hi)//2
             if fits(choices[mid]):
@@ -136,6 +136,7 @@ def cost(target,solver,backend="cpu",patch_size=8,largest_gib=None):
                 hi=mid
         spacing=choices[lo]
         target=count(spacing)
+    start=perf_counter()
     r=device.wire(300.,[dict(drain=.001)],spacing=spacing*1e-7,controls=controls)
     profile=r.run_profile()
     wall=perf_counter()-PROCESS_START
