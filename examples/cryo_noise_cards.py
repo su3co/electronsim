@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 from electronsim import Circuit, device
@@ -261,20 +262,26 @@ def bias_report(cards,pol):
                 print(pol,name,t,vd,"white",white,"F",factor,"gate flicker at 1 Hz",flicker)
 
 
-def mesh_change(coarse, fine, drain):
+def mesh_change(coarse, fine, drain, *, show_failures=False):
     gates=np.asarray(fine["gate"])
-    if not np.array_equal(gates,coarse["gate"]):
-        raise ValueError("mesh comparisons need matching gate biases")
+    if not np.array_equal(gates,GATES) or not np.array_equal(gates,coarse["gate"]):
+        raise ValueError("mesh comparisons need the full set of gate biases on both grids")
     worst=0.
     for key in ["white","oxide"] if drain else ["white"]:
         a,b=np.asarray(coarse[key]),np.asarray(fine[key])
-        if a.shape!=b.shape or not np.all(a>0) or not np.all(b>0):
+        shape=(len(gates),len(FREQ)) if key=="oxide" else (len(gates),)
+        if any(v.shape!=shape or not np.isfinite(v).all() or not (v>0).all() for v in (a,b)):
             raise ValueError(f"invalid {key} spectra for mesh comparison")
-        delta=abs(b/a-1)
+        change=b/a-1
+        delta=abs(change)
         index=np.unravel_index(np.argmax(delta),delta.shape)
         worst=max(worst,float(delta[index]))
         print(key,"maximum relative change",delta[index],"gate",gates[index[0]],"drain",drain,
               "Hz",FREQ[index[1]] if key=="oxide" else FREQ[0],"coarse",a[index],"fine",b[index],flush=True)
+        if show_failures:
+            for point in zip(*np.nonzero(delta>.05)):
+                hz=FREQ[point[1]] if key=="oxide" else FREQ[0]
+                print(f"  {key} at gate {gates[point[0]]:g} V, drain {drain:g} V, {hz:g} Hz: {change[point]:+.3%}")
     return worst
 
 
@@ -301,7 +308,7 @@ if __name__=="__main__":
         for d in DRAINS if a.drain is None else [a.drain]:
             filename=f"{a.pol}-{a.temperature:g}-{d:g}.json"
             coarse,fine=(json.loads((directory/filename).read_text()) for directory in a.check_mesh)
-            worst=max(worst,mesh_change(coarse,fine,d))
+            worst=max(worst,mesh_change(coarse,fine,d,show_failures=True))
         print("largest change",worst,"limit",.05)
         raise SystemExit(int(worst>.05))
     if a.bias_report:
@@ -329,7 +336,12 @@ if __name__=="__main__":
         row=grid(section,a.pol,a.temperature,vd)
         if a.temperature==300 and vd>0:
             row["psp"]=psp(a.pdk.resolve(),a.pol,vd)
-        (a.out/f"{a.pol}-{a.temperature:g}-{vd:g}.json").write_text(json.dumps(row,indent=2,allow_nan=False)+"\n")
+        path=a.out/f"{a.pol}-{a.temperature:g}-{vd:g}.json"
+        data=json.dumps(row,indent=2,allow_nan=False)+"\n"
+        # Readers can open a completed row while another extraction is running.
+        with NamedTemporaryFile(mode="w",dir=a.out,suffix=".tmp",delete=False) as tmp:
+            tmp.write(data)
+        Path(tmp.name).replace(path)
         print(a.pol,a.temperature,vd,"white",row["white"],flush=True)
         if a.mesh_against:
             coarse=json.loads((a.mesh_against/f"{a.pol}-{a.temperature:g}-{vd:g}.json").read_text())
