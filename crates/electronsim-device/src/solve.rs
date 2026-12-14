@@ -56,8 +56,8 @@ pub enum LinearSolver {#[default] Auto, Lu, Gmres}
 
 #[derive(Clone,Copy,Debug,Default,Serialize)]
 pub struct LinearProfile {
-    pub assembly_seconds:f64, pub factor_seconds:f64, pub solve_seconds:f64,
-    pub linear_solves:usize, pub krylov_iterations:usize,
+    pub assembly_seconds:f64, pub first_assembly_seconds:f64, pub symbolic_seconds:f64, pub factor_seconds:f64, pub solve_seconds:f64,
+    pub linear_solves:usize, pub krylov_iterations:usize, pub newton_iterations:usize,
 }
 
 /// How a solution is sought.
@@ -145,13 +145,23 @@ impl Stamps {
             self.cursor += 1;
         }
     }
+    fn record_assembly(&mut self,start:std::time::Instant,matrix:bool) {
+        let elapsed=start.elapsed().as_secs_f64();
+        self.profile.assembly_seconds+=elapsed;
+        if matrix && self.lu.is_none() && self.gmres.is_none() {self.profile.first_assembly_seconds+=elapsed;}
+    }
+
     fn factor(&mut self) -> Result<()> {
         let start=std::time::Instant::now();
-        if let Some(groups)=&self.groups {
-            if self.gmres.is_none() {self.gmres=Some(krylov::Krylov::new(&self.pattern,groups)?);}
-            self.gmres.as_mut().unwrap().factor(&self.values)?;
+        if self.gmres.is_none() && self.lu.is_none() {
+            if let Some(groups)=&self.groups { self.gmres=Some(krylov::Krylov::new(&self.pattern,groups)?); }
+            else { self.lu=Some(General::new(&self.pattern,false)?); }
+            self.profile.symbolic_seconds+=start.elapsed().as_secs_f64();
+        }
+        let start=std::time::Instant::now();
+        if let Some(solver)=&mut self.gmres {
+            solver.factor(&self.values)?;
         } else {
-            if self.lu.is_none() {self.lu=Some(General::new(&self.pattern,false)?);}
             self.lu.as_mut().unwrap().factor_unchecked(&self.values)
                 .map_err(|_| anyhow::anyhow!("the equations of the device are singular"))?;
         }
@@ -248,7 +258,15 @@ pub struct Effort {
     pub retries: usize,
 }
 
+#[derive(Clone,Debug,Serialize)]
+pub struct StepProfile {
+    pub bias:Vec<f64>, pub requested:bool, pub accepted:bool, pub seconds:f64, pub linear:LinearProfile,
+}
+
 pub struct Simulation {
+    pub(crate) neutral_seconds:f64,
+    pub(crate) mobility_table_seconds:f64,
+    pub(crate) step_profiles:Vec<StepProfile>,
     pub device: Device,
     pub geometry: Geometry,
     pub material: Material,
@@ -376,6 +394,7 @@ impl Simulation {
         }).collect();
         let quantum_lines = if material.physics.quantum { crate::quantum::Line::build(&device, &geometry) } else { vec![] };
         let mut sim = Simulation {
+            step_profiles:vec![],neutral_seconds:0.,mobility_table_seconds:0.,
             state: State { psi: vec![0.0; nn], phi: [vec![0.0; nn], vec![0.0; nn]] },
             bias: vec![0.0; device.contacts.len()],
             neutral: vec![0.0; nn],
@@ -430,12 +449,16 @@ impl Simulation {
             sim.coupled.groups=Some(coupled);
             for matrix in &mut sim.continuity {matrix.groups=Some(carrier.clone());}
         }
+        let start=std::time::Instant::now();
         for i in 0..nn {
             if sim.geometry.semi[i] {
                 sim.neutral[i] = sim.neutral_potential(i);
             }
         }
+        sim.neutral_seconds=start.elapsed().as_secs_f64();
+        let start=std::time::Instant::now();
         sim.init_mobility();
+        sim.mobility_table_seconds=start.elapsed().as_secs_f64();
         sim.regions();
         sim.start();
         Ok(sim)
@@ -758,7 +781,7 @@ impl Simulation {
             }
         }
         // each row was stamped as psi_i - sum(c psi_j) / sum(c): a held neighbour is in the residual only
-        self.poisson.profile.assembly_seconds+=start.elapsed().as_secs_f64();
+        self.poisson.record_assembly(start,matrix);
         r
     }
 
@@ -1054,7 +1077,7 @@ impl Simulation {
             }
             tops[carrier] = top;
         }
-        self.coupled.profile.assembly_seconds+=start.elapsed().as_secs_f64();
+        if let Some(ac)=signal {ac.matrix.record_assembly(start,matrix);} else {self.coupled.record_assembly(start,matrix);}
         (r, tops)
     }
 
@@ -1167,6 +1190,7 @@ impl Simulation {
         // Poisson's rows in kT/q, the continuity rows as fractions of their largest term
         let size = |r: &[f64]| r.iter().enumerate().fold(0.0f64, |m, (k, x)| m.max(if k < np { x.abs() / vt } else { x.abs() }));
         for _ in 0..self.controls.newton_iterations {
+            self.coupled.profile.newton_iterations+=1;
             let (mut r, tops) = self.coupled_equations(true, None);
             let before = size(&r);
             r.iter_mut().for_each(|x| *x = -*x);
@@ -1267,7 +1291,7 @@ impl Simulation {
                 }
             }
         }
-        stamps.profile.assembly_seconds+=start.elapsed().as_secs_f64();
+        stamps.record_assembly(start,true);
         stamps.solve(&mut r)?;
         self.factorisations += 1;
         let (mut moved, mut floored) = (0.0f64, false);
@@ -1388,14 +1412,24 @@ impl Simulation {
         true
     }
 
-    pub(crate) fn take_linear_profile(&mut self) -> LinearProfile {
+    fn linear_profile(&self) -> LinearProfile {
         let mut p=LinearProfile::default();
-        for m in [&mut self.poisson,&mut self.coupled].into_iter().chain(self.continuity.iter_mut()) {
+        for m in [&self.poisson,&self.coupled].into_iter().chain(self.continuity.iter()) {
             p.assembly_seconds+=m.profile.assembly_seconds;
+            p.first_assembly_seconds+=m.profile.first_assembly_seconds;
+            p.symbolic_seconds+=m.profile.symbolic_seconds;
             p.factor_seconds+=m.profile.factor_seconds;
             p.solve_seconds+=m.profile.solve_seconds;
-            p.krylov_iterations+=m.profile.krylov_iterations;
             p.linear_solves+=m.profile.linear_solves;
+            p.krylov_iterations+=m.profile.krylov_iterations;
+            p.newton_iterations+=m.profile.newton_iterations;
+        }
+        p
+    }
+
+    pub(crate) fn take_linear_profile(&mut self) -> LinearProfile {
+        let p=self.linear_profile();
+        for m in [&mut self.poisson,&mut self.coupled].into_iter().chain(self.continuity.iter_mut()) {
             m.profile=LinearProfile::default();
         }
         p
@@ -1427,6 +1461,7 @@ impl Simulation {
         while at < 1.0 {
             let next = (at + piece).min(1.0);
             let target: Vec<f64> = from.iter().zip(to).map(|(a, b)| a + (b - a) * next).collect();
+            let timing=self.controls.profile.then(|| (std::time::Instant::now(),self.linear_profile()));
             let saved = (self.state.clone(), self.bias.clone());
             let old_shift = self.material.physics.quantum.then(|| self.shift.clone());
             let predicted = self.predict(&target);
@@ -1439,6 +1474,19 @@ impl Simulation {
             let solved = if predicted && self.quantum_lines.is_empty() && self.solved.iter().any(|&s| s) && self.newton()? {
                 Ok(1)
             } else { self.settle() };
+            if let Some((start,old))=timing {
+                let mut linear=self.linear_profile();
+                linear.assembly_seconds-=old.assembly_seconds;
+                linear.first_assembly_seconds-=old.first_assembly_seconds;
+                linear.symbolic_seconds-=old.symbolic_seconds;
+                linear.factor_seconds-=old.factor_seconds;
+                linear.solve_seconds-=old.solve_seconds;
+                linear.linear_solves-=old.linear_solves;
+                linear.krylov_iterations-=old.krylov_iterations;
+                linear.newton_iterations-=old.newton_iterations;
+                self.step_profiles.push(StepProfile {bias:target.clone(),requested:next==1.,accepted:solved.is_ok(),
+                    seconds:start.elapsed().as_secs_f64(),linear});
+            }
             match solved {
                 Ok(rounds) => {
                     if target.iter().zip(&saved.1).any(|(a,b)| (a-b).abs() > 1e-14) {
@@ -1644,6 +1692,9 @@ impl Simulation {
                     ac.matrix.profile.linear_solves+=1;
                 }
             }
+            self.coupled.profile.assembly_seconds+=ac.matrix.profile.assembly_seconds;
+            self.coupled.profile.first_assembly_seconds+=ac.matrix.profile.first_assembly_seconds;
+            self.coupled.profile.symbolic_seconds+=ac.matrix.profile.symbolic_seconds;
             self.coupled.profile.factor_seconds+=ac.matrix.profile.factor_seconds;
             self.coupled.profile.solve_seconds+=ac.matrix.profile.solve_seconds;
             self.coupled.profile.krylov_iterations+=ac.matrix.profile.krylov_iterations;

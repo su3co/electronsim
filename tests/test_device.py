@@ -691,3 +691,11 @@ def test_the_wire_iterative_jacobian_reproduces_lu_currents_and_contact_capacita
     assert report["linear_solves"]>0 and report["krylov_iterations"]>0
     assert all(report[field]>0 for field in ("assembly_seconds","factor_seconds","solve_seconds"))
     assert direct.linear_profile()[0]["krylov_iterations"]==0
+
+    whole=iterated.run_profile()
+    assert whole["equilibrium"]["linear_solves"]>0
+    steps=whole["bias_steps"][0]
+    assert any(not step["requested"] for step in steps) and steps[-1]["requested"]
+    assert sum(step["accepted"] for step in steps)==iterated.points[0]["effort"]["steps"]
+    assert sum(step["linear"]["newton_iterations"] for step in steps)==report["newton_iterations"]
+    assert sum(step["seconds"] for step in steps)<=whole["bias_seconds"]

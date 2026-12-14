@@ -43,6 +43,7 @@ class Result:
         #: `terminals` (the current into the device at each contact) and
         #: `effort` (how the point was reached).
         self.points = out["points"]
+        self._profile = out.get("run_profile")
         self._transient = out.get("transient")
         first = self.points[0]["terminals"] if self.points else []
         #: The names of the contacts.
@@ -65,6 +66,12 @@ class Result:
         if contact not in self.contacts:
             raise KeyError(f"no contact named {contact!r}: this device has {', '.join(self.contacts) or 'no bias points'}")
         return np.array([p["bias"][contact] for p in self.points])
+
+    def run_profile(self):
+        """Construction, equilibrium, bias attempts, observables and release, in seconds."""
+        if self._profile is None:
+            raise ValueError("request controls.profile to record the whole run")
+        return self._profile
 
     def linear_profile(self):
         """Assembly, factor/preconditioner, and linear solve times and iteration counts at each bias."""

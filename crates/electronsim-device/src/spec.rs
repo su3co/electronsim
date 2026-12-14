@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use crate::solve::dynamics::{Spectrum,TimePoint,cutoff};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 /// The structure simulated.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,7 +66,16 @@ pub struct Point {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct RunProfile {
+    pub grid_seconds:f64, pub initialization_seconds:f64, pub neutral_seconds:f64, pub mobility_table_seconds:f64, pub equilibrium_seconds:f64,
+    pub equilibrium:crate::solve::LinearProfile, pub bias_steps:Vec<Vec<crate::solve::StepProfile>>,
+    pub bias_seconds:f64, pub observables_seconds:f64, pub release_seconds:f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct Output {
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub run_profile:Option<RunProfile>,
     /// Bath temperature (K) used by this run.
     pub temperature:f64,
     /// The grid: points along and across.
@@ -77,6 +87,11 @@ pub struct Output {
 
 /// The simulation a specification describes, at equilibrium.
 pub fn simulation(spec: &Spec) -> Result<Simulation> {
+    Ok(prepare(spec)?.0)
+}
+
+fn prepare(spec:&Spec) -> Result<(Simulation,Option<RunProfile>)> {
+    let start=Instant::now();
     let material = Material::silicon(spec.temperature, &spec.physics)?;
     if matches!(spec.structure,Structure::ExtrudedMosfet(_)|Structure::Wire(_)) {
         spec.controls.check_volume(spec.physics.quantum)?;
@@ -88,15 +103,24 @@ pub fn simulation(spec: &Spec) -> Result<Simulation> {
         Structure::Soi(s) => s.build(material.gap)?,
         Structure::Stack(s) => s.build()?,
     };
+    let grid_seconds=start.elapsed().as_secs_f64();
+    let start=Instant::now();
     let mut sim = Simulation::new(device, material, spec.controls.clone())?;
+    let initialization_seconds=start.elapsed().as_secs_f64();
+    let start=Instant::now();
     let zeros = vec![0.0; sim.bias.len()];
     sim.solve(&zeros).context("the device at equilibrium")?;
-    Ok(sim)
+    let equilibrium_seconds=start.elapsed().as_secs_f64();
+    let profile=spec.controls.profile.then(|| RunProfile {grid_seconds,initialization_seconds:initialization_seconds-sim.neutral_seconds-sim.mobility_table_seconds,
+        neutral_seconds:sim.neutral_seconds,mobility_table_seconds:sim.mobility_table_seconds,equilibrium_seconds,
+        equilibrium:sim.take_linear_profile(),bias_steps:vec![],bias_seconds:0.,observables_seconds:0.,release_seconds:0.});
+    sim.step_profiles.clear();
+    Ok((sim,profile))
 }
 
 /// Solve every bias point of a specification.
 pub fn run(spec: &Spec) -> Result<Output> {
-    let mut sim = simulation(spec)?;
+    let (mut sim,mut profile)=prepare(spec)?;
     let names: Vec<String> = sim.device.contacts.iter().map(|c| c.name.clone()).collect();
     let mut points = vec![];
     let mut trace = None;
@@ -105,8 +129,13 @@ pub fn run(spec: &Spec) -> Result<Output> {
         for (name, v) in point {
             to[sim.device.contact(name)?] = *v;
         }
-        if spec.controls.profile {sim.take_linear_profile();}
+        let start=Instant::now();
         let effort = sim.solve(&to).with_context(|| format!("bias point {k}"))?;
+        if let Some(p)=&mut profile {
+            p.bias_seconds+=start.elapsed().as_secs_f64();
+            p.bias_steps.push(std::mem::take(&mut sim.step_profiles));
+        }
+        let start=Instant::now();
         let (effective_mobility, effective_field) = sim.effective_mobility();
         let capacitance = if spec.controls.capacitance { Some(sim.capacitance().with_context(|| format!("capacitance at bias point {k}"))?) } else { None };
         let spectrum = if spec.controls.frequencies.is_empty() { vec![] } else { sim.admittance(&spec.controls.frequencies)? };
@@ -122,10 +151,14 @@ pub fn run(spec: &Spec) -> Result<Output> {
         }
         points.push(Point { bias: names.iter().cloned().zip(to).collect(), terminals: sim.terminals(), charges: sim.contact_charges(),
             effective_mobility, effective_field, capacitance, spectrum, cutoff_frequency, heat:sim.heat.clone(), effort,linear_profile:spec.controls.profile.then(|| sim.take_linear_profile()) });
+        if let Some(p)=&mut profile {p.observables_seconds+=start.elapsed().as_secs_f64();}
     }
     let mut grid=vec![sim.device.nx(),sim.device.ny()];
     if !sim.device.z.is_empty() {grid.push(sim.device.z.len());}
-    Ok(Output { temperature:spec.temperature, grid, points, transient:trace })
+    let start=Instant::now();
+    drop(sim);
+    if let Some(p)=&mut profile {p.release_seconds=start.elapsed().as_secs_f64();}
+    Ok(Output { run_profile:profile, temperature:spec.temperature, grid, points, transient:trace })
 }
 
 /// [`run`] from JSON to JSON. A current too small to be a number is 0 with

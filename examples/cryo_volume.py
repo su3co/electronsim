@@ -1,6 +1,8 @@
 """Three-dimensional silicon transport and the planar reduction on the same mesh."""
-import argparse
 from time import perf_counter
+PROCESS_START=perf_counter()
+import argparse
+import json
 
 import numpy as np
 from electronsim import device
@@ -98,6 +100,12 @@ def cost(target,solver):
     start=perf_counter()
     r=device.wire(300.,[dict(drain=.001)],spacing=spacing*1e-7,
                   controls=dict(profile=True,linear_solver=solver))
+    profile=r.run_profile()
+    wall=perf_counter()-PROCESS_START
+    stages={k:v for k,v in profile.items() if k.endswith("_seconds")}
+    stages["driver_seconds"]=start-PROCESS_START
+    print("whole run",json.dumps(dict(wall=wall,accounted=sum(stages.values()),stages=stages,
+          equilibrium=profile["equilibrium"],steps=profile["bias_steps"])),flush=True)
     print("target",target,"grid",r.grid,"points",int(np.prod(r.grid)),"spacing nm",spacing,
           "solver requested",solver,"drain A",r.current("drain")[0],"seconds including equilibrium",perf_counter()-start,
           "bias profile",r.linear_profile()[0],flush=True)
