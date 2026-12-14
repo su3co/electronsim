@@ -17,10 +17,13 @@ FREQ=np.logspace(0,5,6)
 CARDS=Path(__file__).resolve().parent/"data"/"sg13-cryo"
 
 
-def grid(section,pol,t,vd):
+def grid_rows(section,pol,t,drains):
     sign=1 if pol=="n" else -1
-    v=np.zeros((len(GATES),4))
-    v[:,0]=sign*vd; v[:,1]=sign*GATES
+    # Pass independent drain and gate biases through the same bounded Rayon
+    # pool. Starting the high drain rows first leaves more work to share.
+    v=np.zeros((len(drains)*len(GATES),4))
+    v[:,0]=sign*np.repeat(drains,len(GATES))
+    v[:,1]=sign*np.tile(GATES,len(drains))
     resistance=section["access_ohm_um"]/(section["structure"]["width"]*1e4)
     # The broad constant DOS is a unit response. Its density multiplies
     # each local spectrum linearly, so calibration needs no new DC solve.
@@ -45,8 +48,14 @@ def grid(section,pol,t,vd):
     psd=project("oxide_traps")
     gm=yext[:,:,drain,gate]
     kf=np.divide(psd,abs(gm)**2,out=np.zeros_like(psd),where=abs(gm)>0)*FREQ
-    return dict(gate=GATES.tolist(),current=current.tolist(),white=white[:,0].tolist(),
-                gd=yext[:,0,drain,drain].real.tolist(),oxide=kf.tolist())
+    for index,vd in enumerate(drains):
+        points=slice(index*len(GATES),(index+1)*len(GATES))
+        yield vd,dict(gate=GATES.tolist(),current=current[points].tolist(),white=white[points,0].tolist(),
+                      gd=yext[points,0,drain,drain].real.tolist(),oxide=kf[points].tolist())
+
+
+def grid(section,pol,t,vd):
+    return next(grid_rows(section,pol,t,[vd]))[1]
 
 
 def psp(pdk,pol,vd):
@@ -289,6 +298,7 @@ if __name__=="__main__":
     p.add_argument("--profile",action="store_true",help="print the time, factor and Newton counts of each bias attempt")
     p.add_argument("--mesh-divisions",type=int,default=1,help="split every graded interval along both axes")
     p.add_argument("--drain",type=float,choices=DRAINS,help="extract only this drain magnitude")
+    p.add_argument("--batch-drains",action="store_true",help="share all drain and gate points across one Rayon pool before writing rows")
     p.add_argument("--check-mesh",nargs=2,type=Path,metavar=("COARSE","FINE"),help="check saved spectra against the 5 percent halving gate")
     p.add_argument("--mesh-against",type=Path,help="compare output to the preceding coarser extraction")
     p.add_argument("--pdk",type=Path)
@@ -332,8 +342,9 @@ if __name__=="__main__":
     section=json.loads((a.sections/f"section-{a.pol}.json").read_text())["short"]
     section["structure"]["mesh_divisions"]=a.mesh_divisions
     a.out.mkdir(parents=True,exist_ok=True)
-    for vd in DRAINS if a.drain is None else [a.drain]:
-        row=grid(section,a.pol,a.temperature,vd)
+    drains=DRAINS if a.drain is None else [a.drain]
+    batches=[list(reversed(drains))] if a.batch_drains else [[d] for d in drains]
+    for vd,row in (point for batch in batches for point in grid_rows(section,a.pol,a.temperature,batch)):
         if a.temperature==300 and vd>0:
             row["psp"]=psp(a.pdk.resolve(),a.pol,vd)
         path=a.out/f"{a.pol}-{a.temperature:g}-{vd:g}.json"
