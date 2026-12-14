@@ -496,6 +496,19 @@ fn front_factor(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_in
     }
 }
 
+// Use shared memory for the update vector whenever this front fits.
+// Only the forward solution and its Schur RHS leave the workgroup.
+fn rhs_get(local_rhs:bool,base:u32,i:u32)->f64 {
+    if local_rhs {return window[i];}
+    return v[base+i];
+}
+fn rhs_set(local_rhs:bool,base:u32,i:u32,x:f64) {
+    if local_rhs {window[i]=x;} else {v[base+i]=x;}
+}
+fn rhs_barrier(local_rhs:bool) {
+    if local_rhs {workgroupBarrier();} else {storageBarrier();}
+}
+
 @compute @workgroup_size(64)
 fn front_substitute(@builtin(workgroup_id) id:vec3<u32>,@builtin(num_workgroups) dims:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
     let block=id.x+id.y*dims.x;
@@ -507,37 +520,44 @@ fn front_substitute(@builtin(workgroup_id) id:vec3<u32>,@builtin(num_workgroups)
     let d=front_desc(idx[p.first+node]);
     let base=idx[d];let size=idx[d+1u];let w=idx[d+2u];
     let first=idx[d+3u];let vars=idx[d+4u];let work=rhs_base+4u*p.n+idx[d+7u];
+    let fits=size<=1024u;
     if p.k==0u {
         for(var i=lane;i<size;i+=64u) {
             var x=0.0lf;
             if i<w {x=v[rhs_base+p.n+first+i];}
-            v[work+i]=x;
+            rhs_set(fits,work,i,x);
         }
-        storageBarrier();
+        rhs_barrier(fits);
         let kids=idx[d+5u];
         for(var kid=0u;kid<idx[d+6u];kid++) {
             let child=front_desc(idx[kids+2u*kid]);let map=idx[kids+2u*kid+1u];
             let cw=idx[child+2u];let tail=idx[child+1u]-cw;let child_work=rhs_base+4u*p.n+idx[child+7u]+cw;
-            for(var i=lane;i<tail;i+=64u) {v[work+idx[map+i]]+=v[child_work+i];}
-            storageBarrier();
+            for(var i=lane;i<tail;i+=64u) {
+                let row=idx[map+i];
+                rhs_set(fits,work,row,rhs_get(fits,work,row)+v[child_work+i]);
+            }
+            rhs_barrier(fits);
         }
         for(var k=0u;k<w;k++) {
-            let x=v[work+k];
-            for(var i=k+1u+lane;i<size;i+=64u) {v[work+i]-=get_lu(base+k*size+i)*x;}
-            storageBarrier();
+            let x=rhs_get(fits,work,k);
+            for(var i=k+1u+lane;i<size;i+=64u) {rhs_set(fits,work,i,rhs_get(fits,work,i)-get_lu(base+k*size+i)*x);}
+            rhs_barrier(fits);
+        }
+        if fits {
+            for(var i=lane;i<size;i+=64u) {v[work+i]=window[i];}
         }
     } else {
         for(var i=lane;i<w;i+=64u) {
             var x=v[work+i];
             for(var c=w;c<size;c++) {x-=get_lu(base+c*size+i)*v[rhs_base+p.n+idx[vars+c]];}
-            v[work+i]=x;
+            rhs_set(fits,work,i,x);
         }
-        storageBarrier();
+        rhs_barrier(fits);
         for(var j=w;j>0u;j--) {
-            let k=j-1u;let x=v[work+k]/get_lu(base+k*size+k);
+            let k=j-1u;let x=rhs_get(fits,work,k)/get_lu(base+k*size+k);
             if lane==0u {v[rhs_base+p.n+first+k]=x;}
-            for(var i=lane;i<k;i+=64u) {v[work+i]-=get_lu(base+k*size+i)*x;}
-            storageBarrier();
+            for(var i=lane;i<k;i+=64u) {rhs_set(fits,work,i,rhs_get(fits,work,i)-get_lu(base+k*size+i)*x);}
+            rhs_barrier(fits);
         }
     }
 }

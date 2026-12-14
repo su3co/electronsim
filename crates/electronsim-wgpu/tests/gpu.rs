@@ -122,7 +122,11 @@ fn volume_patches_and_coarse_correction_solve_a_nonsymmetric_system() {
         let Some(d)=electronsim_wgpu::all_devices().into_iter().find(|d|d.double && d.kind!="CPU") else {return};
         name=d.id();
     }
+    let first=VolumeDevice::open(&name).unwrap();
+    let program=std::sync::Arc::downgrade(&first);
+    drop(first);
     let dev=VolumeDevice::open(&name).unwrap();
+    assert!(std::sync::Weak::ptr_eq(&program,&std::sync::Arc::downgrade(&dev)));
     // Span several workgroups, including a partial tile in every dot.
     let n=521;
     let mut p=Pattern::new(n);

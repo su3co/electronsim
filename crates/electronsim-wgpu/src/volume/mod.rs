@@ -40,6 +40,17 @@ impl VolumeDevice {
         let mode=std::env::var("ELECTRONSIM_VOLUME_TIMESTAMPS").unwrap_or_default();
         let isolated=mode=="isolated";
         let profile=mode=="1" || isolated;
+        // A sweep often constructs several successive simulations. Retain
+        // the last compiled program; each simulation still
+        // owns all factor and RHS buffers. Overlapping users get independent
+        // devices so their async driver errors and polling remain isolated.
+        static LAST: std::sync::Mutex<Option<Arc<VolumeDevice>>> = std::sync::Mutex::new(None);
+        if let Some(dev)=LAST.lock().unwrap_or_else(|e|e.into_inner()).as_ref().filter(|dev| {
+            Arc::strong_count(dev)==1 && dev.gpu.info.api==api && dev.gpu.info.index==id
+                && dev.profile==profile && dev.isolated==isolated
+        }).cloned() {
+            return Ok(dev);
+        }
         let gpu=Gpu::open(api,id,profile)?;
         let device=&gpu.device;
         // A storage binding can be much smaller than device memory. Factor
@@ -67,7 +78,9 @@ impl VolumeDevice {
                 entry_point:Some(name),compilation_options:Default::default(),cache:None}));
             gpu.check().with_context(|| format!("volume pipeline {name}"))?;
         }
-        Ok(Arc::new(Self {profile,isolated,gpu,factor_pages,layout,pipelines}))
+        let dev=Arc::new(Self {profile,isolated,gpu,factor_pages,layout,pipelines});
+        *LAST.lock().unwrap_or_else(|e|e.into_inner())=Some(dev.clone());
+        Ok(dev)
     }
 }
 

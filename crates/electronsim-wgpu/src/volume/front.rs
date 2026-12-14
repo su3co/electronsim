@@ -73,6 +73,17 @@ impl Fronts {
         let mut factor_bytes=0;
         let mut solve_bytes=0;
         for (id,f) in fronts.iter().enumerate() {
+            let rows=f.variables.len() as u64;
+            let width=f.width as u64;
+            // Count explicit storage operands, including cached reads. A
+            // small front moves its whole matrix into and out of shared
+            // memory once. Larger fronts update global factors in place.
+            if rows<=32 {factor_bytes+=16*rows*rows;}
+            let local_rhs=rows<=1024;
+            solve_bytes+=8*rows+if local_rhs {32*width} else {56*width};
+            solve_bytes+=20*width*(rows-width); // upper update from solved ancestors
+            let upper=width*(width-1)/2;
+            solve_bytes+=if local_rhs {8*upper} else {24*upper};
             let vars=index.len();
             index.extend(&f.variables);
             let kids=index.len();
@@ -82,7 +93,9 @@ impl Fronts {
                 index[kids+2*i]=child as u32;
                 index[kids+2*i+1]=index.len() as u32;
                 index.extend(cf.variables[cf.width..].iter().map(|v|f.variables.binary_search(v).unwrap() as u32));
-                factor_bytes+=16*((cf.variables.len()-cf.width) as u64).pow(2);
+                let tail=(cf.variables.len()-cf.width) as u64;
+                factor_bytes+=if rows<=32 {16*tail*tail} else {32*tail*tail};
+                solve_bytes+=if local_rhs {12*tail} else {28*tail};
             }
             levels[f.level].push(id as u32);
             let size=f.variables.len();
@@ -90,8 +103,8 @@ impl Fronts {
                 f.first as u32,vars as u32,kids as u32,f.children.len() as u32,f.vector as u32]);
             for i in 1..=f.width {
                 let tail=(size-i) as u64;
-                factor_bytes+=8+16*tail+24*tail*tail;
-                solve_bytes+=32+32*tail;
+                if rows>32 {factor_bytes+=8+16*tail+32*tail*tail;}
+                solve_bytes+=if local_rhs {8*tail} else {24*tail};
             }
         }
         let ranges=levels.into_iter().map(|ids| {
