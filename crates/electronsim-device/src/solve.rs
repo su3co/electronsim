@@ -346,6 +346,7 @@ pub struct Simulation {
     /// The three equations together: the potentials first, then the
     /// quasi-Fermi potentials of each solved carrier from `offset`.
     coupled: Stamps,
+    capacitance_stamps:Option<(bool,bool,Stamps)>,
     offset: [usize; 2],
     factorisations: usize,
 }
@@ -451,7 +452,7 @@ impl Simulation {
             region: vec![vec![]; device.contacts.len()],
             poisson: Stamps::new(np),
             continuity: [Stamps::new(nf), Stamps::new(nf)],
-            coupled: Stamps::new(np + nf * (solved[0] as usize + solved[1] as usize)),
+            capacitance_stamps:None,coupled: Stamps::new(np + nf * (solved[0] as usize + solved[1] as usize)),
             offset: [if solved[0] { np } else { NONE }, if solved[1] { np + nf * solved[0] as usize } else { NONE }],
             factorisations: 0,
             device,
@@ -1062,8 +1063,8 @@ impl Simulation {
             }
             // Once kT is narrow, screening and freeze-out can change markedly
             // within a gate step. Include their tangent in the cold DC matrix.
-            let implicit = matrix && signal.is_none() && self.controls.thermal.is_none()
-                && self.material.t < 10. && self.material.physics.mobility_model!=MobilityModel::Constant;
+            let implicit = matrix && self.material.physics.mobility_model!=MobilityModel::Constant
+                && (signal.is_some() || self.controls.thermal.is_none() && self.material.t<10.);
             let gradients:Vec<_> = if implicit {
                 (0..nn).map(|i| [false,true].map(|lateral| self.mobility_gradient(i,carrier,lateral))).collect()
             } else { Vec::new() };
@@ -1111,9 +1112,7 @@ impl Simulation {
                         stamp!(at + row, self.columns[other][carrier + 1], d(far));
                         stamp!(at + row, self.columns[node][0], d(own - 2));
                         stamp!(at + row, self.columns[other][0], d(far - 2));
-                        if let Some(ac) = signal.as_deref_mut() {
-                            self.mobility_derivatives(&self.geometry.edges[*e],carrier,w*m.v,|col,d| ac.add(at+row,col,d));
-                        } else if implicit {
+                        if implicit {
                             let lateral = self.device.lateral(&self.geometry.edges[*e],&self.geometry);
                             let weight = w*m.v*self.mobility_weight(&self.geometry.edges[*e],carrier,lateral);
                             for i in [a,b] {
@@ -1575,6 +1574,10 @@ impl Simulation {
         for (name,m) in [("poisson",&self.poisson),("coupled",&self.coupled),("electron",&self.continuity[0]),("hole",&self.continuity[1])] {
             if let Some(gpu)=&m.gpu {for (k,v) in gpu.memory() {sizes.insert(format!("{name}.{k}"),v);}}
         }
+        #[cfg(feature="vulkan")]
+        if let Some((_,_,m))=&self.capacitance_stamps {
+            if let Some(gpu)=&m.gpu {for (k,v) in gpu.memory() {sizes.insert(format!("capacitance.{k}"),v);}}
+        }
         sizes
     }
 
@@ -1905,6 +1908,13 @@ impl Simulation {
         self.check_selected_device()?;
         anyhow::ensure!(self.heat.is_none(),"capacitance requires an isothermal operating point");
         let mut ac = self.small_signal();
+        let mobility=self.material.physics.mobility_model!=MobilityModel::Constant;
+        let recombination=self.recombines();
+        if let Some((m,r,matrix))=self.capacitance_stamps.take() {
+            if (m,r)==(mobility,recombination) {ac.matrix=matrix;}
+        }
+        ac.matrix.begin();
+        ac.matrix.profile=LinearProfile::default();
         let n = ac.matrix.pattern.n;
         let count = self.bias.len();
         let (_, tops) = self.assemble(true, None, Some(&mut ac));
@@ -1953,6 +1963,9 @@ impl Simulation {
         for (j, rhs) in ac.rhs.iter().enumerate() {
             for (i, value) in self.gauss_charges(Some((rhs, &ac.lift, j))).into_iter().enumerate() { matrix[i][j] = value; }
         }
+        // Classical volume stamps have the same order at every bias. Keep
+        // their symbolic factors and device allocations across a C–V sweep.
+        if !self.device.z.is_empty() {self.capacitance_stamps=Some((mobility,recombination,ac.matrix));}
         Ok(matrix)
     }
 
