@@ -7,15 +7,15 @@ use electronsim_core::sparse::Pattern;
 use std::collections::{BTreeMap,VecDeque};
 
 pub(super) struct Layout {
-    pub index:Vec<u32>, pub order:Vec<usize>, pub slots:Vec<usize>,
-    pub coarse_slots:Vec<usize>, pub coarse_entries:usize,
+    pub index:Vec<u32>, pub order:Vec<usize>, pub slots:Vec<u32>,
+    pub coarse_slots:Vec<u32>, pub coarse_entries:usize,
     pub longest:u32, pub patches:u32, pub fields:u32, pub factors:usize, pub front:Option<Fronts>, pub inverse_tiles:u32,
 }
 
 // Reverse Cuthill-McKee, separately in each connected component.
-fn bandwidth_order(rows:&[usize],neighbors:&[Vec<usize>],seen:&mut [bool]) -> Vec<usize> {
+fn bandwidth_order(rows:&[usize],neighbors:&Graph,seen:&mut [bool]) -> Vec<usize> {
     let mut seeds=rows.to_vec();
-    seeds.sort_by_key(|&i| neighbors[i].len());
+    seeds.sort_by_key(|&i| neighbors.row(i).len());
     let mut order=Vec::with_capacity(rows.len());
     let mut queue=VecDeque::new();
     for seed in seeds {
@@ -24,7 +24,8 @@ fn bandwidth_order(rows:&[usize],neighbors:&[Vec<usize>],seen:&mut [bool]) -> Ve
         queue.push_back(seed);
         while let Some(i)=queue.pop_front() {
             order.push(i);
-            for &j in &neighbors[i] {
+            for &j in neighbors.row(i) {
+                let j=j as usize;
                 if !seen[j] {seen[j]=true;queue.push_back(j);}
             }
         }
@@ -33,13 +34,49 @@ fn bandwidth_order(rows:&[usize],neighbors:&[Vec<usize>],seen:&mut [bool]) -> Ve
     order
 }
 
-fn neighbors(n:usize,edges:impl Iterator<Item=(usize,usize)>) -> Vec<Vec<usize>> {
-    let mut g=vec![vec![];n];
-    for (r,c) in edges.filter(|(r,c)| r!=c) {g[r].push(c);g[c].push(r);}
-    for v in &mut g {v.sort_unstable();v.dedup();}
-    let degrees:Vec<_>=g.iter().map(Vec::len).collect();
-    for v in &mut g {v.sort_by_key(|&j|degrees[j]);}
-    g
+// A volume has millions of short stencil rows. Build the symmetric graph
+// in two flat allocations; an allocation for every row dominates ordering
+// time even though only its few near neighbors enter the band.
+struct Graph {offsets:Vec<usize>,columns:Vec<u32>}
+impl Graph {
+    fn row(&self,i:usize) -> &[u32] {&self.columns[self.offsets[i]..self.offsets[i+1]]}
+}
+
+fn neighbors(n:usize,edges:impl Iterator<Item=(usize,usize)>+Clone) -> Graph {
+    let off_diagonal=edges.filter(|(r,c)| r!=c);
+    let mut ends=vec![0usize;n+1];
+    for (r,c) in off_diagonal.clone() {ends[r+1]+=1;ends[c+1]+=1;}
+    for i in 0..n {ends[i+1]+=ends[i];}
+    let mut cursor=ends[..n].to_vec();
+    let mut columns=vec![0u32;ends[n]];
+    for (r,c) in off_diagonal {
+        columns[cursor[r]]=c as u32;cursor[r]+=1;
+        columns[cursor[c]]=r as u32;cursor[c]+=1;
+    }
+    drop(cursor);
+    // The two directed Jacobian entries often record the same undirected
+    // edge. Remove duplicates in place, retaining ascending vertex IDs.
+    let mut write=0;
+    for i in 0..n {
+        let start=ends[i];
+        let end=ends[i+1];
+        ends[i]=write;
+        columns[start..end].sort_unstable();
+        let mut previous=u32::MAX;
+        for read in start..end {
+            let j=columns[read];
+            if j!=previous {columns[write]=j;write+=1;previous=j;}
+        }
+    }
+    ends[n]=write;
+    columns.truncate(write);
+    for pair in ends.windows(2) {
+        columns[pair[0]..pair[1]].sort_unstable_by_key(|&j| {
+            let i=j as usize;
+            (ends[i+1]-ends[i],j)
+        });
+    }
+    Graph {offsets:ends,columns}
 }
 
 fn append(index:&mut Vec<u32>,slot:usize,words:impl IntoIterator<Item=u32>) {
@@ -153,22 +190,23 @@ impl Layout {
             order.extend(bandwidth_order(rows,&graph,&mut seen));
             bands.push((start,rows.len(),0usize));
         }
+        drop(graph);
         let mut position=vec![0;n];
         let mut owner=vec![0;n];
         for (b,&(s,len,_)) in bands.iter().enumerate() {
             for i in s..s+len {position[order[i]]=i;owner[i]=b;}
         }
         let longest=bands.iter().map(|b|b.1).max().unwrap() as u32;
-        let mut coarse=Pattern::new(nf);
+        let mut coarse=Pattern::stencil(nf);
         let coarse_slots=if nf>0 {
-            pairs().map(|(r,c)|coarse.slot(field[r],field[c])).collect()
+            pairs().map(|(r,c)|coarse.slot(field[r],field[c]) as u32).collect()
         } else {vec![]};
         let cg=neighbors(nf,coarse.entries.iter().map(|&(r,c)|(r as usize,c as usize)));
         let co=bandwidth_order(&(0..nf).collect::<Vec<_>>(),&cg,&mut vec![false;nf]);
         let mut cf=vec![0;nf];
         for (i,&c) in co.iter().enumerate() {cf[c]=i;}
         let (starts,entries)=p.compressed(|r,c|(position[r as usize],position[c as usize] as u32));
-        let slots=entries.iter().map(|e|e.1 as usize).collect();
+        let slots=entries.iter().map(|e|e.1).collect();
         if nf>0 {bands.push((n,nf,0));}
         let all=|| starts.windows(2).enumerate().flat_map(|(r,w)|entries[w[0]..w[1]].iter().map(move |e|(r,e.0 as usize)))
             .chain(coarse.entries.iter().map(|&(r,c)|(n+cf[r as usize],n+cf[c as usize])));

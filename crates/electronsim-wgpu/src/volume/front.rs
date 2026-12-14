@@ -145,7 +145,7 @@ impl Fronts {
             (f.base+col*f.variables.len()+row) as u32
         }));
         let front=Fronts {levels:ranges,updates,work:workspace,factor_bytes,update_bytes,forward_bytes,backward_bytes};
-        Ok(Some(Layout {index,order,slots:(0..pattern.len()).collect(),coarse_slots:vec![],coarse_entries:0,
+        Ok(Some(Layout {index,order,slots:(0..pattern.len() as u32).collect(),coarse_slots:vec![],coarse_entries:0,
             longest:n as u32,patches:1,fields:0,factors,front:Some(front),inverse_tiles:0}))
     }
 }

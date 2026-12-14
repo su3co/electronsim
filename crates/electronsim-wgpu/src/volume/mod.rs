@@ -203,10 +203,10 @@ impl VolumeMatrix {
     fn record_factor(&self,values:&[f64],forward_rhs:bool,enc:&mut wgpu::CommandEncoder,times:&mut Timings) -> Result<()> {
         let l=&self.plan;
         ensure!(values.len()==l.slots.len(),"volume factor values must match the recorded matrix pattern");
-        let mut a:Vec<_>=l.slots.iter().map(|&k|values[k]).collect();
+        let mut a:Vec<_>=l.slots.iter().map(|&k|values[k as usize]).collect();
         let nnz=a.len();
         a.resize(nnz+l.coarse_entries,0.);
-        for (&slot,&val) in l.coarse_slots.iter().zip(values) {a[nnz+slot]+=val;}
+        for (&slot,&val) in l.coarse_slots.iter().zip(values) {a[nnz+slot as usize]+=val;}
         let gpu=&self.dev.gpu;
         gpu.queue.write_buffer(&self.buffers[1],0,bytes_of(&a));
         enc.clear_buffer(&self.buffers[2],0,None);
