@@ -12,7 +12,7 @@
 
 - Oscillator phase noise folds modulated flicker around each resolved harmonic. Fixed-step noisy transient propagates compiled branch-current noise correlations and can excite one named generator.
 
-- The planar and SOI builders accept nested mesh refinement. Each library length and corner now includes grid-scaled and measurement-transfer noise.
+- The planar and SOI builders accept nested mesh refinement, including local refinement at the gate overlaps. Each library length and corner now includes grid-scaled and measurement-transfer noise.
 
 - The typical 130 nm cards default to PSP-calibrated warm noise and cold shot and flicker noise transferred from measurements. The original device-grid spectra remain selectable.
 

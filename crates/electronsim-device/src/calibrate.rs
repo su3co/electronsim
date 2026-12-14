@@ -90,18 +90,21 @@ pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],n
         && frequencies.windows(2).all(|p|p[0]<p[1]),"expected positive, finite, strictly increasing frequencies");
     if let Some(cfg)=&noise {cfg.validate()?;}
     let divisions=section.structure.mesh_divisions;
-    ensure!(divisions>0,"mesh_divisions must be positive");
+    let overlap=section.structure.overlap_divisions;
+    ensure!(divisions>0 && overlap>0,"mesh_divisions and overlap_divisions must be positive");
     let r=section.access_ohm_um/(section.structure.width*1e4);
     let material=Material::silicon(t,&section.physics)?;
     let result=volts.par_iter().map(|&v| -> Result<_> {
         let begin=std::time::Instant::now();
         let mut model=section.clone();
         model.structure.mesh_divisions=1;
+        model.structure.overlap_divisions=1;
         let mut sim=model.build(material.clone(),Controls::default())?;
         sim.solve(&[0.;4])?;
         let mut effort=Effort::default();
         let (_,mut drop)=loaded(&mut sim,v,r,0.,&mut effort)?;
-        while model.structure.mesh_divisions<divisions {
+        while model.structure.mesh_divisions<divisions || model.structure.overlap_divisions<overlap {
+            model.structure.overlap_divisions=model.structure.overlap_divisions.saturating_mul(2).min(overlap);
             model.structure.mesh_divisions=model.structure.mesh_divisions.saturating_mul(2).min(divisions);
             let mut fine=model.build(material.clone(),Controls::default())?;
             fine.start_from_section(&sim);

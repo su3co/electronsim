@@ -34,7 +34,8 @@ def curve(temperature, tail_width, polarity="n", *, saturation_velocity_scale=1.
     """The drain current of the default 250 nm n-channel transistor (1 um
     wide) against its gate voltage, at 50 mV on the drain. Pass pocket_doping,
     pocket_reach and pocket_depth to add symmetric junction implants. Set
-    mesh_divisions=2 to halve every cell spacing on the same structure."""
+    mesh_divisions=2 to halve every cell spacing on the same structure, or
+    overlap_divisions=2 for the gate overlaps and near-surface silicon."""
     sign = 1 if polarity == "n" else -1
     return device.mosfet(temperature, [{"drain": sign * 0.05}] + device.sweep("gate", sign * GATE), polarity=polarity, physics={"tail_width": tail_width, "saturation_velocity_scale": saturation_velocity_scale}, **structure)
 

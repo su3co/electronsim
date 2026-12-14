@@ -77,6 +77,7 @@ the contacts `source`, `drain`, `gate` and `body`:
 | `gate_barrier` | work function of the gate above the electron affinity of silicon (V) | doped polysilicon |
 | `width` | width of the transistor | 1e-4 |
 | `surface_spacing`, `junction_spacing`, `growth`, `coarsest` | the graded grid | |
+| `overlap_divisions` | Minimum subdivisions of the graded x intervals across each gate overlap and one junction spacing to either side, and of the silicon y intervals touching the first two junction spacings below the surface. Powers of two give nested local meshes during continuation. | 1 |
 | `mesh_divisions` | Positive integer subdivisions of every cell in both directions, including the oxide. The original lines and contacts are preserved. | 1 |
 
 `device.soi(temperature, bias, **structure)` builds a film with contacts
