@@ -63,6 +63,7 @@ def wire(temp,curve=None,backend="cpu"):
                           gate_length=length,width=width,height=height,oxide_thickness=tox,controls=dict(device=backend))
             logs=r.log10_current("drain")
             window=(logs>-13)&(logs<-10)
+            transfers=[(gate,r)]
             if window.sum()<5:
                 # The no-tail thermal transition can be narrower than the
                 # coarse gate grid. Resolve the same current window locally.
@@ -71,6 +72,7 @@ def wire(temp,curve=None,backend="cpu"):
                 fine=np.linspace(gate[lo],gate[hi],65)
                 local=device.wire(t,device.sweep("gate",fine,drain=.01),physics=dict(tail_width=tail),
                                   gate_length=length,width=width,height=height,oxide_thickness=tox,controls=dict(device=backend))
+                transfers.append((fine,local))
                 x,y=local.log10_current("drain"),fine
                 inside=(x>-13)&(x<-10)
             else:
@@ -78,27 +80,35 @@ def wire(temp,curve=None,backend="cpu"):
             if inside.sum()<2:
                 raise ValueError("unresolved wire swing in the selected current window")
             swing=np.polyfit(x[inside],y[inside],1)[0]*1e3
-            rows.extend((t,tail,g,v,pt["effort"]["retries"]) for g,v,pt in zip(gate,logs,r.points))
-            retries=sum(point["effort"]["retries"] for point in r.points)
+            retries=0
+            for gates,result in transfers:
+                counts=[point["effort"]["retries"] for point in result.points]
+                rows.extend((t,tail,g,log,count,sign) for g,log,count,sign in
+                            zip(gates,result.log10_current("drain"),counts,np.sign(result.current("drain"))))
+                retries+=sum(counts)
             print(t,"K tail eV",tail,"grid",r.grid,"swing mV/dec",swing,"electrostatic estimate",
                   1e3*np.log(10)*8.617333262e-5*t/coupling,"lambda nm",scale*1e7,
-                  "transfer points",len(r),"log10 current range",logs.min(),logs.max(),"retries",retries,flush=True)
+                  "transfer points",sum(len(sweep) for _,sweep in transfers),"log10 current range",logs.min(),logs.max(),"retries",retries,flush=True)
             if t==.1 and retries:
                 raise ValueError(f"the 0.1 K transfer needed {retries} retried steps")
     if curve:
-        np.savetxt(curve,rows,delimiter=",",header="K,tail_eV,Vgate,log10_abs_Id_A,retries",comments="")
+        np.savetxt(curve,rows,delimiter=",",header="K,tail_eV,Vgate,log10_abs_Id_A,retries,sign_Id",comments="")
 
 
 def compare_curves(reference,candidate):
-    """Compare signed bias coordinates and log-current magnitudes from two wire runs."""
+    """Compare every saved current above the cutoff, including the refined swing sweep."""
     a,b=[np.loadtxt(path,delimiter=",",skiprows=1,ndmin=2) for path in (reference,candidate)]
-    if a.shape!=b.shape or a.shape[1]!=5 or not a.size:
-        raise ValueError("wire transfers must contain the same five-column bias grid")
+    if a.shape!=b.shape or a.shape[1] not in (5,6) or not a.size:
+        raise ValueError("wire transfers must contain the same bias grid and current columns")
     np.testing.assert_array_equal(a[:,:3],b[:,:3])
     if np.isnan(a[:,3]).any() or np.isnan(b[:,3]).any() or np.any(a[:,4]!=0) or np.any(b[:,4]!=0):
         raise ValueError("wire transfer has an invalid current or a retried step")
+    if a.shape[1]==5:
+        print("Legacy five-column curves record only current magnitudes.")
     for t in np.unique(a[:,0]):
         select=(a[:,0]==t)&(np.maximum(a[:,3],b[:,3])>-30)
+        if a.shape[1]==6 and (not np.all(abs(a[select,5])==1) or not np.array_equal(a[select,5],b[select,5])):
+            raise ValueError(f"the wire drain current changed sign at {t} K")
         delta=abs(np.expm1(np.log(10)*(b[select,3]-a[select,3])))
         if not delta.size or not np.all(delta<=1e-8):
             raise ValueError(f"wire currents exceed the relative tolerance or no current is above 1e-30 A at {t} K")
