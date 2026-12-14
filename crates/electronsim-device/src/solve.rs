@@ -298,6 +298,7 @@ pub struct StepProfile {
 pub struct Simulation {
     pub(crate) neutral_seconds:f64,
     pub(crate) mobility_table_seconds:f64,
+    trace_steps:bool,
     pub(crate) step_profiles:Vec<StepProfile>,
     pub device: Device,
     pub geometry: Geometry,
@@ -433,6 +434,7 @@ impl Simulation {
         }).collect();
         let quantum_lines = if material.physics.quantum { crate::quantum::Line::build(&device, &geometry) } else { vec![] };
         let mut sim = Simulation {
+            trace_steps:std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some(),
             step_profiles:vec![],neutral_seconds:0.,mobility_table_seconds:0.,
             state: State { psi: vec![0.0; nn], phi: [vec![0.0; nn], vec![0.0; nn]] },
             bias: vec![0.0; device.contacts.len()],
@@ -1544,7 +1546,8 @@ impl Simulation {
         while at < 1.0 {
             let next = (at + piece).min(1.0);
             let target: Vec<f64> = from.iter().zip(to).map(|(a, b)| a + (b - a) * next).collect();
-            let timing=self.controls.profile.then(|| (std::time::Instant::now(),self.linear_profile()));
+            let timing=(self.controls.profile || self.trace_steps).then(|| (std::time::Instant::now(),self.linear_profile()));
+            if self.trace_steps {eprintln!("attempt {:?} -> {:?}",self.bias,target);}
             let saved = (self.state.clone(), self.bias.clone());
             let old_shift = self.material.physics.quantum.then(|| self.shift.clone());
             let predicted = self.predict(&target);
@@ -1567,8 +1570,10 @@ impl Simulation {
                 linear.linear_solves-=old.linear_solves;
                 linear.krylov_iterations-=old.krylov_iterations;
                 linear.newton_iterations-=old.newton_iterations;
-                self.step_profiles.push(StepProfile {bias:target.clone(),requested:next==1.,accepted:solved.is_ok(),
-                    seconds:start.elapsed().as_secs_f64(),linear});
+                let step=StepProfile {bias:target.clone(),requested:next==1.,accepted:solved.is_ok(),
+                    seconds:start.elapsed().as_secs_f64(),linear};
+                if self.trace_steps {eprintln!("device step {}",serde_json::to_string(&step)?);}
+                if self.controls.profile {self.step_profiles.push(step);}
             }
             match solved {
                 Ok(rounds) => {

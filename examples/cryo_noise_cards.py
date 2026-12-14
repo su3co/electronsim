@@ -1,6 +1,8 @@
 """Extract SG13G2 130 nm channel and oxide-trap spectra from a calibrated section."""
 import argparse
 import json
+import os
+from time import perf_counter
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -21,7 +23,10 @@ def grid(section,pol,t,vd):
     v=np.zeros((len(GATES),4))
     v[:,0]=sign*vd; v[:,1]=sign*GATES
     resistance=section["access_ohm_um"]/(section["structure"]["width"]*1e4)
+    start=perf_counter()
     current=device.grid_current(section,t,v)
+    if "ELECTRONSIM_DEVICE_STEP_LOG" in os.environ:
+        print("external contact current solve, seconds",perf_counter()-start,flush=True)
     drop=resistance*current
     bias=[dict(drain=d-shift,gate=g-section["barrier_shift"],source=shift,body=0.)
           for (d,g,_,_),shift in zip(v,drop)]
@@ -289,6 +294,7 @@ if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--transfer-family",type=Path,metavar="CARDS",help="calibrate the other lengths and process corners from this typical card directory")
     p.add_argument("--sections",type=Path)
+    p.add_argument("--profile",action="store_true",help="print the time, factor and Newton counts of each bias attempt")
     p.add_argument("--mesh-divisions",type=int,default=1,help="split every graded interval along both axes")
     p.add_argument("--drain",type=float,choices=DRAINS,help="extract only this drain magnitude")
     p.add_argument("--check-mesh",nargs=2,type=Path,metavar=("COARSE","FINE"),help="check saved spectra against the 5 percent halving gate")
@@ -301,6 +307,8 @@ if __name__=="__main__":
     p.add_argument("--compare",action="store_true",help="compare the committed card with the kit's PSP model at 300 K")
     p.add_argument("--bias-report",action="store_true",help="print both noise descriptions at |Vgs|=0.8 V")
     a=p.parse_args()
+    if a.profile:
+        os.environ["ELECTRONSIM_DEVICE_STEP_LOG"]="1"
     if a.check_mesh:
         if a.temperature is None:
             p.error("--check-mesh requires --temperature")
