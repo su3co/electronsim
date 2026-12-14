@@ -197,7 +197,7 @@ impl Gpu {
         };
         let info = info_of(api, index, &adapter);
         if !info.double {
-            bail!("{} ({}) has no double precision, which the equations of a circuit need: its analyses run on the CPU", info.name, api.name());
+            bail!("{} ({}) has no shader double precision, required for this solver", info.name, api.name());
         }
         if !adapter.features().contains(wgpu::Features::IMMEDIATES) || info.max_storage_buffers < 8 || info.max_immediates < 32 {
             bail!("{} ({}) lacks what the kernel uses (immediates, eight storage buffers)", info.name, api.name());

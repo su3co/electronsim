@@ -144,7 +144,7 @@ def cost(target,solver,backend="cpu",patch_size=8,largest_gib=None):
     stages["driver_seconds"]=start-PROCESS_START
     print("whole run",json.dumps(dict(wall=wall,accounted=sum(stages.values()),stages=stages,
           equilibrium=profile["equilibrium"],steps=profile["bias_steps"],device_buffers=profile.get("device_buffers",{}))),flush=True)
-    print("target",target,"grid",r.grid,"points",int(np.prod(r.grid)),"spacing nm",spacing,
+    print("target",target,"device",backend,"grid",r.grid,"points",int(np.prod(r.grid)),"spacing nm",spacing,
           "solver requested",solver,"drain A",r.current("drain")[0],"seconds including equilibrium",perf_counter()-start,
           "bias profile",r.linear_profile()[0],flush=True)
 
