@@ -237,7 +237,10 @@ impl Simulation {
                 // test voltage grows as 1/ω while their charge response is finite.
                 if net.controlled() {
                     for (i,&r) in sim.psi_index.iter().enumerate() {
-                        if r!=NONE {units[r]=iw.im.ln()+sim.device.width.ln()+sim.diagonal[i].ln();}
+                        if r!=NONE {
+                            let c=iw.im*sim.device.width*sim.diagonal[i];
+                            units[r]=if c>0. && c.is_finite() {c.ln()} else {iw.im.ln()+sim.device.width.ln()+sim.diagonal[i].ln()};
+                        }
                     }
                 }
                 let weight=net.solve(&lift,&units,true,&mut adjoint)?;
