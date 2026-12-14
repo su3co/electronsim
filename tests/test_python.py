@@ -526,3 +526,13 @@ def test_one_transient_noise_source_drives_only_its_own_branch():
     assert np.std(r["v(y)"])>0
     with pytest.raises(RuntimeError,match="unknown transient noise source"):
         c.transient_noise(1e-6,1e-4,source="r3:thermal")
+
+
+@pytest.mark.skipif(not os.environ.get("IHP_PDK"),reason="set IHP_PDK for the PSP noise current probe")
+def test_a_compiled_noise_current_drives_both_correlated_terminals():
+    from transient_noise import psp_probe
+    source="x1.nsg13_lv_nmos:igig"
+    ratios=psp_probe(4,25e-12,source)
+    for node in ["v(out)","v(gateout)"]:
+        mean,se=ratios[source,node]
+        assert abs(mean-1.)<4*se

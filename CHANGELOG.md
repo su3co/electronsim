@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Oscillator phase noise folds modulated flicker around each resolved harmonic. Fixed-step noisy transient propagates compiled branch-current noise correlations and can excite one named generator.
+
 - The typical 130 nm cards default to PSP-calibrated warm noise and cold shot and flicker noise transferred from measurements. The original device-grid spectra remain selectable.
 
 - Optional level-1 terminal charges (`capmod=1`) and iterative oscillator phase vectors.

@@ -49,7 +49,7 @@ except its bipolar transistors, which are VBIC models.
 | DC sweep, one or two sources | yes |
 | AC | yes |
 | Transient, trapezoidal, adaptive | yes |
-| Transient noise | fixed-step white and band-limited flicker generators, seeded CPU ensembles. With the SG13G2 PSP model the ensembles are about 4% low in variance against the periodic analyses (open) |
+| Transient noise | fixed-step white and band-limited flicker generators, seeded CPU ensembles, individual generator selection, and the correlated current of compiled noise probes |
 | Gear integration | yes, variable-step BDF2 |
 | Noise with per-device contributions | yes |
 | Transfer function | yes |

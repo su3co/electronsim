@@ -126,6 +126,8 @@ impl Engine {
                 tr.iterations+=self.newton(&mut x,ld,self.ckt.options.itl4.max(30))
                     .with_context(|| format!("noise predictor at {time} s"))?;
                 sources=self.transient_sources(&x,low,high)?;
+                self.save_noise_probe_bias(&x);
+                ld.noise_corrector=true;
             }
             rhs.fill(0.);
             for i in selected.clone() {

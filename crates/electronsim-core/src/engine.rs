@@ -140,11 +140,22 @@ struct OsdiElem {
 #[derive(Debug)]
 struct OsdiState {
     inst: osdi::Instance,
+    /// Compiled models can omit terms driven by a noise-only branch current
+    /// from their large-signal residual, while retaining its Jacobian column.
+    probes: Vec<NoiseProbe>,
     /// The local iterate at which the small-signal Jacobians, the noise and
     /// the operating-point variables in `inst` were evaluated.
     small_at: Option<Vec<f64>>,
     /// What the model's evaluation returned (limiting, a stop it asks for).
     ret: u32,
+}
+
+#[derive(Debug)]
+struct NoiseProbe {
+    local: usize,
+    bias: f64,
+    displacement: f64,
+    charge_entries: Vec<(usize,usize)>,
 }
 
 /// From this many compiled models on, their evaluations of one load run on
@@ -186,6 +197,12 @@ impl OsdiElem {
         for (l, g) in self.glob.iter().enumerate() {
             st.inst.x[l] = if *g < 0 { 0.0 } else { x[*g as usize] };
         }
+        if ld.noise_corrector {
+            for probe in &mut st.probes {
+                probe.displacement=st.inst.x[probe.local]-probe.bias;
+                st.inst.x[probe.local]=probe.bias;
+            }
+        }
         let mut flags = CALC_RESIST_RESIDUAL | CALC_RESIST_JACOBIAN | CALC_RESIST_LIM_RHS | ENABLE_LIM;
         if ld.init {
             flags |= INIT_LIM;
@@ -205,6 +222,19 @@ impl OsdiElem {
         } else {
             // J + a0 dq/dx; the currents of the charges follow from the integration rule, in the engine
             st.inst.load_tran(ld.a0);
+            // Keep the full G+a0*C columns on the left, with the intercept
+            // evaluated at the predicted probe current. Charge history must
+            // also include the corresponding C times the current increment.
+            if ld.noise_corrector && st.probes.iter().any(|p| !p.charge_entries.is_empty()) {
+                st.inst.load_capacitances();
+                for p in &st.probes {
+                    for &(row,k) in &p.charge_entries {
+                        let dq=st.inst.jac_react[k]*p.displacement;
+                        st.inst.q[row]+=dq;
+                        st.inst.rhs[row]+=ld.a0*dq;
+                    }
+                }
+            }
         }
     }
 
@@ -353,6 +383,7 @@ pub struct Load {
     /// The operating point that starts a transient: sources take the value
     /// of their waveform at time zero.
     pub tran_op: bool,
+    pub(crate) noise_corrector: bool,
 }
 
 impl Load {
@@ -362,7 +393,7 @@ impl Load {
     }
 
     pub fn dc(gmin: f64) -> Load {
-        Load { dc: true, a0: 0.0, a2: 0.0, trap: false, time: 0.0, src_scale: 1.0, gmin, gshunt: 0.0, init: false, uic: false, tran_op: false }
+        Load { dc: true, a0: 0.0, a2: 0.0, trap: false, time: 0.0, src_scale: 1.0, gmin, gshunt: 0.0, init: false, uic: false, tran_op: false, noise_corrector: false }
     }
 }
 
@@ -509,7 +540,9 @@ impl Engine {
                     }
                     let slots = inst.entries.iter().map(|(r, c)| slot(&mut pat, glob[*r], glob[*c])).collect();
                     let charge = inst.charged.iter().map(|l| (*l, state())).collect();
-                    Elem::Osdi(Box::new(OsdiElem { name: d.name.clone(), glob, slots, charge, state: std::cell::RefCell::new(OsdiState { inst, small_at: None, ret: 0 }) }))
+                    let probes=inst.internals.iter().filter(|i| i.is_flow && inst.noise.iter().any(|s| s.p==i.local || s.n==i.local))
+                        .map(|i| NoiseProbe {local:i.local,bias:0.,displacement:0.,charge_entries:inst.capacitance_column(i.local)}).collect();
+                    Elem::Osdi(Box::new(OsdiElem { name: d.name.clone(), glob, slots, charge, state: std::cell::RefCell::new(OsdiState { inst, probes, small_at: None, ret: 0 }) }))
                 }
                 Kind::Resistor { a, b, r, tc1, tc2 } => {
                     let dt = temp - tnom;
@@ -1628,6 +1661,16 @@ impl Engine {
             }
         }
         rhs
+    }
+
+    pub(crate) fn save_noise_probe_bias(&mut self,x:&[f64]) {
+        for e in &mut self.elems {
+            if let Elem::Osdi(o)=e {
+                for p in &mut o.state.get_mut().probes {
+                    p.bias=x[o.glob[p.local] as usize];
+                }
+            }
+        }
     }
 
     /// The noise sources of the circuit at the operating point `x`.

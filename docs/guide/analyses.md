@@ -314,8 +314,7 @@ of its level and a slope of −0.985 ± 0.009. The end-of-hold variance of the
 switched capacitor is 0.962 ± 0.045 of the sampled-noise result. For the
 clock buffer above, ensembles on a 768-step mesh give 213.4 ± 5.5, 95.5 ± 1.9
 and 21.2 ± 0.5 fs with the device-grid selection at 300, 77 and 4.2 K. Edge jitter on the same
-mesh gives 211.1, 94.1 and 20.4 fs. With PSP on a 1,024-step mesh the ensemble
-gives 251.6 ± 4.3 fs against 261.8 fs, 2.4 standard errors low.
+mesh gives 211.1, 94.1 and 20.4 fs. With the measurement-transfer cards the clock gives 260.6 ± 4.1 fs against 254.4 fs at 300 K (80 runs, 2,048 steps), and 152.0 ± 2.2 fs against 151.8 fs at 4.2 K (48 runs, 1,024 steps).
 
 The `ring` case measures timing error over one to sixteen periods. The
 prediction integrates the generator's finite-band spectrum through the
@@ -325,13 +324,13 @@ the one-period measured/predicted variance ratios are 0.985 ± 0.015,
 1.007 ± 0.013 and 1.009 ± 0.013 at 300, 77 and 4.2 K. The corresponding
 sixteen-period ratios are 1.011 ± 0.073, 0.981 ± 0.045 and 0.992 ± 0.049.
 
-With the kit's PSP model the ensembles come out low. The ring at 300 K with
-256 runs gives 0.988 ± 0.011 after one period with the full flicker band and
-0.956 ± 0.010 with the band limited to 100 MHz, and the clock figure above is
-2.4 standard errors low. Transient noise with PSP is about 4% low in variance
-against the periodic analyses. The cause is open. PSP carries the part of its
-channel noise that is correlated with the induced gate noise through a probe
-of the noise branch current, which the cards do not have.
+The kit's PSP model routes correlated drain and gate noise through an internal
+current probe. Its compiled Jacobian retains the drain-current derivative,
+while its large-signal residual omits that term. The stochastic corrector
+uses the Jacobian column about the predicted probe current, including its
+charge contribution. In `examples/transient_noise.py psp-probe`, exciting
+only `igig` gives 0.977 ± 0.016 and 0.983 ± 0.016 of the ordinary AC drain
+and gate current spectra over 50–500 MHz (16 runs, 25 ps).
 
 ## Oscillator phase noise
 

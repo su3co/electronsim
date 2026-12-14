@@ -935,6 +935,18 @@ impl Instance {
         unsafe { (self.d().load_residual_react)(inst, model, q) };
     }
 
+    pub(crate) fn capacitance_column(&self, local:usize) -> Vec<(usize,usize)> {
+        let d=self.d();
+        self.entries.iter().enumerate().filter(|(k,(_,c))| *c==local &&
+            unsafe { (*d.jacobian_entries.add(*k)).react_ptr_off!=abi::NONE })
+            .map(|(k,&(r,_))| (r,k)).collect()
+    }
+
+    pub(crate) fn load_capacitances(&mut self) {
+        self.jac_react.fill(0.);
+        unsafe { (self.d().load_jacobian_react)(self.inst_ptr(),self.model_ptr(),1.); }
+    }
+
     /// After an evaluation: the resistive Jacobian in `jac` and the reactive
     /// one (`dq/dx`) in `jac_react`, for the small-signal analyses.
     pub fn load_small_signal(&mut self) {

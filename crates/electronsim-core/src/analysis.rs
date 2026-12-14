@@ -473,7 +473,7 @@ impl Engine {
             let gear = o.method == "gear" && xprev.is_some();
             let ld = if gear {
                 Load::gear(h, xprev.as_ref().unwrap().1, t + h, o.gmin)
-            } else { Load { dc: false, a2: 0.0, a0: if trap { 2.0 / h } else { 1.0 / h }, trap, time: t + h, src_scale: 1.0, gmin: o.gmin, gshunt: 0.0, init: false, uic: false, tran_op: false } };
+            } else { Load { dc: false, a2: 0.0, a0: if trap { 2.0 / h } else { 1.0 / h }, trap, time: t + h, src_scale: 1.0, gmin: o.gmin, gshunt: 0.0, init: false, uic: false, tran_op: false, noise_corrector: false } };
             match self.newton(&mut xn, ld, o.itl4.max(10)) {
                 Err(e) => {
                     res.rejected += 1;

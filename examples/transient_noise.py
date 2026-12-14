@@ -141,7 +141,7 @@ def clock(temp, model, runs, cycles, steps):
           "periodic analysis %.3f" % (reference*1e15), flush=True)
 
 
-def psp_probe(runs, step):
+def psp_probe(runs, step, selected=None):
     # The ideal gate supply absorbs induced gate current. The sense source
     # in the drain branch sees both the correlated drain path of igig and
     # the uncorrelated idid generator. Each is excited separately.
@@ -163,22 +163,32 @@ Hgate gateout 0 Vg 1'''
         return c.noise(node,"vg","lin",int(band.sum()),bins[band][0],bins[band][-1])
     drain,gate=reference("out"),reference("gateout")
     print("stationary PSP, drain V",float(c.op()["v(d)"]),"step s",step,"runs",runs)
+    results={}
     for k in drain.names:
         if not k.startswith("onoise(") or not np.any(drain[k]>0):
             continue
         source=k[7:-1]
+        if selected is not None and source!=selected:
+            continue
         signals=["v(out)"]
         if source.endswith(":igig"):
             signals.append("v(gateout)")
-        batch=c.noise_ensemble(runs,step,(8*n+128)*step,signals=signals,seed=924,tstart=128*step,
+        probes=[name for name in c.op().names if "#noi)" in name or "#flow(noii)" in name] if source.endswith(":igig") else []
+        batch=c.noise_ensemble(runs,step,(8*n+128)*step,signals=signals+probes,seed=924,tstart=128*step,
                                fmin=1e4,source=source)
         if batch.failed:
             raise ValueError(batch.failed[:3])
+        for probe in probes:
+            print(source,probe,"rms",np.sqrt(np.mean(batch[probe]**2)),flush=True)
         for node,ref in zip(signals,[drain,gate]):
             _,levels=welch(batch[node],step,n)
             ratios=np.mean(levels[:,band]/ref[k],axis=1)
-            print(source,node,"50–500 MHz PSD ratio %.4f +- %.4f" % summary(ratios),
+            results[source,node]=summary(ratios)
+            print(source,node,"50–500 MHz PSD ratio %.6g +- %.3g" % results[source,node],
                   "mean reference PSD",np.mean(ref[k]),flush=True)
+    if not results:
+        raise ValueError(f"no active PSP source matching {selected!r}")
+    return results
 
 
 if __name__ == "__main__":
@@ -191,12 +201,13 @@ if __name__ == "__main__":
     p.add_argument("--steps", type=int, help="time steps in each period (ring 384, clock 768)")
     p.add_argument("--fmin", type=float, default=1e5, help="lowest flicker corner of the ring runs, Hz")
     p.add_argument("--fmax", type=float, help="highest flicker corner of the ring runs, Hz (default: half the sampling rate)")
+    p.add_argument("--source",help="restrict psp-probe to one device:kind")
     p.add_argument("--step",type=float,default=25e-12,help="stationary PSP probe time step in seconds")
     a = p.parse_args()
     if a.case in ("ring", "clock", "psp-probe") and not os.environ.get("IHP_PDK"):
         print("Skipped: set IHP_PDK to the SG13G2 kit directory.")
     elif a.case == "psp-probe":
-        psp_probe(a.runs,a.step)
+        psp_probe(a.runs,a.step,a.source)
     elif a.case == "ring":
         ring(a.temperature, a.model, a.runs, a.cycles or 128, a.steps or 384, a.fmin, a.fmax)
     elif a.case == "clock":
