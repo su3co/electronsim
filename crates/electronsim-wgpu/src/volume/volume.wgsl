@@ -11,15 +11,15 @@ var<immediate> p:Params;
 @group(0) @binding(6) var<storage,read_write> ctl:array<atomic<u32>>;
 // FACTOR_PAGES
 fn get_lu(i:u32)->f64 {
-    let slot=i%idx[7];
-    switch i/idx[7] {
+    let slot=i%FACTOR_PAGE_SIZE;
+    switch i/FACTOR_PAGE_SIZE {
         // READ_PAGES
         default: {return lu[slot];}
     }
 }
 fn set_lu(i:u32,value:f64) {
-    let slot=i%idx[7];
-    switch i/idx[7] {
+    let slot=i%FACTOR_PAGE_SIZE;
+    switch i/FACTOR_PAGE_SIZE {
         // WRITE_PAGES
         default: {lu[slot]=value;}
     }
@@ -107,6 +107,7 @@ fn substitute(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_inde
     let size=desc(b,1u);let bw=desc(b,2u);let base=desc(b,3u);let stride=2u*bw+1u;
     let vecbase=select(3u*p.n,p.n,p.mode==2u)+desc(b,0u);
     if stopped() || p.first>=size {return;}
+    if bw>=15u && bw<=512u && size>=32u {block_substitution(lane,size,bw,base,vecbase);return;}
     let end=min(p.last,size);
     let limit=end+min(size-end,bw);
     let fits_window=limit-p.first<=1024u;
@@ -362,5 +363,84 @@ fn trailing_tiles(@builtin(workgroup_id) gid:vec3<u32>,@builtin(num_workgroups) 
         var value=get_lu(slot);
         for(var k=0u;k<TILE;k++) {value-=left_tile[lane.x+TILE*k]*right_tile[k+TILE*lane.y];}
         set_lu(slot,value);
+    }
+}
+
+// Invert only the small diagonal triangular blocks after factorization.
+// Off-block L and U remain in the original band. The inverse of unit L
+// has an implicit unit diagonal, so both inverses fit in the same slots.
+@compute @workgroup_size(16)
+fn invert_diagonal(@builtin(workgroup_id) id:vec3<u32>,@builtin(num_workgroups) dims:vec3<u32>,@builtin(local_invocation_index) col:u32) {
+    let tile=id.x+id.y*dims.x;
+    let b=select(tile/p.last,p.patches,p.mode==1u);
+    if b>=p.patches+select(0u,1u,p.fields>0u) {return;}
+    let first=(tile%p.last)*16u;
+    let size=desc(b,1u);let bw=desc(b,2u);let base=desc(b,3u);let stride=2u*bw+1u;
+    if first>=size || bw<15u || bw>512u || size<32u {return;}
+    let length=min(16u,size-first);
+    for(var i=0u;i<length;i++) {
+        var value=0.0lf;
+        if col<length {value=get_lu(base+(first+col)*stride+bw+i-col);}
+        left_tile[i+16u*col]=value;
+    }
+    workgroupBarrier();
+    // Each lane solves the two triangular equations for one unit column.
+    var lo:array<f64,16>;var hi:array<f64,16>;
+    for(var k=0u;k<length;k++){
+        var x=select(0.0lf,1.0lf,k==col);
+        for(var j=0u;j<k;j++) {x-=left_tile[k+16u*j]*lo[j];}
+        lo[k]=x;
+        let i=length-1u-k;
+        var y=select(0.0lf,1.0lf,i==col);
+        for(var j=i+1u;j<length;j++) {y-=left_tile[i+16u*j]*hi[j];}
+        hi[i]=y/left_tile[i+16u*i];
+    }
+    if col<length {
+        for(var i=0u;i<length;i++) {set_lu(base+(first+col)*stride+bw+i-col,select(hi[i],lo[i],i>col));}
+    }
+}
+
+// Apply a diagonal inverse in parallel, then update its adjacent band.
+// Reverse substitution pads the last tile at the high end of the matrix;
+// the same 512-entry ranges can therefore be used in both directions.
+fn block_substitution(lane:u32,size:u32,bw:u32,base:u32,vecbase:u32) {
+    let stride=2u*bw+1u;
+    let reverse=p.k==1u;
+    let pad=select(0u,(16u-size%16u)%16u,reverse);
+    let stop=size+pad;
+    let end=min(p.last,stop);
+    let limit=min(stop,end+bw);
+    for(var t=p.first+lane;t<limit;t+=64u) {
+        if t>=pad {window[t-p.first]=v[vecbase+select(t,stop-1u-t,reverse)];}
+    }
+    workgroupBarrier();
+    for(var block=p.first;block<end;block+=16u) {
+        let low=max(block,pad);let high=min(block+16u,stop);
+        let t=low+lane;
+        var x=0.0lf;
+        if t<high {
+            let i=select(t,stop-1u-t,reverse);
+            for(var j=low;j<=t;j++) {
+                let c=select(j,stop-1u-j,reverse);
+                let a=select(get_lu(base+c*stride+bw+i-c),1.0lf,!reverse && t==j);
+                x+=a*window[j-p.first];
+            }
+        }
+        workgroupBarrier();
+        if t<high {window[t-p.first]=x;}
+        workgroupBarrier();
+        for(var row=high+lane;row<min(limit,high+bw);row+=64u) {
+            let i=select(row,stop-1u-row,reverse);
+            var y=window[row-p.first];
+            for(var j=max(low,row-min(row,bw));j<high;j++) {
+                let c=select(j,stop-1u-j,reverse);
+                y-=get_lu(base+c*stride+bw+i-c)*window[j-p.first];
+            }
+            window[row-p.first]=y;
+        }
+        workgroupBarrier();
+    }
+    for(var t=p.first+lane;t<limit;t+=64u) {
+        if t>=pad {v[vecbase+select(t,stop-1u-t,reverse)]=window[t-p.first];}
     }
 }

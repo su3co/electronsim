@@ -66,6 +66,10 @@ impl Layout {
             if stage=="factor" {
                 let square=(size-bw)*bw*bw + bw*bw.saturating_sub(1)*(2*bw).saturating_sub(1)/6;
                 add("factor",8*size+16*tail+24*square);
+                if (15..=512).contains(&bw) && size>=32 {
+                    let last=size%16;
+                    add("invert_diagonal",16*((size/16)*256+last*last));
+                }
             } else {
                 let name=if self.fields==0 {"direct_substitute"} else if i==self.patches as usize {"coarse_substitute"} else {"patch_substitute"};
                 add(name,(40*size+48*tail)*if self.fields==0 {1} else {applications});

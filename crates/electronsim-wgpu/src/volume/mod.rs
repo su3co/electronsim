@@ -11,10 +11,11 @@ use pattern::Layout;
 use std::{collections::BTreeMap,sync::{Arc,atomic::{AtomicUsize,Ordering}}};
 
 const INDIRECT_BYTES:u64=7*3*4;
+fn page_bytes(gpu:&Gpu) -> u64 {gpu.info.max_buffer.min(u64::from(u32::MAX)*8)/16*16}
 fn tiles(n:u64) -> u32 {n.div_ceil(256).min(512) as u32}
 
 const SHADER:&str=include_str!("volume.wgsl");
-const NAMES:[&str;15]=["scatter","factor","matvec","restrict_rhs","lift","substitute","rotate","schedule","partial_dot","finish_dot","project","publish_column","diagonal_tile","panel_tiles","trailing_tiles"];
+const NAMES:[&str;16]=["scatter","factor","matvec","restrict_rhs","lift","substitute","rotate","schedule","partial_dot","finish_dot","project","publish_column","diagonal_tile","panel_tiles","trailing_tiles","invert_diagonal"];
 
 pub struct VolumeDevice {
     profile:bool, isolated:bool, gpu:Gpu, factor_pages:usize, layout:wgpu::BindGroupLayout, pipelines:Vec<wgpu::ComputePipeline>,
@@ -31,7 +32,7 @@ impl VolumeDevice {
         // A storage binding can be much smaller than device memory. Factor
         // pages span bindings; the same pivot indices still address the LU.
         let factor_pages=(gpu.info.max_storage_buffers as usize-6).min(4);
-        let mut source=SHADER.to_string();
+        let mut source=SHADER.replace("FACTOR_PAGE_SIZE",&format!("{}u",page_bytes(&gpu)/8));
         let mut declarations=String::new();
         let mut read=String::new();
         let mut write=String::new();
@@ -64,11 +65,10 @@ pub struct VolumeMatrix {
 
 impl VolumeMatrix {
     fn layout(dev:&VolumeDevice,p:&Pattern,groups:Option<&[usize]>) -> Result<(Layout,Vec<u64>)> {
-        let mut plan=Layout::new(p,groups)?;
+        let plan=Layout::new(p,groups)?;
         let n=p.n as u64;
         let gpu=&dev.gpu;
-        let page_bytes=gpu.info.max_buffer.min(u64::from(u32::MAX)*8)/16*16;
-        plan.index[7]=(page_bytes/8) as u32;
+        let page_bytes=page_bytes(gpu);
         let factor_bytes=plan.factors as u64*8;
         ensure!(factor_bytes<=page_bytes*dev.factor_pages as u64,
             "patch factors need {factor_bytes} bytes on {} ({} bindings of {page_bytes} bytes)",gpu.info.name,dev.factor_pages);
@@ -164,6 +164,12 @@ impl VolumeMatrix {
             for first in (0..l.longest.max(l.fields)).step_by(32) {
                 ops.push(Dispatch::new(1,self.params(0,first,first+32,0),l.patches+u32::from(l.fields>0),None));
             }
+        }
+        let tiles=l.longest.div_ceil(16);
+        ops.push(Dispatch::new(15,self.params(0,0,tiles,0),l.patches*tiles,None));
+        if l.fields!=0 {
+            let tiles=l.fields.div_ceil(16);
+            ops.push(Dispatch::new(15,self.params(0,0,tiles,1),tiles,None));
         }
         times.record(self,&mut enc,&ops)?;
         let status=gpu.submit_and_read(enc,&[(&self.buffers[6],0,4)])?;

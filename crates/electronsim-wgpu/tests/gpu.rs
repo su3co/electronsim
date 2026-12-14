@@ -131,6 +131,7 @@ fn volume_patches_and_coarse_correction_solve_a_nonsymmetric_system() {
         if i>0 {p.slot(i,i-1);}
         if i+1<n {p.slot(i,i+1);}
         if i>=7 {p.slot(i,i-7);}
+        if i>=29 {p.slot(i,i-29);}
     }
     let groups:Vec<_>=(0..n).map(|i|3*(i/17)+i%2).collect();
     for group in [None,Some(groups.as_slice())] {
@@ -140,7 +141,7 @@ fn volume_patches_and_coarse_correction_solve_a_nonsymmetric_system() {
         assert_eq!(readback,8*n as u64+12);
         assert!(m.factor(&[]).is_err());
         assert!(m.solve(&mut [f64::NAN]).is_err());
-        for diagonal in [3.1,4.7] {
+        for diagonal in [3.8,4.7] {
             let a:Vec<_>=p.entries.iter().map(|&(r,c)|if r==c {diagonal} else if c>r {-1.2} else {-0.7}).collect();
             let x:Vec<_>=(0..n).map(|i|(i as f64*0.71).cos()).collect();
             let mut b=vec![0.;n];
