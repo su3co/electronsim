@@ -2,6 +2,8 @@
 //! Jacobian in row order. Coarse and patch factors, all Arnoldi vectors,
 //! rotations and convergence decisions stay on the selected adapter.
 mod pattern;
+mod profile;
+use profile::{Dispatch,Timings};
 use super::{Api,Gpu,bytes_of};
 use anyhow::{Result,Context,ensure};
 use electronsim_core::sparse::Pattern;
@@ -12,13 +14,14 @@ const SHADER:&str=include_str!("volume.wgsl");
 const NAMES:[&str;8]=["scatter","factor","matvec","restrict_rhs","lift","substitute","arnoldi","schedule"];
 
 pub struct VolumeDevice {
-    gpu:Gpu, factor_pages:usize, layout:wgpu::BindGroupLayout, pipelines:Vec<wgpu::ComputePipeline>,
+    profile:bool, gpu:Gpu, factor_pages:usize, layout:wgpu::BindGroupLayout, pipelines:Vec<wgpu::ComputePipeline>,
 }
 
 impl VolumeDevice {
     pub fn open(name:&str) -> Result<Arc<Self>> {
         let (api,id)=Api::parse(name).with_context(||format!("unknown volume device {name:?}, expected cpu or vulkan:N"))?;
-        let gpu=Gpu::new(api,id)?;
+        let profile=std::env::var_os("ELECTRONSIM_VOLUME_TIMESTAMPS").is_some_and(|v|v=="1");
+        let gpu=Gpu::open(api,id,profile)?;
         let device=&gpu.device;
         // A storage binding can be much smaller than device memory. Factor
         // pages span bindings; the same pivot indices still address the LU.
@@ -45,7 +48,7 @@ impl VolumeDevice {
                 entry_point:Some(name),compilation_options:Default::default(),cache:None}));
             gpu.check().with_context(|| format!("volume pipeline {name}"))?;
         }
-        Ok(Arc::new(Self {gpu,factor_pages,layout,pipelines}))
+        Ok(Arc::new(Self {profile,gpu,factor_pages,layout,pipelines}))
     }
 }
 
@@ -121,8 +124,8 @@ impl VolumeMatrix {
             pass.dispatch_workgroups(width,groups.div_ceil(width),1);
         }
     }
-    fn pass<'a>(&self,enc:&'a mut wgpu::CommandEncoder) -> wgpu::ComputePass<'a> {
-        let mut pass=enc.begin_compute_pass(&wgpu::ComputePassDescriptor {label:None,timestamp_writes:None});
+    fn pass<'a>(&self,enc:&'a mut wgpu::CommandEncoder,timestamp_writes:Option<wgpu::ComputePassTimestampWrites<'_>>) -> wgpu::ComputePass<'a> {
+        let mut pass=enc.begin_compute_pass(&wgpu::ComputePassDescriptor {label:None,timestamp_writes});
         pass.set_bind_group(0,&self.group,&[]);
         pass
     }
@@ -139,25 +142,23 @@ impl VolumeMatrix {
         enc.clear_buffer(&self.buffers[2],0,None);
         for b in &self.buffers[7..] {enc.clear_buffer(b,0,None);}
         enc.clear_buffer(&self.buffers[6],0,None);
-        {
-            let mut pass=self.pass(&mut enc);
-            self.dispatch(&mut pass,0,self.params(0,0,0,0),(a.len() as u32).div_ceil(128),None);
-            let n=l.longest.max(l.fields);
-            for first in (0..n).step_by(32) {
-                self.dispatch(&mut pass,1,self.params(0,first,first+32,0),l.patches+u32::from(l.fields>0),None);
-            }
+        let mut times=Timings::default();
+        let mut ops=vec![Dispatch::new(0,self.params(0,0,0,0),(a.len() as u32).div_ceil(128),None)];
+        for first in (0..l.longest.max(l.fields)).step_by(32) {
+            ops.push(Dispatch::new(1,self.params(0,first,first+32,0),l.patches+u32::from(l.fields>0),None));
         }
+        times.record(self,&mut enc,&ops)?;
         gpu.queue.submit(Some(enc.finish()));
         let status=gpu.read(&[(&self.buffers[6],4)])?;
         ensure!(status[0]==[0;4],"singular or nonfinite pivot in volume patch or coarse matrix on {}",gpu.info.name);
-        Ok(())
+        times.report(self,"factor",0)
     }
 
-    fn substitutions(&self,pass:&mut wgpu::ComputePass<'_>,mode:u32,indirect:bool) {
+    fn substitutions(&self,ops:&mut Vec<Dispatch>,mode:u32,indirect:bool) {
         let (size,count,offset)=match mode {1=>(self.plan.fields,1,36),_=>(self.plan.longest,self.plan.patches,24)};
         for direction in 0..2 {
             for first in (0..size).step_by(512) {
-                self.dispatch(pass,5,self.params(direction,first,first+512,mode),count,indirect.then_some(offset));
+                ops.push(Dispatch::new(5,self.params(direction,first,first+512,mode),count,indirect.then_some(offset)));
             }
         }
     }
@@ -176,23 +177,27 @@ impl VolumeMatrix {
         gpu.queue.write_buffer(&self.buffers[3],if direct {bytes} else {0},bytes_of(&input));
         let mut enc=self.encoder();
         enc.clear_buffer(&self.buffers[5],0,None);
+        let mut times=Timings::default();
+        let mut ops=Vec::new();
         if direct {
-            self.substitutions(&mut self.pass(&mut enc),2,false);
+            self.substitutions(&mut ops,2,false);
+            times.record(self,&mut enc,&ops)?;
         } else {
             enc.clear_buffer(&self.buffers[3],bytes,Some(bytes));
             for cycle in 0..24 {
                 enc.copy_buffer_to_buffer(&self.buffers[6],4,&self.indirect,0,48);
-                let mut pass=self.pass(&mut enc);
+                ops.clear();
                 for k in std::iter::once(32).chain(0..32) {
                     let p=self.params(k,cycle,0,0);
-                    self.dispatch(&mut pass,2,p,0,Some(0));
-                    self.dispatch(&mut pass,3,p,0,Some(12));
-                    self.substitutions(&mut pass,1,true);
-                    self.dispatch(&mut pass,4,p,0,Some(0));
-                    self.substitutions(&mut pass,0,true);
-                    self.dispatch(&mut pass,6,p,0,Some(36));
+                    ops.push(Dispatch::new(2,p,0,Some(0)));
+                    ops.push(Dispatch::new(3,p,0,Some(12)));
+                    self.substitutions(&mut ops,1,true);
+                    ops.push(Dispatch::new(4,p,0,Some(0)));
+                    self.substitutions(&mut ops,0,true);
+                    ops.push(Dispatch::new(6,p,0,Some(36)));
                 }
-                self.dispatch(&mut pass,7,self.params(0,0,0,0),1,None);
+                ops.push(Dispatch::new(7,self.params(0,0,0,0),1,None));
+                times.record(self,&mut enc,&ops)?;
             }
         }
         gpu.queue.submit(Some(enc.finish()));
@@ -204,6 +209,7 @@ impl VolumeMatrix {
             rhs[i]=scale*f64::from_ne_bytes(raw.try_into()?);
         }
         ensure!(rhs.iter().all(|v|v.is_finite()),"nonfinite volume solution on {}",gpu.info.name);
+        times.report(self,"solve",count)?;
         Ok(count)
     }
 }

@@ -190,6 +190,10 @@ fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
 impl Gpu {
     /// Open device `index` of `api` and build the kernel.
     pub fn new(api: Api, index: usize) -> Result<Gpu> {
+        Self::open(api,index,false)
+    }
+
+    fn open(api:Api,index:usize,timestamps:bool) -> Result<Gpu> {
         let list = adapters(api);
         let found = list.len();
         let Some(adapter) = list.into_iter().nth(index) else {
@@ -202,7 +206,9 @@ impl Gpu {
         if !adapter.features().contains(wgpu::Features::IMMEDIATES) || info.max_storage_buffers < 8 || info.max_immediates < 32 {
             bail!("{} ({}) lacks what the kernel uses (immediates, eight storage buffers)", info.name, api.name());
         }
-        let desc = wgpu::DeviceDescriptor { label: Some("electronsim"), required_features: wgpu::Features::IMMEDIATES | wgpu::Features::SHADER_F64, required_limits: adapter.limits(), ..Default::default() };
+        let mut required_features=wgpu::Features::IMMEDIATES | wgpu::Features::SHADER_F64;
+        if timestamps { required_features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY; }
+        let desc = wgpu::DeviceDescriptor { label: Some("electronsim"), required_features, required_limits: adapter.limits(), ..Default::default() };
         let (device, queue) = pollster::block_on(adapter.request_device(&desc)).map_err(|e| anyhow!("opening {} ({}): {e}", info.name, api.name()))?;
         let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let e2 = error.clone();

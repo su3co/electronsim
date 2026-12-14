@@ -1,0 +1,95 @@
+//! Time individual dispatches only on request. Ordinary solves keep their
+//! original pass boundaries and never copy a timestamp to the host.
+use super::*;
+use std::time::Instant;
+
+pub(super) struct Dispatch {
+    pub kernel:usize, pub params:[u32;8], pub groups:u32, pub indirect:Option<u64>,
+}
+impl Dispatch {
+    pub fn new(kernel:usize,params:[u32;8],groups:u32,indirect:Option<u64>) -> Self {
+        Self {kernel,params,groups,indirect}
+    }
+
+    fn name(&self) -> &'static str {
+        match (self.kernel,self.params[7]) {
+            (5,1)=>"coarse_substitute",(5,2)=>"direct_substitute",(5,_)=>"patch_substitute",
+            (k,_)=>NAMES[k],
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Timings {
+    batches:Vec<(Vec<&'static str>,wgpu::Buffer)>,
+    seconds:BTreeMap<&'static str,f64>,
+    dispatches:usize, extra_submits:usize, extra_waits:usize,
+}
+
+impl Timings {
+    pub fn record(&mut self,m:&VolumeMatrix,enc:&mut wgpu::CommandEncoder,ops:&[Dispatch]) -> Result<()> {
+        let gpu=&m.dev.gpu;
+        if !m.dev.profile {
+            let mut pass=m.pass(enc,None);
+            for op in ops {m.dispatch(&mut pass,op.kernel,op.params,op.groups,op.indirect);}
+            return Ok(());
+        }
+        self.dispatches+=ops.len();
+        let timestamps=gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        // Each pair brackets one compute pass, even on backends without
+        // timestamps inside passes. Split at the portable query-set limit.
+        for chunk in ops.chunks(wgpu::QUERY_SET_MAX_QUERIES as usize/2) {
+            let count=chunk.len() as u32*2;
+            let set=timestamps.then(||gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label:Some("volume timestamps"),ty:wgpu::QueryType::Timestamp,count,
+            }));
+            for (i,op) in chunk.iter().enumerate() {
+                let start=Instant::now();
+                let writes=set.as_ref().map(|s|wgpu::ComputePassTimestampWrites {
+                    query_set:s,beginning_of_pass_write_index:Some(i as u32*2),end_of_pass_write_index:Some(i as u32*2+1),
+                });
+                let mut pass=m.pass(enc,writes);
+                m.dispatch(&mut pass,op.kernel,op.params,op.groups,op.indirect);
+                drop(pass);
+                if !timestamps {
+                    let done=std::mem::replace(enc,m.encoder()).finish();
+                    let index=gpu.queue.submit(Some(done));
+                    gpu.device.poll(wgpu::PollType::Wait {submission_index:Some(index),timeout:Some(super::super::CHUNK_WAIT)})?;
+                    *self.seconds.entry(op.name()).or_default()+=start.elapsed().as_secs_f64();
+                    self.extra_submits+=1;
+                    self.extra_waits+=1;
+                }
+            }
+            if let Some(set)=set {
+                let buf=gpu.device.create_buffer(&wgpu::BufferDescriptor {label:Some("volume query results"),
+                    size:u64::from(count)*8,usage:wgpu::BufferUsages::QUERY_RESOLVE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
+                enc.resolve_query_set(&set,0..count,&buf,0);
+                self.batches.push((chunk.iter().map(|op|op.name()).collect(),buf));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn report(mut self,m:&VolumeMatrix,stage:&str,iterations:usize) -> Result<()> {
+        if !m.dev.profile {return Ok(());}
+        let gpu=&m.dev.gpu;
+        let mode=if self.batches.is_empty() {"submit_wait"} else {"timestamp"};
+        if !self.batches.is_empty() {
+            let parts=self.batches.iter().map(|(_,b)|(b,b.size())).collect::<Vec<_>>();
+            let read=gpu.read(&parts)?;
+            self.extra_submits+=1;
+            self.extra_waits+=1;
+            for ((names,_),raw) in self.batches.iter().zip(read) {
+                for (name,pair) in names.iter().zip(raw.chunks_exact(16)) {
+                    let ticks=u64::from_ne_bytes(pair[8..].try_into()?).wrapping_sub(u64::from_ne_bytes(pair[..8].try_into()?));
+                    *self.seconds.entry(name).or_default()+=ticks as f64*f64::from(gpu.queue.get_timestamp_period())*1e-9;
+                }
+            }
+        }
+        // Each ordinary factor or backsolve submits the work once and its
+        // readback once, and blocks once on the readback.
+        eprintln!("volume_kernels stage={stage} mode={mode} rows={} nnz={} fields={} patches={} iterations={iterations} dispatches={} submissions={} waits={} seconds={:?}",
+            m.plan.order.len(),m.plan.slots.len(),m.plan.fields,m.plan.patches,self.dispatches,2+self.extra_submits,1+self.extra_waits,self.seconds);
+        Ok(())
+    }
+}
