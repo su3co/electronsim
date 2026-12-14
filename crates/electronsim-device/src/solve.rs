@@ -1287,6 +1287,63 @@ impl Simulation {
         Ok(false)
     }
 
+    /// On transfer the contact voltages are already right. Follow the
+    /// Newton direction in the three potentials with a common line search.
+    /// Scaling each residual by its original row norm makes trial lengths
+    /// comparable even in regions with an exponentially small population.
+    fn correct_section(&mut self) -> Result<bool> {
+        let vt=self.material.vt;
+        let np=self.poisson.pattern.n;
+        let norm=|r:&[f64]| r.iter().enumerate().map(|(i,v)| if i<np {v/vt} else {*v})
+            .map(|v|v*v).sum::<f64>().sqrt();
+        let ohmic=self.device.contacts.iter().zip(&self.bias).filter(|(c,_)|c.barrier.is_none()).map(|(_,v)|*v);
+        let lo=ohmic.clone().fold(f64::INFINITY,f64::min);
+        let hi=ohmic.fold(f64::NEG_INFINITY,f64::max);
+        for _ in 0..self.controls.newton_iterations {
+            let (mut step,tops)=self.coupled_equations(true,None);
+            let before=norm(&step);
+            self.coupled.profile.newton_iterations+=1;
+            step.iter_mut().for_each(|v|*v= -*v);
+            if self.coupled.solve(&mut step).is_err() {return Ok(false);}
+            self.factorisations+=1;
+            let far=step.iter().map(|v|v.abs()).fold(0.,f64::max);
+            let base=self.state.clone();
+            // A depleted node can request a huge voltage. Limit that node
+            // locally so the conducting channel can still take its step.
+            for i in 0..self.device.nodes() {
+                let cols=self.columns[i];
+                if cols[0]<np {step[cols[0]]=step[cols[0]].clamp(-0.1,0.1);}
+                for c in 0..2 {
+                    if self.solved[c] && self.phi_index[i]!=NONE {
+                        let f=base.phi[c][i];
+                        step[cols[c+1]]=(f+step[cols[c+1]].clamp(-0.1,0.1)).clamp(lo,hi)-f;
+                    }
+                }
+            }
+            let mut t=1.;
+            loop {
+                for i in 0..self.device.nodes() {
+                    let cols=self.columns[i];
+                    if cols[0]<np {self.state.psi[i]=base.psi[i]+t*step[cols[0]];}
+                    for c in 0..2 {
+                        if self.solved[c] && self.phi_index[i]!=NONE {
+                            self.state.phi[c][i]=base.phi[c][i]+t*step[cols[c+1]];
+                        }
+                    }
+                }
+                if t==1. && far<self.controls.tolerance*vt {return Ok(true);}
+                let after=norm(&self.coupled_equations(false,Some(&tops)).0);
+                if after<before*(1.-1e-7) {break;}
+                t*=0.5;
+                if t<1./4096. {
+                    self.state=base;
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// One step of Gummel's iteration for a carrier: its continuity
     /// equation at the present potential, with the diffusion enhancement of
     /// every edge as it is now. That equation is linear in the densities,
@@ -1520,6 +1577,32 @@ impl Simulation {
             let i=x.partition_point(|&v|v<=u).saturating_sub(1).min(x.len()-2);
             (i,((u-x[i])/(x[i+1]-x[i])).clamp(0.,1.))
         };
+        // With a linear electrostatic potential and frozen diffusion
+        // enhancement, the SG flux is constant along the subdivided edge.
+        // Interpolate its exponential integrating factor in log space.
+        let fermi=|c:usize,pa:f64,pb:f64,fa:f64,fb:f64,t:f64| {
+            if t==0. || fa==fb {return fa;}
+            if t==1. {return fb;}
+            let sign=if c==0 {1.} else {-1.};
+            let m=&coarse.material;
+            let offset=if c==0 {0.} else {m.gap/m.vt};
+            let a=sign*(pa-fa)/m.vt-offset;
+            let b=sign*(pb-fb)/m.vt-offset;
+            let st=&m.mobile[c];
+            let g=if (b-a).abs()>1e-3 {(b-a)/(st.eval(b).0-st.eval(a).0)} else {1./st.eval(0.5*(a+b)).1};
+            let thermal=g*m.vt;
+            let x=sign*(pb-pa)/thermal;
+            // ln(abs(1-exp(-u))), including large negative arguments.
+            let log_diff=|u:f64| if u<0. {-u+(-u.exp_m1()).ln()} else {(-(-u).exp_m1()).ln()};
+            let (ln_a,ln_b)=if x.abs()<1e-8 {((-t).ln_1p(),t.ln())} else {
+                let denom=log_diff(x);
+                (-t*x+log_diff((1.-t)*x)-denom,log_diff(t*x)-denom)
+            };
+            let y=ln_b-sign*(fb-fa)/thermal;
+            let top=ln_a.max(y);
+            let f=fa-sign*thermal*(top+((ln_a-top).exp()+(y-top).exp()).ln());
+            f.clamp(fa.min(fb),fa.max(fb))
+        };
         let nx=coarse.device.nx();
         for (iy,&y) in self.device.y.iter().enumerate() {
             let (j,fy)=interval(&coarse.device.y,y);
@@ -1533,7 +1616,16 @@ impl Simulation {
                     top+fy*(bottom-top)
                 };
                 self.state.psi[k]=sample(&coarse.state.psi);
-                for c in 0..2 {self.state.phi[c][k]=sample(&coarse.state.phi[c]);}
+                let a=j*nx+i;
+                let p=&coarse.state.psi;
+                let top=p[a]+fx*(p[a+1]-p[a]);
+                let bottom=p[a+nx]+fx*(p[a+nx+1]-p[a+nx]);
+                for c in 0..2 {
+                    let f=&coarse.state.phi[c];
+                    let upper=fermi(c,p[a],p[a+1],f[a],f[a+1],fx);
+                    let lower=fermi(c,p[a+nx],p[a+nx+1],f[a+nx],f[a+nx+1],fx);
+                    self.state.phi[c][k]=fermi(c,top,bottom,upper,lower,fy);
+                }
             }
         }
         self.bias.clone_from(&coarse.bias);
@@ -1580,14 +1672,17 @@ impl Simulation {
             if self.trace_steps {eprintln!("attempt {:?} -> {:?}",self.bias,target);}
             let saved = (self.state.clone(), self.bias.clone());
             let old_shift = self.material.physics.quantum.then(|| self.shift.clone());
-            let predicted = std::mem::take(&mut self.interpolated) && target==self.bias || self.predict(&target);
+            let transferred=std::mem::take(&mut self.interpolated) && target==self.bias;
+            let predicted = transferred || self.predict(&target);
             if predicted {
                 self.bias.clone_from(&target);
                 self.hold_contacts();
             } else { self.move_contacts(&target); }
             // The secant predicts the coupled solution. A separate Poisson
             // solve would discard its change along the transport tangent.
-            let solved = if predicted && self.quantum_lines.is_empty() && self.solved.iter().any(|&s| s) && self.newton()? {
+            let solved = if transferred && self.quantum_lines.is_empty() && self.correct_section()? {
+                Ok(1)
+            } else if predicted && self.quantum_lines.is_empty() && self.solved.iter().any(|&s| s) && self.newton()? {
                 Ok(1)
             } else { self.settle() };
             if let Some((start,old))=timing {

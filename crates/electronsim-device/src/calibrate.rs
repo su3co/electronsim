@@ -86,7 +86,8 @@ fn loaded(sim:&mut Simulation,v:[f64;4],r:f64,guess:f64,effort:&mut Effort) -> R
 /// meshes at the same physical bias, then linearize the settled fine state.
 pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],noise:Option<NoiseControls>) -> Result<Output> {
     ensure!(!volts.is_empty() && volts.iter().flatten().all(|x|x.is_finite()),"expected finite external bias points");
-    ensure!(frequencies.iter().all(|f|f.is_finite() && *f>0.),"frequencies must be finite and positive");
+    ensure!(!frequencies.is_empty() && frequencies.iter().all(|f|f.is_finite() && *f>0.)
+        && frequencies.windows(2).all(|p|p[0]<p[1]),"expected positive, finite, strictly increasing frequencies");
     if let Some(cfg)=&noise {cfg.validate()?;}
     let divisions=section.structure.mesh_divisions;
     ensure!(divisions>0,"mesh_divisions must be positive");
@@ -104,7 +105,19 @@ pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],n
             model.structure.mesh_divisions=model.structure.mesh_divisions.saturating_mul(2).min(divisions);
             let mut fine=model.build(material.clone(),Controls::default())?;
             fine.start_from_section(&sim);
-            drop=loaded(&mut fine,v,r,drop,&mut effort)?.1;
+            drop=match loaded(&mut fine,v,r,drop,&mut effort) {
+                Ok((_,drop))=>drop,
+                Err(transfer)=>{
+                    // A depleted fine node can acquire a singular tangent at
+                    // the interpolated state. Continue from equilibrium with
+                    // the gate already biased before applying the drain load.
+                    if std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some() {eprintln!("retry mesh {} from equilibrium: {transfer:#}",model.structure.mesh_divisions);}
+                    fine=model.build(material.clone(),Controls::default())?;
+                    fine.solve(&[0.;4])?;
+                    fine.solve(&[v[2],v[2],v[1],v[3]])?;
+                    loaded(&mut fine,v,r,drop,&mut effort)?.1
+                }
+            };
             sim=fine;
         }
         let dc=begin.elapsed().as_secs_f64();
