@@ -89,6 +89,22 @@ def wire(temp,curve=None,backend="cpu"):
         np.savetxt(curve,rows,delimiter=",",header="K,tail_eV,Vgate,log10_abs_Id_A,retries",comments="")
 
 
+def compare_curves(reference,candidate):
+    """Compare signed bias coordinates and log-current magnitudes from two wire runs."""
+    a,b=[np.loadtxt(path,delimiter=",",skiprows=1,ndmin=2) for path in (reference,candidate)]
+    if a.shape!=b.shape or a.shape[1]!=5 or not a.size:
+        raise ValueError("wire transfers must contain the same five-column bias grid")
+    np.testing.assert_array_equal(a[:,:3],b[:,:3])
+    if np.isnan(a[:,3]).any() or np.isnan(b[:,3]).any() or np.any(a[:,4]!=0) or np.any(b[:,4]!=0):
+        raise ValueError("wire transfer has an invalid current or a retried step")
+    for t in np.unique(a[:,0]):
+        select=(a[:,0]==t)&(np.maximum(a[:,3],b[:,3])>-30)
+        delta=abs(np.expm1(np.log(10)*(b[select,3]-a[select,3])))
+        if not delta.size or not np.all(delta<=1e-8):
+            raise ValueError(f"wire currents exceed the relative tolerance or no current is above 1e-30 A at {t} K")
+        print(t,"K compared",len(delta),"maximum relative current error",delta.max(),"retries",0)
+
+
 def cost(target,solver,backend="cpu",patch_size=8,largest_gib=None):
     # All three axes are refined. Pick the closest near-isotropic spacing
     # for the same physical wire and report its actual tensor point count.
@@ -156,6 +172,7 @@ if __name__=="__main__":
                    help="parity at 0.6 and 1.2 V drain with both mobility models instead of 50 mV")
     p.add_argument("--planes",type=int,default=9,help="transverse planes in the active silicon of the isolated device")
     p.add_argument("--temperature",type=float,nargs="+")
+    p.add_argument("--compare-curves",nargs=2,metavar=("CPU_CSV","DEVICE_CSV"),help="compare two saved wire transfers at 1e-8 relative above 1e-30 A")
     p.add_argument("--curve",help="write the wire transfer points to CSV")
     p.add_argument("--device",default="cpu",help="volume solver device (cpu or vulkan:N)")
     p.add_argument("--target",type=int,default=10000)
@@ -163,7 +180,10 @@ if __name__=="__main__":
     p.add_argument("--patch-size",type=int,default=8,help="spatial nodes per axis in a GMRES patch")
     p.add_argument("--solver",choices=("auto","lu","gmres"),default="auto")
     a=p.parse_args()
-    if a.case=="parity" and a.saturation:
+    if a.compare_curves:
+        if a.case!="wire": p.error("--compare-curves requires wire")
+        compare_curves(*a.compare_curves)
+    elif a.case=="parity" and a.saturation:
         for polarity in "np":
             for mobility in ("constant","surface"):
                 parity(polarity,.6,5,drains=(.6,1.2),gates=(.4,.8,1.2),mobility=mobility,backend=a.device)
