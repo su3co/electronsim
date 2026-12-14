@@ -336,6 +336,18 @@ With `--fmax 1e8` and the same 112 runs per temperature, the one-period
 ratios are 0.987 ± 0.012, 0.993 ± 0.012 and 0.993 ± 0.012. Each uncertainty
 is one standard error across trajectories.
 
+The ring and clock cases start from fixed seeds, so their runs at different
+temperatures and with different noise selections share their random numbers:
+such rows are repeats of one sample, not independent samples. `--seed` sets
+the first seed. With the device-grid selection at 77 K and `--fmax 1e8`,
+3,584 runs on eight other seed ranges (`--seed 100303`, `200303`, ... `800303`
+with `--runs 448`) give 0.9993 ± 0.0035 of the prediction after one period
+and 0.979 ± 0.014 after sixteen. The example's own seeds give 0.981 ± 0.009
+and 0.958 ± 0.036 there with 448 runs. The `band` case checks the generator
+alone in that band: the flicker current of a diode, averaged over 384 ps,
+has 1.007 ± 0.007 of the variance of the modelled spectrum, and the
+difference of adjacent windows 1.000 ± 0.002 (32,768 runs).
+
 The kit's PSP model routes correlated drain and gate noise through an internal
 current probe. Its compiled Jacobian retains the drain-current derivative,
 while its large-signal residual omits that term. The stochastic corrector

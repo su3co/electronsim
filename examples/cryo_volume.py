@@ -9,13 +9,14 @@ SECTION=dict(growth=1.55,coarsest=.20,oxide_lines=2,surface_spacing=1e-7,junctio
 PHYSICS=dict(tail_width=.0035)
 
 
-def parity(polarity, width_um, planes):
+def parity(polarity, width_um, planes, drains=(.05,), gates=(.3,.5,.7,.9,1.1), mobility="surface"):
     # Keep the reference at 1 µm so the second geometry also tests the
     # conversion from box face areas to physical terminal currents and charges.
     sign=1 if polarity=="n" else -1
     for t in (300.,77.,4.2):
-        args=dict(**SECTION,polarity=polarity,controls=dict(capacitance=True,tolerance=2e-8),physics=PHYSICS)
-        bias=[dict(drain=sign*.05,gate=sign*g) for g in (.3,.5,.7,.9,1.1)]
+        args=dict(**SECTION,polarity=polarity,controls=dict(capacitance=True,tolerance=2e-8),
+                  physics=dict(**PHYSICS,mobility_model=mobility))
+        bias=[dict(drain=sign*d,gate=sign*g) for d in drains for g in gates]
         xy=device.mosfet(t,bias,width=1e-4,**args)
         xyz=device.extruded_mosfet(t,bias,width=width_um*1e-4,planes=planes,**args)
         if xyz.contacts!=xy.contacts or xyz.grid!=(*xy.grid,planes):
@@ -27,8 +28,8 @@ def parity(polarity, width_um, planes):
         np.testing.assert_allclose(b,a,rtol=1e-6,atol=0.,equal_nan=False)
         errors=np.divide(abs(b-a),abs(a),out=np.zeros_like(a),where=a!=0)
         point,charge,drive=np.unravel_index(np.argmax(errors),errors.shape)
-        print(polarity,t,"K",xy.grid,xyz.grid,"width um",width_um,"max relative drain current",current,
-              "capacitance matrix",errors.max(),"at gate V",bias[point]["gate"],
+        print(polarity,t,"K",mobility,"mobility",xy.grid,xyz.grid,"width um",width_um,"max relative drain current",current,
+              "capacitance matrix",errors.max(),"at drain V",bias[point]["drain"],"gate V",bias[point]["gate"],
               "charge",xy.contacts[charge],"drive",xy.contacts[drive],flush=True)
 
 
@@ -105,13 +106,19 @@ def cost(target,solver):
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("case",choices=("parity","width","wire","cost"))
+    p.add_argument("--saturation",action="store_true",
+                   help="parity at 0.6 and 1.2 V drain with both mobility models instead of 50 mV")
     p.add_argument("--planes",type=int,default=9,help="transverse planes in the active silicon of the isolated device")
     p.add_argument("--temperature",type=float,nargs="+")
     p.add_argument("--curve",help="write the wire transfer points to CSV")
     p.add_argument("--target",type=int,default=10000)
     p.add_argument("--solver",choices=("auto","lu","gmres"),default="auto")
     a=p.parse_args()
-    if a.case=="parity":
+    if a.case=="parity" and a.saturation:
+        for polarity in "np":
+            for mobility in ("constant","surface"):
+                parity(polarity,.6,5,drains=(.6,1.2),gates=(.4,.8,1.2),mobility=mobility)
+    elif a.case=="parity":
         parity("n",1.,3)
         parity("p",.37,4)
     elif a.case=="width":

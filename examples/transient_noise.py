@@ -10,6 +10,7 @@ import numpy as np
 from electronsim import Circuit
 
 K = 1.380649e-23
+Q = 1.602176634e-19
 
 
 def ensemble(c, runs, step, stop, signal, seed, **kw):
@@ -62,6 +63,33 @@ def spectra(runs):
           "slope %.5f +- %.5f" % summary(np.polyfit(np.log(centers), np.log(levels), 1)[0]-1), flush=True)
 
 
+def band(runs):
+    # The generator alone with the band of the cut ring runs (1e5 to 1e8 Hz): the flicker
+    # current of a diode averaged over a window, against the modelled finite-band spectrum
+    # under the window, plus shot noise. Most of that variance is constant over a run;
+    # the difference of adjacent windows tests the part that is not.
+    kf, low, high, step, n, windows = 1e-9, 1e5, 1e8, 1e-12, 384, 16
+    c = Circuit(f"Vbias x 0 .55\nD1 x 0 m\n.model m d(is=1e-14 kf={kf} af=1)")
+    dc = float(c.op()["i(vbias)"])
+    rows = []
+    for j in range(0, runs, 256):
+        _, x = ensemble(c, min(256, runs-j), step, windows*n*step, "i(vbias)", 701+j, fmin=low, fmax=high)
+        rows.append((x[:, 1:1+windows*n]-dc).reshape(len(x), windows, n).mean(axis=2))
+    a = np.concatenate(rows)
+    f = np.geomspace(low*1e-3, .5/step, 200001)
+    spectrum = kf*abs(dc)*lorentzians(f, low, high)
+    for m in (1, 16):
+        tau = m*n*step
+        d = a.reshape(len(a), windows//m, m).mean(axis=2)
+        model = np.trapezoid(spectrum*np.sinc(f*tau)**2, f)+Q*abs(dc)/tau
+        print(f"flicker {low:g}-{high:g} Hz, mean over {tau*1e12:g} ps: variance / model %.4f +- %.4f," % summary(np.mean(d*d, axis=1)/model),
+              runs, "runs", flush=True)
+    tau = n*step
+    d = np.diff(a, axis=1)
+    model = np.trapezoid(spectrum*np.sinc(f*tau)**2*4*np.sin(np.pi*f*tau)**2, f)+2*Q*abs(dc)/tau
+    print("  difference of adjacent %g ps windows: variance / model %.4f +- %.4f" % ((tau*1e12,)+summary(np.mean(d*d, axis=1)/model)), flush=True)
+
+
 def hold(runs):
     # The switched capacitor of periodic_conversion.py, sampled at the end of each hold.
     from periodic_conversion import sampler
@@ -89,7 +117,7 @@ def lorentzians(f, low, high):
     return 2/np.pi*spacing*np.sum(corners[:, None]/(corners[:, None]**2+f**2), axis=0)
 
 
-def ring(temp, model, runs, cycles, steps, fmin, fmax):
+def ring(temp, model, runs, cycles, steps, fmin, fmax, seed=303):
     # Timing error accumulated over m periods of a free-running ring. Oscillator phase
     # noise predicts m times the white period jitter plus the 1/f part of its spectrum.
     from periodic_oscillators import oscillator
@@ -102,7 +130,7 @@ def ring(temp, model, runs, cycles, steps, fmin, fmax):
     fmax = fmax or .5/step
     rows = []
     for j in range(0, runs, 8):
-        t, x = ensemble(c, min(8, runs-j), step, (cycles+16)*period, f"v({node})", 303+j, tstart=8*period, uic=True,
+        t, x = ensemble(c, min(8, runs-j), step, (cycles+16)*period, f"v({node})", seed+j, tstart=8*period, uic=True,
                         fmin=fmin, fmax=fmax)
         rows.extend(crossings(t, v)[:cycles+1] for v in x)
     a = np.asarray(rows)
@@ -125,7 +153,7 @@ def ring(temp, model, runs, cycles, steps, fmin, fmax):
               f" + flicker {flicker*1e30:.1f}, measured / predicted {mean/(m*white+flicker):.4f} +- {se/(m*white+flicker):.4f}", flush=True)
 
 
-def clock(temp, model, runs, cycles, steps):
+def clock(temp, model, runs, cycles, steps, seed=1729):
     # Rising edge at the end of the four-stage buffer of driven_clock_noise.py.
     from driven_clock_noise import chain
     c = chain(temp, model, steps)
@@ -133,7 +161,7 @@ def clock(temp, model, runs, cycles, steps):
     period = 1e-9
     rows = []
     for j in range(0, runs, 4):
-        t, x = ensemble(c, min(4, runs-j), period/steps, (cycles+2)*period, "v(q4)", 1729+j, tstart=2*period, fmin=1e5)
+        t, x = ensemble(c, min(4, runs-j), period/steps, (cycles+2)*period, "v(q4)", seed+j, tstart=2*period, fmin=1e5)
         rows.extend(crossings(t, v)[:cycles]-np.arange(cycles)*period for v in x)
     a = np.asarray(rows)
     mean, se = summary(np.mean((a-a.mean())**2, axis=1))
@@ -193,7 +221,7 @@ Hgate gateout 0 Vg 1'''
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("case", choices=("rc", "spectra", "hold", "ring", "clock", "psp-probe"))
+    p.add_argument("case", choices=("rc", "spectra", "band", "hold", "ring", "clock", "psp-probe"))
     p.add_argument("--model", choices=("card", "grid", "psp"), default="card")
     p.add_argument("--temperature", type=float, default=300.)
     p.add_argument("--runs", type=int, default=32)
@@ -201,6 +229,8 @@ if __name__ == "__main__":
     p.add_argument("--steps", type=int, help="time steps in each period (ring 384, clock 768)")
     p.add_argument("--fmin", type=float, default=1e5, help="lowest flicker corner of the ring runs, Hz")
     p.add_argument("--fmax", type=float, help="highest flicker corner of the ring runs, Hz (default: half the sampling rate)")
+    p.add_argument("--seed", type=int, help="first generator seed of the ring and clock runs (ring 303, clock 1729). Runs with "
+                   "the same seeds share their random numbers, also at another temperature: change it for an independent sample")
     p.add_argument("--source",help="restrict psp-probe to one device:kind")
     p.add_argument("--step",type=float,default=25e-12,help="stationary PSP probe time step in seconds")
     a = p.parse_args()
@@ -209,8 +239,8 @@ if __name__ == "__main__":
     elif a.case == "psp-probe":
         psp_probe(a.runs,a.step,a.source)
     elif a.case == "ring":
-        ring(a.temperature, a.model, a.runs, a.cycles or 128, a.steps or 384, a.fmin, a.fmax)
+        ring(a.temperature, a.model, a.runs, a.cycles or 128, a.steps or 384, a.fmin, a.fmax, 303 if a.seed is None else a.seed)
     elif a.case == "clock":
-        clock(a.temperature, a.model, a.runs, a.cycles or 32, a.steps or 768)
+        clock(a.temperature, a.model, a.runs, a.cycles or 32, a.steps or 768, 1729 if a.seed is None else a.seed)
     else:
         globals()[a.case](a.runs)

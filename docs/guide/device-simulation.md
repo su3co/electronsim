@@ -959,6 +959,10 @@ solve uses one compensated residual correction for each drive contact.
 A second extraction compares a 0.37 µm wide, four-plane pMOS against a
 1 µm planar reference after dividing both results by width. Its maximum
 relative errors are 1.36e−13 in current and 2.01e−11 in capacitance.
+`examples/cryo_volume.py parity --saturation` repeats the comparison at 0.6 and
+1.2 V drain (gates 0.4, 0.8 and 1.2 V) on five planes of a 0.6 µm device,
+for both polarities with the constant and the surface mobility model. The
+largest relative errors are 2.23e−11 in current and 7.84e−12 in capacitance.
 
 The 30 nm gate surrounds an 8 nm square wire with 1 nm of oxide. At 300 K
 the simulated swing is 60.19 mV/dec, 0.68% above the 59.79 mV/dec estimate
