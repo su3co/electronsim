@@ -16,7 +16,7 @@ fn page_bytes(gpu:&Gpu) -> u64 {gpu.info.max_buffer.min(u64::from(u32::MAX)*8)/1
 fn tiles(n:u64) -> u32 {n.div_ceil(256).min(512) as u32}
 
 const SHADER:&str=include_str!("volume.wgsl");
-const NAMES:[&str;18]=["scatter","factor","matvec","restrict_rhs","lift","substitute","rotate","schedule","partial_dot","finish_dot","project","publish_column","diagonal_tile","panel_tiles","trailing_tiles","invert_diagonal","front_factor","front_substitute"];
+const NAMES:[&str;19]=["scatter","factor","matvec","restrict_rhs","lift","substitute","rotate","schedule","partial_dot","finish_dot","project","publish_column","diagonal_tile","panel_tiles","trailing_tiles","invert_diagonal","front_factor","front_substitute","front_update"];
 
 pub struct VolumeDevice {
     profile:bool, isolated:bool, gpu:Gpu, factor_pages:usize, layout:wgpu::BindGroupLayout, pipelines:Vec<wgpu::ComputePipeline>,
@@ -201,7 +201,10 @@ impl VolumeMatrix {
         enc.clear_buffer(&self.buffers[6],0,None);
         let mut ops=vec![Dispatch::new(0,self.params(0,0,0,0),(a.len() as u32).div_ceil(128),None)];
         if let Some(front)=&l.front {
-            for &(start,count) in &front.levels {ops.push(Dispatch::new(16,self.params(0,start,0,0),count,None));}
+            for (&(start,count),&(tiles,num_tiles)) in front.levels.iter().zip(&front.updates) {
+                ops.push(Dispatch::new(16,self.params(0,start,0,0),count,None));
+                if num_tiles>0 {ops.push(Dispatch::new(18,self.params(0,tiles,num_tiles,0),num_tiles,None));}
+            }
         } else {
             let bandwidth=l.index[l.index[2] as usize+2];
             if l.fields==0 && bandwidth>=8 && l.longest>=128 {

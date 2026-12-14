@@ -7,8 +7,8 @@ use electronsim_core::sparse::Pattern;
 use std::collections::BTreeSet;
 
 pub(super) struct Fronts {
-    pub levels:Vec<(u32,u32)>, pub work:usize,
-    pub factor_bytes:u64, pub solve_bytes:u64,
+    pub levels:Vec<(u32,u32)>, pub updates:Vec<(u32,u32)>, pub work:usize,
+    pub factor_bytes:u64, pub update_bytes:u64, pub solve_bytes:u64,
 }
 
 struct Front {
@@ -70,7 +70,9 @@ impl Fronts {
         index[7]=desc as u32;
         index.resize(desc+8*fronts.len(),0);
         let mut levels=vec![vec![];1+fronts.iter().map(|f|f.level).max().unwrap()];
+        let mut tiles=vec![vec![];levels.len()];
         let mut factor_bytes=0;
+        let mut update_bytes=0;
         let mut solve_bytes=0;
         for (id,f) in fronts.iter().enumerate() {
             let rows=f.variables.len() as u64;
@@ -79,6 +81,18 @@ impl Fronts {
             // small front moves its whole matrix into and out of shared
             // memory once. Larger fronts update global factors in place.
             if rows<=32 {factor_bytes+=16*rows*rows;}
+            // A front has at most sixteen pivots. Factor its two panels in
+            // one group, then distribute the trailing product across tiles.
+            let tail=rows-width;
+            let tiled=rows>=64 && tail>=32;
+            if tiled {
+                for col in (f.width..f.variables.len()).step_by(16) {
+                    for row in (f.width..f.variables.len()).step_by(16) {
+                        tiles[f.level].extend([id as u32,row as u32,col as u32]);
+                    }
+                }
+                update_bytes+=16*tail*tail+16*width*tail*tail.div_ceil(16);
+            }
             let local_rhs=rows<=1024;
             solve_bytes+=8*rows+if local_rhs {32*width} else {56*width};
             solve_bytes+=20*width*(rows-width); // upper update from solved ancestors
@@ -103,13 +117,21 @@ impl Fronts {
                 f.first as u32,vars as u32,kids as u32,f.children.len() as u32,f.vector as u32]);
             for i in 1..=f.width {
                 let tail=(size-i) as u64;
-                if rows>32 {factor_bytes+=8+16*tail+32*tail*tail;}
+                if rows>32 {
+                    let trailing=if tiled {(rows-width).pow(2)} else {0};
+                    factor_bytes+=8+16*tail+32*(tail*tail-trailing);
+                }
                 solve_bytes+=if local_rhs {8*tail} else {24*tail};
             }
         }
         let ranges=levels.into_iter().map(|ids| {
             let range=(index.len() as u32,ids.len() as u32);
             index.extend(ids);
+            range
+        }).collect();
+        let updates=tiles.into_iter().map(|words| {
+            let range=(index.len() as u32,(words.len()/3) as u32);
+            index.extend(words);
             range
         }).collect();
         index[3]=index.len() as u32;
@@ -120,7 +142,7 @@ impl Fronts {
             let col=f.variables.binary_search(&(c as u32)).unwrap();
             (f.base+col*f.variables.len()+row) as u32
         }));
-        let front=Fronts {levels:ranges,work:workspace,factor_bytes,solve_bytes};
+        let front=Fronts {levels:ranges,updates,work:workspace,factor_bytes,update_bytes,solve_bytes};
         Ok(Some(Layout {index,order,slots:(0..pattern.len()).collect(),coarse_slots:vec![],coarse_entries:0,
             longest:n as u32,patches:1,fields:0,factors,front:Some(front),inverse_tiles:0}))
     }

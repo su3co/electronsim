@@ -484,8 +484,16 @@ fn front_factor(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_in
             front_write(base,size,slot,front_read(base,size,slot)/pivot);
         }
         front_barrier(size);
-        for(var s=lane;s<tail*tail;s+=128u) {
-            let r=k+1u+s%tail;let c=k+1u+s/tail;
+        let tiled=size>=64u && size-w>=32u;
+        let panel=w-k-1u;
+        let left=panel*tail;
+        let entries=select(tail*tail,left+panel*(size-w),tiled);
+        for(var s=lane;s<entries;s+=128u) {
+            var r=k+1u+s%tail;var c=k+1u+s/tail;
+            if tiled && s>=left {
+                r=k+1u+(s-left)%panel;
+                c=w+(s-left)/panel;
+            }
             let value=front_read(base,size,c*size+r)-front_read(base,size,k*size+r)*front_read(base,size,c*size+k);
             front_write(base,size,c*size+r,value);
         }
@@ -493,6 +501,26 @@ fn front_factor(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_in
     }
     if size<=32u {
         for(var s=lane;s<size*size;s+=128u) {set_lu(base+s,window[s]);}
+    }
+}
+
+// Form the Schur complement with each group owning one trailing tile.
+@compute @workgroup_size(16,16)
+fn front_update(@builtin(workgroup_id) id:vec3<u32>,@builtin(num_workgroups) dims:vec3<u32>,@builtin(local_invocation_id) lane:vec3<u32>) {
+    let tile=id.x+id.y*dims.x;
+    if tile>=p.last {return;}
+    let spec=p.first+3u*tile;
+    let d=front_desc(idx[spec]);
+    let base=idx[d];let size=idx[d+1u];let w=idx[d+2u];
+    let r=idx[spec+1u]+lane.x;let c=idx[spec+2u]+lane.y;
+    let slot=lane.x+16u*lane.y;
+    if r<size && lane.y<w {left_tile[slot]=get_lu(base+lane.y*size+r);}
+    if c<size && lane.x<w {right_tile[slot]=get_lu(base+c*size+lane.x);}
+    workgroupBarrier();
+    if r<size && c<size {
+        var x=get_lu(base+c*size+r);
+        for(var k=0u;k<w;k++) {x-=left_tile[lane.x+16u*k]*right_tile[k+16u*lane.y];}
+        set_lu(base+c*size+r,x);
     }
 }
 

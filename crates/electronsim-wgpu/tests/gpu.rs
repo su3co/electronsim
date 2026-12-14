@@ -178,4 +178,22 @@ fn volume_patches_and_coarse_correction_solve_a_nonsymmetric_system() {
         }
         assert!(m.factor(&vec![0.;p.len()]).is_err());
     }
+    // Dense Schur complements span several 16x16 workgroups, including
+    // partial right and bottom tiles. Lower and upper factors differ.
+    let n=137;
+    let mut dense=Pattern::new(n);
+    let mut a=Vec::with_capacity(n*n);
+    let x:Vec<_>=(0..n).map(|i|(0.17*i as f64).sin()).collect();
+    let mut b=vec![0.;n];
+    for r in 0..n {
+        for (c,&xc) in x.iter().enumerate() {
+            dense.slot(r,c);
+            let value=if r==c {2.} else {((3*r+5*c)%13) as f64/1000.-0.005};
+            a.push(value);
+            b[r]+=value*xc;
+        }
+    }
+    let m=VolumeMatrix::new(dev,&dense,None).unwrap();
+    m.factor_solve_direct(&a,&mut b).unwrap();
+    assert!(b.iter().zip(x).all(|(v,w)|(v-w).abs()<1e-11));
 }
