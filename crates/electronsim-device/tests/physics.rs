@@ -33,6 +33,10 @@ fn direct_volume_calls_reject_unsupported_physics_before_solving() {
     let step = TransientControls { duration:1e-9, tolerance:1e-6 };
     assert!(sim.admittance(&[1e6]).unwrap_err().to_string().contains("classical isothermal"));
     assert!(sim.transient(&[vec![0.;3]], &step).unwrap_err().to_string().contains("classical isothermal"));
+    sim.controls.device = "vulkan:999".into();
+    assert!(sim.solve(&[0.;3]).unwrap_err().to_string().contains("constructed on cpu"));
+    assert!(sim.capacitance().unwrap_err().to_string().contains("constructed on cpu"));
+    sim.controls.device = "cpu".into();
     sim.controls.transient = Some(step);
     assert!(sim.solve(&[0.;3]).unwrap_err().to_string().contains("classical isothermal"));
 }

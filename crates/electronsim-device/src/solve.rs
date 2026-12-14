@@ -300,6 +300,7 @@ pub struct Simulation {
     pub(crate) mobility_table_seconds:f64,
     trace_steps:bool,
     interpolated:bool,
+    selected_device:String,
     pub(crate) step_profiles:Vec<StepProfile>,
     pub device: Device,
     pub geometry: Geometry,
@@ -435,7 +436,7 @@ impl Simulation {
         }).collect();
         let quantum_lines = if material.physics.quantum { crate::quantum::Line::build(&device, &geometry) } else { vec![] };
         let mut sim = Simulation {
-            interpolated:false,trace_steps:std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some(),
+            selected_device:controls.device.clone(),interpolated:false,trace_steps:std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some(),
             step_profiles:vec![],neutral_seconds:0.,mobility_table_seconds:0.,
             state: State { psi: vec![0.0; nn], phi: [vec![0.0; nn], vec![0.0; nn]] },
             bias: vec![0.0; device.contacts.len()],
@@ -1642,10 +1643,17 @@ impl Simulation {
         p
     }
 
+    fn check_selected_device(&self) -> Result<()> {
+        anyhow::ensure!(self.controls.device==self.selected_device,
+            "the simulation was constructed on {}, construct a new simulation to use {}",self.selected_device,self.controls.device);
+        Ok(())
+    }
+
     /// The solution with the contacts at these voltages (one per contact,
     /// in the order of the device), reached from the present solution in
     /// steps no larger than the controls allow, halved where a step fails.
     pub fn solve(&mut self, to: &[f64]) -> Result<Effort> {
+        self.check_selected_device()?;
         if to.len() != self.bias.len() {
             bail!("{} voltages for {} contacts", to.len(), self.bias.len());
         }
@@ -1887,6 +1895,7 @@ impl Simulation {
     /// Quasi-static dQ_i/dV_j, including the signs of the mutual entries.
     /// One coupled factorization and one back-substitution per contact.
     pub fn capacitance(&mut self) -> Result<Vec<Vec<f64>>> {
+        self.check_selected_device()?;
         anyhow::ensure!(self.heat.is_none(),"capacitance requires an isothermal operating point");
         let mut ac = self.small_signal();
         let n = ac.matrix.pattern.n;
