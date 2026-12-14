@@ -393,6 +393,35 @@ Amakawa measured white noise dominated by shot noise from 300 K down to
 3 K, which depends on temperature far less. Measured low-frequency noise
 also depends on geometry and polarity. [Ohmori and Amakawa](https://doi.org/10.1109/EDTM55494.2023.10103124), [Kiene et al.](https://arxiv.org/abs/2405.17685)
 
+#### 4.2 K spatial convergence
+
+Refining the 4.2 K extraction from four to eight subdivisions per original mesh interval exceeds the 5% limit at 8 of 40 bias points. Across 220 comparisons, 5 white and 15 oxide values exceed the limit. The committed grid-noise tables retain the original extraction.
+
+The largest white change is -55.30% for nMOS at 0.6 V gate and 1.2 V drain. The largest oxide change is +24.10% for nMOS at 0.4 V gate and 1.2 V drain at 10 Hz.
+
+The table gives 100 × (fine/coarse − 1) at terminal voltage magnitudes. White denotes drain-current PSD at 1 Hz. Oxide denotes the gate-referred trap PSD multiplied by frequency. A dash marks a change within 5%. Only white noise is tested at zero drain, where DC transconductance vanishes. Every omitted bias passes.
+
+| Polarity | Vds magnitude (V) | Vgs magnitude (V) | White | Oxide 1 Hz | 10 Hz | 100 Hz | 1 kHz | 10 kHz | 100 kHz |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| n | 0.05 | 0.4 | — | -5.99% | — | — | — | — | — |
+| n | 0.05 | 0.6 | +5.38% | — | — | — | — | — | — |
+| n | 0.6 | 0.4 | -17.21% | — | +9.52% | +5.24% | -8.36% | — | +10.33% |
+| n | 1.2 | 0.4 | — | — | +24.10% | +13.10% | -6.86% | -6.24% | +11.05% |
+| n | 1.2 | 0.6 | -55.30% | — | — | — | — | — | — |
+| p | 0.6 | 0.4 | +10.56% | +7.84% | +10.40% | +5.77% | — | — | — |
+| p | 1.2 | 0.4 | — | — | — | — | +23.92% | +8.98% | — |
+| p | 1.2 | 1.2 | -15.80% | — | — | — | — | — | — |
+
+Use `python examples/cryo_noise_cards.py --sections DIR --pdk KIT --temperature 4.2 --pol P --mesh-divisions M --out GRID`
+with P set to n or p and M to 4 or 8. Compare the two output directories
+with `python examples/cryo_noise_cards.py --pol P --temperature 4.2 --check-mesh COARSE FINE`.
+The command reports each signed change above 5% and exits with status 1 when any value exceeds the limit.
+
+At 0.6 V gate and 1.2 V drain on nMOS, the ten largest spatial contributions
+account for 56.26% of the intrinsic white noise on the twofold mesh and
+93.81% on the fourfold mesh. The source becomes more concentrated as the
+grid resolves this bias.
+
 ## Re-centring the SG13G2 low-voltage MOSFETs
 
 The example reads the signed drain currents and recorded terminal biases in the kit's IC-CAP MDM files. The nominal 233, 300 and 398 K filenames correspond to −40, 27 and 125 °C in their headers. The typical PSP comparison includes each DUT's layout dimensions, finger count, junction areas and perimeters. Errors use fractional current above 100 nA/µm and decades below that. Measured currents below 10 pA per DUT or opposite to the applied drain bias are excluded and counted.
@@ -927,9 +956,9 @@ solvers to be compared on the same geometry.
 
 The nested-mesh regression doubles the number of intervals on both axes and
 preserves the contact list. The library regression checks equilibrium and both
-noise selections for all 60 committed transistor cards. The cold extraction
-supports `--check-mesh COARSE FINE`, which compares every saved white and
-gate-referred flicker value and returns failure above 5% change.
+noise selections for all 60 committed transistor cards. The completed 4.2 K
+extraction exceeds the 5% limit at the biases listed in the
+[cold grid comparison](#42-k-spatial-convergence).
 
 - The kit's five-stage ring and cross-coupled LC oscillator were checked against long transients with PSP at 300 K and the cards at 300, 77 and 4.2 K. On the 300 K cards, charge pulses at 16 phases on each of two nodes agreed with the oscillator phase vector within 0.063% for the ring and 0.0084% for the LC. [Periodic analyses](analyses.md#oscillator-phase-noise)
 
