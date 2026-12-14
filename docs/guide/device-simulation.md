@@ -395,22 +395,26 @@ also depends on geometry and polarity. [Ohmori and Amakawa](https://doi.org/10.1
 
 #### 4.2 K spatial convergence
 
-Refining the 4.2 K extraction from four to eight subdivisions per original mesh interval exceeds the 5% limit at 8 of 40 bias points. Across 220 comparisons, 5 white and 15 oxide values exceed the limit. The committed grid-noise tables retain the original extraction.
+With the corrected Scharfetter–Gummel diffusion source, the change from four
+to eight subdivisions per original interval exceeds 5% at 7 of the 40 gate and
+drain bias points. Of the 220 spectral comparisons, 6 white and
+16 oxide values exceed the limit. The committed compact cards use the corrected source on the original extraction grid.
 
-The largest white change is -55.30% for nMOS at 0.6 V gate and 1.2 V drain. The largest oxide change is +24.10% for nMOS at 0.4 V gate and 1.2 V drain at 10 Hz.
+The largest white change is +51.78% for nMOS at 0.4 V gate and 1.2 V
+drain. The largest oxide change is +40.82% for nMOS at 0.4 V gate and
+1.2 V drain at 1 Hz.
 
 The table gives 100 × (fine/coarse − 1) at terminal voltage magnitudes. White denotes drain-current PSD at 1 Hz. Oxide denotes the gate-referred trap PSD multiplied by frequency. A dash marks a change within 5%. Only white noise is tested at zero drain, where DC transconductance vanishes. Every omitted bias passes.
 
 | Polarity | Vds magnitude (V) | Vgs magnitude (V) | White | Oxide 1 Hz | 10 Hz | 100 Hz | 1 kHz | 10 kHz | 100 kHz |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| n | 0.05 | 0.4 | — | -5.99% | — | — | — | — | — |
-| n | 0.05 | 0.6 | +5.38% | — | — | — | — | — | — |
-| n | 0.6 | 0.4 | -17.21% | — | +9.52% | +5.24% | -8.36% | — | +10.33% |
-| n | 1.2 | 0.4 | — | — | +24.10% | +13.10% | -6.86% | -6.24% | +11.05% |
-| n | 1.2 | 0.6 | -55.30% | — | — | — | — | — | — |
-| p | 0.6 | 0.4 | +10.56% | +7.84% | +10.40% | +5.77% | — | — | — |
-| p | 1.2 | 0.4 | — | — | — | — | +23.92% | +8.98% | — |
-| p | 1.2 | 1.2 | -15.80% | — | — | — | — | — | — |
+| n | 0.05 | 0.6 | +5.67% | — | — | — | — | — | — |
+| n | 0.6 | 0.4 | -8.08% | -5.91% | +10.01% | +5.27% | -8.36% | — | +10.33% |
+| n | 1.2 | 0.4 | +51.78% | +40.82% | +28.18% | +13.11% | -6.86% | -6.24% | +11.05% |
+| n | 1.2 | 0.6 | -50.73% | — | — | — | — | — | — |
+| p | 0.6 | 0.4 | -6.09% | — | +10.37% | +5.82% | — | — | — |
+| p | 1.2 | 0.4 | — | -8.69% | — | — | +23.93% | +8.98% | — |
+| p | 1.2 | 1.2 | -10.42% | — | — | — | — | — | — |
 
 Use `python examples/cryo_noise_cards.py --sections DIR --pdk KIT --temperature 4.2 --pol P --mesh-divisions M --out GRID`
 with P set to n or p and M to 4 or 8. Add `--batch-drains` to share all 20
