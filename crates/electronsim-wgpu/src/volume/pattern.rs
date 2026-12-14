@@ -78,7 +78,16 @@ impl Layout {
                 }
             } else {
                 let name=if self.fields==0 {"direct_substitute"} else if i==self.patches as usize {"coarse_substitute"} else {"patch_substitute"};
-                add(name,(40*size+48*tail)*if self.fields==0 {1} else {applications});
+                let traffic=if bw<=512 || size<=1024 {
+                    // Each triangular coefficient comes from storage once.
+                    // Pivot updates use shared memory until the chunk ends;
+                    // successive chunks overlap by at most one bandwidth.
+                    let chunks=size.div_ceil(512);
+                    let windows=size+(1..chunks).map(|i|bw.min(size-i*512)).sum::<u64>();
+                    let diag=if bw>=15 && size>=32 {16*size} else {8*size};
+                    16*tail+diag+32*windows
+                } else {40*size+48*tail};
+                add(name,traffic*if self.fields==0 {1} else {applications});
             }
         }
         if stage=="factor" {
