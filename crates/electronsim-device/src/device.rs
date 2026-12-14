@@ -5,6 +5,9 @@
 //! a device is uniform along the third direction, and currents are per cm
 //! of it until multiplied by a width.
 
+mod volume;
+pub use volume::{ExtrudedMosfet,Wire};
+
 use crate::material::EPS0;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -33,6 +36,8 @@ pub struct Contact {
 pub struct Device {
     pub x: Vec<f64>,
     pub y: Vec<f64>,
+    /// Transverse planes of a volume. Empty for per-width cross sections.
+    pub z: Vec<f64>,
     /// One per rectangle: index `ix + (nx - 1) * iy`.
     pub cells: Vec<Cell>,
     /// One per grid point: index `ix + nx * iy`.
@@ -85,7 +90,7 @@ impl Device {
         self.y.len()
     }
     pub fn nodes(&self) -> usize {
-        self.x.len() * self.y.len()
+        self.x.len() * self.y.len() * self.z.len().max(1)
     }
     pub fn node(&self, ix: usize, iy: usize) -> usize {
         ix + self.x.len() * iy
@@ -101,8 +106,12 @@ impl Device {
     /// area around each point and, for each pair of neighbours, the
     /// cross-section between their boxes.
     pub fn geometry(&self, eps_silicon: f64) -> Geometry {
+        if self.z.is_empty() {self.section_geometry(&self.cells,eps_silicon)} else {self.volume_geometry(eps_silicon)}
+    }
+
+    fn section_geometry(&self, cells:&[Cell], eps_silicon:f64) -> Geometry {
         let (nx, ny) = (self.nx(), self.ny());
-        let cell = |ix: usize, iy: usize| self.cells[ix + (nx - 1) * iy];
+        let cell = |ix: usize, iy: usize| cells[ix + (nx - 1) * iy];
         let eps = |c: Cell| match c {
             Cell::Void => 0.0,
             Cell::Insulator(r) => r * EPS0,
@@ -332,7 +341,7 @@ impl Stack {
         let ohmic: Vec<_> = contacts.iter().filter(|c| c.barrier.is_none()).collect();
         let one_slab = cells.split(|c| *c != Cell::Silicon).filter(|slab| !slab.is_empty()).count() == 1;
         let reference = if ohmic.len() == 1 && one_slab { [0, 1].map(|_| Some(ohmic[0].name.clone())) } else { [None, None] };
-        Ok(Device { x, y, cells, donors, acceptors, contacts, reference, width: 1.0 })
+        Ok(Device { x, y, z:vec![], cells, donors, acceptors, contacts, reference, width: 1.0 })
     }
 }
 
@@ -441,14 +450,14 @@ impl Soi {
         if !self.film_thickness.is_finite() || !self.buried_oxide.is_finite() || self.film_thickness <= 0.0 || self.buried_oxide <= 0.0 {
             bail!("film and buried oxide thickness must be positive and finite");
         }
-        self.mosfet.build_section(gap,Some(self))
+        self.mosfet.build_section(gap,Some(self),None)
     }
 }
 
 impl Mosfet {
-    pub fn build(&self, gap: f64) -> Result<Device> { self.build_section(gap,None) }
+    pub fn build(&self, gap: f64) -> Result<Device> { self.build_section(gap,None,None) }
 
-    fn build_section(&self, gap: f64, soi: Option<&Soi>) -> Result<Device> {
+    fn build_section(&self, gap: f64, soi: Option<&Soi>, trench_depth:Option<f64>) -> Result<Device> {
         let n_channel = match self.channel.as_str() {
             "n" => true,
             "p" => false,
@@ -489,7 +498,11 @@ impl Mosfet {
         let x = graded(&[0.0, source_end, gate0, lw, lw + lg, gate1, drain_start, total], &[(gate0, hj), (lw, hj), (lw + lg, hj), (gate1, hj)], self.growth, self.coarsest * lg);
         let silicon = if let Some(s) = soi {
             graded(&[0.0,s.film_thickness],&[(0.0,self.surface_spacing),(s.film_thickness,self.surface_spacing)],self.growth,s.film_thickness/12.0)
-        } else { graded(&[0.0, self.junction_depth, self.depth], &[(0.0, self.surface_spacing), (self.junction_depth, 2.0 * hj)], self.growth, self.depth / 12.0) };
+        } else {
+            let mut breaks=vec![0.,self.junction_depth,self.depth];
+            if let Some(from)=trench_depth { breaks.push(from); breaks.sort_by(f64::total_cmp); breaks.dedup(); }
+            graded(&breaks,&[(0.,self.surface_spacing),(self.junction_depth,2.*hj)],self.growth,self.depth/12.)
+        };
         let x=refine(x)?;
         let silicon=refine(silicon)?;
         let no = self.oxide_lines.max(1).checked_mul(divisions).ok_or_else(|| anyhow::anyhow!("refined oxide size overflows"))?;
@@ -545,7 +558,7 @@ impl Mosfet {
         // the carriers of the substrate are not solved: they follow the substrate contact
         let body = Some(if soi.is_some() { "source" } else { "body" }.to_string());
         let reference = if n_channel { [None, body] } else { [body, None] };
-        Ok(Device { x, y, cells, donors, acceptors, contacts, reference, width: self.width })
+        Ok(Device { x, y, z:vec![], cells, donors, acceptors, contacts, reference, width: self.width })
     }
 }
 

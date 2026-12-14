@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Three-dimensional isothermal DC and quasi-static C–V for extruded MOSFETs, shallow trench isolation and rectangular gate-all-around silicon wires.
+
 - Driven periodic noise and edge jitter use a matrix-free GMRES boundary solve above 200 MNA unknowns.
 
 - Oscillator phase noise folds modulated flicker around each resolved harmonic. Fixed-step noisy transient propagates compiled branch-current noise correlations and can excite one named generator.

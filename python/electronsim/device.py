@@ -29,7 +29,7 @@ import numpy as np
 
 from . import _core
 
-__all__ = ["run", "mosfet", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "Result"]
+__all__ = ["run", "mosfet", "extruded_mosfet", "wire", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "Result"]
 
 
 class Result:
@@ -52,7 +52,7 @@ class Result:
         return len(self.points)
 
     def __repr__(self) -> str:
-        return f"<device.Result: {len(self)} bias points, contacts {', '.join(self.contacts)}, grid {self.grid[0]}x{self.grid[1]}>"
+        return f"<device.Result: {len(self)} bias points, contacts {', '.join(self.contacts)}, grid {'x'.join(map(str,self.grid))}>"
 
     def _terminal(self, contact: str) -> list[dict]:
         if contact not in self.contacts:
@@ -300,6 +300,18 @@ def mosfet(temperature: float, bias, *, physics: dict | None = None, controls: d
     transistor 250 nm long; `polarity="p"`, `gate_length`, `oxide_thickness`,
     `substrate_doping`, `width` and the others set it (lengths in cm)."""
     return run(_spec(temperature, {"mosfet": structure}, bias, physics, controls))
+
+
+def extruded_mosfet(temperature: float, bias, *, planes=3, trench_width=0., trench_depth=None,
+                    physics: dict | None = None, controls: dict | None = None, **structure) -> Result:
+    """Volume with planes across the active width and optional oxide trenches at its sides (cm)."""
+    volume=dict(mosfet=structure,planes=planes,trench_width=trench_width,trench_depth=trench_depth)
+    return run(_spec(temperature, {"extruded_mosfet":volume}, bias, physics, controls))
+
+
+def wire(temperature: float, bias, *, physics: dict | None = None, controls: dict | None = None, **structure) -> Result:
+    """A rectangular silicon n-channel wire with a gate on all four oxide faces."""
+    return run(_spec(temperature, {"wire":structure}, bias, physics, controls))
 
 
 def soi(temperature: float, bias, *, physics: dict | None = None, controls: dict | None = None, **structure) -> Result:

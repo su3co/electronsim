@@ -652,3 +652,24 @@ def test_every_library_geometry_selects_two_noise_descriptions_and_preserves_equ
                 assert at_bias["flicker_drain_noise_1hz"]>0.
                 values.append(at_bias["white_drain_noise"])
             assert abs(values[1]/values[0]-1.)>.01
+
+
+@pytest.mark.parametrize("temperature",[300.,77.,4.2])
+def test_three_dimensional_transport_reduces_to_the_planar_current_and_charge_derivatives(temperature):
+    args=dict(width=1e-4,growth=1.55,coarsest=.2,oxide_lines=2,surface_spacing=1e-7,junction_spacing=3e-7,
+              controls=dict(capacitance=True,tolerance=2e-8),physics=dict(tail_width=.0035))
+    bias=device.sweep("gate",[.3,.5,.7,.9,1.1],drain=.05)
+    xy=device.mosfet(temperature,bias,**args)
+    xyz=device.extruded_mosfet(temperature,bias,planes=3,**args)
+    assert xyz.grid==(*xy.grid,3) and xyz.contacts==xy.contacts
+    np.testing.assert_allclose(xyz.current("drain"),xy.current("drain"),rtol=1e-6,atol=0)
+    for a,b in zip(xy.capacitance(),xyz.capacitance()):
+        assert np.max(abs(b-a))<1e-6*np.max(abs(a))
+
+
+def test_the_gated_wire_has_three_contacts_and_rejects_unsupported_quantum_physics():
+    r=device.wire(300.,[dict(gate=.4,drain=.01)])
+    assert len(r.grid)==3 and r.contacts==["source","drain","gate"]
+    assert r.current("drain")[0]>0.
+    with pytest.raises(RuntimeError,match="classical isothermal"):
+        device.wire(300.,[{}],physics=dict(quantum=True))

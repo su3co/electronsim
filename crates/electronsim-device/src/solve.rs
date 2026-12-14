@@ -489,8 +489,7 @@ impl Simulation {
         let m = self.local.get(i).unwrap_or(&self.material);
         let acoustic_roughness = mobility::surface_rate(c, field, self.acoustic[i][c]);
         if m.physics.surface_scatterers == 0.0 { return acoustic_roughness; }
-        let nx = self.device.nx();
-        let depth = (self.device.y[i/nx] - self.device.y[surface/nx]).abs();
+        let depth=self.device.depth(i,surface);
         let eps = 0.5 * (m.eps + self.geometry.interface_eps[surface]);
         let sheet = m.eps * field.max(0.0) / Q;
         acoustic_roughness + mobility::coulomb_rate(c, m.t, eps, depth, m.physics.surface_scatterers, sheet)
@@ -777,7 +776,7 @@ impl Simulation {
         // The mobility falls with the field along the edge so that the drift velocity saturates (Caughey and
         // Thomas: exponent 2 for electrons, 1 for holes). The field is that of the potential, the component
         // along the current: the equation stays linear in the density at a given potential.
-        let rate = if e.b == e.a + 1 { &self.lateral_rate } else { &self.bulk_rate };
+        let rate = if self.device.lateral(e,&self.geometry) { &self.lateral_rate } else { &self.bulk_rate };
         let low = 2.0 / (rate[e.a][carrier] + rate[e.b][carrier]);
         let mut mobility = Dual::<N>::c(low);
         let saturation = 0.5*(m.saturation[carrier]+mb.saturation[carrier]);
@@ -962,7 +961,7 @@ impl Simulation {
                         if let Some(ac) = signal.as_deref_mut() {
                             self.mobility_derivatives(&self.geometry.edges[*e],carrier,w*m.v,|col,d| ac.add(at+row,col,d));
                         } else if implicit {
-                            let lateral = b==a+1;
+                            let lateral = self.device.lateral(&self.geometry.edges[*e],&self.geometry);
                             let weight = w*m.v*self.mobility_weight(&self.geometry.edges[*e],carrier,lateral);
                             for i in [a,b] {
                                 let d = gradients[i][usize::from(lateral)];
@@ -1040,7 +1039,7 @@ impl Simulation {
 
     fn mobility_derivatives(&self, edge:&Edge, c:usize, flux:f64, mut add:impl FnMut(usize,f64)) {
         if self.material.physics.mobility_model==MobilityModel::Constant || flux==0. { return; }
-        let lateral = edge.b==edge.a+1;
+        let lateral = self.device.lateral(edge,&self.geometry);
         let weight = flux*self.mobility_weight(edge,c,lateral);
         for i in [edge.a,edge.b] {
             let d = self.mobility_gradient(i,c,lateral);

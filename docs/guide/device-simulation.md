@@ -860,7 +860,26 @@ The example uses a 0.8 V supply, 1 µm-wide devices and 5 fF of external load on
 
 The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.998 and input noise 1.54e−25 A²/Hz. A 20 µA differential pair with two 20 kΩ loads gives 0.600 V at both drains, differential gain 7.34 and input noise 1.19e−18 V²/Hz. Both spectra are at 1 kHz with the 250 nm cards’ default thermal noise. Circuit gain, delay and noise are predictions of the fitted cards. The two grids give inverter gains of −81.3, −187.5 and −224.1 at their unity crossings.
 
+### Three-dimensional devices
+
+| Entry point | Geometry and units |
+|---|---|
+| `device.extruded_mosfet(T, bias, planes=N, **structure)` | Planar MOSFET with N active-width planes, optional oxide on both sides using `trench_width` and `trench_depth` in cm. The default trench depth is the junction depth. |
+| `device.wire(T, bias, **structure)` | Rectangular silicon nMOS wire with an outer oxide and gate on four faces. Set `width`, `height`, `gate_length`, `extension`, `spacing` and `oxide_thickness` in cm. |
+| `result.grid` | Returns (nx, ny, nz) for a volume. Currents are in A and capacitances in F for the complete device. |
+
+The box face areas and semiconductor volumes enter the same logarithmic
+transport equations as the cross-section. Interface traps use the areas of
+the exposed silicon faces. Tangential transport uses the nearest interface
+normal for surface mobility. Volumes support classical isothermal DC and
+quasi-static capacitance. Requests for quantum confinement, AC, noise,
+electrothermal or transient volume solutions raise an error.
+
 ## What was checked
+
+`examples/cryo_volume.py parity` compares the full drain transfer and signed
+contact capacitance matrices at 300, 77 and 4.2 K. Both relative errors stay
+below 9e-13 on the 31 × 22 × 3 grid for the five reported gate biases.
 
 The nested-mesh regression doubles the number of intervals on both axes and
 preserves the contact list. The library regression checks equilibrium and both
@@ -903,7 +922,7 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 
 ## What it does not do yet
 
-The device solver covers silicon in two dimensions on the CPU. Open areas
+The CPU device solver covers two-dimensional sections, extruded planar devices and rectangular silicon wires. Open areas
 include raised source/drain and metal interconnect thermal meshes, process-specific cold validation, multiband quantum wells, thermoelectric transport, gate-induced drain leakage, oxide tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.
 
 The measured-length joint pocket fit improves the 180 nm holdout, but its 130 nm strong-current errors still exceed the previous fits. [Joint calibration](#joint-fit-with-a-held-out-gate-length)

@@ -1,7 +1,7 @@
 //! A simulation as data: a structure, its physics and the bias points to
 //! solve, in and out as JSON.
 
-use crate::device::{Mosfet, Soi, Stack};
+use crate::device::{ExtrudedMosfet, Mosfet, Soi, Stack, Wire};
 use crate::material::{Material, Physics};
 use crate::solve::{Controls, Effort, Simulation, Terminal};
 use anyhow::{Context, Result};
@@ -16,6 +16,8 @@ pub enum Structure {
     /// The cross-section of a planar MOSFET (contacts `source`, `drain`,
     /// `gate`, `body`).
     Mosfet(Mosfet),
+    ExtrudedMosfet(ExtrudedMosfet),
+    Wire(Wire),
     Soi(Soi),
     /// Layers on top of one another, in one dimension (currents per cm^2).
     Stack(Stack),
@@ -65,7 +67,7 @@ pub struct Output {
     /// Bath temperature (K) used by this run.
     pub temperature:f64,
     /// The grid: points along and across.
-    pub grid: [usize; 2],
+    pub grid: Vec<usize>,
     pub points: Vec<Point>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transient: Option<Vec<TimePoint>>,
@@ -74,8 +76,15 @@ pub struct Output {
 /// The simulation a specification describes, at equilibrium.
 pub fn simulation(spec: &Spec) -> Result<Simulation> {
     let material = Material::silicon(spec.temperature, &spec.physics)?;
+    if matches!(spec.structure,Structure::ExtrudedMosfet(_)|Structure::Wire(_)) {
+        anyhow::ensure!(!spec.physics.quantum && spec.controls.transient.is_none() && spec.controls.thermal.is_none() &&
+            spec.controls.frequencies.is_empty() && spec.controls.noise.is_none(),
+            "the 3-D box solver supports classical isothermal DC and quasi-static capacitance");
+    }
     let device = match &spec.structure {
         Structure::Mosfet(m) => m.build(material.gap)?,
+        Structure::ExtrudedMosfet(m) => m.build(material.gap)?,
+        Structure::Wire(w) => w.build()?,
         Structure::Soi(s) => s.build(material.gap)?,
         Structure::Stack(s) => s.build()?,
     };
@@ -113,7 +122,9 @@ pub fn run(spec: &Spec) -> Result<Output> {
         points.push(Point { bias: names.iter().cloned().zip(to).collect(), terminals: sim.terminals(), charges: sim.contact_charges(),
             effective_mobility, effective_field, capacitance, spectrum, cutoff_frequency, heat:sim.heat.clone(), effort });
     }
-    Ok(Output { temperature:spec.temperature, grid: [sim.device.nx(), sim.device.ny()], points, transient:trace })
+    let mut grid=vec![sim.device.nx(),sim.device.ny()];
+    if !sim.device.z.is_empty() {grid.push(sim.device.z.len());}
+    Ok(Output { temperature:spec.temperature, grid, points, transient:trace })
 }
 
 /// [`run`] from JSON to JSON. A current too small to be a number is 0 with

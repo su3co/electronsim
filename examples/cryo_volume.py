@@ -1,0 +1,88 @@
+"""Three-dimensional silicon transport and the planar reduction on the same mesh."""
+import argparse
+from time import perf_counter
+
+import numpy as np
+from electronsim import device
+
+SECTION=dict(growth=1.55,coarsest=.20,oxide_lines=2,surface_spacing=1e-7,junction_spacing=3e-7)
+PHYSICS=dict(tail_width=.0035)
+
+
+def parity():
+    for t in (300.,77.,4.2):
+        args=dict(**SECTION,width=1e-4,controls=dict(capacitance=True,tolerance=2e-8),physics=PHYSICS)
+        bias=[dict(drain=.05,gate=g) for g in (.3,.5,.7,.9,1.1)]
+        xy=device.mosfet(t,bias,**args)
+        xyz=device.extruded_mosfet(t,bias,planes=3,**args)
+        current=np.max(abs(xyz.current("drain")/xy.current("drain")-1))
+        cap=max(np.max(abs(a-b))/np.max(abs(a)) for a,b in zip(xy.capacitance(),xyz.capacitance()))
+        print(t,"K",xy.grid,xyz.grid,"max relative drain current",current,"capacitance matrix",cap,flush=True)
+        if max(current,cap)>1e-6:
+            raise ValueError("the extruded device does not reproduce the planar solution")
+
+
+def narrow(planes,temp):
+    for t in temp:
+        for w in (1.,.5,.22,.15):
+            start=perf_counter()
+            bias=device.sweep("gate",np.arange(.05,1.151,.025),drain=.05)
+            r=device.extruded_mosfet(t,bias,physics=PHYSICS,width=w*1e-4,gate_length=.25e-4,
+                planes=planes,trench_width=5e-6,**SECTION)
+            vt=r.threshold(current=1e-7*w/.25)
+            print(t,"K active width um",w,"grid",r.grid,"Vth V at 100 nA W/L",vt,"seconds",perf_counter()-start,flush=True)
+
+
+def wire(temp,curve=None):
+    rows=[]
+    for t in temp:
+        for tail in ([0.,.0035] if t==4.2 else [.0035] if t<4.2 else [0.]):
+            # Gate coupling of a long rectangular wire. The estimate uses
+            # the oxide capacitance around all four sides per unit length.
+            length=30e-7
+            width=height=8e-7
+            tox=1e-7
+            scale=np.sqrt((11.7/3.9)*width*height*tox/(2*(width+height)))
+            coupling=1.-1./np.cosh(length/(2*scale))
+            gate=np.arange(-.25,.801,.01)
+            r=device.wire(t,device.sweep("gate",gate,drain=.01),physics=dict(tail_width=tail),
+                          gate_length=length,width=width,height=height,oxide_thickness=tox)
+            logs=r.log10_current("drain")
+            window=(logs>-13)&(logs<-10)
+            if window.sum()<5:
+                # The no-tail thermal transition can be narrower than the
+                # coarse gate grid. Resolve the same current window locally.
+                lo=max(0,np.searchsorted(logs,-13.)-1)
+                hi=min(len(gate)-1,np.searchsorted(logs,-10.))
+                fine=np.linspace(gate[lo],gate[hi],65)
+                local=device.wire(t,device.sweep("gate",fine,drain=.01),physics=dict(tail_width=tail),
+                                  gate_length=length,width=width,height=height,oxide_thickness=tox)
+                x,y=local.log10_current("drain"),fine
+                inside=(x>-13)&(x<-10)
+            else:
+                x,y,inside=logs,gate,window
+            if inside.sum()<2:
+                raise ValueError("unresolved wire swing in the selected current window")
+            swing=np.polyfit(x[inside],y[inside],1)[0]*1e3
+            rows.extend((t,tail,g,v,pt["effort"]["retries"]) for g,v,pt in zip(gate,logs,r.points))
+            retries=sum(point["effort"]["retries"] for point in r.points)
+            print(t,"K tail eV",tail,"grid",r.grid,"swing mV/dec",swing,"electrostatic estimate",
+                  1e3*np.log(10)*8.617333262e-5*t/coupling,"lambda nm",scale*1e7,
+                  "transfer points",len(r),"log10 current range",logs.min(),logs.max(),"retries",retries,flush=True)
+    if curve:
+        np.savetxt(curve,rows,delimiter=",",header="K,tail_eV,Vgate,log10_abs_Id_A,retries",comments="")
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("case",choices=("parity","width","wire"))
+    p.add_argument("--planes",type=int,default=9,help="transverse planes in the active silicon of the isolated device")
+    p.add_argument("--temperature",type=float,nargs="+")
+    p.add_argument("--curve",help="write the wire transfer points to CSV")
+    a=p.parse_args()
+    if a.case=="parity":
+        parity()
+    elif a.case=="width":
+        narrow(a.planes,a.temperature or [300.,4.2])
+    else:
+        wire(a.temperature or [300.,4.2,.1],a.curve)
