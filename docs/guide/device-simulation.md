@@ -936,8 +936,10 @@ The cost example reports allocated buffer sizes in bytes. On Vulkan builds
 `device.volume_solver_bytes(spec)` sizes the DC Poisson and coupled
 matrices and the largest synchronous readback before allocating solver
 buffers. `cost --device vulkan:0 --largest-gib 16` sizes the wire against
-that budget and the selected adapter's storage-binding limits. Driver
-allocations and host RAM are additional.
+that budget and the selected adapter's storage-binding limits. It checks
+larger candidate grids after a failed plan because the ordered matrix bands
+can change width. Lower bounds on mandatory buffers rule out finer meshes.
+The search includes CPU planning time. Driver allocations and host RAM are additional.
 
 Run `/usr/bin/time -v python examples/cryo_volume.py cost --target N --solver auto`
 for N = 10000, 100000 and 1000000. Set `RAYON_NUM_THREADS` to 1 or 16 and
@@ -976,7 +978,7 @@ devices default to LU.
 
 ## What was checked
 
-`python examples/cryo_noise_limits.py resistor` checks a uniform constant-mobility silicon bar at 300 and 4.2 K on 9, 17 and 33 nodes, from equilibrium through 100 mV. Its one-sided terminal noise follows 4kT/R. `transistor` compares the saturated noise of a 2 µm Boltzmann MOSFET at 0.9 V gate and 0.8 V drain with the conductance measured at the same gate and zero drain.
+`python examples/cryo_noise_limits.py resistor` checks a uniform constant-mobility silicon bar at 300 and 4.2 K on 9, 17 and 33 nodes, from equilibrium through 100 mV. Its one-sided terminal noise follows 4kT/R. `transistor` compares the saturated noise of a 2 µm Boltzmann MOSFET at 0.9 V gate and 0.8 V drain with the conductance measured at the same gate and zero drain. At 300 K the factors γ on the three meshes are 0.66545, 0.66425 and 0.66394. At 4.2 K they are 0.69409, 0.68821 and 0.68528. The finest cold mesh gives a saturated differential conductance of 0.00321 times the zero-drain value.
 
 
 `examples/cryo_volume.py parity` compares the full drain transfer and signed

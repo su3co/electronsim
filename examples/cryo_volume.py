@@ -3,6 +3,7 @@ from time import perf_counter
 PROCESS_START=perf_counter()
 import argparse
 import json
+import re
 
 import numpy as np
 from electronsim import device
@@ -115,53 +116,102 @@ def compare_curves(reference,candidate):
         print(t,"K compared",len(delta),"maximum relative current error",delta.max(),"retries",0)
 
 
+def wire_storage_floor(h,side,basis):
+    """Necessary total bytes, basis binding and coupled LU bytes for this wire."""
+    nx=1+2*int(12/h)+int(30/h)
+    ny=1+2*int(1/h)+int(8/h)
+    potential=(nx-2)*(ny-2)**2
+    carrier=(nx-2)*max(0,int(8/h)-1)**2
+    coupled=potential+carrier
+    # Interior points exclude contacts. Each matrix row stores its
+    # diagonal, indices, one band diagonal and four working vectors.
+    minimum=(32+8+8+8+basis)*(potential+coupled)
+    # In each complete interior cube, two extreme-numbered points
+    # span at least side³-1 slots, and connect by at most 3(side-1)
+    # stencil edges. One of those edges spans at least this bandwidth.
+    def full(length):
+        return max(0,(length-2)//side-1)
+    diameter=3*(side-1)
+    width=(side**3-1+diameter-1)//diameter if diameter else 0
+    band=full(nx)*full(ny)**2*side**3*2*width*8
+    return minimum+2*band,basis*coupled,8*coupled+band
+
+
+def wire_points(h):
+    intervals=lambda length:int(np.ceil(length/h))
+    axial=1+2*intervals(12.)+intervals(30.)
+    transverse=1+2*intervals(1.)+intervals(8.)
+    return axial*transverse**2
+
+
+def largest_wire_spacing(spacings,controls,patch_size,budget):
+    # Search the same discrete wire meshes as --target. Search upwards
+    # from a small mesh to avoid materializing an enormous host grid.
+    tested={}
+    binding_limit=factor_limit=float("inf")
+    def fits(h):
+        nonlocal binding_limit,factor_limit
+        if h in tested:
+            return tested[h]
+        spec=dict(temperature=300.,structure={"wire":{"spacing":h*1e-7}},controls=controls,bias=[])
+        try:
+            size=device.volume_solver_bytes(spec)
+        except RuntimeError as e:
+            if not any(key in str(e) for key in ("binding","indices","dispatch limits")):
+                raise
+            # The driver can limit a single allocation even when the
+            # requested total fits. These limits also apply to finer grids.
+            pages=re.search(r"(\d+) bindings of (\d+) bytes",str(e))
+            binding=re.search(r"storage binding limit (\d+) bytes",str(e))
+            if pages:
+                binding_limit=int(pages[2])
+                factor_limit=int(pages[1])*binding_limit
+            elif binding:
+                binding_limit=int(binding[1])
+            print("memory limit",wire_points(h),str(e),flush=True)
+            tested[h]=False
+            return False
+        print("memory plan",wire_points(h),size,"bytes",flush=True)
+        tested[h]=size<=budget
+        return tested[h]
+    choices=list(reversed(list({wire_points(h):h for h in spacings}.values())))
+    best=-1
+    probe=0
+    while probe<len(choices) and fits(choices[probe]):
+        best=probe
+        next_count=1.5*wire_points(choices[probe])
+        probe=next((i for i in range(probe+1,len(choices)) if wire_points(choices[i])>=next_count),len(choices))
+    # The widths of the ordered patch and coarse matrices can vary
+    # between adjacent grids. Check all remaining candidates that could
+    # fit, even when a smaller mesh failed. Cheap lower bounds avoid
+    # building host grids known to exceed memory.
+    for i in range(best+1,len(choices)):
+        h=choices[i]
+        total,basis,factors=wire_storage_floor(h,patch_size,33*8 if controls["linear_solver"]=="gmres" else 0)
+        if total>budget or basis>binding_limit or factors>factor_limit:
+            break  # each floor increases as the wire is refined
+        if fits(h):
+            best=i
+    if best<0:
+        raise ValueError("no benchmark mesh fits the device limits and buffer budget")
+    return choices[best]
+
+
 def cost(target,solver,backend="cpu",patch_size=8,largest_gib=None):
-    # All three axes are refined. Pick the closest near-isotropic spacing
-    # for the same physical wire and report its actual tensor point count.
-    def count(h):
-        intervals=lambda length:int(np.ceil(length/h))
-        axial=1+2*intervals(12.)+intervals(30.)
-        transverse=1+2*intervals(1.)+intervals(8.)
-        return axial*transverse**2
     spacings=np.geomspace(.05,3.,2049)
-    spacing=min(spacings,key=lambda h:abs(count(h)-target))
+    spacing=min(spacings,key=lambda h:abs(wire_points(h)-target))
+    if patch_size<1:
+        raise ValueError("--patch-size must be positive")
     controls=dict(profile=True,linear_solver=solver)
     if backend!="cpu":
         controls["device"]=backend
     if patch_size!=8:
         controls["patch_size"]=patch_size
     if largest_gib is not None:
-        if largest_gib<=0 or backend=="cpu":
+        if not np.isfinite(largest_gib) or largest_gib<=0 or backend=="cpu":
             raise ValueError("--largest-gib requires a positive budget and a volume adapter")
-        # Search the same discrete wire meshes as --target. Search upwards
-        # from a small mesh to avoid materializing an enormous host grid.
-        def fits(h):
-            spec=dict(temperature=300.,structure={"wire":{"spacing":h*1e-7}},controls=controls,bias=[])
-            try:
-                size=device.volume_solver_bytes(spec)
-            except RuntimeError as e:
-                if not any(key in str(e) for key in ("binding","indices","dispatch limits")):
-                    raise
-                print("memory limit",count(h),str(e),flush=True)
-                return False
-            print("memory plan",count(h),size,"bytes",flush=True)
-            return size<=largest_gib*2**30
-        choices=list(reversed(list({count(h):h for h in spacings}.values())))
-        lo,hi=0,1
-        if not fits(choices[lo]):
-            raise ValueError("the smallest benchmark mesh exceeds the budget")
-        while hi<len(choices) and fits(choices[hi]):
-            lo=hi
-            next_count=1.5*count(choices[lo])
-            hi=next((i for i in range(lo+1,len(choices)) if count(choices[i])>=next_count),len(choices))
-        while hi-lo>1:
-            mid=(lo+hi)//2
-            if fits(choices[mid]):
-                lo=mid
-            else:
-                hi=mid
-        spacing=choices[lo]
-        target=count(spacing)
+        spacing=largest_wire_spacing(spacings,controls,patch_size,largest_gib*2**30)
+        target=wire_points(spacing)
     start=perf_counter()
     r=device.wire(300.,[dict(drain=.001)],spacing=spacing*1e-7,controls=controls)
     profile=r.run_profile()

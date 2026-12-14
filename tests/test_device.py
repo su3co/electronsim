@@ -732,3 +732,16 @@ def test_refined_noise_linearizes_the_loaded_terminal_voltages():
     direct=device.mosfet(300.,[bias],**section["structure"],physics=TEXTBOOK,controls=dict(frequencies=[1.],noise={}))
     np.testing.assert_allclose(r.current("drain"),direct.current("drain"),rtol=1e-6)
     np.testing.assert_allclose(r.noise("drain"),direct.noise("drain"),rtol=1e-6,atol=0.)
+
+
+def test_volume_sizing_checks_finer_meshes_after_an_over_budget_band(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/"examples"))
+    from cryo_volume import largest_wire_spacing, wire_points
+    spacings=np.geomspace(.05,3.,2049)
+    budget=2**20
+    def planned(spec):
+        h=spec["structure"]["wire"]["spacing"]*1e7
+        return budget-1 if wire_points(h) in (684,828) else budget+1
+    monkeypatch.setattr(device,"volume_solver_bytes",planned)
+    controls=dict(device="vulkan:0",linear_solver="gmres")
+    assert wire_points(largest_wire_spacing(spacings,controls,6,budget))==828
