@@ -439,8 +439,9 @@ device calculation. The 300 K PSP reference gives −100.00 / −120.09 /
 −140.09 dBc/Hz (LC) and −47.66 / −77.48 / −106.00 dBc/Hz (ring).
 
 At 10 MHz and 100 kHz, cooling improves the measured-description LC by
-16.51 and 4.87 dB. The grid gives 27.61 and 22.35 dB. Gong's measured
-40 nm LC improved by about 11 and 3.7 dB at the respective offsets.
+16.51 and 4.87 dB. The grid gives 27.61 and 22.35 dB. Gong et al. report about 11 and
+3.7 dB improvement in normalized phase noise for their calibrated 40 nm LC
+at the respective offsets.
 At 4.2 K the transferred flicker contribution carries 63% of the 1 MHz
 LC spectrum. The modeled winding loss and transistor shot suppression
 still come from different technologies. The five-stage ring improves

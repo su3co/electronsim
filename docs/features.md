@@ -30,7 +30,7 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | Resistor whose value is a formula of voltages; capacitor from its geometry and a model (`cj`, `cjsw`) | yes |
 | Bipolar transistor, Gummel-Poon | yes, without base-resistance modulation and bias-dependent transit time |
 | MOSFET level 1 | Meyer capacitances by default, conserved terminal charges with `capmod=1` |
-| Cryogenic four-terminal MOSFET | `CRYOEKV` with JSON cards, charge-conserving transient, AC, and selectable grid or measurement-transferred channel and flicker noise for the all committed library lengths and corners. [Cold circuits](guide/device-simulation.md#circuits-with-an-extracted-card) |
+| Cryogenic four-terminal MOSFET | `CRYOEKV` with JSON cards, charge-conserving transient, AC, and selectable grid or measurement-transferred channel and flicker noise for all committed library lengths and corners. [Cold circuits](guide/device-simulation.md#circuits-with-an-extracted-card) |
 | MOSFET levels 2, 3; BSIM3, BSIM4 built in | no |
 | Three-dimensional silicon device simulation | Classical isothermal Poisson and drift–diffusion on CPU tensor grids, including interface traps, band tails, surface mobility and quasi-static contact capacitances. Extruding a planar MOSFET reproduces every signed capacitance entry within 2.30e−11 relative over the tested transfer curves. [Volume devices](guide/device-simulation.md#three-dimensional-devices) |
 | Compact models compiled from Verilog-A (OSDI 0.3 and 0.4: PSP, BSIM-BULK, BSIM-CMG, BSIM-SOI, HiSIM, HICUM, ...) | yes; checked against ngspice on the IHP SG13G2 open kit, whose transistors, resistors and varactors are PSP 103, r3_cmc and MOSVAR models compiled by OpenVAF (within 0.03 % in DC, small-signal, transient and noise analyses, [validation](validation.md)), and on a hand-written library; other model families go through the same interface and have not been run |
@@ -59,7 +59,7 @@ except its bipolar transistors, which are VBIC models.
 | Sensitivity, distortion | no |
 | Periodic steady state | Shooting for driven and autonomous charge-based lumped circuits |
 | Periodic AC and transfer | driven-orbit sideband gains |
-| Periodic noise | time-domain adjoint and Fourier folding with per-source spectra. The time-domain solver resolves induced gate noise in the switched PSP mixer |
+| Periodic noise | time-domain adjoint and Fourier folding with per-source spectra. The time-domain solver resolves induced gate noise in the switched PSP mixer and uses a matrix-free boundary solve above 200 circuit unknowns. [Driven periodic noise](guide/analyses.md#periodic-ac-transfer-and-noise) |
 | Oscillator phase noise | dense modes or an iterated neutral adjoint, white and 1/f sources. Flicker folds from each resolved oscillation harmonic, including for compiled sources |
 | Driven harmonic balance | yes, one or two tones, including intermodulation |
 | Envelope analysis | no |
