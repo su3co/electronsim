@@ -55,10 +55,10 @@ fn factor(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_index) l
         let pivot=get_lu(diag);
         if lane==0u && (pivot==0.0lf || bad(pivot)) {atomicStore(&ctl[0],2u);}
         for(var i=k+1u+lane;i<min(size,k+bw+1u);i+=64u){
-            let slot=base+i*stride+bw+k-i;
+            let slot=diag+i-k;
             let m=get_lu(slot)/pivot;
             set_lu(slot,m);
-            for(var j=1u;j<=min(bw,size-1u-k);j++) {set_lu(slot+j,get_lu(slot+j)-m*get_lu(diag+j));}
+            for(var j=1u;j<=min(bw,size-1u-k);j++) {let step=j*(stride-1u);set_lu(slot+step,get_lu(slot+step)-m*get_lu(diag+step));}
         }
         storageBarrier();
     }
@@ -97,27 +97,52 @@ fn lift(@builtin(global_invocation_id) id:vec3<u32>){
 }
 
 // Modes: patch work vector, coarse vector or the direct solve in x.
+// Bring the active triangular wavefront into shared memory. Nearby lanes
+// fetch consecutive entries of an LU column. Longer bands use the same
+// column ordering with global storage for the work vector.
+var<workgroup> window:array<f64,1024>;
 @compute @workgroup_size(64)
 fn substitute(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
     let b=select(id.x,p.patches,p.mode==1u);
     let size=desc(b,1u);let bw=desc(b,2u);let base=desc(b,3u);let stride=2u*bw+1u;
     let vecbase=select(3u*p.n,p.n,p.mode==2u)+desc(b,0u);
-    // The host uses indirect dispatches for completed restart cycles.
-    if atomicLoad(&ctl[0])!=0u {return;}
-    // k==0 selects forward, k==1 reverse substitution.
-    for(var t=p.first;t<min(p.last,size);t++){
-        let k=select(t,size-1u-t,p.k==1u);
+    if stopped() || p.first>=size {return;}
+    let end=min(p.last,size);
+    let limit=end+min(size-end,bw);
+    let fits_window=limit-p.first<=1024u;
+    let reverse=p.k==1u;
+    if fits_window {
+        for(var t=p.first+lane;t<limit;t+=64u) {
+            window[t-p.first]=v[vecbase+select(t,size-1u-t,reverse)];
+        }
+        workgroupBarrier();
+    }
+    for(var t=p.first;t<end;t++) {
+        let k=select(t,size-1u-t,reverse);
         let diag=base+k*stride+bw;
-        if p.k==1u {
-            if lane==0u {v[vecbase+k]/=get_lu(diag);}
+        if fits_window {
+            if reverse && lane==0u {window[t-p.first]/=get_lu(diag);}
+            workgroupBarrier();
+            let pivot=window[t-p.first];
+            for(var d=lane+1u;d<=min(bw,size-1u-t);d+=64u) {
+                window[t+d-p.first]-=pivot*get_lu(select(diag+d,diag-d,reverse));
+            }
+            workgroupBarrier();
+        } else {
+            if reverse && lane==0u {v[vecbase+k]/=get_lu(diag);}
+            storageBarrier();
+            let pivot=v[vecbase+k];
+            for(var d=lane+1u;d<=min(bw,size-1u-t);d+=64u) {
+                let i=select(k+d,k-d,reverse);
+                v[vecbase+i]-=pivot*get_lu(select(diag+d,diag-d,reverse));
+            }
             storageBarrier();
         }
-        let pivot=v[vecbase+k];
-        for(var d=1u+lane;d<=bw;d+=64u){
-            let i=select(k+d,k-d,p.k==1u);
-            if i<size {v[vecbase+i]-=pivot*get_lu(base+i*stride+bw+k-i);}
+    }
+    if fits_window {
+        for(var t=p.first+lane;t<limit;t+=64u) {
+            v[vecbase+select(t,size-1u-t,reverse)]=window[t-p.first];
         }
-        storageBarrier();
     }
 }
 

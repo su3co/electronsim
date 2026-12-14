@@ -163,7 +163,7 @@ impl Layout {
             let b=block_of(r);
             if b!=block_of(c) {return u32::MAX;}
             let (s,_,w)=bands[b];
-            (bases[b] as usize+(r-s)*(2*w+1)+(c+w-r)) as u32
+            (bases[b] as usize+(c-s)*(2*w+1)+(r+w-c)) as u32
         }));
         let mut members=vec![vec![];nf];
         if nf>0 {
