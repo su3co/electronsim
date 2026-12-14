@@ -146,11 +146,11 @@ impl Layout {
         let co=bandwidth_order(&(0..nf).collect::<Vec<_>>(),&cg,&mut vec![false;nf]);
         let mut cf=vec![0;nf];
         for (i,&c) in co.iter().enumerate() {cf[c]=i;}
-        let mut entries:Vec<_>=pairs().enumerate().map(|(k,(r,c))| (position[r],position[c],k)).collect();
-        entries.sort_unstable();
-        let slots=entries.iter().map(|e|e.2).collect();
+        let (starts,entries)=p.compressed(|r,c|(position[r as usize],position[c as usize] as u32));
+        let slots=entries.iter().map(|e|e.1 as usize).collect();
         if nf>0 {bands.push((n,nf,0));}
-        let all=|| entries.iter().map(|&(r,c,_)|(r,c)).chain(coarse.entries.iter().map(|&(r,c)|(n+cf[r as usize],n+cf[c as usize])));
+        let all=|| starts.windows(2).enumerate().flat_map(|(r,w)|entries[w[0]..w[1]].iter().map(move |e|(r,e.0 as usize)))
+            .chain(coarse.entries.iter().map(|&(r,c)|(n+cf[r as usize],n+cf[c as usize])));
         let block_of=|i:usize|if i<n {owner[i]} else {nb};
         for (r,c) in all() {
             let b=block_of(r);
@@ -165,12 +165,9 @@ impl Layout {
             factors+=len as u64*(2*w+1) as u64;
             ensure!(factors<u32::MAX as u64,"patch factors require {} GiB and exceed 32-bit storage indices",factors*8/(1<<30));
         }
-        let mut starts=vec![0u32;n+1];
-        for &(r,_,_) in &entries {starts[r+1]+=1;}
-        for i in 0..n {starts[i+1]+=starts[i];}
         let mut index=vec![0;8];
-        append(&mut index,0,starts);
-        append(&mut index,1,entries.iter().map(|&(_,c,_)|c as u32));
+        append(&mut index,0,starts.iter().map(|&i|i as u32));
+        append(&mut index,1,entries.iter().map(|e|e.0));
         append(&mut index,2,desc);
         append(&mut index,3,all().map(|(r,c)| {
             let b=block_of(r);

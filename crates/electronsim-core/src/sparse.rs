@@ -124,21 +124,30 @@ impl Pattern {
     /// the position of each slot in it.
     pub fn columns(&self) -> (SymbolicSparseColMat<usize>, Vec<usize>) {
         let n = self.n;
-        let mut order: Vec<usize> = (0..self.len()).collect();
-        order.sort_unstable_by_key(|s| (self.entries[*s].1, self.entries[*s].0));
-        let mut col_ptr = vec![0usize; n + 1];
-        let mut row_idx = Vec::with_capacity(order.len());
-        let mut place = vec![0usize; order.len()];
-        for (k, s) in order.iter().enumerate() {
-            let (r, c) = self.entries[*s];
-            col_ptr[c as usize + 1] += 1;
+        let (col_ptr,rows)=self.compressed(|r,c|(c as usize,r));
+        let mut row_idx=Vec::with_capacity(rows.len());
+        let mut place=vec![0;rows.len()];
+        for (k,(r,slot)) in rows.into_iter().enumerate() {
             row_idx.push(r as usize);
-            place[*s] = k;
+            place[slot as usize]=k;
         }
-        for c in 0..n {
-            col_ptr[c + 1] += col_ptr[c];
+        (SymbolicSparseColMat::<usize>::new_checked(n,n,col_ptr,None,row_idx),place)
+    }
+    /// Bucket entries by their outer index, then sort just the short inner
+    /// lists. Keep the original slot alongside each reordered coordinate.
+    pub fn compressed(&self,indices:impl Fn(u32,u32)->(usize,u32)) -> (Vec<usize>,Vec<(u32,u32)>) {
+        let mut starts=vec![0;self.n+1];
+        for &(r,c) in &self.entries {starts[indices(r,c).0+1]+=1;}
+        for i in 0..self.n {starts[i+1]+=starts[i];}
+        let mut next=starts[..self.n].to_vec();
+        let mut entries=vec![(0,0);self.len()];
+        for (s,&(r,c)) in self.entries.iter().enumerate() {
+            let (outer,inner)=indices(r,c);
+            entries[next[outer]]=(inner,s as u32);
+            next[outer]+=1;
         }
-        (SymbolicSparseColMat::<usize>::new_checked(n, n, col_ptr, None, row_idx), place)
+        for w in starts.windows(2) {entries[w[0]..w[1]].sort_unstable();}
+        (starts,entries)
     }
     /// The number of updates an elimination of this pattern takes when the
     /// pivots are taken in an order of least fill-in, counted without doing
