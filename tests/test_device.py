@@ -608,3 +608,18 @@ def test_cold_white_noise_uses_the_measured_suppression_and_chord_resistance():
             denom=2*1.602176634e-19*abs(op["id"])+thermal*op["did_dv"][0]**2*.1/abs(op["id"])
             assert op["white_drain_noise"]/denom==pytest.approx(factor,rel=1e-12)
             assert reverse["white_drain_noise"]==pytest.approx(op["white_drain_noise"],rel=1e-12,abs=0)
+
+
+def test_measured_flicker_transfers_the_input_referred_ratio_at_matched_inversion():
+    data=Path(__file__).resolve().parents[1]/"examples/data/sg13-cryo"
+    for pol,sign,flat,warm,cold in [("n",1,3.8/3.1,2.,3.6),("p",-1,5.7/5.4,29.9,10.1)]:
+        card=json.loads((data/f"{pol}mos.json").read_text())
+        bias=sign*np.array([[1.2,.8,0,0]])
+        def coefficient(op):
+            return op["flicker_drain_noise_1hz"]/op["did_dv"][1]**2
+        rt=device.evaluate_ekv(dict(card,noisemod=0),300,bias)[0]
+        for t in (4.2,77.,300.):
+            op=device.evaluate_ekv(card,t,bias)[0]
+            x=abs(op["id"]/op["did_dv"][1])
+            ratio=flat*((1+cold*x)/(1+warm*x))**2
+            assert coefficient(op)/coefficient(rt)==pytest.approx(ratio**((300-t)/295.8),rel=1e-12)

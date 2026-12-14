@@ -590,7 +590,7 @@ impl Engine {
                     card.overlap*=scale;
                     card.kf/=scale;
                     if let Some(table)=&mut card.noise {
-                        for k in &mut table.gate_flicker { *k/=scale; }
+                        for k in table.gate_flicker.iter_mut().chain(&mut table.measured_gate_flicker) { *k/=scale; }
                     }
                     card.validate()?;
                     let mut mk=|p,n,charge| Branch { p,n,charge,ctrl:nodes[..3].iter().map(|&cp| Ctrl { cp,cn:nodes[3],s:quad(&mut pat,p,n,cp,nodes[3]) }).collect() };

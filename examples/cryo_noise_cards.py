@@ -137,6 +137,21 @@ def extract(out, cards, pol, pdk):
                 thermal=device.evaluate_ekv(card,300,[[sign*d,sign*g,0.,0.]])[0]["noise_conductance"]*4*K*300
                 room.append(spectra(pdk,cards,pol,"psp",g,d)[1]/thermal)
     table["room_white_ratio"]=room
+    # Kiene et al., Fig. 7(f,h), 40 nm bulk CMOS, W/L=1000/40 nm.
+    # Compare the two fits at matched Id/gm, as in Eq. 3. Their absolute
+    # noise belongs to the other process; only the ratio multiplies PSP.
+    flat_ratio,omega_rt,omega_cold=(3.8/3.1,2.,3.6) if pol=="n" else (5.7/5.4,29.9,10.1)
+    warm_kf=np.reshape(table["gate_flicker"],(len(TEMPERATURES),len(DRAINS),len(GATES)))[-1]
+    measured=[]
+    for t in TEMPERATURES:
+        cold=(300.-t)/(300.-4.2)
+        for j,d in enumerate(DRAINS):
+            v=sign*np.array([[max(d,DRAINS[1]),g,0,0] for g in GATES])
+            for k,op in enumerate(device.evaluate_ekv(card,t,v)):
+                gm,current=abs(op["did_dv"][1]),abs(op["id"])
+                ratio=flat_ratio*((gm+omega_cold*current)/(gm+omega_rt*current))**2
+                measured.append(warm_kf[j,k]*ratio**cold)
+    table["measured_gate_flicker"]=measured
     card["noise"]=table
     card["noisemod"]=1
     card["shot"]=shot_table()

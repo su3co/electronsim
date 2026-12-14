@@ -27,6 +27,9 @@ pub struct NoiseTable {
     /// PSP white PSD divided by the card thermal PSD on the warm bias plane.
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub room_white_ratio:Vec<f64>,
+    /// Warm gate-referred spectrum with the measured temperature transfer.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub measured_gate_flicker:Vec<f64>,
 }
 
 fn weights(axis:&[f64],v:f64) -> [(usize,f64);2] {
@@ -82,6 +85,8 @@ impl NoiseTable {
         let count=axes.iter().try_fold(1usize,|n,a| n.checked_mul(a.len()));
         ensure!([&self.white_ratio,&self.gate_flicker].iter().all(|v| Some(v.len())==count && v.iter().all(|x| *x>0. && x.is_finite())),
             "EKV noise tables need one positive density factor per bias and temperature");
+        ensure!(self.measured_gate_flicker.is_empty() || (Some(self.measured_gate_flicker.len())==count &&
+            self.measured_gate_flicker.iter().all(|x| *x>0. && x.is_finite())), "invalid EKV measured flicker table");
         if !self.room_white_ratio.is_empty() {
             ensure!(self.temperature.last()==Some(&300.) && self.drain[0]==0. &&
                 self.room_white_ratio.len()==self.gate.len()*self.drain.len() &&
@@ -102,7 +107,10 @@ impl NoiseTable {
                         self.room_white_ratio[j*self.gate.len()+l]
                     } else { self.white_ratio[n] };
                     w+=a*b*c*white.ln();
-                    k+=a*b*c*self.gate_flicker[n].ln();
+                    let flicker=if measured && !self.measured_gate_flicker.is_empty() {
+                        self.measured_gate_flicker[n]
+                    } else { self.gate_flicker[n] };
+                    k+=a*b*c*flicker.ln();
                 }
             }
         }

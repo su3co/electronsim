@@ -356,6 +356,17 @@ cold pMOS or gate-length law remain open. [Ohmori and Amakawa, EDTM 2023,
 Sec. IV.E and Fig. 7](https://doi.org/10.1109/EDTM55494.2023.10103124) ·
 [Ohmori and Amakawa, TED 2021, Eqs. 2 and 4 and Fig. 6](https://doi.org/10.1109/TED.2021.3059720)
 
+The measured flicker table scales the 300 K gate-referred coefficient by
+the ratio of Kiene's 4.2 K and room-temperature fits at matched |Id/gm|.
+The reference devices are 1 µm wide, 40 nm long bulk nMOS and pMOS at
+gate voltage equal to drain voltage. Each fit uses the flat-band PSD times
+`(1 + Ω |Id/gm|)²`. The log ratio varies linearly with temperature between
+4.2 and 300 K. At 77 K this is an interpolation assumption. The source
+measures the ratio at 10 Hz. Applying it to the entire flicker band and to
+other geometries transfers the broadband 1/f background. Individual
+random-telegraph peaks require separate data. [Kiene et al., Fig. 7(f,h)
+and Eq. 3](https://arxiv.org/abs/2405.17685)
+
 At 4.2 K and 0.8 V gate, 1.2 V drain, the typical nMOS grid gives only
 0.0050 times full shot noise. Its diffusion sources omit injection partition
 noise and hot-carrier transport in short saturated channels. The cold flicker
