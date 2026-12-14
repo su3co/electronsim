@@ -79,6 +79,20 @@ pub struct VolumeMatrix {
 impl VolumeMatrix {
     fn layout(dev:&VolumeDevice,p:&Pattern,groups:Option<&[usize]>) -> Result<(Layout,Vec<u64>)> {
         let plan=Layout::new(p,groups)?;
+        match Self::buffer_sizes(dev,p,groups,&plan) {
+            Ok(sizes)=>Ok((plan,sizes)),
+            Err(_) if plan.front.is_some()=>{
+                // On an adapter with a small binding limit a narrow band
+                // can fit even when the frontal contribution buffers do not.
+                let plan=Layout::band(p,groups)?;
+                let sizes=Self::buffer_sizes(dev,p,groups,&plan)?;
+                Ok((plan,sizes))
+            }
+            Err(e)=>Err(e),
+        }
+    }
+
+    fn buffer_sizes(dev:&VolumeDevice,p:&Pattern,groups:Option<&[usize]>,plan:&Layout) -> Result<Vec<u64>> {
         let n=p.n as u64;
         let gpu=&dev.gpu;
         let page_bytes=page_bytes(gpu);
@@ -95,7 +109,7 @@ impl VolumeMatrix {
         for page in 1..dev.factor_pages {
             sizes.push(factor_bytes.saturating_sub(page as u64*page_bytes).min(page_bytes));
         }
-        Ok((plan,sizes))
+        Ok(sizes)
     }
     /// Persistent buffers plus the largest synchronous result readback.
     pub fn planned_bytes(dev:&VolumeDevice,p:&Pattern,groups:Option<&[usize]>) -> Result<(u64,u64)> {
@@ -194,12 +208,7 @@ impl VolumeMatrix {
                     ops.push(Dispatch::new(1,self.params(0,first,first+32,0),l.patches+u32::from(l.fields>0),None));
                 }
             }
-            let tiles=l.longest.div_ceil(16);
-            ops.push(Dispatch::new(15,self.params(0,0,tiles,0),l.patches*tiles,None));
-            if l.fields!=0 {
-                let tiles=l.fields.div_ceil(16);
-                ops.push(Dispatch::new(15,self.params(0,0,tiles,1),tiles,None));
-            }
+            if l.inverse_tiles>0 {ops.push(Dispatch::new(15,self.params(0,0,l.inverse_tiles,0),l.inverse_tiles,None));}
         }
         times.record(self,&mut enc,&ops)?;
         let status=gpu.submit_and_read(enc,&[(&self.buffers[6],0,4)])?;

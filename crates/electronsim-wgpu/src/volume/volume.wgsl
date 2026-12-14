@@ -372,9 +372,8 @@ fn trailing_tiles(@builtin(workgroup_id) gid:vec3<u32>,@builtin(num_workgroups) 
 @compute @workgroup_size(16)
 fn invert_diagonal(@builtin(workgroup_id) id:vec3<u32>,@builtin(num_workgroups) dims:vec3<u32>,@builtin(local_invocation_index) col:u32) {
     let tile=id.x+id.y*dims.x;
-    let b=select(tile/p.last,p.patches,p.mode==1u);
-    if b>=p.patches+select(0u,1u,p.fields>0u) {return;}
-    let first=(tile%p.last)*16u;
+    if tile>=p.last {return;}
+    let b=idx[idx[7]+2u*tile];let first=idx[idx[7]+2u*tile+1u];
     let size=desc(b,1u);let bw=desc(b,2u);let base=desc(b,3u);let stride=2u*bw+1u;
     if first>=size || bw<15u || bw>512u || size<32u {return;}
     let length=min(16u,size-first);

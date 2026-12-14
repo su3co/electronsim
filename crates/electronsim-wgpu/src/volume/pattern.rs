@@ -9,7 +9,7 @@ use std::collections::{BTreeMap,VecDeque};
 pub(super) struct Layout {
     pub index:Vec<u32>, pub order:Vec<usize>, pub slots:Vec<usize>,
     pub coarse_slots:Vec<usize>, pub coarse_entries:usize,
-    pub longest:u32, pub patches:u32, pub fields:u32, pub factors:usize, pub front:Option<Fronts>,
+    pub longest:u32, pub patches:u32, pub fields:u32, pub factors:usize, pub front:Option<Fronts>, pub inverse_tiles:u32,
 }
 
 // Reverse Cuthill-McKee, separately in each connected component.
@@ -118,6 +118,11 @@ impl Layout {
         if groups.is_none() && (128..=20000).contains(&n) {
             if let Some(plan)=Fronts::plan(p)? {return Ok(plan);}
         }
+        Self::band(p,groups)
+    }
+
+    pub(super) fn band(p:&Pattern,groups:Option<&[usize]>) -> Result<Self> {
+        let n=p.n;
         let block=|i:usize|groups.map_or(0,|g|g[i]/3);
         let mut patches=BTreeMap::<usize,Vec<usize>>::new();
         let mut fields=BTreeMap::new();
@@ -192,7 +197,11 @@ impl Layout {
         let mut start=0;
         append(&mut index,5,std::iter::once(0).chain(members.iter().map(|v| {start+=v.len() as u32;start})));
         append(&mut index,6,members.into_iter().flatten());
+        let tiles:Vec<_>=bands.iter().enumerate().filter(|(_,(_,size,w))|*size>=32 && (15..=512).contains(w))
+            .flat_map(|(id,&(_,len,_))|(0..len).step_by(16).map(move |first|[id as u32,first as u32])).collect();
+        let inverse_tiles=tiles.len() as u32;
+        append(&mut index,7,tiles.into_iter().flatten());
         ensure!(index.len()<u32::MAX as usize,"volume topology exceeds 32-bit indices");
-        Ok(Self {front:None,longest,index,order,slots,coarse_slots,coarse_entries:coarse.len(),patches:nb as u32,fields:nf as u32,factors:factors as usize})
+        Ok(Self {front:None,inverse_tiles,longest,index,order,slots,coarse_slots,coarse_entries:coarse.len(),patches:nb as u32,fields:nf as u32,factors:factors as usize})
     }
 }
