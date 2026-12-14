@@ -516,6 +516,33 @@ impl<T: Num> General<T> {
     }
 }
 
+impl General<f64> {
+    /// One residual correction recovers small responses hidden by roundoff
+    /// in sparse triangular substitution. Retain rounding from products and
+    /// sums while evaluating b - A x in the numerical matrix's column order.
+    pub fn refine_solution(&self,rhs:&[f64],solution:&mut [f64]) {
+        let mut residual=rhs.to_vec();
+        let mut error=vec![0.;rhs.len()];
+        let starts=self.structure.col_ptr();
+        let rows=self.structure.row_idx();
+        for (c,&x) in solution.iter().enumerate() {
+            for k in starts[c]..starts[c+1] {
+                let r=rows[k];
+                let a=-self.columns[k];
+                let term=a*x;
+                let next=residual[r]+term;
+                error[r]+=a.mul_add(x,-term)+if residual[r].abs()>=term.abs() {
+                    (residual[r]-next)+term
+                } else {(term-next)+residual[r]};
+                residual[r]=next;
+            }
+        }
+        for (r,e) in residual.iter_mut().zip(error) {*r+=e;}
+        self.solve(&mut residual,false);
+        for (x,dx) in solution.iter_mut().zip(residual) {*x+=dx;}
+    }
+}
+
 /// [`General::factor`] found the matrix singular, or singular to rounding.
 #[derive(Debug, Clone, Copy)]
 pub struct Singular;

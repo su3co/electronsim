@@ -16,7 +16,10 @@ def parity():
         xy=device.mosfet(t,bias,**args)
         xyz=device.extruded_mosfet(t,bias,planes=3,**args)
         current=np.max(abs(xyz.current("drain")/xy.current("drain")-1))
-        cap=max(np.max(abs(a-b))/np.max(abs(a)) for a,b in zip(xy.capacitance(),xyz.capacitance()))
+        a,b=np.array(xy.capacitance()),np.array(xyz.capacitance())
+        cap=np.max(np.divide(abs(b-a),abs(a),out=np.zeros_like(a),where=a!=0))
+        if np.any((a==0)&(b!=0)):
+            raise ValueError("an exactly zero planar capacitance changed on extrusion")
         print(t,"K",xy.grid,xyz.grid,"max relative drain current",current,"capacitance matrix",cap,flush=True)
         if max(current,cap)>1e-6:
             raise ValueError("the extruded device does not reproduce the planar solution")

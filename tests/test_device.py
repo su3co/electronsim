@@ -664,7 +664,7 @@ def test_three_dimensional_transport_reduces_to_the_planar_current_and_charge_de
     assert xyz.grid==(*xy.grid,3) and xyz.contacts==xy.contacts
     np.testing.assert_allclose(xyz.current("drain"),xy.current("drain"),rtol=1e-6,atol=0)
     for a,b in zip(xy.capacitance(),xyz.capacitance()):
-        assert np.max(abs(b-a))<1e-6*np.max(abs(a))
+        np.testing.assert_allclose(b,a,rtol=1e-6,atol=0.)
 
 
 def test_the_gated_wire_has_three_contacts_and_rejects_unsupported_quantum_physics():

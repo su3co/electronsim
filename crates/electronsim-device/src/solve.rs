@@ -1620,7 +1620,17 @@ impl Simulation {
         if n>0 {
             ac.matrix.groups=self.coupled.groups.clone();
             ac.matrix.factor()?;
-            for rhs in &mut ac.rhs {ac.matrix.backsolve(rhs)?;}
+            for rhs in &mut ac.rhs {
+                let original=ac.matrix.lu.as_ref().map(|_| rhs.clone());
+                ac.matrix.backsolve(rhs)?;
+                if let (Some(lu),Some(original))=(&ac.matrix.lu,original) {
+                    let start=std::time::Instant::now();
+                    lu.refine_solution(&original,rhs);
+                    anyhow::ensure!(rhs.iter().all(|v| v.is_finite()),"nonfinite refined capacitance response");
+                    ac.matrix.profile.solve_seconds+=start.elapsed().as_secs_f64();
+                    ac.matrix.profile.linear_solves+=1;
+                }
+            }
             self.coupled.profile.factor_seconds+=ac.matrix.profile.factor_seconds;
             self.coupled.profile.solve_seconds+=ac.matrix.profile.solve_seconds;
             self.coupled.profile.krylov_iterations+=ac.matrix.profile.krylov_iterations;

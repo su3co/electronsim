@@ -880,12 +880,20 @@ electrothermal or transient volume solutions raise an error.
 ## What was checked
 
 `examples/cryo_volume.py parity` compares the full drain transfer and signed
-contact capacitance matrices at 300, 77 and 4.2 K. Both relative errors stay
-below 9e-13 on the 31 × 22 × 3 grid for the five reported gate biases.
+contact capacitance entries at 300, 77 and 4.2 K. On the 31 × 22 × 3 grid the
+maximum current error is below 9e-13. One compensated residual correction
+resolves the small screened-body capacitances in the direct solve.
 The gate-all-around wire gives 60.19 mV/dec at 300 K against 59.79 mV/dec
 from its perimeter-capacitance natural length. With 3.5 meV tails it gives
 8.415 and 8.416 mV/dec at 4.2 and 0.1 K. The 106-point 0.1 K transfer ran
 without a retried step. Run `python examples/cryo_volume.py wire`.
+
+With two 50 nm oxide trenches and 250 nm gate length, the threshold at
+100 nA × W/L decreases by 25.1 mV at 300 K and 53.1 mV at 4.2 K as width
+shrinks from 1 µm to 150 nm. At 300 K the 1 µm to 220 nm drop is 18.3 mV.
+Room-temperature IMEC 0.13 µm nMOS measurements show about 69 mV over
+the latter width interval. Run `python examples/cryo_volume.py width --solver lu`.
+[IMEC/ESA report, p. 18, Fig. 8a](https://escies.org/download/webDocumentFile?id=842)
 
 The large-volume solver uses restarted GMRES with one coarse degree of freedom
 per active field on each 8 × 8 × 8 patch. A coarse solve communicates between
