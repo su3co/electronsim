@@ -217,7 +217,8 @@ impl Simulation {
             let iw=Complex::new(0.,TAU*frequency);
             let traps=sim.trap_times().map(|times|times.map(|tau|1./(1.+iw*tau)));
             let net=sim.ac_network(&pop,iw,traps);
-            let fields=net.solve(&lift,false,&mut primal)?;
+            let mut units=vec![0.;n+count];
+            let fields=net.solve(&lift,&units,false,&mut primal)?;
             let mut result=Spectrum {frequency,y:net.admittance(&fields),noise:None,
                 charge_response:vec![vec![Complex::default();count];count]};
             for drive in 0..count {
@@ -231,7 +232,15 @@ impl Simulation {
                 }
             }
             if let Some(cfg)=&sim.controls.noise {
-                let weight=net.solve(&lift,true,&mut adjoint)?;
+                // Solve for charge-conjugate Poisson weights and current-
+                // conjugate carrier weights. Under bias the physical Poisson
+                // test voltage grows as 1/ω while their charge response is finite.
+                if net.controlled() {
+                    for (i,&r) in sim.psi_index.iter().enumerate() {
+                        if r!=NONE {units[r]=iw.im.ln()+sim.device.width.ln()+sim.diagonal[i].ln();}
+                    }
+                }
+                let weight=net.solve(&lift,&units,true,&mut adjoint)?;
                 result.noise=Some(sim.terminal_noise(cfg,&result,&weight,&pop)?);
             }
             Ok(result)

@@ -13,18 +13,31 @@ pub(super) struct Network {
 }
 
 pub(super) struct Fields {
-    values:Vec<Vec<Complex>>, lift:Vec<usize>,
+    values:Vec<Vec<Complex>>, low:Vec<Vec<Complex>>, lift:Vec<usize>,
 }
 impl Fields {
     pub fn voltage(&self,k:usize) -> (&[Complex],&[usize]) {(&self.values[k],&self.lift)}
 
     pub fn drop(&self,k:usize,a:usize,b:usize) -> Complex {
-        Self::difference(&self.values[k],&self.lift,k,[a,b])
+        Self::difference(&self.values[k],&self.low[k],&self.lift,k,[a,b])
     }
-    fn difference(x:&[Complex],lift:&[usize],k:usize,[a,b]:[usize;2]) -> Complex {
-        let base=i32::from(lift[a]==k)-i32::from(lift[b]==k);
-        (x.get(a).copied().unwrap_or_default()-x.get(b).copied().unwrap_or_default())+f64::from(base)
+    fn difference(x:&[Complex],low:&[Complex],lift:&[usize],k:usize,[a,b]:[usize;2]) -> Complex {
+        let base=f64::from(i32::from(lift[a]==k)-i32::from(lift[b]==k));
+        let va=x.get(a).copied().unwrap_or_default();
+        let vb=x.get(b).copied().unwrap_or_default();
+        let tail=low.get(a).copied().unwrap_or_default()-low.get(b).copied().unwrap_or_default();
+        let (v,e)=two_sum(va.re,-vb.re);
+        let (v,f)=two_sum(v,base);
+        Complex::new(v+(e+f+tail.re),(va.im-vb.im)+tail.im)
     }
+}
+
+// The part lost by a rounded addition. Keep it across corrections so
+// two nearly equipotential nodes retain their small physical difference.
+fn two_sum(a:f64,b:f64) -> (f64,f64) {
+    let s=a+b;
+    let bp=s-a;
+    (s,(a-(s-bp))+(b-bp))
 }
 
 type Symbolic=Option<(Vec<(u32,u32)>,General<Complex>)>;
@@ -41,12 +54,17 @@ impl Network {
         self.terms.push(Term {rows:[u,v],cols:[a,b],unit:coef/mag,log:mag.ln()+log_scale});
     }
 
-    pub fn solve(&self,lift:&[usize],transpose:bool,symbolic:&mut Symbolic) -> Result<Fields> {
+    // Every equilibrium branch is reciprocal. A drift-current modulation
+    // or a biased recombination derivative couples different branch ports.
+    pub fn controlled(&self) -> bool {self.terms.iter().any(|t|t.rows!=t.cols)}
+
+    pub fn solve(&self,lift:&[usize],units:&[f64],transpose:bool,symbolic:&mut Symbolic) -> Result<Fields> {
         let n=self.internal;
         let mut top=vec![f64::NEG_INFINITY;n];
         let ends=|t:&Term|if transpose {(t.cols,t.rows)} else {(t.rows,t.cols)};
         for t in &self.terms {
-            for r in ends(t).0 {if r<n {top[r]=top[r].max(t.log);}}
+            let (rs,cs)=ends(t);
+            for r in rs {if r<n {for c in cs {top[r]=top[r].max(t.log-units[c]);}}}
         }
         let mut pattern=Pattern::new(n);
         let mut values=vec![];
@@ -58,34 +76,58 @@ impl Network {
                 if r>=n {continue;}
                 let v=t.unit*(sign*(t.log-top[r]).exp());
                 rows[r].push((cs,v));
-                for (c,value) in [(cs[0],v),(cs[1],-v)] {
+                for c in cs {
                     if c>=n {continue;}
                     let slot=pattern.slot(r,c);
                     if slot==values.len() {values.push(Complex::default());}
-                    values[slot]+=value;
+                    let weight=if c==cs[0] {sign} else {-sign};
+                    values[slot]+=t.unit*(weight*(t.log-top[r]-units[c]).exp());
                 }
             }
         }
-        let mut fields=Fields {values:vec![vec![Complex::default();n];self.terminals],lift:lift.to_vec()};
+        let mut fields=Fields {values:vec![vec![Complex::default();n];self.terminals],low:vec![vec![Complex::default();n];self.terminals],lift:lift.to_vec()};
         if n==0 {return Ok(fields);}
         if symbolic.as_ref().is_none_or(|(entries,_)|*entries!=pattern.entries) {
             *symbolic=Some((pattern.entries.clone(),General::new(&pattern,false)?));
         }
         let lu=&mut symbolic.as_mut().unwrap().1;
+        // At low frequency a biased adjoint can have Poisson and carrier
+        // columns many orders apart even after each row has unit scale.
+        // Equilibrate the assembled columns before numerical pivoting.
+        let mut column=vec![0.0f64;n];
+        for (&(_,c),v) in pattern.entries.iter().zip(&values) {column[c as usize]=column[c as usize].max(v.norm());}
+        ensure!(column.iter().all(|s|*s>0. && s.is_finite()),"empty AC column");
+        for (&(_,c),v) in pattern.entries.iter().zip(&mut values) {*v/=column[c as usize];}
         lu.factor_unchecked(&values).map_err(|_|anyhow::anyhow!("singular AC system"))?;
-        for (k,x) in fields.values.iter_mut().enumerate() {
+        for (k,(x,low)) in fields.values.iter_mut().zip(&mut fields.low).enumerate() {
             // A rounded CSR diagonal can differ from the sum of its faces
             // by more than the entire leakage of a floating region. Use
             // the uncombined face currents for residual correction.
             let mut rhs=vec![Complex::default();n];
             for _ in 0..5 {
                 for (row,out) in rows.iter().zip(&mut rhs) {
-                    *out= -row.iter().map(|&(cols,coef)|coef*Fields::difference(x,lift,k,cols)).sum::<Complex>();
+                    let mut sum=Complex::default();
+                    let mut err=Complex::default();
+                    for &(cols,c) in row {
+                        let z=Fields::difference(x,low,lift,k,cols);
+                        let re=c.re*z.re;let im=c.re*z.im;
+                        let a=two_sum(sum.re,re);let b=two_sum(sum.im,im);
+                        let re2= -c.im*z.im;let im2=c.im*z.re;
+                        let u=two_sum(a.0,re2);let v=two_sum(b.0,im2);
+                        err.re+=a.1+u.1+c.re.mul_add(z.re,-re)+(-c.im).mul_add(z.im,-re2);
+                        err.im+=b.1+v.1+c.re.mul_add(z.im,-im)+c.im.mul_add(z.re,-im2);
+                        sum=Complex::new(u.0,v.0);
+                    }
+                    *out= -(sum+err);
                 }
                 lu.solve(&mut rhs,false);
                 let mut settled=true;
-                for (v,&dv) in x.iter_mut().zip(&rhs) {
-                    *v+=dv;
+                for (row_index,(((v,tail),&step),&s)) in x.iter_mut().zip(low.iter_mut()).zip(&rhs).zip(&column).enumerate() {
+                    let dv=(step/s)*(-units[row_index]).exp();
+                    let (re,er)=two_sum(v.re,tail.re+dv.re);
+                    let (im,ei)=two_sum(v.im,tail.im+dv.im);
+                    *v=Complex::new(re,im);
+                    *tail=Complex::new(er,ei);
                     settled &= dv.re.abs()<=8.*f64::EPSILON*v.re.abs() && dv.im.abs()<=8.*f64::EPSILON*v.im.abs();
                 }
                 if settled {break;}
@@ -101,11 +143,18 @@ impl Network {
         // is a conductance times a squared quasi-Fermi voltage drop.
         let mut y=vec![vec![Complex::default();self.terminals];self.terminals];
         for t in &self.terms {
-            let coef=t.unit*t.log.exp();
+            // Ordinary dimensional coefficients are representable. For an
+            // extreme logarithmic scale, fold the two drops in before exp.
+            let coef=(t.log.abs()<690.).then(||t.unit*t.log.exp());
             for (k,row) in y.iter_mut().enumerate() {
                 let test=fields.drop(k,t.rows[0],t.rows[1]).conj();
                 for (j,y) in row.iter_mut().enumerate() {
-                    *y+=coef*(test*fields.drop(j,t.cols[0],t.cols[1]));
+                    let drive=fields.drop(j,t.cols[0],t.cols[1]);
+                    if let Some(c)=coef {*y+=c*(test*drive);}
+                    else {
+                        let (a,b)=(test.norm(),drive.norm());
+                        if a>0. && b>0. {*y+=t.unit*(test/a)*(drive/b)*(t.log+a.ln()+b.ln()).exp();}
+                    }
                 }
             }
         }
