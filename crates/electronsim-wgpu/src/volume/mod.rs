@@ -128,6 +128,7 @@ impl VolumeMatrix {
     }
     pub fn factor(&self,values:&[f64]) -> Result<()> {
         let l=&self.plan;
+        ensure!(values.len()==l.slots.len(),"volume factor values must match the recorded matrix pattern");
         let mut a:Vec<_>=l.slots.iter().map(|&k|values[k]).collect();
         let nnz=a.len();
         a.resize(nnz+l.coarse_entries,0.);
@@ -162,6 +163,7 @@ impl VolumeMatrix {
     }
     pub fn solve(&self,rhs:&mut [f64]) -> Result<usize> {
         let l=&self.plan;
+        ensure!(rhs.len()==l.order.len() && rhs.iter().all(|x|x.is_finite()),"volume RHS must have one finite value per row");
         let n=rhs.len() as u32;
         let gpu=&self.dev.gpu;
         let scale=rhs.iter().fold(0.0f64,|x,v|x.max(v.abs()));

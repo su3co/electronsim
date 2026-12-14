@@ -50,6 +50,7 @@ impl Layout {
     pub fn new(p:&Pattern,groups:Option<&[usize]>) -> Result<Self> {
         let n=p.n;
         ensure!(n>0 && n<u32::MAX as usize/40 && p.len()<u32::MAX as usize,"volume matrix exceeds 32-bit shader indices");
+        ensure!(groups.is_none_or(|g|g.len()==n),"volume patch groups must cover every matrix row");
         let block=|i:usize|groups.map_or(0,|g|g[i]/3);
         let mut patches=BTreeMap::<usize,Vec<usize>>::new();
         let mut fields=BTreeMap::new();
