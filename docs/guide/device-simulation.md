@@ -895,11 +895,23 @@ window from 10⁻¹³ to 10⁻¹⁰ A at 10 mV drain bias. The 106-point 0.1 K
 transfer took zero retried steps from −0.25 to 0.80 V on the gate. Run
 `python examples/cryo_volume.py wire --curve wire.csv` for all four curves.
 
-With two 50 nm oxide trenches and 250 nm gate length, the threshold at
-100 nA × W/L decreases by 25.1 mV at 300 K and 53.1 mV at 4.2 K as width
-shrinks from 1 µm to 150 nm. At 300 K the 1 µm to 220 nm drop is 18.3 mV.
-Room-temperature IMEC 0.13 µm nMOS measurements show about 69 mV over
-the latter width interval. Run `python examples/cryo_volume.py width --solver lu`.
+The isolated nMOS has a 250 nm gate and two 50 nm side trenches. The
+threshold uses a drain current of 100 nA × W/L at 50 mV drain bias. Run
+`python examples/cryo_volume.py width --planes 9 --solver lu`.
+
+| Active width (µm) | Threshold at 300 K (V) | Threshold at 4.2 K (V) |
+|---:|---:|---:|
+| 1.00 | 0.15784 | 0.27090 |
+| 0.50 | 0.15099 | 0.24698 |
+| 0.22 | 0.13954 | 0.22374 |
+| 0.15 | 0.13275 | 0.21783 |
+
+Narrowing the device from 1 µm to 150 nm lowers its threshold by 25.1 mV
+at 300 K and 53.1 mV at 4.2 K. Over the interval from 1 µm to 220 nm,
+the simulated room-temperature drop is 18.3 mV. Red circles in the IMEC
+0.13 µm nMOS data give roughly 69 mV over the corresponding mask widths.
+The simulation reproduces the direction and about one quarter of that
+drop. The cold column is a prediction for the simulated geometry.
 [IMEC/ESA report, p. 18, Fig. 8a](https://escies.org/download/webDocumentFile?id=842)
 
 The large-volume solver uses restarted GMRES with one coarse degree of freedom
