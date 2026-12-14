@@ -422,7 +422,12 @@ The table gives 100 × (fine/coarse − 1) at terminal voltage magnitudes. White
 
 Use `python examples/cryo_noise_cards.py --sections DIR --pdk KIT --temperature 4.2 --pol P --mesh-divisions M --out GRID`
 with P set to n or p and M to 4 or 8. Add `--batch-drains` to share all 20
-points across the Rayon pool before writing that polarity’s four rows. Set
+points across the Rayon pool before writing that polarity’s four rows. To
+refine one point, set `--drain D --gate G` and write it to a separate
+directory with the desired overlap or window subdivisions.
+`--pol P --temperature 4.2 --out GRID --merge-points POINTS` then
+replaces those individual gate entries in complete rows. Apply this to
+the two independently extracted grids before running `--check-mesh`. Set
 `RAYON_NUM_THREADS` to the available worker count. Compare the two output directories
 with `python examples/cryo_noise_cards.py --pol P --temperature 4.2 --check-mesh COARSE FINE`.
 The command reports each signed change above 5% and exits with status 1 when any value exceeds the limit.

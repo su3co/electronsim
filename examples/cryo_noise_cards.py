@@ -55,6 +55,43 @@ def grid_rows(section,pol,t,drains,gates=None):
                       gd=yext[points,0,drain,drain].real.tolist(),oxide=kf[points].tolist())
 
 
+def write_row(path,row):
+    data=json.dumps(row,indent=2,allow_nan=False)+"\n"
+    with NamedTemporaryFile(mode="w",dir=path.parent,suffix=".tmp",delete=False) as tmp:
+        tmp.write(data)
+    Path(tmp.name).replace(path)
+
+
+def merge_points(rows,points,pol,t,drains):
+    """Replace only explicitly extracted bias points in complete gate rows."""
+    merged=0
+    for vd in drains:
+        stem=f"{pol}-{t:g}-{vd:g}"
+        path=rows/f"{stem}.json"
+        row=json.loads(path.read_text())
+        if row["gate"]!=GATES.tolist():
+            raise ValueError(f"{path} must contain a complete gate row")
+        changed=False
+        for index,gate in enumerate(GATES):
+            point_path=points/f"{stem}-g{gate:g}.json"
+            if not point_path.is_file():
+                continue
+            point=json.loads(point_path.read_text())
+            if point.keys()!=row.keys() or point["gate"]!=[gate]:
+                raise ValueError(f"{point_path} has incompatible gate or columns")
+            for key,values in row.items():
+                if len(values)!=len(GATES) or np.shape(point[key])!=(1,*np.shape(values[index])):
+                    raise ValueError(f"{point_path} has an incompatible {key} shape")
+                values[index]=point[key][0]
+            print("using",point_path,"at gate",gate,"drain",vd,flush=True)
+            changed=True
+            merged+=1
+        if changed:
+            write_row(path,row)
+    if not merged:
+        raise ValueError(f"no {pol}MOS point files for {t:g} K in {points}")
+
+
 def grid(section,pol,t,vd):
     return next(grid_rows(section,pol,t,[vd]))[1]
 
@@ -304,6 +341,7 @@ if __name__=="__main__":
     p.add_argument("--drain",type=float,choices=DRAINS,help="extract only this drain magnitude")
     p.add_argument("--gate",type=float,choices=GATES,help="extract a single gate to a separate point file for local refinement")
     p.add_argument("--batch-drains",action="store_true",help="share all drain and gate points across one Rayon pool before writing rows")
+    p.add_argument("--merge-points",type=Path,metavar="POINTS",help="apply independently extracted --gate files to full rows in --out")
     p.add_argument("--check-mesh",nargs=2,type=Path,metavar=("COARSE","FINE"),help="check saved spectra against the 5 percent halving gate")
     p.add_argument("--mesh-against",type=Path,help="compare output to the preceding coarser extraction")
     p.add_argument("--pdk",type=Path)
@@ -318,6 +356,11 @@ if __name__=="__main__":
         p.error("mesh comparison takes complete gate rows")
     if a.profile:
         os.environ["ELECTRONSIM_DEVICE_STEP_LOG"]="1"
+    if a.merge_points:
+        if a.out is None or a.temperature is None or a.gate is not None:
+            p.error("--merge-points needs --out, --temperature and full gate rows")
+        merge_points(a.out,a.merge_points,a.pol,a.temperature,DRAINS if a.drain is None else [a.drain])
+        raise SystemExit
     if a.check_mesh:
         if a.temperature is None:
             p.error("--check-mesh requires --temperature")
@@ -360,11 +403,8 @@ if __name__=="__main__":
         if a.temperature==300 and vd>0:
             row["psp"]=psp(a.pdk.resolve(),a.pol,vd,gates)
         path=a.out/f"{a.pol}-{a.temperature:g}-{vd:g}{suffix}.json"
-        data=json.dumps(row,indent=2,allow_nan=False)+"\n"
-        # Readers can open a completed row while another extraction is running.
-        with NamedTemporaryFile(mode="w",dir=a.out,suffix=".tmp",delete=False) as tmp:
-            tmp.write(data)
-        Path(tmp.name).replace(path)
+        # A reader can open a completed row while other biases are running.
+        write_row(path,row)
         print(a.pol,a.temperature,vd,"white",row["white"],flush=True)
         if a.mesh_against:
             coarse=json.loads((a.mesh_against/f"{a.pol}-{a.temperature:g}-{vd:g}.json").read_text())
