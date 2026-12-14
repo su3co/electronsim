@@ -362,13 +362,14 @@ def test_driven_noise_uses_the_step_adjoint_and_preserves_the_fourier_solver():
         assert shifted["gain2"][0] == pytest.approx(.25)
 
 
-def test_time_domain_noise_reduces_to_stationary_noise_when_the_drive_does_not_reach_the_circuit():
+@pytest.mark.parametrize("method",["time","gmres"])
+def test_time_domain_noise_reduces_to_stationary_noise_when_the_drive_does_not_reach_the_circuit(method):
     # The decoupled sine keeps the orbit from being constant, so the adjoint
     # sweep runs instead of the stationary shortcut.
     c = es.Circuit("V1 in 0 ac 1\nR1 in x 1k\nR2 x 0 1k\nC1 x 0 1n\n"
                    "Vp p 0 sin(0 1 1meg)\nRp p 0 1k\n.pss 1u steps=256")
     for f,tolerance in ((1e5,1e-8),(3.18e5,1e-6),(4.2e6,1e-4)):
-        periodic = c.pnoise("x","v1","lin",1,f,f)
+        periodic = c.pnoise("x","v1","lin",1,f,f,method=method)
         stationary = c.noise("x","v1","lin",1,f,f)
         assert periodic.meta["method"] == "time"
         for name in ("onoise","gain2","onoise(r1:thermal)","onoise(r2:thermal)"):
@@ -536,3 +537,35 @@ def test_a_compiled_noise_current_drives_both_correlated_terminals():
     for node in ["v(out)","v(gateout)"]:
         mean,se=ratios[source,node]
         assert abs(mean-1.)<4*se
+
+
+@pytest.mark.skipif(not os.environ.get("IHP_PDK"),reason="set IHP_PDK for the clock and mixer boundaries")
+@pytest.mark.parametrize("bench",["clock","mixer"])
+def test_the_driven_noise_sweep_operator_matches_the_dense_period_matrix(bench):
+    from driven_clock_noise import chain
+    from periodic_conversion import mixer
+    if bench=="clock":
+        c=chain(300.,"card",512)
+        def run(method):
+            return c.edge_jitter("q4",.6,"dec",4,1e5,5e8,method=method)
+    else:
+        net,models=mixer(300.,"psp",512)
+        c=es.Circuit(net,osdi=models)
+        def run(method):
+            return c.pnoise("y","vrf","lin",1,1.05e9,1.05e9,output_band=-1,reference="z",method=method)
+    dense,gmres=run("dense"),run("gmres")
+    assert (dense.meta["boundary"],gmres.meta["boundary"])==("dense","gmres")
+    relative=[]
+    for name in dense.names:
+        a,b=dense[name],gmres[name]
+        np.testing.assert_array_equal(np.isfinite(a),np.isfinite(b))
+        np.testing.assert_array_equal(a[~np.isfinite(a)],b[~np.isfinite(b)])
+        a,b=a[np.isfinite(a)],b[np.isfinite(b)]
+        if np.any(a!=0):
+            relative.append(np.max(abs(b-a))/np.max(abs(a)))
+        else:
+            np.testing.assert_array_equal(a,b)
+    print(bench,"maximum relative change",max(relative))
+    assert max(relative)<1e-8
+    if bench=="clock":
+        assert abs(gmres.meta["rms_jitter"]/dense.meta["rms_jitter"]-1.)<1e-8

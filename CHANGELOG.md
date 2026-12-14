@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Driven periodic noise and edge jitter use a matrix-free GMRES boundary solve above 200 MNA unknowns.
+
 - Oscillator phase noise folds modulated flicker around each resolved harmonic. Fixed-step noisy transient propagates compiled branch-current noise correlations and can excite one named generator.
 
 - The planar and SOI builders accept nested mesh refinement. Each library length and corner now includes grid-scaled and measurement-transfer noise.

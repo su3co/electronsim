@@ -231,7 +231,12 @@ print(ckt.pnoise("out", "vrf", "lin", 1, 1.01e9, 1.01e9, 3, -1)["onoise"])
 
 With no sideband count, PNoise propagates the output sensitivity backwards through
 the shooting step factors. A complex boundary condition relates successive periods
-by the phase advance at the analysis frequency. A third-order charge-derivative
+by the phase advance at the analysis frequency. At up to 200 MNA unknowns
+the solver factors the dense two-history boundary. Above 200 it uses restarted
+GMRES, applying the boundary with backward sweeps over the stored real step
+factors. Request `method="dense"` or `method="gmres"` on `pnoise`,
+`sampled_noise` or `edge_jitter` to compare them. The result records
+`boundary` and `unknowns`. A third-order charge-derivative
 defect correction reduces Gear discretisation error on steep switching edges.
 White sources contribute the cycle mean of their instantaneous density times
 squared sensitivity. Flicker amplitude modulates a stationary process. Its FFT

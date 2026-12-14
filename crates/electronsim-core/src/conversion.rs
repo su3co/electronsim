@@ -30,7 +30,7 @@ pub enum Sample {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all="lowercase")]
-pub enum NoiseMethod { #[default] Time, Fourier }
+pub enum NoiseMethod { #[default] Time, Dense, Gmres, Fourier }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Conversion {
@@ -69,8 +69,8 @@ impl Engine {
     }
 
     pub(crate) fn conversion_at(&mut self, orbit:&PssResult, s:&Conversion) -> Result<Table> {
-        if let Probe::Noise {out,reference,input,method:NoiseMethod::Time,sample} = &s.probe {
-            return self.time_noise(orbit,s,*out,*reference,input,*sample);
+        if let Probe::Noise {out,reference,input,method,sample} = &s.probe && *method!=NoiseMethod::Fourier {
+            return self.time_noise(orbit,s,*out,*reference,input,*sample,*method);
         }
         ensure!(!matches!(s.probe,Probe::Noise {sample:Some(_),..}),"sampling requires time-domain noise");
         let ns = orbit.time.len()-1;

@@ -1386,8 +1386,11 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                 (tokens(&line[line.find(')').unwrap()+1..]),node(&a)?,node(&b)?)
             };
             let mut method = crate::conversion::NoiseMethod::Time;
-            if card==".pnoise" && args.last().is_some_and(|a| a=="fourier" || a=="time") {
-                if args.pop().unwrap()=="fourier" { method=crate::conversion::NoiseMethod::Fourier; }
+            if card==".pnoise" && args.last().is_some_and(|a| matches!(a.as_str(),"fourier"|"time"|"dense"|"gmres")) {
+                method=match args.pop().unwrap().as_str() {
+                    "fourier"=>crate::conversion::NoiseMethod::Fourier, "dense"=>crate::conversion::NoiseMethod::Dense,
+                    "gmres"=>crate::conversion::NoiseMethod::Gmres, _=>crate::conversion::NoiseMethod::Time,
+                };
             } else if card==".pnoise" && args.len()>=6 {
                 // Existing netlists explicitly requesting a sideband truncation.
                 method=crate::conversion::NoiseMethod::Fourier;
@@ -1397,7 +1400,7 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                 let input = args.remove(0);
                 if card==".pac" { Probe::Ac(input) } else { Probe::Noise {out,reference,input,method,sample:None} }
             };
-            if !(5..=6).contains(&args.len()) && !(card==".pnoise" && method==crate::conversion::NoiseMethod::Time && args.len()==4) { bail!("{card} takes a sweep, points, fstart, fstop, sideband count and optional output band"); }
+            if !(5..=6).contains(&args.len()) && !(card==".pnoise" && method!=crate::conversion::NoiseMethod::Fourier && args.len()==4) { bail!("{card} takes a sweep, points, fstart, fstop, sideband count and optional output band"); }
             let integer = |n:f64| -> Result<isize> { if !n.is_finite() || n.fract()!=0. { bail!("expected an integer, got {n}"); } Ok(n as isize) };
             let spec = Conversion {probe,kind:sweep_kind(&args[0])?,points:usize::try_from(integer(value(&args[1],scope)?)?)?,fstart:value(&args[2],scope)?,
                 fstop:value(&args[3],scope)?,sidebands:args.get(4).map(|v| -> Result<usize> { Ok(usize::try_from(integer(value(v,scope)?)?)?) }).transpose()?.unwrap_or(0),output_band:args.get(5).map(|v| integer(value(v,scope)?)).transpose()?.unwrap_or(0)};

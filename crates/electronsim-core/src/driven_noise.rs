@@ -3,12 +3,12 @@
 
 use crate::analysis::sweep_points;
 use crate::circuit::Kind;
-use crate::conversion::{Conversion,Sample};
+use crate::conversion::{Conversion,NoiseMethod,Sample};
 use crate::engine::{Engine,NoiseSource};
 use crate::periodic::{PssResult,Sweep};
 use crate::run::Table;
 use anyhow::{Result,ensure};
-use faer::{Mat,linalg::solvers::Solve};
+use faer::{Mat,MatMut,MatRef,Par,dyn_stack::{MemStack,StackReq},linalg::solvers::Solve,matrix_free::LinOp};
 use num_complex::Complex64 as Z;
 use serde_json::json;
 use std::f64::consts::TAU;
@@ -20,15 +20,48 @@ struct Adjoint<'a> {
     nodes:usize,
 }
 
+/// z I minus the real, two-history adjoint period map. GMRES uses the
+/// real and imaginary parts stacked in one vector.
+struct Boundary<'a> { adj:&'a Adjoint<'a>, z:Z }
+
+impl std::fmt::Debug for Boundary<'_> {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("driven-noise boundary") }
+}
+
+impl LinOp<f64> for Boundary<'_> {
+    fn nrows(&self) -> usize { 4*self.adj.nodes }
+    fn ncols(&self) -> usize { self.nrows() }
+    fn apply_scratch(&self,_:usize,_:Par) -> StackReq { StackReq::empty() }
+    fn apply(&self,mut out:MatMut<f64>,rhs:MatRef<f64>,_:Par,_:&mut MemStack) {
+        let m=2*self.adj.nodes;
+        for j in 0..rhs.ncols() {
+            let mut re:Vec<_>=(0..m).map(|i| rhs[(i,j)]).collect();
+            let mut im:Vec<_>=(0..m).map(|i| rhs[(m+i,j)]).collect();
+            self.adj.homogeneous(&mut re);
+            self.adj.homogeneous(&mut im);
+            for i in 0..m {
+                let v=self.z*Z::new(rhs[(i,j)],rhs[(m+i,j)]);
+                out[(i,j)]=v.re-re[i];
+                out[(m+i,j)]=v.im-im[i];
+            }
+        }
+    }
+    fn conj_apply(&self,out:MatMut<f64>,rhs:MatRef<f64>,par:Par,mem:&mut MemStack) { self.apply(out,rhs,par,mem); }
+}
+
 impl Adjoint<'_> {
+    fn homogeneous(&self,w:&mut [f64]) {
+        let mut u=vec![0.;self.nodes];
+        for i in (0..self.steps).rev() { self.sweep.reverse(i,self.entries,w,&mut u); }
+    }
+
     fn monodromy(&self) -> Mat<f64> {
         let m=2*self.nodes;
         let mut a=Mat::zeros(m,m);
-        let mut u=vec![0.;self.nodes];
         for col in 0..m {
             let mut w=vec![0.;m];
             w[col]=1.;
-            for i in (0..self.steps).rev() { self.sweep.reverse(i,self.entries,&mut w,&mut u); }
+            self.homogeneous(&mut w);
             for row in 0..m { a[(row,col)]=w[row]; }
         }
         a
@@ -49,20 +82,29 @@ impl Adjoint<'_> {
         response
     }
 
-    fn sensitivity(&self, matrix:&Mat<f64>, turn:f64, forcing:&[Z], out:usize, reference:usize, correction:&[Vec<Z>]) -> Result<Vec<Vec<Z>>> {
-        let m=matrix.nrows();
+    fn sensitivity(&self, matrix:Option<&Mat<f64>>, turn:f64, forcing:&[Z], out:usize, reference:usize, correction:&[Vec<Z>]) -> Result<Vec<Vec<Z>>> {
+        let m=2*self.nodes;
         let mut end=[vec![0.;m],vec![0.;m]];
         let drive=[forcing.iter().map(|v| v.re).collect::<Vec<_>>(),forcing.iter().map(|v| v.im).collect()];
         for (k,(w,b)) in end.iter_mut().zip(&drive).enumerate() { self.backwards(w,b,out,reference,correction,k==1,false); }
         // Rotating the terminal adjoint forward through the seam gives the
         // initial adjoint. Include both BDF history states in this equation.
         let z=Z::from_polar(1.,TAU*turn);
-        let a=Mat::from_fn(m,m,|r,c| if r==c { z-matrix[(r,c)] } else { Z::from(-matrix[(r,c)]) });
-        let b=Mat::from_fn(m,1,|r,_| Z::new(end[0][r],end[1][r]));
-        let x=a.partial_piv_lu().solve(&b);
-        for i in 0..m {
-            ensure!(x[(i,0)].is_finite(),"singular driven-noise boundary");
-            end[0][i]=x[(i,0)].re; end[1][i]=x[(i,0)].im;
+        if let Some(matrix)=matrix {
+            let a=Mat::from_fn(m,m,|r,c| if r==c { z-matrix[(r,c)] } else { Z::from(-matrix[(r,c)]) });
+            let b=Mat::from_fn(m,1,|r,_| Z::new(end[0][r],end[1][r]));
+            let x=a.partial_piv_lu().solve(&b);
+            for i in 0..m {
+                ensure!(x[(i,0)].is_finite(),"singular driven-noise boundary");
+                end[0][i]=x[(i,0)].re; end[1][i]=x[(i,0)].im;
+            }
+        } else {
+            let op=Boundary {adj:self,z};
+            let b=Mat::from_fn(2*m,1,|i,_| end[i/m][i%m]);
+            let mut x=Mat::zeros(2*m,1);
+            faer_gmres::restarted_gmres(&op,b.as_ref(),x.as_mut(),32.min(2*m),10,1e-12,0.,None,Par::Seq)
+                .map_err(|e| anyhow::anyhow!("driven-noise boundary GMRES: {e}"))?;
+            for i in 0..2*m { end[i/m][i%m]=x[(i,0)]; }
         }
         let re=self.backwards(&mut end[0],&drive[0],out,reference,correction,false,true);
         let im=self.backwards(&mut end[1],&drive[1],out,reference,correction,true,true);
@@ -146,7 +188,7 @@ impl Engine {
         Ok(spectra)
     }
 
-    pub(crate) fn time_noise(&mut self, orbit:&PssResult, s:&Conversion, out:usize, reference:usize, input:&str, sample:Option<Sample>) -> Result<Table> {
+    pub(crate) fn time_noise(&mut self, orbit:&PssResult, s:&Conversion, out:usize, reference:usize, input:&str, sample:Option<Sample>, method:NoiseMethod) -> Result<Table> {
         let ns=orbit.time.len()-1;
         let n=self.n;
         ensure!(out<=n && reference<=n,"invalid periodic-noise output");
@@ -166,7 +208,8 @@ impl Engine {
         let sweep=self.shoot(&start,orbit.period,orbit.start_time,ns,false)?;
         let entries=self.solver.pattern.entries.clone();
         let adj=Adjoint {sweep:&sweep,entries:&entries,steps:ns,nodes:n};
-        let matrix=if stationary {Mat::zeros(0,0)} else {adj.monodromy()};
+        let iterative=method==NoiseMethod::Gmres || method==NoiseMethod::Time && n>200;
+        let matrix=(!stationary && !iterative).then(|| adj.monodromy());
         let lowest=freqs.iter().map(|f| ((f/f0).round()*f0-f).abs()).filter(|f| *f>0.).fold(f0,f64::min);
         let spectra=self.orbit_spectra(orbit,lowest,fs)?;
         let names:Vec<_>=["onoise","inoise","gain2"].map(String::from).into_iter()
@@ -205,7 +248,7 @@ impl Engine {
                     b[j]=Z::from(a*ns as f64);
                     b
                 } else {(0..ns).map(|i| Z::from_polar(1.,-angle(fo,i))).collect()};
-                let first=adj.sensitivity(&matrix,f/f0,&forcing,out,reference,&[])?;
+                let first=adj.sensitivity(matrix.as_ref(),f/f0,&forcing,out,reference,&[])?;
                 // Deferred correction from BDF2 to BDF3. The difference
                 // of their charge derivatives is the third backward
                 // difference divided by 3h. Its transpose samples ahead.
@@ -221,7 +264,7 @@ impl Engine {
                         defect[i][c as usize]+=cap*v[r as usize];
                     }
                 }
-                adj.sensitivity(&matrix,f/f0,&forcing,out,reference,&defect)?
+                adj.sensitivity(matrix.as_ref(),f/f0,&forcing,out,reference,&defect)?
                 };
                 let gain:Z=u.iter().enumerate().map(|(i,row)| injection.iter().map(|&(k,b)| row[k]*b).sum::<Z>()*
                     Z::from_polar(1.,angle(f,i))).sum::<Z>()/ns as f64;
@@ -264,7 +307,7 @@ impl Engine {
             let total=psd.iter().sum::<f64>();
             for (row,v) in data.iter_mut().zip([total,total/gain2,gain2].into_iter().chain(psd)) {row.push(v);}
         }
-        let mut meta=json!({"method":"time","steps":ns,"fundamental":f0,"output_band":s.output_band});
+        let mut meta=json!({"method":"time","boundary":if stationary {"stationary"} else if iterative {"gmres"} else {"dense"},"unknowns":n,"steps":ns,"fundamental":f0,"output_band":s.output_band});
         if let Some((j,a,slope))=obs {
             let integral=|row:&[f64]| row.windows(2).zip(freqs.windows(2)).map(|(p,f)| (p[0]+p[1])*0.5*(f[1]-f[0])).sum::<f64>();
             meta["sample_phase"]=json!((j as f64+a)/ns as f64);
