@@ -299,6 +299,7 @@ pub struct Simulation {
     pub(crate) neutral_seconds:f64,
     pub(crate) mobility_table_seconds:f64,
     trace_steps:bool,
+    interpolated:bool,
     pub(crate) step_profiles:Vec<StepProfile>,
     pub device: Device,
     pub geometry: Geometry,
@@ -434,7 +435,7 @@ impl Simulation {
         }).collect();
         let quantum_lines = if material.physics.quantum { crate::quantum::Line::build(&device, &geometry) } else { vec![] };
         let mut sim = Simulation {
-            trace_steps:std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some(),
+            interpolated:false,trace_steps:std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some(),
             step_profiles:vec![],neutral_seconds:0.,mobility_table_seconds:0.,
             state: State { psi: vec![0.0; nn], phi: [vec![0.0; nn], vec![0.0; nn]] },
             bias: vec![0.0; device.contacts.len()],
@@ -1512,6 +1513,35 @@ impl Simulation {
         sizes
     }
 
+    /// Prolong a settled planar solution onto the next nested tensor mesh.
+    /// Contact values are imposed exactly again on the fine geometry.
+    pub(crate) fn start_from_section(&mut self,coarse:&Simulation) {
+        let interval=|x:&[f64],u:f64| {
+            let i=x.partition_point(|&v|v<=u).saturating_sub(1).min(x.len()-2);
+            (i,((u-x[i])/(x[i+1]-x[i])).clamp(0.,1.))
+        };
+        let nx=coarse.device.nx();
+        for (iy,&y) in self.device.y.iter().enumerate() {
+            let (j,fy)=interval(&coarse.device.y,y);
+            for (ix,&x) in self.device.x.iter().enumerate() {
+                let (i,fx)=interval(&coarse.device.x,x);
+                let k=self.device.node(ix,iy);
+                let sample=|v:&[f64]| {
+                    let a=j*nx+i;
+                    let top=v[a]+fx*(v[a+1]-v[a]);
+                    let bottom=v[a+nx]+fx*(v[a+nx+1]-v[a+nx]);
+                    top+fy*(bottom-top)
+                };
+                self.state.psi[k]=sample(&coarse.state.psi);
+                for c in 0..2 {self.state.phi[c][k]=sample(&coarse.state.phi[c]);}
+            }
+        }
+        self.bias.clone_from(&coarse.bias);
+        self.hold_contacts();
+        self.interpolated=true;
+        self.previous=None;
+    }
+
     pub(crate) fn take_linear_profile(&mut self) -> LinearProfile {
         let p=self.linear_profile();
         for m in [&mut self.poisson,&mut self.coupled].into_iter().chain(self.continuity.iter_mut()) {
@@ -1550,7 +1580,7 @@ impl Simulation {
             if self.trace_steps {eprintln!("attempt {:?} -> {:?}",self.bias,target);}
             let saved = (self.state.clone(), self.bias.clone());
             let old_shift = self.material.physics.quantum.then(|| self.shift.clone());
-            let predicted = self.predict(&target);
+            let predicted = std::mem::take(&mut self.interpolated) && target==self.bias || self.predict(&target);
             if predicted {
                 self.bias.clone_from(&target);
                 self.hold_contacts();

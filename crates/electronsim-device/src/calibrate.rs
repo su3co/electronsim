@@ -2,7 +2,10 @@
 //! Source and drain access resistances are in Ω µm per terminal.
 use crate::device::Mosfet;
 use crate::material::{Material,Physics};
-use crate::solve::{Controls,Simulation};
+use crate::solve::{Controls,Simulation,Effort};
+use crate::spec::{Output,Point};
+use crate::solve::dynamics::{cutoff,noise::NoiseControls};
+use rayon::prelude::*;
 use anyhow::{Result,bail,ensure};
 use std::collections::HashSet;
 use rmpfit::{MPConfig,MPError,MPFitter,MPPar,MPResult,MPSuccess};
@@ -22,12 +25,15 @@ pub struct CrossSection {
 }
 
 impl CrossSection {
-    fn simulation(&self,t:f64) -> Result<Simulation> {
+    fn build(&self,t:f64,controls:Controls) -> Result<Simulation> {
         ensure!(self.access_ohm_um.is_finite() && self.access_ohm_um>=0. && self.barrier_shift.is_finite(),"invalid access resistance or gate barrier");
         let mat=Material::silicon(t,&self.physics)?;
         let mut mos=self.structure.clone();
         mos.gate_barrier=Some(mos.gate_barrier.unwrap_or(if mos.channel=="p" {mat.gap} else {0.})+self.barrier_shift);
-        let mut sim=Simulation::new(mos.build(mat.gap)?,mat,Controls::default())?;
+        Simulation::new(mos.build(mat.gap)?,mat,controls)
+    }
+    fn simulation(&self,t:f64) -> Result<Simulation> {
+        let mut sim=self.build(t,Controls::default())?;
         sim.solve(&[0.;4])?;
         Ok(sim)
     }
@@ -44,25 +50,77 @@ pub fn currents(section:&CrossSection,t:f64,volts:&[[f64;4]]) -> Result<Vec<f64>
     ensure!(volts.iter().flatten().all(|x| x.is_finite()),"terminal voltages must be finite");
     let mut sim=section.simulation(t)?;
     let r=section.access_ohm_um/(section.structure.width*1e4);
-    volts.iter().map(|&v| {
-        let i0=at(&mut sim,v,0.)?;
-        if r==0. || r*i0==0. { return Ok(i0); }
-        let limit=(v[0]-v[2])*0.5;
-        if limit==0. { return Ok(i0); }
-        let (mut lo,mut hi)=(0.,1.);
-        let (mut prev,mut fprev)=(1.,-limit);
-        let (mut x,mut f)=(0.,r*i0);
-        for _ in 0..50 {
-            let secant=x-f*(x-prev)/(f-fprev);
-            prev=x; fprev=f;
-            x=if secant>lo && secant<hi {secant} else {(lo+hi)*0.5};
-            let i=at(&mut sim,v,x*limit)?;
-            f=r*i-x*limit;
-            if f.abs()<1e-11+1e-8*(r*i).abs() { return Ok(i); }
-            if f*limit>0. {lo=x;} else {hi=x;}
+    volts.iter().map(|&v| loaded(&mut sim,v,r,0.,&mut Effort::default()).map(|(i,_)|i)).collect()
+}
+
+// Solve the external load line. A coarser mesh can supply the first drop.
+// Secants stay bracketed between zero drop and zero intrinsic Vds.
+fn loaded(sim:&mut Simulation,v:[f64;4],r:f64,guess:f64,effort:&mut Effort) -> Result<(f64,f64)> {
+    let [d,g,s,b]=v;
+    let mut eval=|drop| -> Result<f64> {
+        let e=sim.solve(&[s+drop,d-drop,g,b])?;
+        effort.rounds+=e.rounds; effort.factorisations+=e.factorisations;
+        effort.steps+=e.steps; effort.retries+=e.retries;
+        Ok(sim.terminals()[1].current)
+    };
+    let limit=(d-s)*0.5;
+    let mut i=eval(guess)?;
+    if limit==0. || r==0. || r*i==guess {return Ok((i,guess));}
+    let mut x=guess/limit;
+    let mut f=r*i-guess;
+    if guess!=0. && f.abs()<1e-11+1e-8*(r*i).abs() {return Ok((i,guess));}
+    let (mut lo,mut hi)=if f*limit>0. {(x,1.)} else {(0.,x)};
+    let (mut prev,mut fprev)=(1.,-limit);
+    for _ in 0..50 {
+        let secant=x-f*(x-prev)/(f-fprev);
+        prev=x; fprev=f;
+        x=if secant>lo && secant<hi {secant} else {(lo+hi)*0.5};
+        i=eval(x*limit)?;
+        f=r*i-x*limit;
+        if f.abs()<1e-11+1e-8*(r*i).abs() {return Ok((i,x*limit));}
+        if f*limit>0. {lo=x;} else {hi=x;}
+    }
+    bail!("series voltage did not converge at {v:?}")
+}
+
+/// Intrinsic admittance and noise at each external bias. Solve on nested
+/// meshes at the same physical bias, then linearize the settled fine state.
+pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],noise:Option<NoiseControls>) -> Result<Output> {
+    ensure!(!volts.is_empty() && volts.iter().flatten().all(|x|x.is_finite()),"expected finite external bias points");
+    ensure!(frequencies.iter().all(|f|f.is_finite() && *f>0.),"frequencies must be finite and positive");
+    if let Some(cfg)=&noise {cfg.validate()?;}
+    let divisions=section.structure.mesh_divisions;
+    ensure!(divisions>0,"mesh_divisions must be positive");
+    let r=section.access_ohm_um/(section.structure.width*1e4);
+    let result=volts.par_iter().map(|&v| -> Result<_> {
+        let begin=std::time::Instant::now();
+        let mut model=section.clone();
+        model.structure.mesh_divisions=1;
+        let mut sim=model.simulation(t)?;
+        let mut effort=Effort::default();
+        let (_,mut drop)=loaded(&mut sim,v,r,0.,&mut effort)?;
+        while model.structure.mesh_divisions<divisions {
+            model.structure.mesh_divisions=model.structure.mesh_divisions.saturating_mul(2).min(divisions);
+            let mut fine=model.build(t,Controls::default())?;
+            fine.start_from_section(&sim);
+            drop=loaded(&mut fine,v,r,drop,&mut effort)?.1;
+            sim=fine;
         }
-        bail!("series voltage did not converge at {v:?}")
-    }).collect()
+        let dc=begin.elapsed().as_secs_f64();
+        sim.controls.noise=noise.clone();
+        sim.controls.frequencies=frequencies.to_vec();
+        let spectrum=sim.admittance(frequencies)?;
+        let cutoff_frequency=cutoff(&spectrum,sim.device.contact("gate")?,sim.device.contact("drain")?);
+        let (effective_mobility,effective_field)=sim.effective_mobility();
+        if std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some() {
+            eprintln!("external bias {v:?} mesh {divisions} drop {drop} DC {dc:.3} s spectrum {:.3} s",begin.elapsed().as_secs_f64()-dc);
+        }
+        let point=Point {bias:sim.device.contacts.iter().zip(&sim.bias).map(|(c,&v)|(c.name.clone(),v)).collect(),
+            terminals:sim.terminals(),charges:sim.contact_charges(),effective_mobility,effective_field,capacitance:None,
+            spectrum,cutoff_frequency,heat:None,effort,linear_profile:None};
+        Ok((vec![sim.device.nx(),sim.device.ny()],point))
+    }).collect::<Result<Vec<_>>>()?;
+    Ok(Output {temperature:t,grid:result[0].0.clone(),points:result.into_iter().map(|(_,p)|p).collect(),transient:None,run_profile:None})
 }
 
 #[derive(Clone,Copy,Deserialize,Hash,PartialEq,Eq)]

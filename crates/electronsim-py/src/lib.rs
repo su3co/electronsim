@@ -204,6 +204,13 @@ fn device_calibrate(py:Python<'_>, data:&str) -> PyResult<String> {
 }
 
 #[pyfunction]
+fn device_grid_spectrum(py:Python<'_>,section:&str,t:f64,volts:Vec<[f64;4]>,frequencies:Vec<f64>,noise:&str) -> PyResult<String> {
+    py.detach(|| -> anyhow::Result<_> {
+        Ok(serde_json::to_string(&electronsim_device::calibrate::spectra(&serde_json::from_str(section)?,t,&volts,&frequencies,serde_json::from_str(noise)?)?)?)
+    }).map_err(err)
+}
+
+#[pyfunction]
 fn device_grid_current(py:Python<'_>, section:&str, temperature:f64, volts:Vec<[f64;4]>) -> PyResult<Vec<f64>> {
     py.detach(|| electronsim_device::calibrate::currents(&serde_json::from_str(section)?,temperature,&volts)).map_err(err)
 }
@@ -249,6 +256,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(device_evaluate_ekv, m)?)?;
     m.add_function(wrap_pyfunction!(device_calibrate, m)?)?;
     m.add_function(wrap_pyfunction!(device_grid_current, m)?)?;
+    m.add_function(wrap_pyfunction!(device_grid_spectrum,m)?)?;
     #[cfg(feature="vulkan")]
     m.add_function(wrap_pyfunction!(device_volume_bytes,m)?)?;
     m.add_function(wrap_pyfunction!(device_run, m)?)?;

@@ -2,7 +2,6 @@
 import argparse
 import json
 import os
-from time import perf_counter
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -23,19 +22,12 @@ def grid(section,pol,t,vd):
     v=np.zeros((len(GATES),4))
     v[:,0]=sign*vd; v[:,1]=sign*GATES
     resistance=section["access_ohm_um"]/(section["structure"]["width"]*1e4)
-    start=perf_counter()
-    current=device.grid_current(section,t,v)
-    if "ELECTRONSIM_DEVICE_STEP_LOG" in os.environ:
-        print("external contact current solve, seconds",perf_counter()-start,flush=True)
-    drop=resistance*current
-    bias=[dict(drain=d-shift,gate=g-section["barrier_shift"],source=shift,body=0.)
-          for (d,g,_,_),shift in zip(v,drop)]
     # The broad constant DOS is a unit response. Its density multiplies
     # each local spectrum linearly, so calibration needs no new DC solve.
     oxide=dict(density=1e17,depth=3e-7,tau0=1e-10,**{"lambda":1e-8},
                carrier="electron" if pol=="n" else "hole")
-    r=device.mosfet(t,bias,physics=section["physics"],**section["structure"],
-                    controls=dict(noise=dict(oxide_traps=oxide),frequencies=FREQ.tolist()))
+    r=device.grid_spectrum(section,t,v,FREQ,noise=dict(oxide_traps=oxide))
+    current=r.current("drain")
     # Embed the contact resistances at their physical biases. Both the
     # transfer admittance and the intrinsic current sources see I + Y R.
     y=r.admittance()

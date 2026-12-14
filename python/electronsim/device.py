@@ -29,7 +29,7 @@ import numpy as np
 
 from . import _core
 
-__all__ = ["run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "Result"]
+__all__ = ["run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "grid_spectrum", "Result"]
 
 
 class Result:
@@ -428,3 +428,8 @@ def calibrate_mosfet(section, temperature, volts, current, knobs, *, length_offs
 def grid_current(section, temperature, volts):
     """DC current (A) at external D,G,S,B voltages, including both contact drops."""
     return np.asarray(_core.device_grid_current(json.dumps(section), temperature, np.asarray(volts).tolist()))
+
+def grid_spectrum(section, temperature, volts, frequencies, noise=None):
+    """Intrinsic spectra at the settled D,G,S,B biases behind both access resistors."""
+    return Result(json.loads(_core.device_grid_spectrum(json.dumps(section),temperature,
+        np.asarray(volts).tolist(),list(frequencies),json.dumps(noise))))
