@@ -29,7 +29,7 @@ import numpy as np
 
 from . import _core
 
-__all__ = ["run", "mosfet", "extruded_mosfet", "wire", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "Result"]
+__all__ = ["run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "Result"]
 
 
 class Result:
@@ -286,6 +286,13 @@ class Result:
         if not rising.any():
             raise ValueError(f"the current at {contact} never rises with {gate} in this run")
         return float(np.min(1e3 * np.abs(dv[rising]) / dl[rising]))
+
+
+def volume_solver_bytes(spec: dict) -> int:
+    """Bytes planned for the DC Poisson and coupled device matrices, vectors and readback."""
+    if not hasattr(_core, "device_volume_bytes"):
+        raise RuntimeError("volume memory planning requires a Vulkan build")
+    return _core.device_volume_bytes(json.dumps(spec))
 
 
 def run(spec: dict | str) -> Result:

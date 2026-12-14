@@ -74,6 +74,7 @@ pub struct Controls {
     pub carriers: Option<String>,
     pub linear_solver:LinearSolver,
     pub device:String,
+    pub patch_size:usize,
     pub profile:bool,
     /// Report quasi-static differential contact charges at each requested bias.
     pub capacitance: bool,
@@ -104,7 +105,7 @@ impl Controls {
 
 impl Default for Controls {
     fn default() -> Controls {
-        Controls { device:"cpu".into(),linear_solver:LinearSolver::Auto,profile:false,carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
+        Controls { device:"cpu".into(),patch_size:8,linear_solver:LinearSolver::Auto,profile:false,carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
     }
 }
 
@@ -475,11 +476,12 @@ impl Simulation {
             let mut poisson=vec![0;np];
             let mut carrier=vec![0;nf];
             let mut coupled=vec![0;n];
-            // Eight nodes per axis keep the local solve compact in all three directions.
+            let side=sim.controls.patch_size;
+            anyhow::ensure!(side>0,"patch_size must be positive");
             let (nx,ny)=(sim.device.nx(),sim.device.ny());
-            let (bx,by)=(nx.div_ceil(8),ny.div_ceil(8));
+            let (bx,by)=(nx.div_ceil(side),ny.div_ceil(side));
             for (i,cols) in sim.columns.iter().enumerate() {
-                let patch=(i%nx)/8+bx*((i/nx%ny)/8+by*((i/(nx*ny))/8));
+                let patch=(i%nx)/side+bx*((i/nx%ny)/side+by*((i/(nx*ny))/side));
                 let block=3*patch;
                 if sim.psi_index[i]!=NONE {poisson[sim.psi_index[i]]=block;}
                 if sim.phi_index[i]!=NONE {carrier[sim.phi_index[i]]=block;}
@@ -1481,6 +1483,21 @@ impl Simulation {
             p.newton_iterations+=m.profile.newton_iterations;
         }
         p
+    }
+
+    #[cfg(feature="vulkan")]
+    pub(crate) fn planned_device_bytes(&mut self) -> Result<u64> {
+        let adapter=self.poisson.adapter.clone().ok_or_else(||anyhow::anyhow!("memory planning needs a volume adapter"))?;
+        self.poisson_equation(&self.state.psi.clone(),true);
+        self.coupled_equations(true,None);
+        let mut persistent=0;
+        let mut readback=0;
+        for m in [&self.poisson,&self.coupled] {
+            let (buffers,staging)=VolumeMatrix::planned_bytes(&adapter,&m.pattern,m.groups.as_deref())?;
+            persistent+=buffers;
+            readback=readback.max(staging);
+        }
+        Ok(persistent+readback)
     }
 
     pub(crate) fn device_buffers(&self) -> std::collections::BTreeMap<String,u64> {

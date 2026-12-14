@@ -89,7 +89,7 @@ def wire(temp,curve=None,backend="cpu"):
         np.savetxt(curve,rows,delimiter=",",header="K,tail_eV,Vgate,log10_abs_Id_A,retries",comments="")
 
 
-def cost(target,solver,backend="cpu"):
+def cost(target,solver,backend="cpu",patch_size=8,largest_gib=None):
     # All three axes are refined. Pick the closest near-isotropic spacing
     # for the same physical wire and report its actual tensor point count.
     def count(h):
@@ -97,11 +97,45 @@ def cost(target,solver,backend="cpu"):
         axial=1+2*intervals(12.)+intervals(30.)
         transverse=1+2*intervals(1.)+intervals(8.)
         return axial*transverse**2
-    spacing=min(np.geomspace(.05,3.,2049),key=lambda h:abs(count(h)-target))
+    spacings=np.geomspace(.05,3.,2049)
+    spacing=min(spacings,key=lambda h:abs(count(h)-target))
     start=perf_counter()
     controls=dict(profile=True,linear_solver=solver)
     if backend!="cpu":
         controls["device"]=backend
+    if patch_size!=8:
+        controls["patch_size"]=patch_size
+    if largest_gib is not None:
+        if largest_gib<=0 or backend=="cpu":
+            raise ValueError("--largest-gib requires a positive budget and a volume adapter")
+        # Search the same discrete wire meshes as --target. Search upwards
+        # from a small mesh to avoid materializing an enormous host grid.
+        def fits(h):
+            spec=dict(temperature=300.,structure={"wire":{"spacing":h*1e-7}},controls=controls,bias=[])
+            try:
+                size=device.volume_solver_bytes(spec)
+            except RuntimeError as e:
+                if not any(key in str(e) for key in ("binding","indices","dispatch limits")):
+                    raise
+                print("memory limit",count(h),str(e),flush=True)
+                return False
+            print("memory plan",count(h),size,"bytes",flush=True)
+            return size<=largest_gib*2**30
+        choices=list(reversed(list({count(h):h for h in spacings}.values())))
+        lo,hi=0,1
+        if not fits(choices[lo]):
+            raise ValueError("the smallest benchmark mesh exceeds the budget")
+        while hi<len(choices) and fits(choices[hi]):
+            lo=hi
+            hi=min(hi*2,len(choices))
+        while hi-lo>1:
+            mid=(lo+hi)//2
+            if fits(choices[mid]):
+                lo=mid
+            else:
+                hi=mid
+        spacing=choices[lo]
+        target=count(spacing)
     r=device.wire(300.,[dict(drain=.001)],spacing=spacing*1e-7,controls=controls)
     profile=r.run_profile()
     wall=perf_counter()-PROCESS_START
@@ -124,6 +158,8 @@ if __name__=="__main__":
     p.add_argument("--curve",help="write the wire transfer points to CSV")
     p.add_argument("--device",default="cpu",help="volume solver device (cpu or vulkan:N)")
     p.add_argument("--target",type=int,default=10000)
+    p.add_argument("--largest-gib",type=float,help="size the cost wire to the device solver buffer budget")
+    p.add_argument("--patch-size",type=int,default=8,help="spatial nodes per axis in a GMRES patch")
     p.add_argument("--solver",choices=("auto","lu","gmres"),default="auto")
     a=p.parse_args()
     if a.case=="parity" and a.saturation:
@@ -136,6 +172,6 @@ if __name__=="__main__":
     elif a.case=="width":
         narrow(a.planes,a.temperature or [300.,4.2],a.solver,a.device)
     elif a.case=="cost":
-        cost(a.target,a.solver,a.device)
+        cost(a.target,a.solver,a.device,a.patch_size,a.largest_gib)
     else:
         wire(a.temperature or [300.,4.2,.1],a.curve,a.device)

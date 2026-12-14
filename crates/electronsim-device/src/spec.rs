@@ -91,7 +91,7 @@ pub fn simulation(spec: &Spec) -> Result<Simulation> {
     Ok(prepare(spec)?.0)
 }
 
-fn prepare(spec:&Spec) -> Result<(Simulation,Option<RunProfile>)> {
+fn initialize(spec:&Spec) -> Result<(Simulation,f64,f64)> {
     let start=Instant::now();
     let material = Material::silicon(spec.temperature, &spec.physics)?;
     if matches!(spec.structure,Structure::ExtrudedMosfet(_)|Structure::Wire(_)) {
@@ -106,8 +106,18 @@ fn prepare(spec:&Spec) -> Result<(Simulation,Option<RunProfile>)> {
     };
     let grid_seconds=start.elapsed().as_secs_f64();
     let start=Instant::now();
-    let mut sim = Simulation::new(device, material, spec.controls.clone())?;
-    let initialization_seconds=start.elapsed().as_secs_f64();
+    let sim = Simulation::new(device, material, spec.controls.clone())?;
+    Ok((sim,grid_seconds,start.elapsed().as_secs_f64()))
+}
+
+/// Bytes of volume DC Poisson and coupled solver buffers, including readback.
+#[cfg(feature="vulkan")]
+pub fn planned_device_bytes(spec:&Spec) -> Result<u64> {
+    initialize(spec)?.0.planned_device_bytes()
+}
+
+fn prepare(spec:&Spec) -> Result<(Simulation,Option<RunProfile>)> {
+    let (mut sim,grid_seconds,initialization_seconds)=initialize(spec)?;
     let start=Instant::now();
     let zeros = vec![0.0; sim.bias.len()];
     sim.solve(&zeros).context("the device at equilibrium")?;

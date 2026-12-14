@@ -168,6 +168,12 @@ fn device_run(py: Python<'_>, spec_json: &str) -> PyResult<String> {
     py.detach(|| electronsim_device::spec::run_json(spec_json)).map_err(err)
 }
 
+#[cfg(feature="vulkan")]
+#[pyfunction]
+fn device_volume_bytes(py:Python<'_>, spec_json:&str) -> PyResult<u64> {
+    py.detach(||electronsim_device::spec::planned_device_bytes(&serde_json::from_str(spec_json)?)).map_err(err)
+}
+
 #[pyfunction]
 fn device_figures(samples: &str, threshold: f64, window: [f64;2]) -> PyResult<String> {
     let curve: Vec<electronsim_device::metrics::Sample> = serde_json::from_str(samples).map_err(|e| err(e.into()))?;
@@ -243,6 +249,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(device_evaluate_ekv, m)?)?;
     m.add_function(wrap_pyfunction!(device_calibrate, m)?)?;
     m.add_function(wrap_pyfunction!(device_grid_current, m)?)?;
+    #[cfg(feature="vulkan")]
+    m.add_function(wrap_pyfunction!(device_volume_bytes,m)?)?;
     m.add_function(wrap_pyfunction!(device_run, m)?)?;
     Ok(())
 }

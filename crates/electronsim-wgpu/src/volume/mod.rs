@@ -55,7 +55,7 @@ pub struct VolumeMatrix {
 }
 
 impl VolumeMatrix {
-    pub fn new(dev:Arc<VolumeDevice>,p:&Pattern,groups:Option<&[usize]>) -> Result<Self> {
+    fn layout(dev:&VolumeDevice,p:&Pattern,groups:Option<&[usize]>) -> Result<(Layout,Vec<u64>)> {
         let mut plan=Layout::new(p,groups)?;
         let n=p.n as u64;
         let gpu=&dev.gpu;
@@ -64,20 +64,29 @@ impl VolumeMatrix {
         let factor_bytes=plan.factors as u64*8;
         ensure!(factor_bytes<=page_bytes*dev.factor_pages as u64,
             "patch factors need {factor_bytes} bytes on {} ({} bindings of {page_bytes} bytes)",gpu.info.name,dev.factor_pages);
-        let sizes=[plan.index.len() as u64*4,(p.len()+plan.coarse_entries) as u64*8,factor_bytes.min(page_bytes),
+        let mut sizes=vec![plan.index.len() as u64*4,(p.len()+plan.coarse_entries) as u64*8,factor_bytes.min(page_bytes),
             (4*n+u64::from(plan.fields))*8,if groups.is_some(){33*n*8}else{16},1187*8,13*4];
         for (name,&size) in ["topology","Jacobian","patch and coarse factors","vectors","Arnoldi basis","Hessenberg matrix","status"].iter().zip(&sizes) {
             ensure!(size.next_multiple_of(16)<=gpu.info.max_buffer,
                 "{name} needs {size} bytes on {}, storage binding limit {} bytes",gpu.info.name,gpu.info.max_buffer);
         }
         ensure!(n.div_ceil(128)<=u64::from(gpu.info.max_workgroups) && plan.patches<gpu.info.max_workgroups,"volume exceeds compute dispatch limits on {}",gpu.info.name);
+        for page in 1..dev.factor_pages {
+            sizes.push(factor_bytes.saturating_sub(page as u64*page_bytes).min(page_bytes));
+        }
+        Ok((plan,sizes))
+    }
+    /// Persistent buffers plus the largest synchronous result readback.
+    pub fn planned_bytes(dev:&VolumeDevice,p:&Pattern,groups:Option<&[usize]>) -> Result<(u64,u64)> {
+        let (_,sizes)=Self::layout(dev,p,groups)?;
+        Ok((48+sizes.iter().map(|v|v.max(&16).next_multiple_of(16)).sum::<u64>(),p.n as u64*8+12))
+    }
+    pub fn new(dev:Arc<VolumeDevice>,p:&Pattern,groups:Option<&[usize]>) -> Result<Self> {
+        let (plan,sizes)=Self::layout(&dev,p,groups)?;
+        let gpu=&dev.gpu;
         let mut buffers=vec![];
         for (i,&bytes) in sizes.iter().enumerate() {
             buffers.push(gpu.buffer(bytes,(i==0).then(||bytes_of(&plan.index)))?);
-        }
-        for page in 1..dev.factor_pages {
-            let size=factor_bytes.saturating_sub(page as u64*page_bytes).min(page_bytes);
-            buffers.push(gpu.buffer(size,None)?);
         }
         let entries=buffers.iter().enumerate().map(|(i,b)|wgpu::BindGroupEntry {binding:i as u32,resource:b.as_entire_binding()}).collect::<Vec<_>>();
         let group=gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&dev.layout,entries:&entries});

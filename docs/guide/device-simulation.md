@@ -896,6 +896,7 @@ The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.
 | `device.extruded_mosfet(T, bias, planes=N, **structure)` | Planar MOSFET with N active-width planes, optional oxide on both sides using `trench_width` and `trench_depth` in cm. The default trench depth is the junction depth. |
 | `device.wire(T, bias, **structure)` | Rectangular silicon nMOS wire with an outer oxide and gate on four faces. Set `width`, `height`, `gate_length`, `extension`, `spacing` and `oxide_thickness` in cm. |
 | `controls.linear_solver` | `auto` uses sparse LU below 20,000 volume grid points and on planar sections. Volumes at or above that threshold use restarted GMRES. Set `lu` or `gmres` to select explicitly for the DC and quasi-static Jacobians. |
+| `controls.patch_size` | Nodes per axis of a spatial GMRES patch (default 8). Smaller patches reduce the band-factor storage and increase the number of coarse unknowns. |
 | `controls.device` | The volume solver runs on `cpu` by default. Vulkan-enabled builds accept the same `vulkan:N` identifiers as `electronsim.devices()`. The adapter needs shader double precision and storage buffers large enough for the selected grid. |
 | `controls.profile`, `result.linear_profile()` | Per-bias assembly (including the first stamp pattern), symbolic analysis, numeric factorization and solve times in seconds, with Newton and Krylov counts. `result.run_profile()` also times construction, equilibrium, each accepted or retried ramp step, observables and teardown. Step and linear times break down the enclosing stages. |
 | `result.grid` | Returns (nx, ny, nz) for a volume. Currents are in A and capacitances in F for the complete device. |
@@ -913,6 +914,26 @@ The large-volume solver uses restarted GMRES with one coarse degree of freedom
 per active field on each 8 × 8 × 8 patch. A coarse solve communicates between
 patches. Sparse LU solves on the patches correct the remaining residual and
 can run in parallel. `RAYON_NUM_THREADS` sets the available worker count.
+
+With a Vulkan build, pass `--device vulkan:0` to any volume example. DC
+assembly uses the same logarithmic host equations on both backends. The
+adapter stores the assembled operator in compressed rows. Patch and coarse
+matrices use bandwidth ordering and band LU without pivoting. A zero or
+nonfinite pivot terminates the solve. The direct solver uses one band for
+the full matrix and corrects the capacitance response by solving for its
+compensated residual. The iterative solver computes restrictions, coarse
+substitution, local residuals and patch substitution on the adapter.
+Restarted GMRES keeps its basis and convergence test on the adapter.
+The CPU reads a pivot status once per factorization and a solution and
+iteration count once per right-hand side. A completed restart disables
+subsequent dispatches through indirect workgroup counts.
+
+The cost example reports allocated buffer sizes in bytes. On Vulkan builds
+`device.volume_solver_bytes(spec)` sizes the DC Poisson and coupled
+matrices and the largest synchronous readback before allocating solver
+buffers. `cost --device vulkan:0 --largest-gib 16` sizes the wire against
+that budget and the selected adapter's storage-binding limits. Driver
+allocations and host RAM are additional.
 
 Run `/usr/bin/time -v python examples/cryo_volume.py cost --target N --solver auto`
 for N = 10000, 100000 and 1000000. Set `RAYON_NUM_THREADS` to 1 or 16 and
