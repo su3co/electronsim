@@ -284,7 +284,7 @@ fn publish_column(@builtin(global_invocation_id) id:vec3<u32>) {
 // A completed solve makes all subsequent restart dispatches empty.
 @compute @workgroup_size(1)
 fn schedule(){
-    if stopped(){for(var j=0u;j<7u;j++){atomicStore(&ctl[1u+3u*j],0u);}}
+    if stopped(){for(var j=0u;j<39u;j++){atomicStore(&ctl[1u+3u*j],0u);}}
 }
 
 // A direct volume matrix is one long band. Eliminate a diagonal tile,

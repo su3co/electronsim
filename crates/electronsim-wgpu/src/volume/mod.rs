@@ -11,7 +11,7 @@ use electronsim_core::sparse::Pattern;
 use pattern::Layout;
 use std::{collections::BTreeMap,sync::{Arc,atomic::{AtomicUsize,Ordering}}};
 
-const INDIRECT_BYTES:u64=7*3*4;
+const INDIRECT_BYTES:u64=(7+32)*3*4;
 fn page_bytes(gpu:&Gpu) -> u64 {gpu.info.max_buffer.min(u64::from(u32::MAX)*8)/16*16}
 fn tiles(n:u64) -> u32 {n.div_ceil(256).min(512) as u32}
 
@@ -213,7 +213,8 @@ impl VolumeMatrix {
         let bytes=u64::from(n)*8;
         let direct=l.fields==0;
         let tiles=tiles(u64::from(n));
-        let dims=[0,n.div_ceil(128),1,1,l.fields.div_ceil(64),1,1,l.patches,1,1,1,1,1,tiles,32,1,32,1,1,tiles,1,1];
+        let mut dims=vec![0,n.div_ceil(128),1,1,l.fields.div_ceil(64),1,1,l.patches,1,1,1,1,1,tiles,32,1,32,1,1,tiles,1,1];
+        for columns in 1..=32 {dims.extend([tiles,columns,1]);}
         gpu.queue.write_buffer(&self.buffers[6],0,bytes_of(&dims));
         gpu.queue.write_buffer(&self.buffers[3],if direct {bytes} else {0},bytes_of(&input));
         let mut enc=self.encoder();
@@ -279,13 +280,21 @@ impl VolumeMatrix {
             } else {
                 for reorth in 0..2 {
                     let p=self.params(k,cycle,tiles,reorth);
-                    ops.push(Dispatch::new(8,p,0,Some(48)));
+                    ops.push(Dispatch::new(8,p,0,Some(84+12*u64::from(k))));
                     ops.push(Dispatch::new(9,p,0,Some(60)));
                     ops.push(Dispatch::new(10,p,0,Some(72)));
                 }
             }
             ops.push(Dispatch::new(6,p,0,Some(36)));
             ops.push(Dispatch::new(11,p,0,Some(0)));
+            // Refresh indirect dimensions entirely on the device. Avoid
+            // launching a full grid for the unused suffix of a short solve.
+            if k!=32 && k%8==7 && k<31 {
+                ops.push(Dispatch::new(7,self.params(0,0,0,0),1,None));
+                times.record(self,enc,&ops)?;
+                ops.clear();
+                enc.copy_buffer_to_buffer(&self.buffers[6],4,&self.indirect,0,INDIRECT_BYTES);
+            }
         }
         ops.push(Dispatch::new(7,self.params(0,0,0,0),1,None));
         times.record(self,enc,&ops)?;
