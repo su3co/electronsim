@@ -940,14 +940,27 @@ With a Vulkan build, pass `--device vulkan:0` to any volume example. DC
 assembly uses the same logarithmic host equations on both backends. The
 adapter stores the assembled operator in compressed rows. Patch and coarse
 matrices use bandwidth ordering and band LU without pivoting. A zero or
-nonfinite pivot terminates the solve. The direct solver uses one band for
-the full matrix and corrects the capacitance response by solving for its
-compensated residual. The iterative solver computes restrictions, coarse
-substitution, local residuals and patch substitution on the adapter.
-Restarted GMRES keeps its basis and convergence test on the adapter.
-The CPU reads a pivot status once per factorization and a solution and
-iteration count once per right-hand side. A completed restart disables
-subsequent dispatches through indirect workgroup counts.
+nonfinite pivot terminates the solve. For small direct systems, a symmetric
+minimum-degree ordering groups the pivots into fronts. Independent fronts
+eliminate concurrently, and their parents sum the Schur complements.
+Non-frontal direct systems use a band factor. The capacitance solve corrects
+its compensated residual. For GMRES the card applies the coarse correction
+and the patch factors, using precomputed triangular diagonal blocks on
+suitable bands. Two passes of classical Gram–Schmidt use workgroups across
+the vector for each dot product and update. The rotated Hessenberg system,
+basis and convergence decisions stay on the adapter.
+
+Each factor or backsolve includes its readback in one submission and fence.
+A backsolve estimates a restart budget from the preceding right-hand side.
+On exhaustion it continues once with the remaining budget, preserving the
+solution, tolerance and original ceiling of 24 restarts.
+
+To record per-dispatch counters on a particular adapter, run
+`python examples/cryo_volume.py cost --device vulkan:0 --solver gmres --target 100000 --kernel-timing timestamp`.
+Use `isolated` to measure submit-through-fence time for each dispatch and
+to cross-check the GPU timestamps. Drivers without timestamp queries use
+submit-through-fence timing. The reported operand bytes count algorithmic
+loads and stores, including cache hits. Ordinary runs keep profiling off.
 
 The cost example reports allocated buffer sizes in bytes. On Vulkan builds
 `device.volume_solver_bytes(spec)` sizes the DC Poisson and coupled
@@ -984,7 +997,7 @@ Each fresh process builds the wire at 300 K, finds equilibrium and applies 1 mV 
 
 At 99,144 points, six-node GPU patches reduce factor storage from 273.3 MB to 161.6 MB. The requested-bias solve takes 256 iterations, versus 267 on the eight-node patches used by the CPU reference. In the patch-size comparison, six-node patches spent 0.14 s in assembly, 0.99 s in numeric setup and 14.20 s in GMRES. That run took 29.47 s on the example’s internal timer. The table gives an independent repeat with external wall and RSS measurements. It took 268.64 s with the same 256 bias iterations. These results motivate retaining the shared host assembly. The million-point software plan rejects its 256,147,584-byte Arnoldi basis because a binding is limited to 134,217,728 bytes. The card rows below the software rows were measured on one NVIDIA RTX PRO 6000 Blackwell (Max-Q workstation edition) through its Vulkan driver.
 
-On that card the GPU solver is correct but not yet faster than the CPU. The
+In the earlier single-workgroup implementation, the card reproduced the CPU values. The
 parity sweeps pass with worst relative errors of 1.58e−12 in current and
 2.70e−11 in capacitance (ordinary) and 3.46e−11 and 7.11e−12 (saturation).
 The wire transfer agrees with the CPU curve within 1.28e−10 relative at
@@ -1006,7 +1019,7 @@ It solved in 1,139.66 s (equilibrium 584.56 s, bias 551.42 s, 368
 iterations) and 18.74 GiB of host memory. Other work loaded the host CPUs
 during these card runs. That inflated host assembly (25.77 s for
 equilibrium at patch 8, against 6.45 s at patch 6), so the adapter's GMRES
-times are the reliable comparison. For grids of this size choose `cpu`.
+times are the reliable comparison. The device selection table above applies to the current kernels.
 
 In the earlier CPU crossover measurement on one thread, forcing LU and GMRES on the same 11,368-point grid took
 0.87 and 0.98 s, respectively. At 99,144 points LU took 44.30 s and

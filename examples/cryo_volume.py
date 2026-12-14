@@ -3,6 +3,7 @@ from time import perf_counter
 PROCESS_START=perf_counter()
 import argparse
 import json
+import os
 import re
 
 import numpy as np
@@ -116,7 +117,7 @@ def compare_curves(reference,candidate):
         print(t,"K compared",len(delta),"maximum relative current error",delta.max(),"retries",0)
 
 
-def wire_storage_floor(h,side,basis):
+def wire_storage_floor(h,side,basis,banded=True):
     """Necessary total bytes, basis binding and coupled LU bytes for this wire."""
     nx=1+2*int(12/h)+int(30/h)
     ny=1+2*int(1/h)+int(8/h)
@@ -133,7 +134,7 @@ def wire_storage_floor(h,side,basis):
         return max(0,(length-2)//side-1)
     diameter=3*(side-1)
     width=(side**3-1+diameter-1)//diameter if diameter else 0
-    band=full(nx)*full(ny)**2*side**3*2*width*8
+    band=full(nx)*full(ny)**2*side**3*2*width*8 if banded else 0
     return minimum+2*band,basis*coupled,8*coupled+band
 
 
@@ -187,7 +188,9 @@ def largest_wire_spacing(spacings,controls,patch_size,budget):
     # building host grids known to exceed memory.
     for i in range(best+1,len(choices)):
         h=choices[i]
-        total,basis,factors=wire_storage_floor(h,patch_size,33*8 if controls["linear_solver"]=="gmres" else 0)
+        method=controls["linear_solver"]
+        iterative=method=="gmres" or method=="auto" and wire_points(h)>=20000
+        total,basis,factors=wire_storage_floor(h,patch_size,33*8 if iterative else 0,banded=iterative)
         if total>budget or basis>binding_limit or factors>factor_limit:
             break  # each floor increases as the wire is refined
         if fits(h):
@@ -233,11 +236,16 @@ if __name__=="__main__":
     p.add_argument("--compare-curves",nargs=2,metavar=("CPU_CSV","DEVICE_CSV"),help="compare two saved wire transfers at 1e-8 relative above 1e-30 A")
     p.add_argument("--curve",help="write the wire transfer points to CSV")
     p.add_argument("--device",default="auto",help="volume solver device (auto, cpu or vulkan:N)")
+    p.add_argument("--kernel-timing",choices=("timestamp","isolated"),
+                   help="record volume dispatch times, operand bytes and waits on the selected adapter")
     p.add_argument("--target",type=int,default=10000)
     p.add_argument("--largest-gib",type=float,help="size the cost wire to the device solver buffer budget")
     p.add_argument("--patch-size",type=int,default=8,help="spatial nodes per axis in a GMRES patch")
     p.add_argument("--solver",choices=("auto","lu","gmres"),default="auto")
     a=p.parse_args()
+    if a.kernel_timing:
+        if a.device in ("auto","cpu"): p.error("--kernel-timing requires an explicit adapter")
+        os.environ["ELECTRONSIM_VOLUME_TIMESTAMPS"]="1" if a.kernel_timing=="timestamp" else "isolated"
     if a.compare_curves:
         if a.case!="wire": p.error("--compare-curves requires wire")
         compare_curves(*a.compare_curves)
