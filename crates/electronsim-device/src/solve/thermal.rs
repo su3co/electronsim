@@ -110,7 +110,7 @@ impl ThermalGrid {
             if let Some((idx,_)) = contact.get(contact_of[i]).copied().flatten() { *id=idx; }
             else if sim.geometry.exists.get(i).copied().unwrap_or(true) { *id=n; n+=1; }
         }
-        Ok(Self { links, contact_of, index, contact, matrix:Stamps::new(n) })
+        Ok(Self { links, contact_of, index, contact, matrix:Stamps::new(n,false) })
     }
 
     fn conduction(&mut self, sim:&Simulation, rise:&[f64], watts:&[f64], film:bool) -> Result<(Vec<f64>, BTreeMap<String,f64>)> {

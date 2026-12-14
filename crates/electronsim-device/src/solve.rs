@@ -121,7 +121,7 @@ pub struct State {
 /// the first assembly records where each stamp goes.
 struct Stamps {
     pattern: Pattern,
-    plan: Vec<usize>,
+    plan: Vec<u32>,
     values: Vec<f64>,
     cursor: usize,
     lu: Option<General<f64>>,
@@ -135,8 +135,8 @@ struct Stamps {
 }
 
 impl Stamps {
-    fn new(n: usize) -> Stamps {
-        Stamps { #[cfg(feature="vulkan")] adapter:None, #[cfg(feature="vulkan")] gpu:None, pattern: Pattern::new(n), plan: vec![], values: vec![], cursor: 0, lu: None, groups:None,gmres:None,profile:LinearProfile::default() }
+    fn new(n:usize,volume:bool) -> Stamps {
+        Stamps { #[cfg(feature="vulkan")] adapter:None, #[cfg(feature="vulkan")] gpu:None, pattern:if volume {Pattern::stencil(n)} else {Pattern::new(n)}, plan: vec![], values: vec![], cursor: 0, lu: None, groups:None,gmres:None,profile:LinearProfile::default() }
     }
     fn recording(&self) -> bool {
         #[cfg(feature="vulkan")]
@@ -150,13 +150,13 @@ impl Stamps {
     fn add(&mut self, r: usize, c: usize, v: f64) {
         if self.recording() {
             let s = self.pattern.slot(r, c);
-            self.plan.push(s);
+            self.plan.push(s as u32);
             if s == self.values.len() {
                 self.values.push(0.0);
             }
             self.values[s] += v;
         } else {
-            self.values[self.plan[self.cursor]] += v;
+            self.values[self.plan[self.cursor] as usize] += v;
             self.cursor += 1;
         }
     }
@@ -443,6 +443,7 @@ impl Simulation {
             [potential, fermi(0), fermi(1)]
         }).collect();
         let quantum_lines = if material.physics.quantum { crate::quantum::Line::build(&device, &geometry) } else { vec![] };
+        let volume=!device.z.is_empty();
         let mut sim = Simulation {
             selected_device:controls.device.clone(),interpolated:false,trace_steps:std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some(),
             step_profiles:vec![],neutral_seconds:0.,mobility_table_seconds:0.,
@@ -450,9 +451,9 @@ impl Simulation {
             bias: vec![0.0; device.contacts.len()],
             neutral: vec![0.0; nn],
             region: vec![vec![]; device.contacts.len()],
-            poisson: Stamps::new(np),
-            continuity: [Stamps::new(nf), Stamps::new(nf)],
-            capacitance_stamps:None,coupled: Stamps::new(np + nf * (solved[0] as usize + solved[1] as usize)),
+            poisson: Stamps::new(np,volume),
+            continuity: [Stamps::new(nf,volume), Stamps::new(nf,volume)],
+            capacitance_stamps:None,coupled: Stamps::new(n,volume),
             offset: [if solved[0] { np } else { NONE }, if solved[1] { np + nf * solved[0] as usize } else { NONE }],
             factorisations: 0,
             device,
@@ -1896,7 +1897,7 @@ impl Simulation {
             }
         }
         lift.extend(0..count);
-        let matrix=Stamps::new(n);
+        let matrix=Stamps::new(n,!self.device.z.is_empty());
         #[cfg(feature="vulkan")]
         let matrix={let mut m=matrix;m.adapter=self.coupled.adapter.clone();m};
         SmallSignal { lift, matrix, rhs: vec![vec![0.0; n]; count] }

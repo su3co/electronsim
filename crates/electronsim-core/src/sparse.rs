@@ -64,6 +64,7 @@ impl Num for Complex64 {
 pub struct Pattern {
     pub n: usize,
     slots: HashMap<(u32, u32), u32>,
+    stencil:Option<(Vec<u32>,Vec<u32>)>,
     pub entries: Vec<(u32, u32)>,
     /// Whether the elimination of this pattern is long (see [`LONG`]), once
     /// a solver has found out: a solver of a copy of the pattern (the
@@ -73,11 +74,28 @@ pub struct Pattern {
 
 impl Pattern {
     pub fn new(n: usize) -> Pattern {
-        Pattern { n, slots: HashMap::new(), entries: vec![], long: None }
+        Pattern { n, slots: HashMap::new(), stencil:None, entries: vec![], long: None }
+    }
+    /// For a grid stencil, search only the handful of entries already in
+    /// this row. One link per slot replaces a global hash of coordinates.
+    pub fn stencil(n:usize) -> Self {
+        Self {stencil:Some((vec![u32::MAX;n],Vec::new())),..Self::new(n)}
     }
     /// The slot of entry `(r, c)`, created on first use.
     pub fn slot(&mut self, r: usize, c: usize) -> usize {
         debug_assert!(r < self.n && c < self.n);
+        if let Some((head,links))=&mut self.stencil {
+            let mut k=head[r];
+            while k!=u32::MAX {
+                if self.entries[k as usize].1==c as u32 {return k as usize;}
+                k=links[k as usize];
+            }
+            let k=self.entries.len();
+            self.entries.push((r as u32,c as u32));
+            links.push(head[r]);
+            head[r]=k as u32;
+            return k;
+        }
         let next = self.entries.len() as u32;
         let s = *self.slots.entry((r as u32, c as u32)).or_insert(next);
         if s == next {
@@ -86,6 +104,14 @@ impl Pattern {
         s as usize
     }
     pub fn find(&self, r: usize, c: usize) -> Option<usize> {
+        if let Some((head,links))=&self.stencil {
+            let mut k=*head.get(r)?;
+            while k!=u32::MAX {
+                if self.entries[k as usize].1==c as u32 {return Some(k as usize);}
+                k=links[k as usize];
+            }
+            return None;
+        }
         self.slots.get(&(r as u32, c as u32)).map(|s| *s as usize)
     }
     pub fn len(&self) -> usize {
