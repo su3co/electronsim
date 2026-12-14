@@ -950,30 +950,22 @@ for N = 10000, 100000 and 1000000. Set `RAYON_NUM_THREADS` to 1 or 16 and
 give the process that many physical CPU cores. The grid preserves interfaces,
 so its actual point count differs slightly from the target.
 
-Each run starts a fresh process, finds equilibrium at 300 K and then applies
-1 mV to the drain of the same 30 nm gated wire with its other terminals at
-zero. The three timed stages and iteration count cover five linear solves
-at the requested bias. Factor time measures numeric LU or preconditioner
-setup. Solve time measures substitution or GMRES. Whole-process wall time
-and peak resident memory include startup and equilibrium.
+Each fresh process builds the wire at 300 K, finds equilibrium and applies 1 mV to the drain. The five requested-bias linear solves are included in the bias time. Wall includes startup, geometry, material tables, equilibrium, bias, observables and teardown. The example prints each component as JSON and reports counts for equilibrium and every attempted bias. The 11,368-point rows explicitly select GMRES. The software adapter runs these kernels on a CPU. Its timings varied between runs.
 
-| Available threads | Tensor points | Solver | Assembly (s) | Factor or setup (s) | Linear solve (s) | Krylov iterations | Process wall (s) | Peak RSS (GiB) |
-|---:|---:|---|---:|---:|---:|---:|---:|---:|
-| 1 | 11,368 | LU | 0.012 | 0.214 | 0.012 | 0 | 0.81 | 0.231 |
-| 1 | 99,144 | GMRES | 0.129 | 0.894 | 3.586 | 267 | 11.42 | 0.940 |
-| 1 | 1,012,564 | GMRES | 1.571 | 11.015 | 54.795 | 347 | 157.18 | 9.719 |
-| 16 | 11,368 | LU | 0.012 | 0.209 | 0.012 | 0 | 0.80 | 0.229 |
-| 16 | 99,144 | GMRES | 0.136 | 0.084 | 1.033 | 267 | 4.77 | 0.960 |
-| 16 | 1,012,564 | GMRES | 1.557 | 0.893 | 15.684 | 347 | 62.21 | 9.732 |
+| Device | Threads | Points | Patch axis | Equilibrium (s) | Bias (s) | Bias GMRES iterations | Wall (s) | Peak host GiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| CPU | 1 | 11,368 | 8 | 0.37 | 0.35 | 235 | 0.80 | 0.11 |
+| CPU | 1 | 99,144 | 8 | 5.31 | 4.83 | 267 | 10.29 | 0.83 |
+| CPU | 1 | 1,012,564 | 8 | 70.82 | 66.69 | 347 | 138.56 | 8.48 |
+| CPU | 16 | 99,144 | 8 | 2.11 | 1.58 | 267 | 3.86 | 0.85 |
+| CPU | 16 | 1,012,564 | 8 | 33.13 | 23.21 | 347 | 57.65 | 8.49 |
+| Software Vulkan | 1 | 11,368 | 8 | 1.34 | 1.42 | 235 | 2.90 | 0.21 |
+| Software Vulkan | 1 | 99,144 | 8 | 20.86 | 22.29 | 267 | 43.37 | 0.81 |
+| Software Vulkan | 1 | 99,144 | 6 | 137.07 | 130.70 | 256 | 268.64 | 0.71 |
 
-The million-point run needed 347 Krylov iterations with either thread count.
-Its whole-process speedup was 2.53×. With 16 threads the five Krylov
-solves took 15.68 s, compared with 0.89 s for preconditioner setup
-and 1.56 s for assembly. Patch factorizations and local
-substitutions run in parallel. The coarse solve and Krylov orthogonalization
-run serially.
+At 99,144 points, six-node GPU patches reduce factor storage from 273.3 MB to 161.6 MB. The requested-bias solve takes 256 iterations, versus 267 on the eight-node patches used by the CPU reference. In the patch-size comparison, six-node patches spent 0.14 s in assembly, 0.99 s in numeric setup and 14.20 s in GMRES. That run took 29.47 s on the example’s internal timer. The table gives an independent repeat with external wall and RSS measurements. It took 268.64 s with the same 256 bias iterations. These results motivate retaining the shared host assembly. The million-point software plan rejects its 256,147,584-byte Arnoldi basis because a binding is limited to 134,217,728 bytes. Real-card measurements are pending.
 
-On one thread, forcing LU and GMRES on the same 11,368-point grid took
+In the earlier CPU crossover measurement on one thread, forcing LU and GMRES on the same 11,368-point grid took
 0.87 and 0.98 s, respectively. At 99,144 points LU took 44.30 s and
 6.07 GiB, while GMRES took 11.68 s and 0.94 GiB. Their drain currents
 agreed within 7.2e−15 relative at that size. The automatic policy switches
