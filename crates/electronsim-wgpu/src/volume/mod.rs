@@ -1,0 +1,170 @@
+//! Double-precision sparse device solves. The operator is the assembled
+//! Jacobian in row order. Coarse and patch factors, all Arnoldi vectors,
+//! rotations and convergence decisions stay on the selected adapter.
+mod pattern;
+use super::{Api,Gpu,bytes_of};
+use anyhow::{Result,Context,ensure};
+use electronsim_core::sparse::Pattern;
+use pattern::Layout;
+use std::{collections::BTreeMap,sync::Arc};
+
+const SHADER:&str=include_str!("volume.wgsl");
+const NAMES:[&str;8]=["scatter","factor","matvec","restrict_rhs","lift","substitute","arnoldi","schedule"];
+
+pub struct VolumeDevice {
+    gpu:Gpu, layout:wgpu::BindGroupLayout, pipelines:Vec<wgpu::ComputePipeline>,
+}
+
+impl VolumeDevice {
+    pub fn open(name:&str) -> Result<Arc<Self>> {
+        let (api,id)=Api::parse(name).with_context(||format!("unknown volume device {name:?}, expected cpu or vulkan:N"))?;
+        let gpu=Gpu::new(api,id)?;
+        let device=&gpu.device;
+        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some("volume GMRES"),source:wgpu::ShaderSource::Wgsl(SHADER.into())});
+        gpu.check().context("volume shader")?;
+        let entries=(0..7).map(|i|wgpu::BindGroupLayoutEntry {binding:i,visibility:wgpu::ShaderStages::COMPUTE,
+            ty:wgpu::BindingType::Buffer {ty:wgpu::BufferBindingType::Storage {read_only:i<2},has_dynamic_offset:false,min_binding_size:None},count:None}).collect::<Vec<_>>();
+        let layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label:Some("volume matrices"),entries:&entries});
+        let pl=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {label:None,bind_group_layouts:&[Some(&layout)],immediate_size:32});
+        let mut pipelines=vec![];
+        for name in NAMES {
+            pipelines.push(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(name),layout:Some(&pl),module:&shader,
+                entry_point:Some(name),compilation_options:Default::default(),cache:None}));
+            gpu.check().with_context(|| format!("volume pipeline {name}"))?;
+        }
+        Ok(Arc::new(Self {gpu,layout,pipelines}))
+    }
+}
+
+pub struct VolumeMatrix {
+    dev:Arc<VolumeDevice>,plan:Layout,buffers:Vec<wgpu::Buffer>,group:wgpu::BindGroup,
+    indirect:wgpu::Buffer,
+}
+
+impl VolumeMatrix {
+    pub fn new(dev:Arc<VolumeDevice>,p:&Pattern,groups:Option<&[usize]>) -> Result<Self> {
+        let plan=Layout::new(p,groups)?;
+        let n=p.n as u64;
+        let gpu=&dev.gpu;
+        let sizes=[plan.index.len() as u64*4,(p.len()+plan.coarse_entries) as u64*8,plan.factors as u64*8,
+            (4*n+u64::from(plan.fields))*8,if groups.is_some(){33*n*8}else{16},1187*8,13*4];
+        for (name,&size) in ["topology","Jacobian","patch and coarse factors","vectors","Arnoldi basis","Hessenberg matrix","status"].iter().zip(&sizes) {
+            ensure!(size.next_multiple_of(16)<=gpu.info.max_buffer,
+                "{name} needs {size} bytes on {}, storage binding limit {} bytes",gpu.info.name,gpu.info.max_buffer);
+        }
+        ensure!(n.div_ceil(128)<=u64::from(gpu.info.max_workgroups) && plan.patches<gpu.info.max_workgroups &&
+            (p.len()+plan.coarse_entries).div_ceil(128)<=gpu.info.max_workgroups as usize,"volume exceeds compute dispatch limits on {}",gpu.info.name);
+        let mut buffers=vec![];
+        for (i,&bytes) in sizes.iter().enumerate() {
+            buffers.push(gpu.buffer(bytes,(i==0).then(||bytes_of(&plan.index)))?);
+        }
+        let entries=buffers.iter().enumerate().map(|(i,b)|wgpu::BindGroupEntry {binding:i as u32,resource:b.as_entire_binding()}).collect::<Vec<_>>();
+        let group=gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&dev.layout,entries:&entries});
+        let indirect=gpu.device.create_buffer(&wgpu::BufferDescriptor {label:Some("active GMRES dispatches"),size:48,
+            usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::INDIRECT,mapped_at_creation:false});
+        gpu.check().context("allocating volume solver")?;
+        Ok(Self {dev,plan,buffers,group,indirect})
+    }
+
+    pub fn memory(&self) -> BTreeMap<String,u64> {
+        let mut sizes:BTreeMap<_,_>=["topology","jacobian","band_factors","work_vectors","arnoldi","hessenberg","status"].into_iter()
+            .zip(&self.buffers).map(|(name,b)|(name.to_string(),b.size())).collect();
+        sizes.insert("indirect".to_string(),self.indirect.size());
+        sizes
+    }
+
+    fn params(&self,k:u32,first:u32,last:u32,mode:u32) -> [u32;8] {
+        [self.plan.order.len() as u32,self.plan.patches,self.plan.fields,(self.plan.slots.len()+self.plan.coarse_entries) as u32,k,first,last,mode]
+    }
+    fn encoder(&self) -> wgpu::CommandEncoder {
+        self.dev.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {label:Some("volume solver")})
+    }
+    fn dispatch(&self,pass:&mut wgpu::ComputePass<'_>,kernel:usize,params:[u32;8],groups:u32,indirect:Option<u64>) {
+        pass.set_pipeline(&self.dev.pipelines[kernel]);
+        pass.set_immediates(0,bytes_of(&params));
+        if let Some(offset)=indirect {pass.dispatch_workgroups_indirect(&self.indirect,offset);}
+        else {pass.dispatch_workgroups(groups,1,1);}
+    }
+    fn pass<'a>(&self,enc:&'a mut wgpu::CommandEncoder) -> wgpu::ComputePass<'a> {
+        let mut pass=enc.begin_compute_pass(&wgpu::ComputePassDescriptor {label:None,timestamp_writes:None});
+        pass.set_bind_group(0,&self.group,&[]);
+        pass
+    }
+    pub fn factor(&self,values:&[f64]) -> Result<()> {
+        let l=&self.plan;
+        let mut a:Vec<_>=l.slots.iter().map(|&k|values[k]).collect();
+        let nnz=a.len();
+        a.resize(nnz+l.coarse_entries,0.);
+        for (&slot,&val) in l.coarse_slots.iter().zip(values) {a[nnz+slot]+=val;}
+        let gpu=&self.dev.gpu;
+        gpu.queue.write_buffer(&self.buffers[1],0,bytes_of(&a));
+        let mut enc=self.encoder();
+        enc.clear_buffer(&self.buffers[2],0,None);
+        enc.clear_buffer(&self.buffers[6],0,None);
+        {
+            let mut pass=self.pass(&mut enc);
+            self.dispatch(&mut pass,0,self.params(0,0,0,0),(a.len() as u32).div_ceil(128),None);
+            let n=l.longest.max(l.fields);
+            for first in (0..n).step_by(32) {
+                self.dispatch(&mut pass,1,self.params(0,first,first+32,0),l.patches+u32::from(l.fields>0),None);
+            }
+        }
+        gpu.queue.submit(Some(enc.finish()));
+        let status=gpu.read(&[(&self.buffers[6],4)])?;
+        ensure!(status[0]==[0;4],"singular or nonfinite pivot in volume patch or coarse matrix on {}",gpu.info.name);
+        Ok(())
+    }
+
+    fn substitutions(&self,pass:&mut wgpu::ComputePass<'_>,mode:u32,indirect:bool) {
+        let (size,count,offset)=match mode {1=>(self.plan.fields,1,36),_=>(self.plan.longest,self.plan.patches,24)};
+        for direction in 0..2 {
+            for first in (0..size).step_by(512) {
+                self.dispatch(pass,5,self.params(direction,first,first+512,mode),count,indirect.then_some(offset));
+            }
+        }
+    }
+    pub fn solve(&self,rhs:&mut [f64]) -> Result<usize> {
+        let l=&self.plan;
+        let n=rhs.len() as u32;
+        let gpu=&self.dev.gpu;
+        let scale=rhs.iter().fold(0.0f64,|x,v|x.max(v.abs()));
+        if scale==0. {return Ok(0);}
+        let input:Vec<_>=l.order.iter().map(|&i|rhs[i]/scale).collect();
+        let bytes=u64::from(n)*8;
+        let direct=l.fields==0;
+        let dims=[0,n.div_ceil(128),1,1,l.fields.div_ceil(64),1,1,l.patches,1,1,1,1,1];
+        gpu.queue.write_buffer(&self.buffers[6],0,bytes_of(&dims));
+        gpu.queue.write_buffer(&self.buffers[3],if direct {bytes} else {0},bytes_of(&input));
+        let mut enc=self.encoder();
+        enc.clear_buffer(&self.buffers[5],0,None);
+        if direct {
+            self.substitutions(&mut self.pass(&mut enc),2,false);
+        } else {
+            enc.clear_buffer(&self.buffers[3],bytes,Some(bytes));
+            for cycle in 0..24 {
+                enc.copy_buffer_to_buffer(&self.buffers[6],4,&self.indirect,0,48);
+                let mut pass=self.pass(&mut enc);
+                for k in std::iter::once(32).chain(0..32) {
+                    let p=self.params(k,cycle,0,0);
+                    self.dispatch(&mut pass,2,p,0,Some(0));
+                    self.dispatch(&mut pass,3,p,0,Some(12));
+                    self.substitutions(&mut pass,1,true);
+                    self.dispatch(&mut pass,4,p,0,Some(0));
+                    self.substitutions(&mut pass,0,true);
+                    self.dispatch(&mut pass,6,p,0,Some(36));
+                }
+                self.dispatch(&mut pass,7,self.params(0,0,0,0),1,None);
+            }
+        }
+        gpu.queue.submit(Some(enc.finish()));
+        let read=gpu.read_ranges(&[(&self.buffers[3],bytes,bytes),(&self.buffers[5],1186*8,8),(&self.buffers[6],0,4)])?;
+        let count=f64::from_ne_bytes(read[1][..].try_into()?) as usize;
+        let status=u32::from_ne_bytes(read[2][..].try_into()?);
+        ensure!(direct || status==1,"volume GMRES on {} ended after {count} iterations with status {status} (0 exhausted, 3 breakdown)",gpu.info.name);
+        for (&i,raw) in l.order.iter().zip(read[0].chunks_exact(8)) {
+            rhs[i]=scale*f64::from_ne_bytes(raw.try_into()?);
+        }
+        ensure!(rhs.iter().all(|v|v.is_finite()),"nonfinite volume solution on {}",gpu.info.name);
+        Ok(count)
+    }
+}

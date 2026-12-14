@@ -21,6 +21,8 @@ use num_complex::Complex64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod volume;
+
 const KERNEL: &str = include_str!("kernels.wgsl");
 
 /// Which wgpu backend a device string names.
@@ -272,12 +274,16 @@ impl Gpu {
 
     /// Read `bytes` bytes of each buffer after everything submitted has run.
     fn read(&self, parts: &[(&wgpu::Buffer, u64)]) -> Result<Vec<Vec<u8>>> {
-        let total: u64 = parts.iter().map(|p| p.1.next_multiple_of(4)).sum();
+        self.read_ranges(&parts.iter().map(|&(buffer,size)|(buffer,0,size)).collect::<Vec<_>>())
+    }
+
+    fn read_ranges(&self, parts:&[(&wgpu::Buffer,u64,u64)]) -> Result<Vec<Vec<u8>>> {
+        let total:u64=parts.iter().map(|p| p.2.next_multiple_of(4)).sum();
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: total.max(4), usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let mut off = 0;
-        for (b, bytes) in parts {
-            enc.copy_buffer_to_buffer(b, 0, &staging, off, bytes.next_multiple_of(4));
+        for (b, start, bytes) in parts {
+            enc.copy_buffer_to_buffer(b, *start, &staging, off, bytes.next_multiple_of(4));
             off += bytes.next_multiple_of(4);
         }
         let idx = self.queue.submit(Some(enc.finish()));
@@ -293,7 +299,7 @@ impl Gpu {
         self.check()?;
         let mut out = vec![];
         let mut off = 0usize;
-        for (_, bytes) in parts {
+        for (_, _, bytes) in parts {
             out.push(all[off..off + *bytes as usize].to_vec());
             off += bytes.next_multiple_of(4) as usize;
         }

@@ -112,3 +112,38 @@ fn a_batch_of_samples_equals_the_cpu_and_reports_failed_pivots() {
     eprintln!("{} samples x {} frequencies: the GPU differs from the CPU batch by {worst:.1e}", samples.len(), omegas.len());
     assert!(worst < 1e-9, "{worst}");
 }
+
+#[test]
+fn volume_patches_and_coarse_correction_solve_a_nonsymmetric_system() {
+    use electronsim_core::sparse::Pattern;
+    use electronsim_wgpu::volume::{VolumeDevice,VolumeMatrix};
+    let Ok(mut name)=std::env::var("ELECTRONSIM_WGPU_DEVICE") else {return};
+    if name=="auto" {
+        let Some(d)=electronsim_wgpu::all_devices().into_iter().find(|d|d.double && d.kind!="CPU") else {return};
+        name=d.id();
+    }
+    let dev=VolumeDevice::open(&name).unwrap();
+    let n=146;
+    let mut p=Pattern::new(n);
+    for i in 0..n {
+        p.slot(i,i);
+        if i>0 {p.slot(i,i-1);}
+        if i+1<n {p.slot(i,i+1);}
+        if i>=7 {p.slot(i,i-7);}
+    }
+    let groups:Vec<_>=(0..n).map(|i|3*(i/17)+i%2).collect();
+    for group in [None,Some(groups.as_slice())] {
+        let m=VolumeMatrix::new(dev.clone(),&p,group).unwrap();
+        for diagonal in [3.1,4.7] {
+            let a:Vec<_>=p.entries.iter().map(|&(r,c)|if r==c {diagonal} else if c>r {-1.2} else {-0.7}).collect();
+            let x:Vec<_>=(0..n).map(|i|(i as f64*0.71).cos()).collect();
+            let mut b=vec![0.;n];
+            for (&(r,c),&v) in p.entries.iter().zip(&a){b[r as usize]+=v*x[c as usize];}
+            m.factor(&a).unwrap();
+            let count=m.solve(&mut b).unwrap();
+            assert_eq!(count>0,group.is_some());
+            assert!(b.iter().zip(x).all(|(v,w)|(v-w).abs()<1e-9));
+        }
+        assert!(m.factor(&vec![0.;p.len()]).is_err());
+    }
+}

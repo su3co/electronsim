@@ -1,0 +1,133 @@
+//! A spatial patch becomes a band matrix after bandwidth ordering. Its
+//! elimination stays inside the band, so equal-sized patches can execute
+//! the same pivot loop without storing an instruction for every update.
+use anyhow::{Result,ensure};
+use electronsim_core::sparse::Pattern;
+use std::collections::{BTreeMap,VecDeque};
+
+pub(super) struct Layout {
+    pub index:Vec<u32>, pub order:Vec<usize>, pub slots:Vec<usize>,
+    pub coarse_slots:Vec<usize>, pub coarse_entries:usize,
+    pub longest:u32, pub patches:u32, pub fields:u32, pub factors:usize,
+}
+
+// Reverse Cuthill-McKee, separately in each connected component.
+fn bandwidth_order(rows:&[usize],neighbors:&[Vec<usize>],seen:&mut [bool]) -> Vec<usize> {
+    let mut seeds=rows.to_vec();
+    seeds.sort_by_key(|&i| neighbors[i].len());
+    let mut order=Vec::with_capacity(rows.len());
+    let mut queue=VecDeque::new();
+    for seed in seeds {
+        if seen[seed] {continue;}
+        seen[seed]=true;
+        queue.push_back(seed);
+        while let Some(i)=queue.pop_front() {
+            order.push(i);
+            for &j in &neighbors[i] {
+                if !seen[j] {seen[j]=true;queue.push_back(j);}
+            }
+        }
+    }
+    order.reverse();
+    order
+}
+
+fn neighbors(n:usize,edges:impl Iterator<Item=(usize,usize)>) -> Vec<Vec<usize>> {
+    let mut g=vec![vec![];n];
+    for (r,c) in edges.filter(|(r,c)| r!=c) {g[r].push(c);g[c].push(r);}
+    for v in &mut g {v.sort_unstable();v.dedup();}
+    let degrees:Vec<_>=g.iter().map(Vec::len).collect();
+    for v in &mut g {v.sort_by_key(|&j|degrees[j]);}
+    g
+}
+
+fn append(index:&mut Vec<u32>,slot:usize,words:impl IntoIterator<Item=u32>) {
+    index[slot]=index.len() as u32;
+    index.extend(words);
+}
+
+impl Layout {
+    pub fn new(p:&Pattern,groups:Option<&[usize]>) -> Result<Self> {
+        let n=p.n;
+        ensure!(n>0 && n<u32::MAX as usize/40 && p.len()<u32::MAX as usize,"volume matrix exceeds 32-bit shader indices");
+        let block=|i:usize|groups.map_or(0,|g|g[i]/3);
+        let mut patches=BTreeMap::<usize,Vec<usize>>::new();
+        let mut fields=BTreeMap::new();
+        let mut field=vec![0;n];
+        for i in 0..n {
+            patches.entry(block(i)).or_default().push(i);
+            if let Some(g)=groups {
+                let next=fields.len();
+                field[i]=*fields.entry(g[i]).or_insert(next);
+            }
+        }
+        let nf=fields.len();
+        let nb=patches.len();
+        let pairs=||p.entries.iter().map(|&(r,c)|(r as usize,c as usize));
+        let graph=neighbors(n,pairs().filter(|&(r,c)| block(r)==block(c)));
+        let mut seen=vec![false;n];
+        let mut order=vec![];
+        let mut bands=vec![];
+        for rows in patches.values() {
+            let start=order.len();
+            order.extend(bandwidth_order(rows,&graph,&mut seen));
+            bands.push((start,rows.len(),0usize));
+        }
+        let mut position=vec![0;n];
+        let mut owner=vec![0;n];
+        for (b,&(s,len,_)) in bands.iter().enumerate() {
+            for i in s..s+len {position[order[i]]=i;owner[i]=b;}
+        }
+        let longest=bands.iter().map(|b|b.1).max().unwrap() as u32;
+        let mut coarse=Pattern::new(nf);
+        let coarse_slots=if nf>0 {
+            pairs().map(|(r,c)|coarse.slot(field[r],field[c])).collect()
+        } else {vec![]};
+        let cg=neighbors(nf,coarse.entries.iter().map(|&(r,c)|(r as usize,c as usize)));
+        let co=bandwidth_order(&(0..nf).collect::<Vec<_>>(),&cg,&mut vec![false;nf]);
+        let mut cf=vec![0;nf];
+        for (i,&c) in co.iter().enumerate() {cf[c]=i;}
+        let mut entries:Vec<_>=pairs().enumerate().map(|(k,(r,c))| (position[r],position[c],k)).collect();
+        entries.sort_unstable();
+        let slots=entries.iter().map(|e|e.2).collect();
+        if nf>0 {bands.push((n,nf,0));}
+        let all=|| entries.iter().map(|&(r,c,_)|(r,c)).chain(coarse.entries.iter().map(|&(r,c)|(n+cf[r as usize],n+cf[c as usize])));
+        let block_of=|i:usize|if i<n {owner[i]} else {nb};
+        for (r,c) in all() {
+            let b=block_of(r);
+            if b==block_of(c) {bands[b].2=bands[b].2.max(r.abs_diff(c));}
+        }
+        let mut desc=vec![];
+        let mut bases=vec![];
+        let mut factors=0u64;
+        for &(s,len,w) in &bands {
+            bases.push(factors);
+            desc.extend([s as u32,len as u32,w as u32,factors as u32]);
+            factors+=len as u64*(2*w+1) as u64;
+            ensure!(factors<u32::MAX as u64,"patch factors require {} GiB and exceed 32-bit storage indices",factors*8/(1<<30));
+        }
+        let mut starts=vec![0u32;n+1];
+        for &(r,_,_) in &entries {starts[r+1]+=1;}
+        for i in 0..n {starts[i+1]+=starts[i];}
+        let mut index=vec![0;8];
+        append(&mut index,0,starts);
+        append(&mut index,1,entries.iter().map(|&(_,c,_)|c as u32));
+        append(&mut index,2,desc);
+        append(&mut index,3,all().map(|(r,c)| {
+            let b=block_of(r);
+            if b!=block_of(c) {return u32::MAX;}
+            let (s,_,w)=bands[b];
+            (bases[b] as usize+(r-s)*(2*w+1)+(c+w-r)) as u32
+        }));
+        let mut members=vec![vec![];nf];
+        if nf>0 {
+            append(&mut index,4,order.iter().map(|&r|cf[field[r]] as u32));
+            for (i,&r) in order.iter().enumerate() {members[cf[field[r]]].push(i as u32);}
+        }
+        let mut start=0;
+        append(&mut index,5,std::iter::once(0).chain(members.iter().map(|v| {start+=v.len() as u32;start})));
+        append(&mut index,6,members.into_iter().flatten());
+        ensure!(index.len()<u32::MAX as usize,"volume topology exceeds 32-bit indices");
+        Ok(Self {longest,index,order,slots,coarse_slots,coarse_entries:coarse.len(),patches:nb as u32,fields:nf as u32,factors:factors as usize})
+    }
+}
