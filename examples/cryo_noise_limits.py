@@ -26,11 +26,14 @@ def resistor(t,m):
 def transistor(t,m):
     # Accumulated-width conductance at zero Vds and saturated diffusion
     # noise at the same gate. The 2 um channel suppresses end effects.
+    # At 4.2 K smaller contact steps keep the drain continuation close
+    # to the channel solution around pinch-off.
+    controls=dict(CONTROLS,max_step=.0125 if t<10. else .1)
     r=device.mosfet(t,[dict(gate=.9),dict(drain=.8)],gate_length=2e-4,mesh_divisions=m,
-                    physics=PHYSICS,controls=CONTROLS)
-    gd0=r.admittance("drain")[0,0].real
+                    physics=PHYSICS,controls=controls)
+    gd0,gds=r.admittance("drain")[:,0].real
     gamma=r.noise("drain")[1,0].real/(4*K*t*gd0)
-    print("transistor",t,"K mesh",r.grid,"gd0 S",gd0,"gamma",gamma,flush=True)
+    print("transistor",t,"K mesh",r.grid,"gd0 S",gd0,"gds/gd0",gds/gd0,"gamma",gamma,flush=True)
     return abs(gamma/(2/3)-1)<.1
 
 
