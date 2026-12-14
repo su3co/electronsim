@@ -412,26 +412,43 @@ also depends on geometry and polarity. [Ohmori and Amakawa](https://doi.org/10.1
 
 #### 4.2 K spatial convergence
 
-With the corrected Scharfetter–Gummel diffusion source, the change from four
-to eight subdivisions per original interval exceeds 5% at 7 of the 40 gate and
-drain bias points. Of the 220 spectral comparisons, 6 white and
-16 oxide values exceed the limit. The committed compact cards use the corrected source on the original extraction grid.
+With the contact-power admittance and the independently scaled noise
+adjoint, doubling the uniform subdivisions from four to eight changes
+four white PSDs and fourteen oxide coefficients by more than 5%. These
+values lie at seven of the 40 bias points. The white PSD is checked at
+1 Hz at every bias. Gate-referred oxide noise is checked at six
+frequencies for finite drain voltage. At zero drain the DC transconductance
+vanishes, leaving 220 spectral values to compare.
 
-The largest white change is +51.78% for nMOS at 0.4 V gate and 1.2 V
-drain. The largest oxide change is +40.82% for nMOS at 0.4 V gate and
-1.2 V drain at 1 Hz.
+Signed changes below are 100 × (fine/coarse − 1), at terminal voltage
+magnitudes. A dash means that a value passes the 5% limit. All bias
+points omitted from the table pass on the two uniform meshes.
 
-The table gives 100 × (fine/coarse − 1) at terminal voltage magnitudes. White denotes drain-current PSD at 1 Hz. Oxide denotes the gate-referred trap PSD multiplied by frequency. A dash marks a change within 5%. Only white noise is tested at zero drain, where DC transconductance vanishes. Every omitted bias passes.
-
-| Polarity | Vds magnitude (V) | Vgs magnitude (V) | White | Oxide 1 Hz | 10 Hz | 100 Hz | 1 kHz | 10 kHz | 100 kHz |
+| MOS | Drain (V) | Gate (V) | White | Oxide 1 Hz | 10 Hz | 100 Hz | 1 kHz | 10 kHz | 100 kHz |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | n | 0.05 | 0.6 | +5.67% | — | — | — | — | — | — |
-| n | 0.6 | 0.4 | -8.08% | -5.91% | +10.01% | +5.27% | -8.36% | — | +10.33% |
-| n | 1.2 | 0.4 | +51.78% | +40.82% | +28.18% | +13.11% | -6.86% | -6.24% | +11.05% |
-| n | 1.2 | 0.6 | -50.73% | — | — | — | — | — | — |
-| p | 0.6 | 0.4 | -6.09% | — | +10.37% | +5.82% | — | — | — |
-| p | 1.2 | 0.4 | — | -8.69% | — | — | +23.93% | +8.98% | — |
+| n | 0.6 | 0.4 | +10.86% | +11.28% | +9.53% | +5.20% | -8.36% | — | +10.33% |
+| n | 1.2 | 0.4 | — | — | +25.32% | +13.10% | -6.86% | -6.24% | +11.05% |
+| n | 1.2 | 0.6 | -50.87% | — | — | — | — | — | — |
+| p | 0.6 | 0.4 | — | — | +10.14% | +5.82% | — | — | — |
+| p | 1.2 | 0.4 | — | — | — | — | +23.91% | +8.98% | — |
 | p | 1.2 | 1.2 | -10.42% | — | — | — | — | — | — |
+
+The largest uniform change, −50.87% in nMOS white PSD at 1.2 V drain
+and 0.6 V gate, comes from a peak under the drain-side gate overlap.
+With eight uniform subdivisions and sixteen in the overlaps, refining
+x=196–203 nm to a depth of 0.4 nm gives 1.55468e−23, 1.59622e−23 and
+1.59432e−23 A²/Hz at local subdivisions 32, 64 and 128. The last step
+changes white noise by −0.119% and all six oxide values by less than
+0.00034%. At local subdivision 64, doubling the surrounding overlap
+subdivisions from 16 to 32 changes the white PSD by −3.43%.
+
+The weak-inversion oxide response extends into the channel. At 1.2 V
+drain and 0.4 V gate, the central 80% of the projected nMOS surface
+oxide noise lies between 180.55 and 189.88 nm at 10 Hz. The pMOS interval
+is 135.07–146.57 nm at 1 kHz. Doubling the broad channel subdivisions
+from 16 to 32 changes the largest oxide value by 4.43% and 3.67%,
+respectively, across the six test frequencies.
 
 Use `python examples/cryo_noise_cards.py --sections DIR --pdk KIT --temperature 4.2 --pol P --mesh-divisions M --out GRID`
 with P set to n or p and M to 4 or 8. Add `--batch-drains` to share all 20
@@ -445,7 +462,7 @@ the two independently extracted grids before running `--check-mesh`. Set
 with `python examples/cryo_noise_cards.py --pol P --temperature 4.2 --check-mesh COARSE FINE`.
 The command reports each signed change above 5% and exits with status 1 when any value exceeds the limit.
 
-The eightfold 1.2 V nMOS row took 206 s with 16 workers. Extracting all
+In a prior measurement on the original contact-current formulation, the eightfold 1.2 V nMOS row took 206 s with 16 workers. Extracting all
 eight rows took 820 s with eight workers. With the same diffusion source
 on both continuation paths, all five DC currents agreed within 7.73e−11
 relative to the earlier fine-grid ramp. At 0.4 V gate, the 1 Hz drain
