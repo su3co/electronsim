@@ -75,6 +75,8 @@ def wire(temp,curve=None):
             print(t,"K tail eV",tail,"grid",r.grid,"swing mV/dec",swing,"electrostatic estimate",
                   1e3*np.log(10)*8.617333262e-5*t/coupling,"lambda nm",scale*1e7,
                   "transfer points",len(r),"log10 current range",logs.min(),logs.max(),"retries",retries,flush=True)
+            if t==.1 and retries:
+                raise ValueError(f"the 0.1 K transfer needed {retries} retried steps")
     if curve:
         np.savetxt(curve,rows,delimiter=",",header="K,tail_eV,Vgate,log10_abs_Id_A,retries",comments="")
 

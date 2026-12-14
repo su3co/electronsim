@@ -885,10 +885,15 @@ over five gate biases on the 31 × 22 × 3 grid are 7.89e−13 in drain current
 and 2.30e−11 in capacitance. Each signed derivative uses its own planar
 reference, including screened-body terms as small as 10⁻²⁹ F. The direct
 solve uses one compensated residual correction for each drive contact.
-The gate-all-around wire gives 60.19 mV/dec at 300 K against 59.79 mV/dec
-from its perimeter-capacitance natural length. With 3.5 meV tails it gives
-8.415 and 8.416 mV/dec at 4.2 and 0.1 K. The 106-point 0.1 K transfer ran
-without a retried step. Run `python examples/cryo_volume.py wire`.
+
+The 30 nm gate surrounds an 8 nm square wire with 1 nm of oxide. At 300 K
+the simulated swing is 60.19 mV/dec, 0.68% above the 59.79 mV/dec estimate
+from its 2.45 nm electrostatic natural length. At 4.2 K, the swing is
+0.898 mV/dec with zero tail width and 8.415 mV/dec with a 3.5 meV tail.
+The same tail gives 8.416 mV/dec at 0.1 K. All slopes use the drain-current
+window from 10⁻¹³ to 10⁻¹⁰ A at 10 mV drain bias. The 106-point 0.1 K
+transfer took zero retried steps from −0.25 to 0.80 V on the gate. Run
+`python examples/cryo_volume.py wire --curve wire.csv` for all four curves.
 
 With two 50 nm oxide trenches and 250 nm gate length, the threshold at
 100 nA × W/L decreases by 25.1 mV at 300 K and 53.1 mV at 4.2 K as width
