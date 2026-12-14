@@ -91,8 +91,8 @@ pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],n
     if let Some(cfg)=&noise {cfg.validate()?;}
     let divisions=section.structure.mesh_divisions;
     let overlap=section.structure.overlap_divisions;
-    let window=section.structure.mesh_window.map_or(1,|w|w.divisions);
-    ensure!(divisions>0 && overlap>0 && window>0,"mesh_divisions, overlap_divisions and mesh_window divisions must be positive");
+    let windows=&section.structure.mesh_window;
+    ensure!(divisions>0 && overlap>0 && windows.iter().all(|w|w.divisions>0),"mesh_divisions, overlap_divisions and mesh_window divisions must be positive");
     let r=section.access_ohm_um/(section.structure.width*1e4);
     let material=Material::silicon(t,&section.physics)?;
     let result=volts.par_iter().map(|&v| -> Result<_> {
@@ -100,14 +100,16 @@ pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],n
         let mut model=section.clone();
         model.structure.mesh_divisions=1;
         model.structure.overlap_divisions=1;
-        if let Some(w)=&mut model.structure.mesh_window {w.divisions=1;}
+        for w in &mut model.structure.mesh_window {w.divisions=1;}
         let mut sim=model.build(material.clone(),Controls::default())?;
         sim.solve(&[0.;4])?;
         let mut effort=Effort::default();
         let (_,mut drop)=loaded(&mut sim,v,r,0.,&mut effort)?;
         while model.structure.mesh_divisions<divisions || model.structure.overlap_divisions<overlap
-            || model.structure.mesh_window.is_some_and(|w|w.divisions<window) {
-            if let Some(w)=&mut model.structure.mesh_window {w.divisions=w.divisions.saturating_mul(2).min(window);}
+            || model.structure.mesh_window.iter().zip(windows).any(|(w,target)|w.divisions<target.divisions) {
+            for (w,target) in model.structure.mesh_window.iter_mut().zip(windows) {
+                w.divisions=w.divisions.saturating_mul(2).min(target.divisions);
+            }
             model.structure.overlap_divisions=model.structure.overlap_divisions.saturating_mul(2).min(overlap);
             model.structure.mesh_divisions=model.structure.mesh_divisions.saturating_mul(2).min(divisions);
             let mut fine=model.build(material.clone(),Controls::default())?;

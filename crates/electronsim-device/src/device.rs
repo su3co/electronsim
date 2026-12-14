@@ -353,6 +353,17 @@ pub struct SurfaceWindow {
     pub x:[f64;2], pub depth:f64, pub divisions:usize,
 }
 
+// A single region is convenient for one peak. Accept several regions
+// when retaining the surrounding mesh and halving only the peak again.
+fn surface_windows<'de,D:serde::Deserializer<'de>>(d:D) -> Result<Vec<SurfaceWindow>,D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input {One(SurfaceWindow),Many(Vec<SurfaceWindow>)}
+    Ok(match Option::<Input>::deserialize(d)? {
+        None=>vec![],Some(Input::One(w))=>vec![w],Some(Input::Many(ws))=>ws,
+    })
+}
+
 /// A planar bulk MOSFET: source and drain wells in a doped substrate, a
 /// gate on an oxide over the channel between them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -409,8 +420,8 @@ pub struct Mosfet {
     /// Minimum subdivisions of graded intervals at the two gate overlaps
     /// and in the first two junction spacings of silicon below the oxide.
     pub overlap_divisions: usize,
-    #[serde(skip_serializing_if="Option::is_none")]
-    pub mesh_window:Option<SurfaceWindow>,
+    #[serde(default,skip_serializing_if="Vec::is_empty",deserialize_with="surface_windows")]
+    pub mesh_window:Vec<SurfaceWindow>,
 }
 
 impl Default for Mosfet {
@@ -436,7 +447,7 @@ impl Default for Mosfet {
             growth: 1.25,
             coarsest: 0.05,
             oxide_lines: 4,
-            mesh_divisions: 1, overlap_divisions:1,mesh_window:None,
+            mesh_divisions: 1, overlap_divisions:1,mesh_window:vec![],
         }
     }
 }
@@ -495,20 +506,19 @@ impl Mosfet {
         let (source_end, drain_start) = (gate0 - self.spacer, gate1 + self.spacer);
         let divisions=self.mesh_divisions;
         if divisions==0 || self.overlap_divisions==0 { bail!("mesh_divisions and overlap_divisions must be positive"); }
-        let window=self.mesh_window;
-        if let Some(w)=window {
+        let windows=&self.mesh_window;
+        for w in windows {
             if !(w.x[0]>=0. && w.x[0]<w.x[1] && w.x[1]<=total && w.depth>0. && w.depth.is_finite() && w.divisions>0) {
                 bail!("mesh_window needs an x interval inside the device, a positive depth and positive divisions");
             }
         }
-        let refine=|lines:Vec<f64>,counts:&dyn Fn(f64,f64)->(bool,bool)| -> Result<Vec<f64>> {
-            if divisions==1 && self.overlap_divisions==1 && window.is_none() {return Ok(lines);}
+        let refine=|lines:Vec<f64>,counts:&dyn Fn(f64,f64)->(bool,usize)| -> Result<Vec<f64>> {
+            if divisions==1 && self.overlap_divisions==1 && windows.is_empty() {return Ok(lines);}
             let mut out=Vec::new();
             for w in lines.windows(2) {
-                let (overlap,inside)=counts(w[0],w[1]);
-                let mut count=divisions;
+                let (overlap,local)=counts(w[0],w[1]);
+                let mut count=divisions.max(local);
                 if overlap {count=count.max(self.overlap_divisions);}
-                if inside {count=count.max(window.map_or(1,|w|w.divisions));}
                 out.try_reserve(count)?;
                 for i in 0..count {out.push(w[0]+(w[1]-w[0])*(i as f64/count as f64));}
             }
@@ -524,15 +534,15 @@ impl Mosfet {
             if let Some(from)=trench_depth { breaks.push(from); breaks.sort_by(f64::total_cmp); breaks.dedup(); }
             graded(&breaks,&[(0.,self.surface_spacing),(self.junction_depth,2.*hj)],self.growth,self.depth/12.)
         };
-        let x=refine(x,&|a,b|(b>gate0-hj && a<lw+hj || b>lw+lg-hj && a<gate1+hj,window.is_some_and(|w|b>w.x[0] && a<w.x[1])))?;
-        let silicon=refine(silicon,&|a,_|(a<2.*hj,window.is_some_and(|w|a<w.depth)))?;
+        let x=refine(x,&|a,b|(b>gate0-hj && a<lw+hj || b>lw+lg-hj && a<gate1+hj,windows.iter().filter(|w|b>w.x[0] && a<w.x[1]).map(|w|w.divisions).max().unwrap_or(1)))?;
+        let silicon=refine(silicon,&|a,_|(a<2.*hj,windows.iter().filter(|w|a<w.depth).map(|w|w.divisions).max().unwrap_or(1)))?;
         let no = self.oxide_lines.max(1).checked_mul(divisions).ok_or_else(|| anyhow::anyhow!("refined oxide size overflows"))?;
         let mut y: Vec<f64> = (0..no).map(|k| -self.oxide_thickness * (no - k) as f64 / no as f64).collect();
         y.extend(&silicon);
         let film_end = y.len()-1;
         if let Some(s) = soi {
             let box_grid = graded(&[s.film_thickness,s.film_thickness+s.buried_oxide],&[(s.film_thickness,hj)],self.growth,s.buried_oxide/4.0);
-            y.extend(&refine(box_grid,&|_,_|(false,false))?[1..]);
+            y.extend(&refine(box_grid,&|_,_|(false,1))?[1..]);
         }
         let (nx, ny) = (x.len(), y.len());
         let mut cells = vec![Cell::Silicon; (nx - 1) * (ny - 1)];

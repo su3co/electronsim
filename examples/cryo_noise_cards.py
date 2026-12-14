@@ -336,8 +336,8 @@ if __name__=="__main__":
     p.add_argument("--profile",action="store_true",help="print the time, factor and Newton counts of each bias attempt")
     p.add_argument("--mesh-divisions",type=int,default=1,help="split every graded interval along both axes")
     p.add_argument("--overlap-divisions",type=int,default=1,help="minimum subdivisions of the contact overlaps and near-surface silicon intervals")
-    p.add_argument("--mesh-window",nargs=4,metavar=("XMIN_NM","XMAX_NM","DEPTH_NM","DIVISIONS"),
-                   help="subdivide graded intervals intersecting this surface window")
+    p.add_argument("--mesh-window",nargs=4,action="append",metavar=("XMIN_NM","XMAX_NM","DEPTH_NM","DIVISIONS"),
+                   help="subdivide graded intervals intersecting this surface window; repeat to nest finer regions")
     p.add_argument("--drain",type=float,choices=DRAINS,help="extract only this drain magnitude")
     p.add_argument("--gate",type=float,choices=GATES,help="extract a single gate to a separate point file for local refinement")
     p.add_argument("--batch-drains",action="store_true",help="share all drain and gate points across one Rayon pool before writing rows")
@@ -392,8 +392,10 @@ if __name__=="__main__":
     section=json.loads((a.sections/f"section-{a.pol}.json").read_text())["short"]
     section["structure"].update(mesh_divisions=a.mesh_divisions,overlap_divisions=a.overlap_divisions)
     if a.mesh_window:
-        x0,x1,depth=map(float,a.mesh_window[:3])
-        section["structure"]["mesh_window"]=dict(x=[x0*1e-7,x1*1e-7],depth=depth*1e-7,divisions=int(a.mesh_window[3]))
+        windows=[]
+        for x0,x1,depth,divisions in a.mesh_window:
+            windows.append(dict(x=[float(x0)*1e-7,float(x1)*1e-7],depth=float(depth)*1e-7,divisions=int(divisions)))
+        section["structure"]["mesh_window"]=windows[0] if len(windows)==1 else windows
     a.out.mkdir(parents=True,exist_ok=True)
     drains=DRAINS if a.drain is None else [a.drain]
     gates=GATES if a.gate is None else np.array([a.gate])
