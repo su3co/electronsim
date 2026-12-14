@@ -8,7 +8,7 @@ use super::{Api,Gpu,bytes_of};
 use anyhow::{Result,Context,ensure};
 use electronsim_core::sparse::Pattern;
 use pattern::Layout;
-use std::{collections::BTreeMap,sync::Arc};
+use std::{collections::BTreeMap,sync::{Arc,atomic::{AtomicUsize,Ordering}}};
 
 const INDIRECT_BYTES:u64=7*3*4;
 fn tiles(n:u64) -> u32 {n.div_ceil(256).min(512) as u32}
@@ -59,7 +59,7 @@ impl VolumeDevice {
 
 pub struct VolumeMatrix {
     dev:Arc<VolumeDevice>,plan:Layout,buffers:Vec<wgpu::Buffer>,group:wgpu::BindGroup,
-    indirect:wgpu::Buffer,
+    indirect:wgpu::Buffer, restart_hint:AtomicUsize,
 }
 
 impl VolumeMatrix {
@@ -101,7 +101,7 @@ impl VolumeMatrix {
         let indirect=gpu.device.create_buffer(&wgpu::BufferDescriptor {label:Some("active GMRES dispatches"),size:INDIRECT_BYTES,
             usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::INDIRECT,mapped_at_creation:false});
         gpu.check().context("allocating volume solver")?;
-        Ok(Self {dev,plan,buffers,group,indirect})
+        Ok(Self {dev,plan,buffers,group,indirect,restart_hint:AtomicUsize::new(4)})
     }
 
     pub fn memory(&self) -> BTreeMap<String,u64> {
@@ -166,8 +166,7 @@ impl VolumeMatrix {
             }
         }
         times.record(self,&mut enc,&ops)?;
-        gpu.queue.submit(Some(enc.finish()));
-        let status=gpu.read(&[(&self.buffers[6],4)])?;
+        let status=gpu.submit_and_read(enc,&[(&self.buffers[6],0,4)])?;
         ensure!(status[0]==[0;4],"singular or nonfinite pivot in volume patch or coarse matrix on {}",gpu.info.name);
         times.report(self,"factor",0)
     }
@@ -203,39 +202,32 @@ impl VolumeMatrix {
             times.record(self,&mut enc,&ops)?;
         } else {
             enc.clear_buffer(&self.buffers[3],bytes,Some(bytes));
-            for cycle in 0..24 {
-                enc.copy_buffer_to_buffer(&self.buffers[6],4,&self.indirect,0,INDIRECT_BYTES);
-                ops.clear();
-                for k in std::iter::once(32).chain(0..32) {
-                    let p=self.params(k,cycle,0,0);
-                    ops.push(Dispatch::new(2,p,0,Some(0)));
-                    ops.push(Dispatch::new(3,p,0,Some(12)));
-                    self.substitutions(&mut ops,1,true);
-                    ops.push(Dispatch::new(4,p,0,Some(0)));
-                    self.substitutions(&mut ops,0,true);
-                    let p=self.params(k,cycle,tiles,0);
-                    if k==32 {
-                        ops.push(Dispatch::new(10,p,0,Some(72)));
-                    } else {
-                        for reorth in 0..2 {
-                            let p=self.params(k,cycle,tiles,reorth);
-                            ops.push(Dispatch::new(8,p,0,Some(48)));
-                            ops.push(Dispatch::new(9,p,0,Some(60)));
-                            ops.push(Dispatch::new(10,p,0,Some(72)));
-                        }
-                    }
-                    ops.push(Dispatch::new(6,p,0,Some(36)));
-                    ops.push(Dispatch::new(11,p,0,Some(0)));
-                }
-                ops.push(Dispatch::new(7,self.params(0,0,0,0),1,None));
-                times.record(self,&mut enc,&ops)?;
-                if self.dev.isolated && times.finished(self,&mut enc)? {break;}
-            }
         }
-        gpu.queue.submit(Some(enc.finish()));
-        let read=gpu.read_ranges(&[(&self.buffers[3],bytes,bytes),(&self.buffers[5],1186*8,8),(&self.buffers[6],0,4)])?;
-        let count=f64::from_ne_bytes(read[1][..].try_into()?) as usize;
-        let status=u32::from_ne_bytes(read[2][..].try_into()?);
+        let result=[(&self.buffers[3],bytes,bytes),(&self.buffers[5],1186*8,8),(&self.buffers[6],0,4)];
+        // Submit a complete GMRES solve using the last RHS as a work estimate.
+        // If that estimate is exhausted, retain the basis and the accumulated
+        // solution and submit the rest of the original 24-restart budget once.
+        let budget=self.restart_hint.load(Ordering::Relaxed);
+        let mut first=0;
+        let (read,count,status)=loop {
+            if !direct {
+                let end=if first==0 {budget} else {24};
+                for cycle in first..end {
+                    self.restart(&mut enc,&mut times,cycle as u32,tiles)?;
+                    if self.dev.isolated && times.finished(self,&mut enc)? {break;}
+                }
+                first=end;
+            }
+            let read=gpu.submit_and_read(enc,&result)?;
+            let count=f64::from_ne_bytes(read[1][..].try_into()?) as usize;
+            let status=u32::from_ne_bytes(read[2][..].try_into()?);
+            if direct || status!=0 || first==24 {break (read,count,status);}
+            times.continuation();
+            enc=self.encoder();
+        };
+        if !direct && status==1 {
+            self.restart_hint.store((count.div_ceil(32)+1).clamp(2,24),Ordering::Relaxed);
+        }
         ensure!(direct || status==1,"volume GMRES on {} ended after {count} iterations with status {status} (0 exhausted, 3 breakdown)",gpu.info.name);
         for (&i,raw) in l.order.iter().zip(read[0].chunks_exact(8)) {
             rhs[i]=scale*f64::from_ne_bytes(raw.try_into()?);
@@ -243,5 +235,34 @@ impl VolumeMatrix {
         ensure!(rhs.iter().all(|v|v.is_finite()),"nonfinite volume solution on {}",gpu.info.name);
         times.report(self,"solve",count)?;
         Ok(count)
+    }
+
+    fn restart(&self,enc:&mut wgpu::CommandEncoder,times:&mut Timings,cycle:u32,tiles:u32) -> Result<()> {
+        enc.copy_buffer_to_buffer(&self.buffers[6],4,&self.indirect,0,INDIRECT_BYTES);
+        let mut ops=Vec::new();
+        for k in std::iter::once(32).chain(0..32) {
+            let p=self.params(k,cycle,0,0);
+            ops.push(Dispatch::new(2,p,0,Some(0)));
+            ops.push(Dispatch::new(3,p,0,Some(12)));
+            self.substitutions(&mut ops,1,true);
+            ops.push(Dispatch::new(4,p,0,Some(0)));
+            self.substitutions(&mut ops,0,true);
+            let p=self.params(k,cycle,tiles,0);
+            if k==32 {
+                ops.push(Dispatch::new(10,p,0,Some(72)));
+            } else {
+                for reorth in 0..2 {
+                    let p=self.params(k,cycle,tiles,reorth);
+                    ops.push(Dispatch::new(8,p,0,Some(48)));
+                    ops.push(Dispatch::new(9,p,0,Some(60)));
+                    ops.push(Dispatch::new(10,p,0,Some(72)));
+                }
+            }
+            ops.push(Dispatch::new(6,p,0,Some(36)));
+            ops.push(Dispatch::new(11,p,0,Some(0)));
+        }
+        ops.push(Dispatch::new(7,self.params(0,0,0,0),1,None));
+        times.record(self,enc,&ops)?;
+        Ok(())
     }
 }

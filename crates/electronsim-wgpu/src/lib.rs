@@ -284,9 +284,14 @@ impl Gpu {
     }
 
     fn read_ranges(&self, parts:&[(&wgpu::Buffer,u64,u64)]) -> Result<Vec<Vec<u8>>> {
+        let enc=self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {label:None});
+        self.submit_and_read(enc,parts)
+    }
+
+    /// Append the staging copies to the producer and fence their single submission.
+    fn submit_and_read(&self,mut enc:wgpu::CommandEncoder,parts:&[(&wgpu::Buffer,u64,u64)]) -> Result<Vec<Vec<u8>>> {
         let total:u64=parts.iter().map(|p| p.2.next_multiple_of(4)).sum();
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: total.max(4), usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let mut off = 0;
         for (b, start, bytes) in parts {
             enc.copy_buffer_to_buffer(b, *start, &staging, off, bytes.next_multiple_of(4));
@@ -300,15 +305,16 @@ impl Gpu {
         });
         self.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: Some(CHUNK_WAIT) }).map_err(|e| anyhow!("waiting for {}: {e}", self.info.name))?;
         rx.recv().map_err(|e| anyhow!("{e}"))?.map_err(|e| anyhow!("reading back from {}: {e}", self.info.name))?;
-        let all = slice.get_mapped_range().map_err(|e| anyhow!("mapping a read-back buffer: {e:?}"))?.to_vec();
-        staging.unmap();
-        self.check()?;
+        let all = slice.get_mapped_range().map_err(|e| anyhow!("mapping a read-back buffer: {e:?}"))?;
         let mut out = vec![];
         let mut off = 0usize;
         for (_, _, bytes) in parts {
             out.push(all[off..off + *bytes as usize].to_vec());
             off += bytes.next_multiple_of(4) as usize;
         }
+        drop(all);
+        staging.unmap();
+        self.check()?;
         Ok(out)
     }
 }

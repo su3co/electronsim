@@ -74,12 +74,13 @@ impl Timings {
     // Only the isolated diagnostic run polls between restart cycles. It
     // measures submit-through-fence time alongside the pass timestamps.
     pub fn finished(&mut self,m:&VolumeMatrix,enc:&mut wgpu::CommandEncoder) -> Result<bool> {
-        m.dev.gpu.queue.submit(Some(std::mem::replace(enc,m.encoder()).finish()));
-        let status=m.dev.gpu.read(&[(&m.buffers[6],4)])?;
-        self.extra_submits+=2;
+        let status=m.dev.gpu.submit_and_read(std::mem::replace(enc,m.encoder()),&[(&m.buffers[6],0,4)])?;
+        self.extra_submits+=1;
         self.extra_waits+=1;
         Ok(status[0]!=[0;4])
     }
+
+    pub fn continuation(&mut self) {self.extra_submits+=1;self.extra_waits+=1;}
 
     pub fn report(mut self,m:&VolumeMatrix,stage:&str,iterations:usize) -> Result<()> {
         if !m.dev.profile {return Ok(());}
@@ -99,10 +100,9 @@ impl Timings {
         }
         if mode=="submit_wait" {self.seconds.clone_from(&self.host_seconds);}
         if m.dev.isolated {eprintln!("volume_fences stage={stage} rows={} seconds={:?}",m.plan.order.len(),self.host_seconds);}
-        // Each ordinary factor or backsolve submits the work once and its
-        // readback once, and blocks once on the readback.
+        // The compute results and their staging copies share one submission.
         eprintln!("volume_kernels stage={stage} mode={mode} rows={} nnz={} fields={} patches={} iterations={iterations} dispatches={} submissions={} waits={} seconds={:?}",
-            m.plan.order.len(),m.plan.slots.len(),m.plan.fields,m.plan.patches,self.dispatches,2+self.extra_submits,1+self.extra_waits,self.seconds);
+            m.plan.order.len(),m.plan.slots.len(),m.plan.fields,m.plan.patches,self.dispatches,1+self.extra_submits,1+self.extra_waits,self.seconds);
         eprintln!("volume_operand_bytes stage={stage} rows={} bytes={:?}",m.plan.order.len(),m.plan.traffic(stage,iterations));
         Ok(())
     }
