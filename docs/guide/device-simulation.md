@@ -964,7 +964,7 @@ eliminate concurrently, and their parents sum the Schur complements.
 Non-frontal direct systems use a band factor. Direct DC corrections submit
 factorization and substitution together and check the pivot status with the
 solution. The host profile includes that combined time in `solve_seconds`.
-Independent capacitance drives share factors and a batched substitution.
+The right-hand side follows the same tree as each Newton factorization, removing one forward dispatch per level. Independent capacitance drives share factors and a batched substitution.
 The capacitance solve corrects
 its compensated residual. For GMRES the card applies the coarse correction
 and the patch factors, using precomputed triangular diagonal blocks on
@@ -983,6 +983,24 @@ Use `isolated` to measure submit-through-fence time for each dispatch and
 to cross-check the GPU timestamps. Drivers without timestamp queries use
 submit-through-fence timing. The reported operand bytes count algorithmic
 loads and stores, including cache hits. Ordinary runs keep profiling off.
+
+Isolated measurements on the original 31 × 22 × 3 direct grid gave
+11.054 s for band factorization, 0.392 s for substitution and 0.022 s for
+scatter over equilibrium, the requested bias and capacitances. The band
+updates account for 45.17 GB of modeled operands, or 4.09 GB/s across
+the fenced dispatches. These measurements motivated the frontal solver.
+
+On the million-point wire, the distributed Arnoldi implementation brought
+the requested-bias GMRES solve to 6.177 s on a workstation RTX PRO 6000
+Blackwell Max-Q. The 16-thread CPU run in the same reservation took
+118.101 s. Both used 347 iterations. Host load averages at the start
+and end of the paired sweep were 153.74 and 176.26 (one minute).
+The whole card run took 55.799 s, including 19.516 s in first-time
+Jacobian assembly and 9.413 s in symbolic analysis. The subsequent
+stencil and graph changes address those host costs. The isolated
+requested-bias run measured 4.566 s in coarse triangular substitution
+and 1.167 s in patch substitution. Its coarse operand rate was
+1.32 GB/s. Algorithmic operand rates can include cache reuse.
 
 The cost example reports allocated buffer sizes in bytes. On Vulkan builds
 `device.volume_solver_bytes(spec)` sizes the DC Poisson and coupled
@@ -1017,7 +1035,7 @@ Each fresh process builds the wire at 300 K, finds equilibrium and applies 1 mV 
 | RTX PRO 6000 | 16 | 1,012,564 | 6 | 49.50 | 52.64 | 314 | 104.76 | 3.60 |
 | RTX PRO 6000 | 1 | 1,012,564 | 6 | 60.63 | 52.91 | 314 | 115.96 | 3.61 |
 
-At 99,144 points, six-node GPU patches reduce factor storage from 273.3 MB to 161.6 MB. The requested-bias solve takes 256 iterations, versus 267 on the eight-node patches used by the CPU reference. In the patch-size comparison, six-node patches spent 0.14 s in assembly, 0.99 s in numeric setup and 14.20 s in GMRES. That run took 29.47 s on the example’s internal timer. The table gives an independent repeat with external wall and RSS measurements. It took 268.64 s with the same 256 bias iterations. These results motivate retaining the shared host assembly. The million-point software plan rejects its 256,147,584-byte Arnoldi basis because a binding is limited to 134,217,728 bytes. The card rows below the software rows were measured on one NVIDIA RTX PRO 6000 Blackwell (Max-Q workstation edition) through its Vulkan driver.
+At 99,144 points, six-node GPU patches reduce factor storage from 273.3 MB to 161.6 MB. The requested-bias solve takes 256 iterations, versus 267 on the eight-node patches used by the CPU reference. In the patch-size comparison, six-node patches spent 0.14 s in assembly, 0.99 s in numeric setup and 14.20 s in GMRES. That run took 29.47 s on the example’s internal timer. The table gives an independent repeat with external wall and RSS measurements. It took 268.64 s with the same 256 bias iterations. These results motivate retaining the shared host assembly. The million-point software plan rejects its 256,147,584-byte Arnoldi basis because a binding is limited to 134,217,728 bytes. The historical card rows below the software rows were measured on one NVIDIA RTX PRO 6000 Blackwell (Max-Q workstation edition) through its Vulkan driver.
 
 In the earlier single-workgroup implementation, the card reproduced the CPU values. The
 parity sweeps pass with worst relative errors of 1.58e−12 in current and
