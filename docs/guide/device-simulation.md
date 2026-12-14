@@ -943,7 +943,11 @@ matrices use bandwidth ordering and band LU without pivoting. A zero or
 nonfinite pivot terminates the solve. For small direct systems, a symmetric
 minimum-degree ordering groups the pivots into fronts. Independent fronts
 eliminate concurrently, and their parents sum the Schur complements.
-Non-frontal direct systems use a band factor. The capacitance solve corrects
+Non-frontal direct systems use a band factor. Direct DC corrections submit
+factorization and substitution together and check the pivot status with the
+solution. The host profile includes that combined time in `solve_seconds`.
+Independent capacitance drives share factors and a batched substitution.
+The capacitance solve corrects
 its compensated residual. For GMRES the card applies the coarse correction
 and the patch factors, using precomputed triangular diagonal blocks on
 suitable bands. Two passes of classical Gram–Schmidt use workgroups across

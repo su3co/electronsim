@@ -168,14 +168,22 @@ impl Stamps {
         if matrix && self.recording() {self.profile.first_assembly_seconds+=elapsed;}
     }
 
+    #[cfg(feature="vulkan")]
+    fn prepare_gpu(&mut self) -> Result<()> {
+        if self.gpu.is_none() {
+            let start=std::time::Instant::now();
+            let dev=self.adapter.as_ref().expect("device matrix");
+            self.gpu=Some(VolumeMatrix::with_rhs_capacity(dev.clone(),&self.pattern,self.groups.as_deref(),self.rhs_capacity)?);
+            self.profile.symbolic_seconds+=start.elapsed().as_secs_f64();
+        }
+        Ok(())
+    }
+
     fn factor(&mut self) -> Result<()> {
         let start=std::time::Instant::now();
         #[cfg(feature="vulkan")]
-        if let Some(dev)=&self.adapter {
-            if self.gpu.is_none() {
-                self.gpu=Some(VolumeMatrix::with_rhs_capacity(dev.clone(),&self.pattern,self.groups.as_deref(),self.rhs_capacity)?);
-                self.profile.symbolic_seconds+=start.elapsed().as_secs_f64();
-            }
+        if self.adapter.is_some() {
+            self.prepare_gpu()?;
             let start=std::time::Instant::now();
             self.gpu.as_ref().unwrap().factor(&self.values)?;
             self.profile.factor_seconds+=start.elapsed().as_secs_f64();
@@ -214,6 +222,15 @@ impl Stamps {
     }
 
     fn solve(&mut self,rhs:&mut [f64]) -> Result<()> {
+        #[cfg(feature="vulkan")]
+        if self.adapter.is_some() && self.groups.is_none() {
+            self.prepare_gpu()?;
+            let start=std::time::Instant::now();
+            self.gpu.as_ref().unwrap().factor_solve_direct(&self.values,rhs)?;
+            self.profile.solve_seconds+=start.elapsed().as_secs_f64();
+            self.profile.linear_solves+=1;
+            return Ok(());
+        }
         self.factor()?;
         self.backsolve(rhs)
     }

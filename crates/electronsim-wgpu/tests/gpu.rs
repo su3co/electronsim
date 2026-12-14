@@ -150,6 +150,14 @@ fn volume_patches_and_coarse_correction_solve_a_nonsymmetric_system() {
             let x:Vec<_>=(0..n).map(|i|(i as f64*0.71).cos()).collect();
             let mut b=vec![0.;n];
             for (&(r,c),&v) in p.entries.iter().zip(&a){b[r as usize]+=v*x[c as usize];}
+            if group.is_none() {
+                let mut fused=b.clone();
+                assert_eq!(m.factor_solve_direct(&a,&mut fused).unwrap(),0);
+                assert!(fused.iter().zip(&x).all(|(v,w)|(v-w).abs()<1e-9));
+                let singular=vec![0.;a.len()];
+                assert!(m.factor_solve_direct(&singular,&mut fused).is_err());
+                assert!(m.factor_solve_direct(&singular,&mut vec![0.;n]).is_err());
+            }
             m.factor(&a).unwrap();
             let count=m.solve(&mut b).unwrap();
             assert_eq!(count>0,group.is_some());

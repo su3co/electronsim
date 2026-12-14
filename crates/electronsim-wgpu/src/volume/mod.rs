@@ -187,7 +187,7 @@ impl VolumeMatrix {
         pass.set_bind_group(0,&self.group,&[]);
         pass
     }
-    pub fn factor(&self,values:&[f64]) -> Result<()> {
+    fn record_factor(&self,values:&[f64],enc:&mut wgpu::CommandEncoder,times:&mut Timings) -> Result<()> {
         let l=&self.plan;
         ensure!(values.len()==l.slots.len(),"volume factor values must match the recorded matrix pattern");
         let mut a:Vec<_>=l.slots.iter().map(|&k|values[k]).collect();
@@ -196,11 +196,9 @@ impl VolumeMatrix {
         for (&slot,&val) in l.coarse_slots.iter().zip(values) {a[nnz+slot]+=val;}
         let gpu=&self.dev.gpu;
         gpu.queue.write_buffer(&self.buffers[1],0,bytes_of(&a));
-        let mut enc=self.encoder();
         enc.clear_buffer(&self.buffers[2],0,None);
         for b in &self.buffers[7..] {enc.clear_buffer(b,0,None);}
         enc.clear_buffer(&self.buffers[6],0,None);
-        let mut times=Timings::default();
         let mut ops=vec![Dispatch::new(0,self.params(0,0,0,0),(a.len() as u32).div_ceil(128),None)];
         if let Some(front)=&l.front {
             for &(start,count) in &front.levels {ops.push(Dispatch::new(16,self.params(0,start,0,0),count,None));}
@@ -223,7 +221,14 @@ impl VolumeMatrix {
             }
             if l.inverse_tiles>0 {ops.push(Dispatch::new(15,self.params(0,0,l.inverse_tiles,0),l.inverse_tiles,None));}
         }
-        times.record(self,&mut enc,&ops)?;
+        times.record(self,enc,&ops)
+    }
+
+    pub fn factor(&self,values:&[f64]) -> Result<()> {
+        let gpu=&self.dev.gpu;
+        let mut enc=self.encoder();
+        let mut times=Timings::default();
+        self.record_factor(values,&mut enc,&mut times)?;
         let status=gpu.submit_and_read(enc,&[(&self.buffers[6],0,4)])?;
         ensure!(status[0]==[0;4],"singular or nonfinite pivot in volume patch or coarse matrix on {}",gpu.info.name);
         times.report(self,"factor",0)
@@ -237,34 +242,53 @@ impl VolumeMatrix {
             }
         }
     }
+    /// A direct Newton correction needs only the completed solution and pivot
+    /// status. Factor and substitute in order in a single command buffer.
+    pub fn factor_solve_direct(&self,values:&[f64],rhs:&mut [f64]) -> Result<usize> {
+        ensure!(self.plan.fields==0,"a direct volume solver is required");
+        self.solve_with_values(rhs,Some(values))
+    }
+
     pub fn solve(&self,rhs:&mut [f64]) -> Result<usize> {
+        self.solve_with_values(rhs,None)
+    }
+
+    fn solve_with_values(&self,rhs:&mut [f64],values:Option<&[f64]>) -> Result<usize> {
         let l=&self.plan;
         ensure!(rhs.len()==l.order.len() && rhs.iter().all(|x|x.is_finite()),"volume RHS must have one finite value per row");
         let n=rhs.len() as u32;
         let gpu=&self.dev.gpu;
         let scale=rhs.iter().fold(0.0f64,|x,v|x.max(v.abs()));
-        if scale==0. {return Ok(0);}
+        if scale==0. {
+            if let Some(values)=values {self.factor(values)?;}
+            return Ok(0);
+        }
         let input:Vec<_>=l.order.iter().map(|&i|rhs[i]/scale).collect();
         let bytes=u64::from(n)*8;
-        let direct=l.fields==0;
-        let tiles=tiles(u64::from(n));
-        let mut dims=vec![0,n.div_ceil(128),1,1,l.fields.div_ceil(64),1,1,l.patches,1,1,1,1,1,tiles,32,1,32,1,1,tiles,1,1];
-        for columns in 1..=32 {dims.extend([tiles,columns,1]);}
-        gpu.queue.write_buffer(&self.buffers[6],0,bytes_of(&dims));
-        gpu.queue.write_buffer(&self.buffers[3],if direct {bytes} else {0},bytes_of(&input));
         let mut enc=self.encoder();
-        enc.clear_buffer(&self.buffers[5],0,None);
         let mut times=Timings::default();
-        let mut ops=Vec::new();
-        if direct {
+        if l.fields==0 {
+            gpu.queue.write_buffer(&self.buffers[3],bytes,bytes_of(&input));
+            if let Some(values)=values {self.record_factor(values,&mut enc,&mut times)?;}
+            let mut ops=Vec::new();
             if let Some(front)=&l.front {
                 for &(start,count) in &front.levels {ops.push(Dispatch::new(17,self.params(0,start,0,0),count,None));}
                 for &(start,count) in front.levels.iter().rev() {ops.push(Dispatch::new(17,self.params(1,start,0,0),count,None));}
             } else {self.substitutions(&mut ops,2,false);}
             times.record(self,&mut enc,&ops)?;
-        } else {
-            enc.clear_buffer(&self.buffers[3],bytes,Some(bytes));
+            let read=gpu.submit_and_read(enc,&[(&self.buffers[3],bytes,bytes),(&self.buffers[6],0,4)])?;
+            ensure!(read[1]==[0;4],"singular or nonfinite pivot in direct volume matrix on {}",gpu.info.name);
+            self.unpack_solution(rhs,scale,&read[0])?;
+            times.report(self,if values.is_some() {"factor_solve"} else {"solve"},0)?;
+            return Ok(0);
         }
+        let tiles=tiles(u64::from(n));
+        let mut dims=vec![0,n.div_ceil(128),1,1,l.fields.div_ceil(64),1,1,l.patches,1,1,1,1,1,tiles,32,1,32,1,1,tiles,1,1];
+        for columns in 1..=32 {dims.extend([tiles,columns,1]);}
+        gpu.queue.write_buffer(&self.buffers[6],0,bytes_of(&dims));
+        gpu.queue.write_buffer(&self.buffers[3],0,bytes_of(&input));
+        enc.clear_buffer(&self.buffers[5],0,None);
+        enc.clear_buffer(&self.buffers[3],bytes,Some(bytes));
         let result=[(&self.buffers[3],bytes,bytes),(&self.buffers[5],1186*8,8),(&self.buffers[6],0,4)];
         // Submit a complete GMRES solve using the last RHS as a work estimate.
         // If that estimate is exhausted, retain the basis and the accumulated
@@ -272,31 +296,34 @@ impl VolumeMatrix {
         let budget=self.restart_hint.load(Ordering::Relaxed);
         let mut first=0;
         let (read,count,status)=loop {
-            if !direct {
-                let end=if first==0 {budget} else {24};
-                for cycle in first..end {
-                    self.restart(&mut enc,&mut times,cycle as u32,tiles)?;
-                    if self.dev.isolated && times.finished(self,&mut enc)? {break;}
-                }
-                first=end;
+            let end=if first==0 {budget} else {24};
+            for cycle in first..end {
+                self.restart(&mut enc,&mut times,cycle as u32,tiles)?;
+                if self.dev.isolated && times.finished(self,&mut enc)? {break;}
             }
+            first=end;
             let read=gpu.submit_and_read(enc,&result)?;
             let count=f64::from_ne_bytes(read[1][..].try_into()?) as usize;
             let status=u32::from_ne_bytes(read[2][..].try_into()?);
-            if direct || status!=0 || first==24 {break (read,count,status);}
+            if status!=0 || first==24 {break (read,count,status);}
             times.continuation();
             enc=self.encoder();
         };
-        if !direct && status==1 {
+        if status==1 {
             self.restart_hint.store((count.div_ceil(32)+1).clamp(2,24),Ordering::Relaxed);
         }
-        ensure!(direct || status==1,"volume GMRES on {} ended after {count} iterations with status {status} (0 exhausted, 3 breakdown)",gpu.info.name);
-        for (&i,raw) in l.order.iter().zip(read[0].chunks_exact(8)) {
-            rhs[i]=scale*f64::from_ne_bytes(raw.try_into()?);
-        }
-        ensure!(rhs.iter().all(|v|v.is_finite()),"nonfinite volume solution on {}",gpu.info.name);
+        ensure!(status==1,"volume GMRES on {} ended after {count} iterations with status {status} (0 exhausted, 3 breakdown)",gpu.info.name);
+        self.unpack_solution(rhs,scale,&read[0])?;
         times.report(self,"solve",count)?;
         Ok(count)
+    }
+
+    fn unpack_solution(&self,rhs:&mut [f64],scale:f64,bytes:&[u8]) -> Result<()> {
+        for (&i,raw) in self.plan.order.iter().zip(bytes.chunks_exact(8)) {
+            rhs[i]=scale*f64::from_ne_bytes(raw.try_into()?);
+        }
+        ensure!(rhs.iter().all(|v|v.is_finite()),"nonfinite volume solution on {}",self.dev.gpu.info.name);
+        Ok(())
     }
 
     /// Solve independent terminal drives together against the same factors.
@@ -332,10 +359,7 @@ impl VolumeMatrix {
             let read=gpu.submit_and_read(enc,&ranges)?;
             times.report_batch(self,"solve",0,chunk.len())?;
             for ((b,raw),scale) in chunk.iter_mut().zip(read).zip(scales) {
-                for (&i,v) in self.plan.order.iter().zip(raw.chunks_exact(8)) {
-                    b[i]=scale*f64::from_ne_bytes(v.try_into()?);
-                }
-                ensure!(b.iter().all(|x|x.is_finite()),"nonfinite volume solution on {}",gpu.info.name);
+                self.unpack_solution(b,scale,&raw)?;
             }
         }
         Ok(0)

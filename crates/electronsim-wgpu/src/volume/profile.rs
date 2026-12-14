@@ -108,6 +108,9 @@ impl Timings {
         eprintln!("volume_kernels stage={stage} mode={mode} rows={} nnz={} fields={} patches={} iterations={iterations} rhs_count={rhs_count} dispatches={} submissions={} waits={} seconds={:?}",
             m.plan.order.len(),m.plan.slots.len(),m.plan.fields,m.plan.patches,self.dispatches,1+self.extra_submits,1+self.extra_waits,self.seconds);
         let mut bytes=m.plan.traffic(stage,iterations);
+        if stage=="factor_solve" {
+            for (class,count) in m.plan.traffic("factor",0) {*bytes.entry(class).or_default()+=count;}
+        }
         for count in bytes.values_mut() {*count*=rhs_count as u64;}
         eprintln!("volume_operand_bytes stage={stage} rows={} bytes={bytes:?}",m.plan.order.len());
         Ok(())
