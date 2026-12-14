@@ -12,6 +12,8 @@ For a measured multi-length calibration of the same cross-section solver, run
 cryo_joint_lengths.py with the process kit and calibrated warm sections.
 
 For transverse isolation and gate-all-around wires run cryo_volume.py.
+Its cost case records assembly, linear factorization and solve times at a
+nonzero drain bias, with --solver lu or --solver gmres for a comparison.
 """
 
 import json

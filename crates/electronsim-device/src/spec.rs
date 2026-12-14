@@ -60,6 +60,8 @@ pub struct Point {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cutoff_frequency: Option<f64>,
     pub effort: Effort,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub linear_profile:Option<crate::solve::LinearProfile>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -105,6 +107,7 @@ pub fn run(spec: &Spec) -> Result<Output> {
         for (name, v) in point {
             to[sim.device.contact(name)?] = *v;
         }
+        if spec.controls.profile {sim.take_linear_profile();}
         let effort = sim.solve(&to).with_context(|| format!("bias point {k}"))?;
         let (effective_mobility, effective_field) = sim.effective_mobility();
         let capacitance = if spec.controls.capacitance { Some(sim.capacitance().with_context(|| format!("capacitance at bias point {k}"))?) } else { None };
@@ -120,7 +123,7 @@ pub fn run(spec: &Spec) -> Result<Output> {
             trace = Some(sim.transient(&levels,control)?);
         }
         points.push(Point { bias: names.iter().cloned().zip(to).collect(), terminals: sim.terminals(), charges: sim.contact_charges(),
-            effective_mobility, effective_field, capacitance, spectrum, cutoff_frequency, heat:sim.heat.clone(), effort });
+            effective_mobility, effective_field, capacitance, spectrum, cutoff_frequency, heat:sim.heat.clone(), effort,linear_profile:spec.controls.profile.then(|| sim.take_linear_profile()) });
     }
     let mut grid=vec![sim.device.nx(),sim.device.ny()];
     if !sim.device.z.is_empty() {grid.push(sim.device.z.len());}

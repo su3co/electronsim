@@ -66,6 +66,12 @@ class Result:
             raise KeyError(f"no contact named {contact!r}: this device has {', '.join(self.contacts) or 'no bias points'}")
         return np.array([p["bias"][contact] for p in self.points])
 
+    def linear_profile(self):
+        """Assembly, factor/preconditioner, and linear solve times and iteration counts at each bias."""
+        if any("linear_profile" not in point for point in self.points):
+            raise ValueError("request controls.profile to record a bias-point profile")
+        return [point["linear_profile"] for point in self.points]
+
     def current(self, contact: str) -> np.ndarray:
         """The current into the device at a contact, in amperes for the width
         of the device (per cm^2 for a stack). A current below the smallest

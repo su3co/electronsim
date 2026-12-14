@@ -866,6 +866,8 @@ The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.
 |---|---|
 | `device.extruded_mosfet(T, bias, planes=N, **structure)` | Planar MOSFET with N active-width planes, optional oxide on both sides using `trench_width` and `trench_depth` in cm. The default trench depth is the junction depth. |
 | `device.wire(T, bias, **structure)` | Rectangular silicon nMOS wire with an outer oxide and gate on four faces. Set `width`, `height`, `gate_length`, `extension`, `spacing` and `oxide_thickness` in cm. |
+| `controls.linear_solver` | `auto` uses sparse LU below 20,000 volume grid points and on planar sections. Volumes at or above that threshold use restarted GMRES. Set `lu` or `gmres` to select explicitly for the DC and quasi-static Jacobians. |
+| `controls.profile`, `result.linear_profile()` | Request per-bias CPU solver wall times (seconds for assembly, factorization/preconditioner and substitution/Krylov), linear solves and Krylov iterations. Initial equilibrium is excluded. |
 | `result.grid` | Returns (nx, ny, nz) for a volume. Currents are in A and capacitances in F for the complete device. |
 
 The box face areas and semiconductor volumes enter the same logarithmic
@@ -880,6 +882,18 @@ electrothermal or transient volume solutions raise an error.
 `examples/cryo_volume.py parity` compares the full drain transfer and signed
 contact capacitance matrices at 300, 77 and 4.2 K. Both relative errors stay
 below 9e-13 on the 31 × 22 × 3 grid for the five reported gate biases.
+The gate-all-around wire gives 60.19 mV/dec at 300 K against 59.79 mV/dec
+from its perimeter-capacitance natural length. With 3.5 meV tails it gives
+8.415 and 8.416 mV/dec at 4.2 and 0.1 K. The 106-point 0.1 K transfer ran
+without a retried step. Run `python examples/cryo_volume.py wire`.
+
+The large-volume solver uses restarted GMRES with one coarse degree of freedom
+per active field on each 8 × 8 × 8 patch. A coarse solve communicates between
+patches. Sparse LU solves on the patches correct the remaining residual and
+can run in parallel. `RAYON_NUM_THREADS` sets the available worker count.
+`python examples/cryo_volume.py cost --target 100000` times a 1 mV drain
+bias on a 30 nm gated wire after equilibrium. `--solver` allows the two
+solvers to be compared on the same geometry.
 
 The nested-mesh regression doubles the number of intervals on both axes and
 preserves the contact list. The library regression checks equilibrium and both

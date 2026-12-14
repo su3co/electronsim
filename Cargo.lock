@@ -296,6 +296,7 @@ dependencies = [
  "anyhow",
  "electronsim-core",
  "faer",
+ "faer_gmres",
  "num-complex",
  "rayon",
  "rmpfit",

@@ -42,10 +42,23 @@ use anyhow::{Result, bail};
 use electronsim_core::sparse::{General, Pattern};
 use serde::{Deserialize, Serialize};
 
+mod krylov;
 pub mod dynamics;
 pub mod thermal;
 
 const NONE: usize = usize::MAX;
+// The cost benchmark brackets the volume crossover between 11k and 99k nodes.
+const KRYLOV_VOLUME_POINTS:usize = 20_000;
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Serialize,Deserialize)]
+#[serde(rename_all="lowercase")]
+pub enum LinearSolver {#[default] Auto, Lu, Gmres}
+
+#[derive(Clone,Copy,Debug,Default,Serialize)]
+pub struct LinearProfile {
+    pub assembly_seconds:f64, pub factor_seconds:f64, pub solve_seconds:f64,
+    pub linear_solves:usize, pub krylov_iterations:usize,
+}
 
 /// How a solution is sought.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +68,8 @@ pub struct Controls {
     /// (electrostatics only). By default those the device says: both, or
     /// the carriers of the channel of a MOSFET.
     pub carriers: Option<String>,
+    pub linear_solver:LinearSolver,
+    pub profile:bool,
     /// Report quasi-static differential contact charges at each requested bias.
     pub capacitance: bool,
     pub frequencies: Vec<f64>,
@@ -74,7 +89,7 @@ pub struct Controls {
 
 impl Default for Controls {
     fn default() -> Controls {
-        Controls { carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
+        Controls { linear_solver:LinearSolver::Auto,profile:false,carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
     }
 }
 
@@ -94,18 +109,21 @@ struct Stamps {
     values: Vec<f64>,
     cursor: usize,
     lu: Option<General<f64>>,
+    groups:Option<Vec<usize>>,
+    gmres:Option<krylov::Krylov>,
+    profile:LinearProfile,
 }
 
 impl Stamps {
     fn new(n: usize) -> Stamps {
-        Stamps { pattern: Pattern::new(n), plan: vec![], values: vec![], cursor: 0, lu: None }
+        Stamps { pattern: Pattern::new(n), plan: vec![], values: vec![], cursor: 0, lu: None, groups:None,gmres:None,profile:LinearProfile::default() }
     }
     fn begin(&mut self) {
         self.cursor = 0;
         self.values.iter_mut().for_each(|v| *v = 0.0);
     }
     fn add(&mut self, r: usize, c: usize, v: f64) {
-        if self.lu.is_none() {
+        if self.lu.is_none() && self.gmres.is_none() {
             let s = self.pattern.slot(r, c);
             self.plan.push(s);
             if s == self.values.len() {
@@ -117,23 +135,33 @@ impl Stamps {
             self.cursor += 1;
         }
     }
-    /// Factorise, and solve for the right-hand side in place.
-    fn solve(&mut self, rhs: &mut [f64]) -> Result<()> {
-        if self.lu.is_none() {
-            self.lu = Some(General::new(&self.pattern, false)?);
+    fn factor(&mut self) -> Result<()> {
+        let start=std::time::Instant::now();
+        if let Some(groups)=&self.groups {
+            if self.gmres.is_none() {self.gmres=Some(krylov::Krylov::new(&self.pattern,groups)?);}
+            self.gmres.as_mut().unwrap().factor(&self.values)?;
+        } else {
+            if self.lu.is_none() {self.lu=Some(General::new(&self.pattern,false)?);}
+            self.lu.as_mut().unwrap().factor_unchecked(&self.values)
+                .map_err(|_| anyhow::anyhow!("the equations of the device are singular"))?;
         }
-        let lu = self.lu.as_mut().unwrap();
-        // Far from a solution a row can hold a diagonal 1e-15 of its other entries (a point with far too
-        // few carriers for the flux that reaches it): the step such a row asks for is huge and is what
-        // the caller turns into a ratio. Only a step that is not a number is refused.
-        if lu.factor_unchecked(&self.values).is_err() {
-            bail!("the equations of the device are singular");
-        }
-        lu.solve(rhs, false);
-        if rhs.iter().any(|x| !x.is_finite()) {
-            bail!("the equations of the device have no finite solution");
-        }
+        self.profile.factor_seconds+=start.elapsed().as_secs_f64();
         Ok(())
+    }
+
+    fn backsolve(&mut self,rhs:&mut [f64]) -> Result<()> {
+        let start=std::time::Instant::now();
+        if let Some(solver)=&self.gmres {self.profile.krylov_iterations+=solver.solve(rhs)?;}
+        else {self.lu.as_ref().unwrap().solve(rhs,false);}
+        self.profile.solve_seconds+=start.elapsed().as_secs_f64();
+        self.profile.linear_solves+=1;
+        if rhs.iter().any(|x| !x.is_finite()) {bail!("the equations of the device have no finite solution");}
+        Ok(())
+    }
+
+    fn solve(&mut self,rhs:&mut [f64]) -> Result<()> {
+        self.factor()?;
+        self.backsolve(rhs)
     }
 }
 
@@ -371,6 +399,26 @@ impl Simulation {
             psi_index,
             phi_index,
         };
+        let iterative=sim.controls.linear_solver==LinearSolver::Gmres ||
+            sim.controls.linear_solver==LinearSolver::Auto && !sim.device.z.is_empty() && nn>=KRYLOV_VOLUME_POINTS;
+        if iterative {
+            let mut poisson=vec![0;np];
+            let mut carrier=vec![0;nf];
+            let mut coupled=vec![0;n];
+            // Eight nodes per axis keep the local solve compact in all three directions.
+            let (nx,ny)=(sim.device.nx(),sim.device.ny());
+            let (bx,by)=(nx.div_ceil(8),ny.div_ceil(8));
+            for (i,cols) in sim.columns.iter().enumerate() {
+                let patch=(i%nx)/8+bx*((i/nx%ny)/8+by*((i/(nx*ny))/8));
+                let block=3*patch;
+                if sim.psi_index[i]!=NONE {poisson[sim.psi_index[i]]=block;}
+                if sim.phi_index[i]!=NONE {carrier[sim.phi_index[i]]=block;}
+                for (field,&col) in cols.iter().enumerate() {if col<n {coupled[col]=block+field;}}
+            }
+            sim.poisson.groups=Some(poisson);
+            sim.coupled.groups=Some(coupled);
+            for matrix in &mut sim.continuity {matrix.groups=Some(carrier.clone());}
+        }
         for i in 0..nn {
             if sim.geometry.semi[i] {
                 sim.neutral[i] = sim.neutral_potential(i);
@@ -664,6 +712,7 @@ impl Simulation {
     /// by the couplings of its point); with `matrix`, its Jacobian too.
     /// Returns the residual.
     fn poisson_equation(&mut self, psi: &[f64], matrix: bool) -> Vec<f64> {
+        let start=std::time::Instant::now();
         let mut r = vec![0.0; self.poisson.pattern.n];
         if matrix {
             self.poisson.begin();
@@ -698,6 +747,7 @@ impl Simulation {
             }
         }
         // each row was stamped as psi_i - sum(c psi_j) / sum(c): a held neighbour is in the residual only
+        self.poisson.profile.assembly_seconds+=start.elapsed().as_secs_f64();
         r
     }
 
@@ -852,6 +902,7 @@ impl Simulation {
     }
 
     fn assemble(&mut self, matrix: bool, fixed: Option<&[Vec<f64>; 2]>, mut signal: Option<&mut SmallSignal>) -> (Vec<f64>, [Vec<f64>; 2]) {
+        let start=std::time::Instant::now();
         self.refresh_mobility();
         let n = self.coupled.pattern.n;
         macro_rules! stamp {
@@ -992,6 +1043,7 @@ impl Simulation {
             }
             tops[carrier] = top;
         }
+        self.coupled.profile.assembly_seconds+=start.elapsed().as_secs_f64();
         (r, tops)
     }
 
@@ -1147,6 +1199,7 @@ impl Simulation {
     /// one. Returns the largest change of the quasi-Fermi potential, in
     /// `kT/q`.
     fn continuity_step(&mut self, carrier: usize) -> Result<(f64, bool)> {
+        let start=std::time::Instant::now();
         self.refresh_mobility();
         let nn = self.device.nodes();
         let sign = if carrier == 0 { 1.0 } else { -1.0 };
@@ -1203,6 +1256,7 @@ impl Simulation {
                 }
             }
         }
+        stamps.profile.assembly_seconds+=start.elapsed().as_secs_f64();
         stamps.solve(&mut r)?;
         self.factorisations += 1;
         let (mut moved, mut floored) = (0.0f64, false);
@@ -1321,6 +1375,19 @@ impl Simulation {
             }
         }
         true
+    }
+
+    pub(crate) fn take_linear_profile(&mut self) -> LinearProfile {
+        let mut p=LinearProfile::default();
+        for m in [&mut self.poisson,&mut self.coupled].into_iter().chain(self.continuity.iter_mut()) {
+            p.assembly_seconds+=m.profile.assembly_seconds;
+            p.factor_seconds+=m.profile.factor_seconds;
+            p.solve_seconds+=m.profile.solve_seconds;
+            p.krylov_iterations+=m.profile.krylov_iterations;
+            p.linear_solves+=m.profile.linear_solves;
+            m.profile=LinearProfile::default();
+        }
+        p
     }
 
     /// The solution with the contacts at these voltages (one per contact,
@@ -1550,13 +1617,14 @@ impl Simulation {
         let (_, tops) = self.assemble(true, None, Some(&mut ac));
         self.stamp_subbands(&mut ac, &tops)?;
         let mut matrix = vec![vec![0.0; count]; count];
-        if n > 0 {
-            let mut lu = General::new(&ac.matrix.pattern, false)?;
-            lu.factor_unchecked(&ac.matrix.values).map_err(|_| anyhow::anyhow!("singular small-signal Jacobian"))?;
-            for rhs in &mut ac.rhs {
-                lu.solve(rhs, false);
-                if rhs.iter().any(|v| !v.is_finite()) { bail!("nonfinite small-signal response"); }
-            }
+        if n>0 {
+            ac.matrix.groups=self.coupled.groups.clone();
+            ac.matrix.factor()?;
+            for rhs in &mut ac.rhs {ac.matrix.backsolve(rhs)?;}
+            self.coupled.profile.factor_seconds+=ac.matrix.profile.factor_seconds;
+            self.coupled.profile.solve_seconds+=ac.matrix.profile.solve_seconds;
+            self.coupled.profile.krylov_iterations+=ac.matrix.profile.krylov_iterations;
+            self.coupled.profile.linear_solves+=ac.matrix.profile.linear_solves;
         }
         for (j, rhs) in ac.rhs.iter().enumerate() {
             for (i, value) in self.gauss_charges(Some((rhs, &ac.lift, j))).into_iter().enumerate() { matrix[i][j] = value; }

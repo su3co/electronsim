@@ -22,13 +22,13 @@ def parity():
             raise ValueError("the extruded device does not reproduce the planar solution")
 
 
-def narrow(planes,temp):
+def narrow(planes,temp,solver):
     for t in temp:
         for w in (1.,.5,.22,.15):
             start=perf_counter()
             bias=device.sweep("gate",np.arange(.05,1.151,.025),drain=.05)
             r=device.extruded_mosfet(t,bias,physics=PHYSICS,width=w*1e-4,gate_length=.25e-4,
-                planes=planes,trench_width=5e-6,**SECTION)
+                planes=planes,trench_width=5e-6,controls=dict(linear_solver=solver),**SECTION)
             vt=r.threshold(current=1e-7*w/.25)
             print(t,"K active width um",w,"grid",r.grid,"Vth V at 100 nA W/L",vt,"seconds",perf_counter()-start,flush=True)
 
@@ -73,16 +73,37 @@ def wire(temp,curve=None):
         np.savetxt(curve,rows,delimiter=",",header="K,tail_eV,Vgate,log10_abs_Id_A,retries",comments="")
 
 
+def cost(target,solver):
+    # All three axes are refined. Pick the closest near-isotropic spacing
+    # for the same physical wire and report its actual tensor point count.
+    def count(h):
+        intervals=lambda length:int(np.ceil(length/h))
+        axial=1+2*intervals(12.)+intervals(30.)
+        transverse=1+2*intervals(1.)+intervals(8.)
+        return axial*transverse**2
+    spacing=min(np.geomspace(.05,3.,2049),key=lambda h:abs(count(h)-target))
+    start=perf_counter()
+    r=device.wire(300.,[dict(drain=.001)],spacing=spacing*1e-7,
+                  controls=dict(profile=True,linear_solver=solver))
+    print("target",target,"grid",r.grid,"points",int(np.prod(r.grid)),"spacing nm",spacing,
+          "solver requested",solver,"drain A",r.current("drain")[0],"seconds including equilibrium",perf_counter()-start,
+          "bias profile",r.linear_profile()[0],flush=True)
+
+
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("case",choices=("parity","width","wire"))
+    p.add_argument("case",choices=("parity","width","wire","cost"))
     p.add_argument("--planes",type=int,default=9,help="transverse planes in the active silicon of the isolated device")
     p.add_argument("--temperature",type=float,nargs="+")
     p.add_argument("--curve",help="write the wire transfer points to CSV")
+    p.add_argument("--target",type=int,default=10000)
+    p.add_argument("--solver",choices=("auto","lu","gmres"),default="auto")
     a=p.parse_args()
     if a.case=="parity":
         parity()
     elif a.case=="width":
-        narrow(a.planes,a.temperature or [300.,4.2])
+        narrow(a.planes,a.temperature or [300.,4.2],a.solver)
+    elif a.case=="cost":
+        cost(a.target,a.solver)
     else:
         wire(a.temperature or [300.,4.2,.1],a.curve)

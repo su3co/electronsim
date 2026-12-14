@@ -673,3 +673,21 @@ def test_the_gated_wire_has_three_contacts_and_rejects_unsupported_quantum_physi
     assert r.current("drain")[0]>0.
     with pytest.raises(RuntimeError,match="classical isothermal"):
         device.wire(300.,[{}],physics=dict(quantum=True))
+
+
+@pytest.mark.parametrize("temperature",[300.,4.2])
+def test_the_wire_iterative_jacobian_reproduces_lu_currents_and_contact_capacitances(temperature):
+    bias=[dict(gate=.45,drain=.001)]
+    physics=dict(tail_width=.0035)
+    def solve(method):
+        return device.wire(temperature,bias,physics=physics,controls=dict(
+            capacitance=True,tolerance=1e-8,linear_solver=method,profile=True))
+    direct,iterated=solve("lu"),solve("gmres")
+    for contact in direct.contacts:
+        np.testing.assert_allclose(iterated.current(contact),direct.current(contact),rtol=1e-7,atol=1e-24)
+    for a,b in zip(direct.capacitance(),iterated.capacitance()):
+        assert np.max(abs(a-b))<1e-8*np.max(abs(a))
+    report=iterated.linear_profile()[0]
+    assert report["linear_solves"]>0 and report["krylov_iterations"]>0
+    assert all(report[field]>0 for field in ("assembly_seconds","factor_seconds","solve_seconds"))
+    assert direct.linear_profile()[0]["krylov_iterations"]==0

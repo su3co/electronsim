@@ -14,5 +14,6 @@ serde_json.workspace = true
 rayon.workspace = true
 anyhow.workspace = true
 faer.workspace = true
+faer_gmres = { path = "../../vendor/faer_gmres", version = "0.6.0" }
 num-complex.workspace = true
 rmpfit = "2.0.3"

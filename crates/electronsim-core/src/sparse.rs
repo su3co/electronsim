@@ -96,7 +96,7 @@ impl Pattern {
     }
     /// The pattern in compressed columns (rows sorted within a column), and
     /// the position of each slot in it.
-    fn columns(&self) -> (SymbolicSparseColMat<usize>, Vec<usize>) {
+    pub fn columns(&self) -> (SymbolicSparseColMat<usize>, Vec<usize>) {
         let n = self.n;
         let mut order: Vec<usize> = (0..self.len()).collect();
         order.sort_unstable_by_key(|s| (self.entries[*s].1, self.entries[*s].0));
