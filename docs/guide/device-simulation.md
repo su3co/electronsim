@@ -1128,8 +1128,9 @@ relative errors are 1.36e−13 in current and 2.01e−11 in capacitance.
 for both polarities with the constant and the surface mobility model. The
 largest relative errors are 2.23e−11 in current and 7.84e−12 in capacitance. With the
 software Vulkan adapter, all six ordinary and all twelve saturation rows
-pass the same comparisons. The saturation maxima are 3.46e−11 in current
-and 7.49e−12 in capacitance.
+pass the same comparisons. Maximum current and capacitance errors were
+2.37e−12 and 2.05e−11 on the ordinary sweep, and 3.20e−11 and 4.89e−12
+in saturation.
 
 The 30 nm gate surrounds an 8 nm square wire with 1 nm of oxide. At 300 K
 the simulated swing is 60.19 mV/dec, 0.68% above the 59.79 mV/dec estimate
