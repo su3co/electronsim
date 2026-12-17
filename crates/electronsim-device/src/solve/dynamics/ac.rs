@@ -3,6 +3,7 @@
 //! differences. In particular a conducting island with a very small
 //! leakage retains its constant-voltage null mode in the residual.
 use super::*;
+use rayon::prelude::*;
 
 pub(super) struct Term {
     rows:[usize;2], cols:[usize;2], unit:Complex, log:f64,
@@ -113,7 +114,9 @@ impl Network {
         lu.factor_unchecked(&values).map_err(|_|anyhow::anyhow!("singular AC system"))?;
         drop(values);
         let max_corrections=if transpose && self.controlled() {16} else {5};
-        for (k,(x,low)) in fields.values.iter_mut().zip(&mut fields.low).enumerate() {
+        // Each contact has its own right-hand side and residual. Share the
+        // read-only factors so a single fine mesh can use the worker pool.
+        fields.values.par_iter_mut().zip(&mut fields.low).enumerate().try_for_each(|(k,(x,low))| -> Result<()> {
             // A rounded CSR diagonal can differ from the sum of its faces
             // by more than the entire leakage of a floating region. Use
             // the uncombined face currents for residual correction.
@@ -148,7 +151,8 @@ impl Network {
                 if settled {break;}
             }
             ensure!(x.iter().all(|v|v.is_finite()),"nonfinite AC field");
-        }
+            Ok(())
+        })?;
         Ok(fields)
     }
 
@@ -157,14 +161,15 @@ impl Network {
         // boundary current. At equilibrium every resistive diagonal term
         // is a conductance times a squared quasi-Fermi voltage drop.
         let mut y=vec![vec![Complex::default();self.terminals];self.terminals];
+        let mut drives=vec![Complex::default();self.terminals];
         for t in &self.terms {
             // Ordinary dimensional coefficients are representable. For an
             // extreme logarithmic scale, fold the two drops in before exp.
             let coef=(t.log.abs()<690.).then(||t.unit*t.log.exp());
+            for (j,v) in drives.iter_mut().enumerate() {*v=fields.drop(j,t.cols[0],t.cols[1]);}
             for (k,row) in y.iter_mut().enumerate() {
                 let test=fields.drop(k,t.rows[0],t.rows[1]).conj();
-                for (j,y) in row.iter_mut().enumerate() {
-                    let drive=fields.drop(j,t.cols[0],t.cols[1]);
+                for (y,&drive) in row.iter_mut().zip(&drives) {
                     if let Some(c)=coef {*y+=c*(test*drive);}
                     else {
                         let (a,b)=(test.norm(),drive.norm());

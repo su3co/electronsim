@@ -238,7 +238,9 @@ the independently computed one-sided noise divided by 4kT is 1.70 × 10⁻¹¹.
 
 At each frequency the forward calculation factors the complex continuity
 and Poisson system for all terminal drives. Noise uses a separate adjoint
-factorization with the same symbolic ordering. It solves through the
+factorization with the same symbolic ordering. All contact drives share
+the factors and can solve concurrently in the Rayon worker pool. The
+adjoint solves through the
 transposed factors so that the numerical pivots are selected in forward
 order. Both solves scale branch coefficients by row in logarithms
 and retain the rounding remainder of each branch voltage difference
