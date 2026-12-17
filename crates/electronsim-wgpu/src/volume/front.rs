@@ -137,7 +137,8 @@ impl Fronts {
             let local_rhs=rows<=1024;
             forward_bytes+=8*rows+8*width;
             backward_bytes+=if local_rhs {24*width} else {48*width};
-            backward_bytes+=20*width*(rows-width); // upper update from solved ancestors
+            // Wide fronts gather one ancestor value and index per tail row.
+            backward_bytes+=if tiled && local_rhs {(12+8*width)*tail} else {20*width*tail};
             let upper=width*(width-1)/2;
             backward_bytes+=if local_rhs {8*upper} else {24*upper};
             let vars=index.len();
@@ -171,7 +172,7 @@ impl Fronts {
                 if parallel {
                     assembly_bytes+=8*rows*rows+8*tail*tail; // two map lookups per entry, then each child value
                 } else {factor_bytes+=if rows<=32 {16*tail*tail} else {32*tail*tail};}
-                forward_bytes+=if local_rhs {12*tail} else {28*tail};
+                forward_bytes+=if tiled && local_rhs {4*rows+8*tail} else if local_rhs {12*tail} else {28*tail};
             }
             levels[f.level].push(id as u32);
             let size=f.variables.len();

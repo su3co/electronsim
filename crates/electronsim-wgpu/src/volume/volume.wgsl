@@ -608,6 +608,33 @@ fn front_forward(d:u32,rhs_base:u32,lane:u32,lanes:u32) {
     let base=idx[d];let size=idx[d+1u];let w=idx[d+2u];
     let first=idx[d+3u];let work=rhs_base+4u*p.n+idx[d+7u];
     let fits=size<=1024u;
+    if size>=64u && fits {
+        // The assembly map gives each parent row its position in every
+        // child. One lane owns the sum, including for overlapping children.
+        let kids=idx[d+5u];
+        for(var row=lane;row<size;row+=lanes) {
+            var x=0.0lf;
+            if row<w {x=v[rhs_base+p.n+first+row];}
+            for(var k=0u;k<idx[d+6u];k++) {
+                let child=front_desc(idx[kids+2u*k]);let cs=idx[child+1u];
+                let map=idx[kids+2u*k+1u]+cs-idx[child+2u];
+                let i=idx[map+row];
+                if i<cs {x+=v[rhs_base+4u*p.n+idx[child+7u]+i];}
+            }
+            window[row]=x;
+        }
+        workgroupBarrier();
+        for(var k=0u;k<w;k++) {
+            if lane>k && lane<w {window[lane]-=front_lu(base+k*size+lane)*window[k];}
+            workgroupBarrier();
+        }
+        for(var row=lane;row<size;row+=lanes) {
+            var x=window[row];
+            if row>=w {for(var k=0u;k<w;k++) {x-=front_lu(base+k*size+row)*window[k];}}
+            v[work+row]=x;
+        }
+        return;
+    }
     for(var i=lane;i<size;i+=lanes) {
         var x=0.0lf;
         if i<w {x=v[rhs_base+p.n+first+i];}
@@ -649,10 +676,29 @@ fn front_substitute(@builtin(workgroup_id) id:vec3<u32>,@builtin(num_workgroups)
     if p.k==0u {
         front_forward(d,rhs_base,lane,64u);
     } else {
-        for(var i=lane;i<w;i+=64u) {
-            var x=v[work+i];
-            for(var c=w;c<size;c++) {x-=front_lu(base+c*size+i)*v[rhs_base+p.n+idx[vars+c]];}
-            rhs_set(fits,work,i,x);
+        if size>=64u && fits {
+            // Gather each solved ancestor once. Split each pivot row's
+            // dot product over the group before solving its diagonal block.
+            for(var c=w+lane;c<size;c+=64u) {window[c]=v[rhs_base+p.n+idx[vars+c]];}
+            workgroupBarrier();
+            let parts=64u/w;let row=lane%w;let part=lane/w;
+            var dot=0.0lf;
+            if part<parts {
+                for(var c=w+part;c<size;c+=parts) {dot+=front_lu(base+c*size+row)*window[c];}
+            }
+            sums[lane]=dot;
+            workgroupBarrier();
+            if lane<w {
+                var x=v[work+lane];
+                for(var j=0u;j<parts;j++) {x-=sums[j*w+lane];}
+                window[lane]=x;
+            }
+        } else {
+            for(var i=lane;i<w;i+=64u) {
+                var x=v[work+i];
+                for(var c=w;c<size;c++) {x-=front_lu(base+c*size+i)*v[rhs_base+p.n+idx[vars+c]];}
+                rhs_set(fits,work,i,x);
+            }
         }
         rhs_barrier(fits);
         for(var j=w;j>0u;j--) {
