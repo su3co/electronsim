@@ -1050,12 +1050,14 @@ On the tested card, `cost --device vulkan:0 --solver gmres --largest-gib 16`
 selected 3,481,740 points in 0.69 s. The previous driver took 625 s to
 select the same grid. The eight-node patch plan includes 15,070,373,864
 bytes of resident buffers and 44,517,548 bytes of transient readback,
-14.08 GiB in total. At 5,013,288 points the coupled patch factors alone
-need at least 11,940,973,728 bytes. The solver distributes those factors
-and the coarse LU over four storage bindings, each limited to
-2,147,483,632 bytes on this card. Increasing the total budget leaves that
-binding limit in place. With `--patch-size 6` the five-million-point plan
-fits in 14.58 GiB. Driver allocations and host RAM are additional.
+14.08 GiB in total. At 5,013,288 points the eight-node coupled patch factors alone
+need 11,940,973,728 bytes. Including the coarse LU raises this to
+12,024,346,512 bytes. The solver currently provides four factor bindings
+of up to 2,147,483,632 bytes each on the tested adapter. Keeping eight-node
+patches at this size would require six factor bindings and a 20.43 GiB
+solver budget, calculated with the same patch and coarse ordering.
+With `--patch-size 6` the five-million-point plan fits four bindings and
+14.58 GiB. Driver allocations and host RAM are additional.
 
 Run `python examples/cryo_volume.py cost --device DEVICE --solver gmres --target N`
 in a fresh process for each row. The wire geometry preserves interfaces,
