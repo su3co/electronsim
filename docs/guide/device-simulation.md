@@ -353,8 +353,8 @@ adds their thermal noise. White channel noise comes from electron and hole
 diffusion on the grid. The oxide-trap calibration uses one effective density
 per gate bias, shared across drain biases and temperatures. It absorbs the
 bias dependence of the PSP noise into an effective trap population. It is
-not an independent determination of the oxide DOS. The input-referred card
-spectra differ from PSP by up to 2.03 dB (n) and 2.78 dB (p) at 300 K,
+not an independent determination of the oxide DOS. The maximum absolute
+calibration residuals at 300 K were 2.025 dB (n) and 2.770 dB (p)
 at the five gate voltages from 0.4 to 1.2 V, three drain voltages from 0.05
 to 1.2 V and six frequencies from 1 Hz to 100 kHz. Use
 `examples/cryo_noise_cards.py --sections DIR --pdk KIT --out GRID --pol n --temperature 300`
@@ -366,8 +366,8 @@ card against the kit's PSP model at 300 K. Between the grid points (gate 0.5
 to 1.1 V, drain 0.1 to 0.9 V) the flicker spectra differ by up to 1.38 dB (n)
 and 2.37 dB (p). With the measured selection (`noisemod=1`), the
 warm white correction is PSP's white drain-current PSD divided by the EKV thermal
-PSD. The largest errors at the independent intermediate biases are 0.61 dB
-(nMOS) and 0.51 dB (pMOS). The ratio is one at zero drain bias and interpolates
+PSD. The largest errors at the independent intermediate biases are 0.600 dB
+(nMOS) and 0.504 dB (pMOS). The ratio is one at zero drain bias and interpolates
 in log space to the first calibrated point at 50 mV. This gives exactly
 4kT gd0 at equilibrium for either polarity, including pMOS for which the
 kit itself includes an excess. The stand-alone include accepts
