@@ -73,7 +73,7 @@ except its bipolar transistors, which are VBIC models.
 |---|---|
 | Sparse LU with recorded pivoting, for the matrices of circuits | yes |
 | Sparse LU by supernodes for meshes (power grids, extracted interconnect), from [faer](https://crates.io/crates/faer) | yes; the solver chooses from the pattern of the matrix, `.options solver=` overrides |
-| Three-dimensional drift–diffusion | Sparse LU below 20,000 volume points and two-level GMRES on larger grids. Automatic device selection uses an eligible discrete double-precision Vulkan adapter for iterative grids from 48,000 points. CPU and explicit adapter overrides are available. [Cost by solver stage](guide/device-simulation.md#cost-of-a-three-dimensional-bias-point) |
+| Three-dimensional drift–diffusion | Sparse LU below 20,000 volume points and two-level GMRES on larger grids. Automatic device selection uses an eligible discrete double-precision Vulkan adapter for iterative grids from 48,000 points. On a 1,012,564-point wire the card and 16 CPU threads took 16.08 and 55.44 s end to end, with 347 requested-bias iterations on both. [Cost by solver stage](guide/device-simulation.md#cost-of-a-three-dimensional-bias-point) |
 | A circuit of linear elements solves each time step once and keeps its factorisation while the step is unchanged | yes |
 | Parallel batches | yes, one circuit per thread |
 | Parallel device evaluation within one circuit | yes for compiled models: from 48 devices on, the evaluations of one Newton iteration run on up to eight threads (`ELECTRONSIM_THREADS`), with the same numbers as on one |
