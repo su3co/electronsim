@@ -489,8 +489,14 @@ The command reports each signed change above 5% and exits with status 1 when any
 At 1.2 V drain and 0.4 V gate, tightening the DC tolerance on a fixed
 twofold nMOS mesh from 10⁻⁶ to 10⁻⁸ and 10⁻¹⁰ changed the 1 Hz white
 PSD by less than 6.3 × 10⁻¹² relative. The drain current differed by
-less than 6.4 × 10⁻¹⁴. The same bias is substantially more sensitive
-to spatial refinement.
+less than 6.4 × 10⁻¹⁴. On a fixed fourfold grid with eight subdivisions
+in the overlaps and sixteen along the channel, changing the adjoint
+pivot order at five residual corrections moved the 1 Hz white PSD by
++0.311% and the oxide PSD by +0.182%. The squared gate-to-drain gain
+and access-resistor noise agreed to machine precision. Twelve compensated
+corrections in forward order and 24 in transposed order gave the same
+white PSD of 3.56888 × 10⁻³⁹ A²/Hz and gate-referred oxide PSD of
+4.94715 × 10⁻¹² V²/Hz on that grid.
 
 At 0.6 V gate and 1.2 V drain on nMOS, the ten largest nodes contribute
 53.04%, 93.55% and 67.02% of the embedded intrinsic 1 Hz PSD on the twofold,
