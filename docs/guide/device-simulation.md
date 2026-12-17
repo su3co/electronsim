@@ -500,6 +500,14 @@ corrections in forward order and 24 in transposed order gave the same
 white PSD of 3.56888 × 10⁻³⁹ A²/Hz and gate-referred oxide PSD of
 4.94715 × 10⁻¹² V²/Hz on that grid.
 
+The numerical error grew on the 1,233 × 537 mesh with eight outer
+subdivisions, sixteen in the overlaps, and surface windows `78 196 8 32`
+and `174 192 0.4 64`. At the same DC current of 1.15013 × 10⁻¹⁹ A,
+the original five-correction adjoint gave 3.00336 × 10⁻³⁹ A²/Hz of
+white noise. The corrected adjoint gave 3.71133 × 10⁻³⁹ A²/Hz.
+The 1 Hz gate-referred oxide PSD rose from 4.34727 × 10⁻¹² to
+4.98793 × 10⁻¹² V²/Hz. At 10 Hz the oxide change was −0.00252%.
+
 At 0.6 V gate and 1.2 V drain on nMOS, the ten largest nodes contribute
 53.04%, 93.55% and 67.02% of the embedded intrinsic 1 Hz PSD on the twofold,
 fourfold and eightfold meshes. This uses the corrected diffusion source and
