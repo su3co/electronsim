@@ -1058,8 +1058,12 @@ need 11,940,973,728 bytes. Including the coarse LU raises this to
 of up to 2,147,483,632 bytes each on the tested adapter. Keeping eight-node
 patches at this size would require six factor bindings and a 20.43 GiB
 solver budget, calculated with the same patch and coarse ordering.
-With `--patch-size 6` the five-million-point plan fits four bindings and
-14.58 GiB. Driver allocations and host RAM are additional.
+With `--target 5013288 --patch-size 6`, the card solved the 522 × 98 × 98
+wire with four factor bindings. The observed 15,595,724,392 resident bytes
+and 64,418,252-byte readback matched the 14.58 GiB plan. Peak host RSS was
+10.40 GiB. The requested bias took 368 Krylov iterations and 114.18 s in
+GMRES. The whole run took 569.60 s with one-minute host load averages of
+102.83 at the start and 108.61 at the end.
 
 Run `python examples/cryo_volume.py cost --device DEVICE --solver gmres --target N`
 in a fresh process for each row. The wire geometry preserves interfaces,
