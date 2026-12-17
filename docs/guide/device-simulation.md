@@ -975,14 +975,16 @@ With a Vulkan build, pass `--device vulkan:0` to any volume example. DC
 assembly uses the same logarithmic host equations on both backends. The
 adapter stores the assembled operator in compressed rows. Patch and coarse
 matrices use bandwidth ordering and band LU without pivoting. A zero or
-nonfinite pivot terminates the solve. For small direct systems, a symmetric
-minimum-degree ordering groups the pivots into fronts. Independent fronts
-eliminate concurrently, and their parents sum the Schur complements.
-Non-frontal direct systems use a band factor. Direct DC corrections submit
-factorization and substitution together and check the pivot status with the
-solution. The host profile includes that combined time in `solve_seconds`.
-The right-hand side follows the same tree as each Newton factorization, removing one forward dispatch per level. Independent capacitance drives share factors and a batched substitution.
-The capacitance solve corrects
+nonfinite pivot terminates the solve. For small direct systems, approximate minimum degree orders the pivots.
+On coupled tensor grids the solver also tries geometric nested dissection
+and keeps the order with the smaller symbolic elimination cost. Independent
+fronts eliminate concurrently. Large parents assemble their children's
+Schur complements in tiles, factor a shared diagonal panel and distribute
+the trailing update. Non-frontal direct systems use a band factor.
+Each Newton correction carries its right-hand side through factorization,
+then reads the solution and pivot status together. The host profile includes
+that time in `solve_seconds`. Capacitance drives share factors and a batched
+substitution. The capacitance solve corrects
 its compensated residual. For GMRES the card applies the coarse correction
 and the patch factors, using precomputed triangular diagonal blocks on
 suitable bands. Two passes of classical Gram–Schmidt use workgroups across
@@ -1007,76 +1009,50 @@ scatter over equilibrium, the requested bias and capacitances. The band
 updates account for 45.17 GB of modeled operands, or 4.09 GB/s across
 the fenced dispatches. These measurements motivated the frontal solver.
 
-On the million-point wire, the distributed Arnoldi implementation brought
-the requested-bias GMRES solve to 6.177 s on a workstation RTX PRO 6000
-Blackwell Max-Q. The 16-thread CPU run in the same reservation took
-118.101 s. Both used 347 iterations. Host load averages at the start
-and end of the paired sweep were 153.74 and 176.26 (one minute).
-The whole card run took 55.799 s, including 19.516 s in first-time
-Jacobian assembly and 9.413 s in symbolic analysis. The subsequent
-stencil and graph changes address those host costs. The isolated
-requested-bias run measured 4.566 s in coarse triangular substitution
-and 1.167 s in patch substitution. Its coarse operand rate was
-1.32 GB/s. Algorithmic operand rates can include cache reuse.
+On the requested bias at 1,012,564 points, distributed Arnoldi reduced
+isolated submit-to-fence time from 37.89 s to 0.308 s for 347 iterations.
+Modeled operand throughput rose from 7.85 to 1,415 GB/s. Coarse
+substitution took 4.67 s before the changes and 3.27 s after them, at
+1.29 and 0.63 GB/s. The block triangular solves reduce the number of
+operands, but dependencies across coarse bands still limit parallelism.
 
-The cost example reports allocated buffer sizes in bytes. On Vulkan builds
-`device.volume_solver_bytes(spec)` sizes the DC Poisson and coupled
-matrices and the largest synchronous readback before allocating solver
-buffers. `cost --device vulkan:0 --largest-gib 16` sizes the wire against
-that budget and the selected adapter's storage-binding limits. It checks
-larger candidate grids after a failed plan because the ordered matrix bands
-can change width. Lower bounds on mandatory buffers rule out finer meshes.
-The search includes CPU planning time. Driver allocations and host RAM are additional.
+The cost example reports allocated buffer sizes in bytes.
+`device.volume_solver_bytes(spec)` includes the larger of the Poisson
+and coupled solve plans and their synchronous readback. For iterative
+wire grids the planner counts repeated patch shapes and sizes the coarse
+graph from grid dimensions. Bounds on mandatory storage skip finer meshes
+whose buffers would exceed the budget or the adapter's binding limits.
+The remaining candidates are checked because bandwidth ordering can give
+different widths on adjacent grids.
 
-Run `/usr/bin/time -v python examples/cryo_volume.py cost --target N --solver auto`
-for N = 10000, 100000 and 1000000. Set `RAYON_NUM_THREADS` to 1 or 16 and
-give the process that many physical CPU cores. The grid preserves interfaces,
-so its actual point count differs slightly from the target.
+On the tested card, `cost --device vulkan:0 --solver gmres --largest-gib 16`
+selected 3,481,740 points in 0.69 s. The previous driver took 625 s to
+select the same grid. The eight-node patch plan includes 15,070,373,864
+bytes of resident buffers and 44,517,548 bytes of transient readback,
+14.08 GiB in total. At 5,013,288 points the coupled patch factors alone
+need at least 11,940,973,728 bytes. The solver distributes those factors
+and the coarse LU over four storage bindings, each limited to
+2,147,483,632 bytes on this card. Increasing the total budget leaves that
+binding limit in place. With `--patch-size 6` the five-million-point plan
+fits in 14.58 GiB. Driver allocations and host RAM are additional.
 
-Each fresh process builds the wire at 300 K, finds equilibrium and applies 1 mV to the drain. The five requested-bias linear solves are included in the bias time. Wall includes startup, geometry, material tables, equilibrium, bias, observables and teardown. The example prints each component as JSON and reports counts for equilibrium and every attempted bias. The 11,368-point rows explicitly select GMRES. The software adapter runs these kernels on a CPU. Its timings varied between runs.
+Run `python examples/cryo_volume.py cost --device DEVICE --solver gmres --target N`
+in a fresh process for each row. The wire geometry preserves interfaces,
+so the point count can differ from the target. The run finds equilibrium
+at 300 K, applies 1 mV to the drain, and reports assembly, symbolic
+analysis, numeric setup and GMRES separately. `whole run` includes driver
+startup and the observables. Use `/usr/bin/time -v` to measure host RSS.
+For the automatic choice, the 16-thread CPU and card took 1.185 and
+1.296 s at 40,000 points and 1.533 and 1.376 s at 48,069. This brackets
+the 48,000-point selection threshold. The 11,368-point cost example
+selects the CPU in automatic mode; explicit adapter selection is available
+for both LU and GMRES.
 
-| Device | Threads | Points | Patch axis | Equilibrium (s) | Bias (s) | Bias GMRES iterations | Wall (s) | Peak host GiB |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| CPU | 1 | 11,368 | 8 | 0.37 | 0.35 | 235 | 0.80 | 0.11 |
-| CPU | 1 | 99,144 | 8 | 5.31 | 4.83 | 267 | 10.29 | 0.83 |
-| CPU | 1 | 1,012,564 | 8 | 70.82 | 66.69 | 347 | 138.56 | 8.48 |
-| CPU | 16 | 99,144 | 8 | 2.11 | 1.58 | 267 | 3.86 | 0.85 |
-| CPU | 16 | 1,012,564 | 8 | 33.13 | 23.21 | 347 | 57.65 | 8.49 |
-| Software Vulkan | 1 | 11,368 | 8 | 1.34 | 1.42 | 235 | 2.90 | 0.21 |
-| Software Vulkan | 1 | 99,144 | 8 | 20.86 | 22.29 | 267 | 43.37 | 0.81 |
-| Software Vulkan | 1 | 99,144 | 6 | 137.07 | 130.70 | 256 | 268.64 | 0.71 |
-| RTX PRO 6000 | 16 | 11,368 | 8 | 0.93 | 0.87 | 235 | 2.61 | 0.39 |
-| RTX PRO 6000 | 16 | 99,144 | 8 | 3.47 | 3.48 | 267 | 7.34 | 0.65 |
-| RTX PRO 6000 | 16 | 99,144 | 6 | 3.12 | 3.16 | 256 | 6.65 | 0.66 |
-| RTX PRO 6000 | 16 | 1,012,564 | 8 | 89.68 | 60.87 | 347 | 155.23 | 3.57 |
-| RTX PRO 6000 | 16 | 1,012,564 | 6 | 49.50 | 52.64 | 314 | 104.76 | 3.60 |
-| RTX PRO 6000 | 1 | 1,012,564 | 6 | 60.63 | 52.91 | 314 | 115.96 | 3.61 |
-
-At 99,144 points, six-node GPU patches reduce factor storage from 273.3 MB to 161.6 MB. The requested-bias solve takes 256 iterations, versus 267 on the eight-node patches used by the CPU reference. In the patch-size comparison, six-node patches spent 0.14 s in assembly, 0.99 s in numeric setup and 14.20 s in GMRES. That run took 29.47 s on the example’s internal timer. The table gives an independent repeat with external wall and RSS measurements. It took 268.64 s with the same 256 bias iterations. These results motivate retaining the shared host assembly. The million-point software plan rejects its 256,147,584-byte Arnoldi basis because a binding is limited to 134,217,728 bytes. The historical card rows below the software rows were measured on one NVIDIA RTX PRO 6000 Blackwell (Max-Q workstation edition) through its Vulkan driver.
-
-In the earlier single-workgroup implementation, the card reproduced the CPU values. The
-parity sweeps pass with worst relative errors of 1.58e−12 in current and
-2.70e−11 in capacitance (ordinary) and 3.46e−11 and 7.11e−12 (saturation).
-The wire transfer agrees with the CPU curve within 1.28e−10 relative at
-0.1 K, with zero retries. At 1,012,564 points the requested-bias GMRES took
-45.13 s for 347 iterations on eight-node patches, against 20.35 s for the
-same iterations on 16 CPU threads, about 0.13 s per iteration. Six-node
-patches bring the whole run to 104.76 s, against 57.65 s on 16 threads.
-One host thread instead of 16 adds 11 s, so the time is spent on the
-adapter. Small grids are worse: the ordinary and saturation parity sweeps
-took 623 and 7,542 s on the card, against 55 and 187 s on one CPU thread and
-491 and 7,819 s on the software adapter. Time that hardly depends on the
-adapter points to serial dispatch and synchronization rather than
-arithmetic. The traffic table above names the serial parts: one workgroup
-reduces each Arnoldi dot product and runs the coarse substitution, and band
-elimination synchronizes after every pivot. The card does admit larger
-grids. `--largest-gib 16` chose a 5,013,288-point wire with 14.52 GiB of
-solver buffers, limited by the 2 GiB storage binding of the Arnoldi basis.
-It solved in 1,139.66 s (equilibrium 584.56 s, bias 551.42 s, 368
-iterations) and 18.74 GiB of host memory. Other work loaded the host CPUs
-during these card runs. That inflated host assembly (25.77 s for
-equilibrium at patch 8, against 6.45 s at patch 6), so the adapter's GMRES
-times are the reliable comparison. The device selection table above applies to the current kernels.
+On the software Vulkan adapter, 99,144 points took 267 bias iterations
+with eight-node patches and 256 with six-node patches. The latter reduces
+factor storage from 273.3 to 161.6 MB. The million-point wire exceeds
+that adapter's 134,217,728-byte binding limit for the Arnoldi basis
+(256,147,584 bytes).
 
 In the earlier CPU crossover measurement on one thread, forcing LU and GMRES on the same 11,368-point grid took
 0.87 and 0.98 s, respectively. At 99,144 points LU took 44.30 s and
