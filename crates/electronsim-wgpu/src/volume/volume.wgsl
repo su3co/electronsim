@@ -456,6 +456,27 @@ fn front_barrier(size:u32) {
     if size<=32u {workgroupBarrier();} else {storageBarrier();}
 }
 
+@compute @workgroup_size(16,16)
+fn front_assemble(@builtin(workgroup_id) id:vec3<u32>,@builtin(num_workgroups) dims:vec3<u32>,@builtin(local_invocation_id) lane:vec3<u32>) {
+    let tile=id.x+id.y*dims.x;
+    if tile>=p.last {return;}
+    let spec=p.first+3u*tile;
+    let d=front_desc(idx[spec]);let size=idx[d+1u];
+    let r=idx[spec+1u]+lane.x;let c=idx[spec+2u]+lane.y;
+    if r>=size || c>=size {return;}
+    let slot=idx[d]+c*size+r;
+    var x=get_lu(slot);
+    let kids=idx[d+5u];
+    for(var k=0u;k<idx[d+6u];k++) {
+        let child=front_desc(idx[kids+2u*k]);
+        let cs=idx[child+1u];let cw=idx[child+2u];
+        let map=idx[kids+2u*k+1u]+cs-cw;
+        let i=idx[map+r];let j=idx[map+c];
+        if i<cs && j<cs {x+=get_lu(idx[child]+j*cs+i);}
+    }
+    set_lu(slot,x);
+}
+
 @compute @workgroup_size(128)
 fn front_factor(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
     let d=front_desc(idx[p.first+id.x]);
@@ -465,7 +486,7 @@ fn front_factor(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_in
         workgroupBarrier();
     }
     let kids=idx[d+5u];
-    for(var kid=0u;kid<idx[d+6u];kid++) {
+    for(var kid=0u;kid<select(0u,idx[d+6u],size<64u);kid++) {
         let child=front_desc(idx[kids+2u*kid]);let map=idx[kids+2u*kid+1u];
         let cb=idx[child];let cs=idx[child+1u];let cw=idx[child+2u];let tail=cs-cw;
         for(var s=lane;s<tail*tail;s+=128u) {

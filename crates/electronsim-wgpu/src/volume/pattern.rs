@@ -107,6 +107,7 @@ impl Layout {
             if stage=="factor" || stage=="factor_solve" {
                 add("scatter",20*nnz);
                 add("front_update",f.update_bytes);
+                add("front_assemble",f.assembly_bytes);
                 if stage=="factor" {add("front_factor",f.factor_bytes);}
                 else {
                     add("front_factor_forward",f.factor_bytes+f.forward_bytes);

@@ -7,8 +7,8 @@ use electronsim_core::sparse::Pattern;
 use std::collections::BTreeSet;
 
 pub(super) struct Fronts {
-    pub levels:Vec<(u32,u32)>, pub updates:Vec<(u32,u32)>, pub work:usize,
-    pub factor_bytes:u64, pub update_bytes:u64, pub forward_bytes:u64, pub backward_bytes:u64,
+    pub levels:Vec<(u32,u32)>, pub assembly:Vec<(u32,u32)>, pub updates:Vec<(u32,u32)>, pub work:usize,
+    pub factor_bytes:u64, pub assembly_bytes:u64, pub update_bytes:u64, pub forward_bytes:u64, pub backward_bytes:u64,
 }
 
 struct Front {
@@ -41,8 +41,10 @@ impl Fronts {
         let (mut first,mut factors,mut workspace)=(0,0usize,0usize);
         while first<n {
             let mut last=first;
+            // A parent contains its child's entire remaining clique. Small
+            // amounts of extra fill let adjacent pivots share one dispatch.
             while last+1<n && last-first<15 && filled[last].first()==Some(&(last as u32+1))
-                && filled[last][1..]==filled[last+1] {last+=1;}
+                && filled[last+1].len()<=filled[last].len()+2 {last+=1;}
             let width=last-first+1;
             let mut variables:Vec<_>=(first as u32..=last as u32).collect();
             variables.extend_from_slice(&filled[last]);
@@ -71,7 +73,9 @@ impl Fronts {
         index.resize(desc+8*fronts.len(),0);
         let mut levels=vec![vec![];1+fronts.iter().map(|f|f.level).max().unwrap()];
         let mut tiles=vec![vec![];levels.len()];
+        let mut assembly=vec![vec![];levels.len()];
         let mut factor_bytes=0;
+        let mut assembly_bytes=0;
         let mut update_bytes=0;
         let mut forward_bytes=0;
         let mut backward_bytes=0;
@@ -102,6 +106,17 @@ impl Fronts {
             backward_bytes+=if local_rhs {8*upper} else {24*upper};
             let vars=index.len();
             index.extend(&f.variables);
+            // A single group would gather an entire large child matrix.
+            // Parent tiles own disjoint entries and sum children in order.
+            let parallel=rows>=64 && !f.children.is_empty();
+            if parallel {
+                assembly_bytes+=16*rows*rows; // read and write each parent entry once
+                for col in (0..f.variables.len()).step_by(16) {
+                    for row in (0..f.variables.len()).step_by(16) {
+                        assembly[f.level].extend([id as u32,row as u32,col as u32]);
+                    }
+                }
+            }
             let kids=index.len();
             index.resize(kids+2*f.children.len(),0);
             for (i,&child) in f.children.iter().enumerate() {
@@ -109,8 +124,17 @@ impl Fronts {
                 index[kids+2*i]=child as u32;
                 index[kids+2*i+1]=index.len() as u32;
                 index.extend(cf.variables[cf.width..].iter().map(|v|f.variables.binary_search(v).unwrap() as u32));
+                if parallel {
+                    let start=index.len();
+                    index.resize(start+f.variables.len(),u32::MAX);
+                    for (i,&v) in cf.variables[cf.width..].iter().enumerate() {
+                        index[start+f.variables.binary_search(&v).unwrap()]=cf.width as u32+i as u32;
+                    }
+                }
                 let tail=(cf.variables.len()-cf.width) as u64;
-                factor_bytes+=if rows<=32 {16*tail*tail} else {32*tail*tail};
+                if parallel {
+                    assembly_bytes+=8*rows*rows+8*tail*tail; // two map lookups per entry, then each child value
+                } else {factor_bytes+=if rows<=32 {16*tail*tail} else {32*tail*tail};}
                 forward_bytes+=if local_rhs {12*tail} else {28*tail};
             }
             levels[f.level].push(id as u32);
@@ -131,11 +155,13 @@ impl Fronts {
             index.extend(ids);
             range
         }).collect();
-        let updates=tiles.into_iter().map(|words| {
+        let mut tile_ranges=|tiles:Vec<Vec<u32>>|tiles.into_iter().map(|words| {
             let range=(index.len() as u32,(words.len()/3) as u32);
             index.extend(words);
             range
         }).collect();
+        let updates=tile_ranges(tiles);
+        let assembly=tile_ranges(assembly);
         index[3]=index.len() as u32;
         index.extend(pattern.entries.iter().map(|&(r,c)| {
             let (r,c)=(position[r as usize],position[c as usize]);
@@ -144,7 +170,7 @@ impl Fronts {
             let col=f.variables.binary_search(&(c as u32)).unwrap();
             (f.base+col*f.variables.len()+row) as u32
         }));
-        let front=Fronts {levels:ranges,updates,work:workspace,factor_bytes,update_bytes,forward_bytes,backward_bytes};
+        let front=Fronts {levels:ranges,updates,assembly,work:workspace,factor_bytes,assembly_bytes,update_bytes,forward_bytes,backward_bytes};
         Ok(Some(Layout {index,order,slots:(0..pattern.len() as u32).collect(),coarse_slots:vec![],coarse_entries:0,
             longest:n as u32,patches:1,fields:0,factors,front:Some(front),inverse_tiles:0}))
     }
