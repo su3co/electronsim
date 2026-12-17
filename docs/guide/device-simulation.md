@@ -443,12 +443,28 @@ changes white noise by −0.119% and all six oxide values by less than
 0.00034%. At local subdivision 64, doubling the surrounding overlap
 subdivisions from 16 to 32 changes the white PSD by −3.43%.
 
-The weak-inversion oxide response extends into the channel. At 1.2 V
-drain and 0.4 V gate, the central 80% of the projected nMOS surface
-oxide noise lies between 180.55 and 189.88 nm at 10 Hz. The pMOS interval
-is 135.07–146.57 nm at 1 kHz. Doubling the broad channel subdivisions
-from 16 to 32 changes the largest oxide value by 4.43% and 3.67%,
-respectively, across the six test frequencies.
+Keeping the wider overlap mesh at 32 subdivisions gives 1.54144e−23
+and 1.53949e−23 A²/Hz at 64 and 128 subdivisions within that peak.
+The white change is −0.126% and the largest oxide change is +0.00098%.
+
+Weak-inversion noise extends into the channel. At 1.2 V drain and
+0.4 V gate, the middle 80% of the nMOS 1 Hz diffusion noise lies at
+x = 115.58–142.87 nm on the diagnostic twofold grid. The 1 Hz oxide
+contribution spans 135.07–185.25 nm, and its 10 Hz counterpart spans
+180.55–189.88 nm. For pMOS, the 1 kHz oxide interval is 135.07–146.57 nm.
+
+The local checks below use eight uniform subdivisions. Window coordinates
+are `xmin xmax depth` in nm. Each row gives the signed white change and
+the largest absolute oxide change over six frequencies.
+
+| MOS | Drain, gate magnitudes (V) | Local subdivisions, coarse → fine | White change | Maximum oxide change |
+|---|---|---|---:|---:|
+| n | 0.05, 0.6 | Overlap 8 → 16 | +0.86% | 0.093% |
+| n | 0.6, 0.4 | Overlap 16, window `78 196 8` at 16 → 32 | +3.88% | 1.97% |
+| p | 0.6, 0.4 | Overlap 16, window `78 153 8` at 16 → 32 | −0.25% | 1.05% |
+| p | 1.2, 0.4 | Overlap 16, window `78 153 8` at 32, surface `128 150 0.4` at 32 → 64 | −0.11% | 0.96% |
+| n | 1.2, 0.6 | Overlap 32, window `196 203 0.4` at 64 → 128 | −0.13% | 0.0010% |
+| p | 1.2, 1.2 | Overlap 8 → 16 | −1.01% | 0.20% |
 
 Use `python examples/cryo_noise_cards.py --sections DIR --pdk KIT --temperature 4.2 --pol P --mesh-divisions M --out GRID`
 with P set to n or p and M to 4 or 8. Add `--batch-drains` to share all 20
@@ -1017,8 +1033,8 @@ substitution took 4.67 s before the changes and 3.27 s after them, at
 operands, but dependencies across coarse bands still limit parallelism.
 
 The cost example reports allocated buffer sizes in bytes.
-`device.volume_solver_bytes(spec)` includes the larger of the Poisson
-and coupled solve plans and their synchronous readback. For iterative
+`device.volume_solver_bytes(spec)` sums the resident Poisson and
+coupled buffers and adds the larger of their synchronous readbacks. For iterative
 wire grids the planner counts repeated patch shapes and sizes the coarse
 graph from grid dimensions. Bounds on mandatory storage skip finer meshes
 whose buffers would exceed the budget or the adapter's binding limits.
@@ -1133,7 +1149,7 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 - At 300 K the SG13 inverter, NAND2 and counter delays agree with typical PSP within 14.0%; static currents agree within a factor of 1.89. The short-device physical calibration misses the full-transfer current targets. The 77 K and 4.2 K cell comparisons are extrapolations.
 - Synthetic multi-temperature I–V and C–V recover all 20 compact parameters within 1%. Each of the three 250 nm cards meets the strong- and weak-current targets on its extraction curves down to 1e−15 A/µm. All three cards meet the interval gm/Id target at 300 K. Individual cold intervals exceed 10%. Although the inverter gains meet the 20% gate, output conductance close to the saturation knee can still miss by more than a factor of two.
 - Four-terminal circuit DC sweeps agree with the evaluator to 1e−9 relative for both polarities. AC tests exercise all 16 charge derivatives, source/drain reversal interchanges charge and its derivatives, and integrated terminal currents recover the four charge changes. Channel noise gives 4kT gds at zero drain bias. The example circuits converge at 4.2 K and 1 K with default solver tolerances.
-- With the example exponential edge band and a 100 µs relaxation time, the 10 Hz edge-plus-oxide gate-voltage spectrum is 3.77e−10 V²/Hz at 300 K and 2.19e−13 V²/Hz at 4.2 K, both at 0.1 V above the constant-current threshold. The cold/warm ratio is 0.000581. Most of the edge states are filled at the cold bias. The measured bulk NMOS shows comparable levels at matched overdrive. Trap kinetics and densities in the example are illustrative. [Kiene et al., Figs. 7–8](https://arxiv.org/abs/2405.17685)
+- With the example exponential edge band and a 100 µs relaxation time, the 10 Hz edge-plus-oxide gate-voltage spectrum is 3.77e−10 V²/Hz at 300 K and 2.19e−13 V²/Hz at 4.2 K, both at 0.1 V above the constant-current threshold. The cold/warm ratio is 0.000580. Most of the edge states are filled at the cold bias. The measured bulk NMOS shows comparable levels at matched overdrive. Trap kinetics and densities in the example are illustrative. [Kiene et al., Figs. 7–8](https://arxiv.org/abs/2405.17685)
 - The 24 example sweeps took zero retried steps. The 0.1 K SOI sweep with a 3.5 meV tail went from 1,222 factorisations to 420. Median elapsed time over three pinned runs went from 13.61 s to 2.29 s.
 
 - At 300 K the extracted 130 nm gate-referred 1/f spectra are within 2.78 dB of the kit PSP spectra at the calibration biases. The held-out warm white errors are at most 0.61 dB. Cold white and flicker transfers use published measurements in other technologies.
