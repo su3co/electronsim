@@ -473,6 +473,7 @@ the largest absolute oxide change over six frequencies.
 |---|---|---|---:|---:|
 | n | 0.05, 0.6 | Overlap 8 → 16 | +0.86% | 0.093% |
 | n | 0.6, 0.4 | Overlap 16, window `78 196 8` at 16 → 32 | +3.88% | 1.97% |
+| n | 1.2, 0.4 | Overlap 16, window `78 196 8` at 32, surface `174 192 0.4` at 32 → 64 | −0.067% | 1.23% |
 | p | 0.6, 0.4 | Overlap 16, window `78 153 8` at 16 → 32 | −0.25% | 1.05% |
 | p | 1.2, 0.4 | Overlap 16, window `78 153 8` at 32, surface `128 150 0.4` at 32 → 64 | −0.11% | 0.96% |
 | n | 1.2, 0.6 | Overlap 32, window `196 203 0.4` at 64 → 128 | −0.13% | 0.0010% |
@@ -509,6 +510,9 @@ the original five-correction adjoint gave 3.00336 × 10⁻³⁹ A²/Hz of
 white noise. The corrected adjoint gave 3.71133 × 10⁻³⁹ A²/Hz.
 The 1 Hz gate-referred oxide PSD rose from 4.34727 × 10⁻¹² to
 4.98793 × 10⁻¹² V²/Hz. At 10 Hz the oxide change was −0.00252%.
+With the corrected adjoint on both meshes, adding the fine surface
+window moved the white PSD from 3.71382 to 3.71133 × 10⁻³⁹ A²/Hz.
+The largest oxide change across the six frequencies was +1.225% at 10 Hz.
 
 At 0.6 V gate and 1.2 V drain on nMOS, the ten largest nodes contribute
 53.04%, 93.55% and 67.02% of the embedded intrinsic 1 Hz PSD on the twofold,
