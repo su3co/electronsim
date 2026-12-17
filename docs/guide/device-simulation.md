@@ -452,6 +452,11 @@ Weak-inversion noise extends into the channel. At 1.2 V drain and
 x = 115.58–142.87 nm on the diagnostic twofold grid. The 1 Hz oxide
 contribution spans 135.07–185.25 nm, and its 10 Hz counterpart spans
 180.55–189.88 nm. For pMOS, the 1 kHz oxide interval is 135.07–146.57 nm.
+On a fourfold nMOS grid with eight subdivisions in the overlaps and
+sixteen along the channel, the middle 80% of the 1 Hz diffusion noise
+spans 118.02–148.23 nm and lies within 0.133 nm of the surface.
+Its maximum is at x = 123.38 nm. The twelve largest nodes contribute
+6.70% of the noise, compared with 82.0% on the twofold grid.
 
 The local checks below use eight uniform subdivisions. Window coordinates
 are `xmin xmax depth` in nm. Each row gives the signed white change and
@@ -1114,7 +1119,8 @@ transfer took zero retried steps from −0.25 to 0.80 V on the gate. Run
 `python examples/cryo_volume.py wire --curve wire.csv` for all four curves. Save a second file with `--device vulkan:0`
 and run `wire --compare-curves cpu.csv gpu.csv`. Including the refined
 swing points, 433 signed currents above 10⁻³⁰ A agree with the CPU
-within 6.09e−11 relative. All 619 points have zero retries.
+within 5.71e−11 relative on the discrete card and 9.00e−11 on the software
+Vulkan adapter. All 619 points have zero retries on both adapters.
 
 The isolated nMOS has a 250 nm gate and two 50 nm side trenches. The
 threshold uses a drain current of 100 nA × W/L at 50 mV drain bias. Run
