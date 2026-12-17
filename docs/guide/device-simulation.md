@@ -396,7 +396,7 @@ random-telegraph peaks require separate data. [Kiene et al., Fig. 7(f,h)
 and Eq. 3](https://arxiv.org/abs/2405.17685)
 
 At 4.2 K and 0.8 V gate, 1.2 V drain, the typical nMOS grid gives only
-0.00466 times full shot noise. Its diffusion sources omit injection partition
+0.00494 times full shot noise. Its diffusion sources omit injection partition
 noise and hot-carrier transport in short saturated channels. The cold flicker
 coefficient carries the room-temperature trap population and Fermi occupancy
 to low temperature. The 1/f approximation uses the low-frequency level.
@@ -488,7 +488,7 @@ remaining three gates the current, conductance and spectra agreed within
 8.1e−10 relative.
 
 At 0.6 V gate and 1.2 V drain on nMOS, the ten largest nodes contribute
-53.04%, 93.55% and 67.03% of the embedded intrinsic 1 Hz PSD on the twofold,
+53.04%, 93.55% and 67.02% of the embedded intrinsic 1 Hz PSD on the twofold,
 fourfold and eightfold meshes. This uses the corrected diffusion source and
 excludes oxide traps and the series resistors’ own noise. On the eightfold
 mesh all ten nodes lie 5.61–6.74 nm beyond the nominal drain end of the
@@ -1023,7 +1023,12 @@ Isolated measurements on the original 31 × 22 × 3 direct grid gave
 11.054 s for band factorization, 0.392 s for substitution and 0.022 s for
 scatter over equilibrium, the requested bias and capacitances. The band
 updates account for 45.17 GB of modeled operands, or 4.09 GB/s across
-the fenced dispatches. These measurements motivated the frontal solver.
+the fenced dispatches. With tiled frontal elimination and geometric
+ordering, factor work took 0.186 s for 2.69 GB of operands (14.47 GB/s).
+Substitution took 0.0830 s and scatter took 0.00246 s. In ordinary mode
+the three bias increments, including capacitances, used 25 submissions
+and 25 host waits over 17 Newton iterations. The initial Poisson and
+equilibrium solves added nine submissions and waits.
 
 On the requested bias at 1,012,564 points, distributed Arnoldi reduced
 isolated submit-to-fence time from 37.89 s to 0.308 s for 347 iterations.
