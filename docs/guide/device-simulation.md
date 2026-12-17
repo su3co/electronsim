@@ -1077,6 +1077,13 @@ the 48,000-point selection threshold. The 11,368-point cost example
 selects the CPU in automatic mode; explicit adapter selection is available
 for both LU and GMRES.
 
+For the direct parity sweeps, both the CPU process and the card's host
+process were pinned to the same single core. The six ordinary cases took
+10.85 s on the card and 22.61 s on the CPU. The twelve saturation cases
+took 95.98 s and 243.59 s, respectively. The host’s one-minute load average fell from 140.99 to 134.34 during the ordinary
+pair and to 100.47 during saturation. Across the two card sweeps the
+largest relative errors were 2.28e−11 in current and 2.20e−11 in capacitance.
+
 On the software Vulkan adapter, 99,144 points took 267 bias iterations
 with eight-node patches and 256 with six-node patches. The latter reduces
 factor storage from 273.3 to 161.6 MB. The million-point wire exceeds
