@@ -481,8 +481,11 @@ the largest absolute oxide change over six frequencies.
 
 Use `python examples/cryo_noise_cards.py --sections DIR --pdk KIT --temperature 4.2 --pol P --mesh-divisions M --out GRID`
 with P set to n or p and M to 4 or 8. Add `--batch-drains` to share all 20
-points across the Rayon pool before writing that polarity’s four rows. To
-refine one point, set `--drain D --gate G` and write it to a separate
+points across the Rayon pool before writing that polarity’s four rows.
+Simultaneous bias points each allocate a complete system. The four
+terminal drives at one bias share its factors. A six-frequency run of the
+492,393-point nMOS channel mesh used 15.54 GiB of peak host memory.
+To refine one point, set `--drain D --gate G` and write it to a separate
 directory with the desired overlap or window subdivisions.
 `--pol P --temperature 4.2 --out GRID --merge-points POINTS` then
 replaces those individual gate entries in complete rows. Apply this to
