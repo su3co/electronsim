@@ -114,6 +114,7 @@ pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],n
             model.structure.mesh_divisions=model.structure.mesh_divisions.saturating_mul(2).min(divisions);
             let mut fine=model.build(material.clone(),Controls::default())?;
             fine.start_from_section(&sim);
+            std::mem::drop(sim);
             drop=match loaded(&mut fine,v,r,drop,&mut effort) {
                 Ok((_,drop))=>drop,
                 Err(transfer)=>{
@@ -121,6 +122,7 @@ pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],n
                     // the interpolated state. Continue from equilibrium with
                     // the gate already biased before applying the drain load.
                     if std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some() {eprintln!("retry mesh {} from equilibrium: {transfer:#}",model.structure.mesh_divisions);}
+                    std::mem::drop(fine);
                     fine=model.build(material.clone(),Controls::default())?;
                     fine.solve(&[0.;4])?;
                     fine.solve(&[v[2],v[2],v[1],v[3]])?;
@@ -132,16 +134,19 @@ pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],n
         let dc=begin.elapsed().as_secs_f64();
         sim.controls.noise=noise.clone();
         sim.controls.frequencies=frequencies.to_vec();
-        let spectrum=sim.admittance(frequencies)?;
-        let cutoff_frequency=cutoff(&spectrum,sim.device.contact("gate")?,sim.device.contact("drain")?);
+        let (gate,drain)=(sim.device.contact("gate")?,sim.device.contact("drain")?);
+        let grid=vec![sim.device.nx(),sim.device.ny()];
         let (effective_mobility,effective_field)=sim.effective_mobility();
+        let bias=sim.device.contacts.iter().zip(&sim.bias).map(|(c,&v)|(c.name.clone(),v)).collect();
+        let (terminals,charges)=(sim.terminals(),sim.contact_charges());
+        let spectrum=sim.into_admittance(frequencies)?;
+        let cutoff_frequency=cutoff(&spectrum,gate,drain);
         if std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some() {
             eprintln!("external bias {v:?} mesh {divisions} drop {drop} DC {dc:.3} s spectrum {:.3} s",begin.elapsed().as_secs_f64()-dc);
         }
-        let point=Point {bias:sim.device.contacts.iter().zip(&sim.bias).map(|(c,&v)|(c.name.clone(),v)).collect(),
-            terminals:sim.terminals(),charges:sim.contact_charges(),effective_mobility,effective_field,capacitance:None,
+        let point=Point {bias,terminals,charges,effective_mobility,effective_field,capacitance:None,
             spectrum,cutoff_frequency,heat:None,effort,linear_profile:None};
-        Ok((vec![sim.device.nx(),sim.device.ny()],point))
+        Ok((grid,point))
     }).collect::<Result<Vec<_>>>()?;
     Ok(Output {temperature:t,grid:result[0].0.clone(),points:result.into_iter().map(|(_,p)|p).collect(),transient:None,run_profile:None})
 }

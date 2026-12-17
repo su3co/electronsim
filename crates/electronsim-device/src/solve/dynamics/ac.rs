@@ -109,7 +109,9 @@ impl Network {
         for (c,v) in pattern.entries.iter().map(column_of).zip(&values) {column[c]=column[c].max(v.norm());}
         ensure!(column.iter().all(|s|*s>0. && s.is_finite()),"empty AC column");
         for (c,v) in pattern.entries.iter().map(column_of).zip(&mut values) {*v/=column[c];}
+        drop(pattern);
         lu.factor_unchecked(&values).map_err(|_|anyhow::anyhow!("singular AC system"))?;
+        drop(values);
         let max_corrections=if transpose && self.controlled() {16} else {5};
         for (k,(x,low)) in fields.values.iter_mut().zip(&mut fields.low).enumerate() {
             // A rounded CSR diagonal can differ from the sum of its faces

@@ -198,15 +198,26 @@ impl Simulation {
     pub fn admittance(&self, frequencies: &[f64]) -> Result<Vec<Spectrum>> {
         ensure!(frequencies.iter().all(|f| f.is_finite() && *f>0.0) && frequencies.windows(2).all(|f| f[1]>f[0]),
             "frequencies must be positive, finite and strictly increasing");
-        let sim = self.dynamic_copy()?;
-        let pop = sim.populations();
-        let n=sim.coupled.pattern.n;
-        let count=sim.bias.len();
+        self.dynamic_copy()?.linear_spectrum(frequencies)
+    }
+
+    // A calibrated point has already returned its DC observables. Release
+    // the real factors before allocating the complex factors on its fine mesh.
+    pub(crate) fn into_admittance(self,frequencies:&[f64]) -> Result<Vec<Spectrum>> {
+        let dynamic=self.dynamic_copy()?;
+        drop(self);
+        dynamic.linear_spectrum(frequencies)
+    }
+
+    fn linear_spectrum(&self,frequencies:&[f64]) -> Result<Vec<Spectrum>> {
+        let pop = self.populations();
+        let n=self.coupled.pattern.n;
+        let count=self.bias.len();
         let mut lift=vec![NONE;n];
-        for (k,region) in sim.region.iter().enumerate() {
+        for (k,region) in self.region.iter().enumerate() {
             for &i in region {
-                let majority=usize::from(sim.device.donors[i]<sim.device.acceptors[i]);
-                let c=sim.columns[i][majority+1];
+                let majority=usize::from(self.device.donors[i]<self.device.acceptors[i]);
+                let c=self.columns[i][majority+1];
                 if c<n {lift[c]=k;}
             }
         }
@@ -214,8 +225,8 @@ impl Simulation {
         let mut symbolic=None;
         frequencies.iter().map(|&frequency| {
             let iw=Complex::new(0.,TAU*frequency);
-            let traps=sim.trap_times().map(|times|times.map(|tau|1./(1.+iw*tau)));
-            let net=sim.ac_network(&pop,iw,traps);
+            let traps=self.trap_times().map(|times|times.map(|tau|1./(1.+iw*tau)));
+            let net=self.ac_network(&pop,iw,traps);
             let mut units=vec![0.;n+count];
             let fields=net.solve(&lift,&units,false,&mut symbolic)?;
             let mut result=Spectrum {frequency,y:net.admittance(&fields),noise:None,
@@ -224,26 +235,27 @@ impl Simulation {
                 let (x,lift)=fields.voltage(drive);
                 let charges=|imag:bool| {
                     let v=x.iter().map(|a|if imag {a.im} else {a.re}).collect::<Vec<_>>();
-                    sim.gauss_charges(Some((&v,lift,if imag {n+count} else {drive})))
+                    self.gauss_charges(Some((&v,lift,if imag {n+count} else {drive})))
                 };
                 for (k,(r,i)) in charges(false).into_iter().zip(charges(true)).enumerate() {
                     result.charge_response[k][drive]=Complex::new(r,i);
                 }
             }
-            if let Some(cfg)=&sim.controls.noise {
+            drop(fields);
+            if let Some(cfg)=&self.controls.noise {
                 // Solve for charge-conjugate Poisson weights and current-
                 // conjugate carrier weights. Under bias the physical Poisson
                 // test voltage grows as 1/ω while their charge response is finite.
                 if net.controlled() {
-                    for (i,&r) in sim.psi_index.iter().enumerate() {
+                    for (i,&r) in self.psi_index.iter().enumerate() {
                         if r!=NONE {
-                            let c=iw.im*sim.device.width*sim.diagonal[i];
-                            units[r]=if c>0. && c.is_finite() {c.ln()} else {iw.im.ln()+sim.device.width.ln()+sim.diagonal[i].ln()};
+                            let c=iw.im*self.device.width*self.diagonal[i];
+                            units[r]=if c>0. && c.is_finite() {c.ln()} else {iw.im.ln()+self.device.width.ln()+self.diagonal[i].ln()};
                         }
                     }
                 }
                 let weight=net.solve(&lift,&units,true,&mut symbolic)?;
-                result.noise=Some(sim.terminal_noise(cfg,&result,&weight,&pop)?);
+                result.noise=Some(self.terminal_noise(cfg,&result,&weight,&pop)?);
             }
             Ok(result)
         }).collect()
