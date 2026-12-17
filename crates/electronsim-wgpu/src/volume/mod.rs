@@ -103,8 +103,8 @@ pub struct VolumeMatrix {
 }
 
 impl VolumeMatrix {
-    fn layout(dev:&VolumeDevice,p:&Pattern,groups:Option<&[usize]>) -> Result<(Layout,Vec<u64>)> {
-        let plan=Layout::new(p,groups)?;
+    fn layout(dev:&VolumeDevice,p:&Pattern,groups:Option<&[usize]>,xyz:Option<&[[u32;3]]>) -> Result<(Layout,Vec<u64>)> {
+        let plan=Layout::new(p,groups,xyz)?;
         match Self::buffer_sizes(dev,p,groups,&plan) {
             Ok(sizes)=>Ok((plan,sizes)),
             Err(_) if plan.front.is_some()=>{
@@ -143,7 +143,11 @@ impl VolumeMatrix {
     }
     /// Persistent buffers plus the largest synchronous result readback.
     pub fn planned_bytes(dev:&VolumeDevice,p:&Pattern,groups:Option<&[usize]>) -> Result<(u64,u64)> {
-        let (_,sizes)=Self::layout(dev,p,groups)?;
+        Self::planned_grid_bytes(dev,p,groups,None)
+    }
+    /// Include the same optional grid ordering as the allocated matrix.
+    pub fn planned_grid_bytes(dev:&VolumeDevice,p:&Pattern,groups:Option<&[usize]>,xyz:Option<&[[u32;3]]>) -> Result<(u64,u64)> {
+        let (_,sizes)=Self::layout(dev,p,groups,xyz)?;
         Ok((INDIRECT_BYTES+sizes.iter().map(|v|v.max(&16).next_multiple_of(16)).sum::<u64>(),p.n as u64*8+12))
     }
     pub fn new(dev:Arc<VolumeDevice>,p:&Pattern,groups:Option<&[usize]>) -> Result<Self> {
@@ -153,7 +157,12 @@ impl VolumeMatrix {
     /// Reserve independent frontal work vectors for contact excitations.
     /// Split batches that would cross a storage binding or shader index limit.
     pub fn with_rhs_capacity(dev:Arc<VolumeDevice>,p:&Pattern,groups:Option<&[usize]>,requested:usize) -> Result<Self> {
-        let (plan,mut sizes)=Self::layout(&dev,p,groups)?;
+        Self::with_grid(dev,p,groups,requested,None)
+    }
+
+    /// Coordinates allow a geometric separator ordering of coupled fields.
+    pub fn with_grid(dev:Arc<VolumeDevice>,p:&Pattern,groups:Option<&[usize]>,requested:usize,xyz:Option<&[[u32;3]]>) -> Result<Self> {
+        let (plan,mut sizes)=Self::layout(&dev,p,groups,xyz)?;
         let gpu=&dev.gpu;
         let stride=sizes[3]/8;
         let capacity=if plan.front.is_some() {

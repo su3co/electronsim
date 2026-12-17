@@ -134,12 +134,14 @@ struct Stamps {
     gpu:Option<VolumeMatrix>,
     #[cfg(feature="vulkan")]
     rhs_capacity:usize,
+    #[cfg(feature="vulkan")]
+    grid_coordinates:Option<Arc<[[u32;3]]>>,
     profile:LinearProfile,
 }
 
 impl Stamps {
     fn new(n:usize,volume:bool) -> Stamps {
-        Stamps { #[cfg(feature="vulkan")] adapter:None, #[cfg(feature="vulkan")] gpu:None, #[cfg(feature="vulkan")] rhs_capacity:1, pattern:if volume {Pattern::stencil(n)} else {Pattern::new(n)}, plan: vec![], values: vec![], cursor: 0, lu: None, groups:None,gmres:None,profile:LinearProfile::default() }
+        Stamps { #[cfg(feature="vulkan")] adapter:None, #[cfg(feature="vulkan")] gpu:None, #[cfg(feature="vulkan")] rhs_capacity:1, #[cfg(feature="vulkan")] grid_coordinates:None, pattern:if volume {Pattern::stencil(n)} else {Pattern::new(n)}, plan: vec![], values: vec![], cursor: 0, lu: None, groups:None,gmres:None,profile:LinearProfile::default() }
     }
     fn recording(&self) -> bool {
         #[cfg(feature="vulkan")]
@@ -174,7 +176,7 @@ impl Stamps {
         if self.gpu.is_none() {
             let start=std::time::Instant::now();
             let dev=self.adapter.as_ref().expect("device matrix");
-            self.gpu=Some(VolumeMatrix::with_rhs_capacity(dev.clone(),&self.pattern,self.groups.as_deref(),self.rhs_capacity)?);
+            self.gpu=Some(VolumeMatrix::with_grid(dev.clone(),&self.pattern,self.groups.as_deref(),self.rhs_capacity,self.grid_coordinates.as_deref())?);
             self.profile.symbolic_seconds+=start.elapsed().as_secs_f64();
         }
         Ok(())
@@ -505,6 +507,15 @@ impl Simulation {
         for m in [&mut sim.poisson,&mut sim.coupled].into_iter().chain(sim.continuity.iter_mut()) {m.adapter=adapter.clone();}
         let iterative=sim.controls.linear_solver==LinearSolver::Gmres ||
             sim.controls.linear_solver==LinearSolver::Auto && !sim.device.z.is_empty() && nn>=KRYLOV_VOLUME_POINTS;
+        #[cfg(feature="vulkan")]
+        if !iterative && adapter.is_some() && n>np && (128..=20000).contains(&n) {
+            let (nx,ny)=(sim.device.nx(),sim.device.ny());
+            let mut xyz=vec![[0;3];n];
+            for (i,cols) in sim.columns.iter().enumerate() {
+                for &c in cols {if c<n {xyz[c]=[(i%nx) as u32,(i/nx%ny) as u32,(i/(nx*ny)) as u32];}}
+            }
+            sim.coupled.grid_coordinates=Some(xyz.into());
+        }
         if iterative {
             let mut poisson=vec![0;np];
             let mut carrier=vec![0;nf];
@@ -1589,7 +1600,7 @@ impl Simulation {
         let mut persistent=0;
         let mut readback=0;
         for m in [&self.poisson,&self.coupled] {
-            let (buffers,staging)=VolumeMatrix::planned_bytes(&adapter,&m.pattern,m.groups.as_deref())?;
+            let (buffers,staging)=VolumeMatrix::planned_grid_bytes(&adapter,&m.pattern,m.groups.as_deref(),m.grid_coordinates.as_deref())?;
             persistent+=buffers;
             readback=readback.max(staging);
         }
@@ -1931,7 +1942,7 @@ impl Simulation {
         lift.extend(0..count);
         let matrix=Stamps::new(n,!self.device.z.is_empty());
         #[cfg(feature="vulkan")]
-        let matrix={let mut m=matrix;m.adapter=self.coupled.adapter.clone();m.rhs_capacity=count;m};
+        let matrix={let mut m=matrix;m.adapter=self.coupled.adapter.clone();m.rhs_capacity=count;m.grid_coordinates=self.coupled.grid_coordinates.clone();m};
         SmallSignal { lift, matrix, rhs: vec![vec![0.0; n]; count] }
     }
 

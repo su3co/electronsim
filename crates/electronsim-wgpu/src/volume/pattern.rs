@@ -164,12 +164,13 @@ impl Layout {
         out
     }
 
-    pub fn new(p:&Pattern,groups:Option<&[usize]>) -> Result<Self> {
+    pub fn new(p:&Pattern,groups:Option<&[usize]>,xyz:Option<&[[u32;3]]>) -> Result<Self> {
         let n=p.n;
         ensure!(n>0 && n<u32::MAX as usize/40 && p.len()<u32::MAX as usize,"volume matrix exceeds 32-bit shader indices");
         ensure!(groups.is_none_or(|g|g.len()==n),"volume patch groups must cover every matrix row");
         if groups.is_none() && (128..=20000).contains(&n) {
-            if let Some(plan)=Fronts::plan(p)? {return Ok(plan);}
+            ensure!(xyz.is_none_or(|c|c.len()==n),"grid coordinates must cover the matrix rows");
+            if let Some(plan)=Fronts::plan(p,xyz)? {return Ok(plan);}
         }
         Self::band(p,groups)
     }

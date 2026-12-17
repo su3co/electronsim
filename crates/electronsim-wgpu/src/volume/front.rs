@@ -19,9 +19,28 @@ struct Front {
 }
 
 impl Fronts {
-    pub fn plan(pattern:&Pattern) -> Result<Option<Layout>> {
+    // Dissect the longest grid axis. The inherited minimum-degree order
+    // breaks ties within a leaf and along each separator. The symbolic
+    // fill below still includes every edge that crosses a separator.
+    fn dissect(order:&mut [usize],xyz:&[[u32;3]]) {
+        if order.len()<=32 {return;}
+        let mut lo=[u32::MAX;3];let mut hi=[0;3];
+        for &i in order.iter() {for k in 0..3 {lo[k]=lo[k].min(xyz[i][k]);hi[k]=hi[k].max(xyz[i][k]);}}
+        let mut axis=0;
+        for k in 1..3 {if hi[k]-lo[k]>hi[axis]-lo[axis] {axis=k;}}
+        if hi[axis]-lo[axis]<2 {return;}
+        let mid=lo[axis]+(hi[axis]-lo[axis])/2;
+        order.sort_by_key(|&i|match xyz[i][axis].cmp(&mid) {
+            std::cmp::Ordering::Less=>0,std::cmp::Ordering::Greater=>1,std::cmp::Ordering::Equal=>2,
+        });
+        let left=order.partition_point(|&i|xyz[i][axis]<mid);
+        let right=order.partition_point(|&i|xyz[i][axis]!=mid);
+        Self::dissect(&mut order[..left],xyz);
+        Self::dissect(&mut order[left..right],xyz);
+    }
+
+    fn filled_columns(pattern:&Pattern,order:&[usize]) -> (Vec<usize>,Vec<Vec<u32>>,u64) {
         let n=pattern.n;
-        let (order,_)=pattern.minimum_degree_order()?;
         let mut position=vec![0;n];
         for (i,&v) in order.iter().enumerate() {position[v]=i;}
         let mut columns=vec![BTreeSet::new();n];
@@ -37,6 +56,20 @@ impl Fronts {
             let col:Vec<_>=std::mem::take(&mut columns[j]).into_iter().collect();
             if let Some((&parent,tail))=col.split_first() {columns[parent as usize].extend(tail);}
             filled.push(col);
+        }
+        let work=filled.iter().map(|c|(c.len() as u64).pow(2)).sum();
+        (position,filled,work)
+    }
+
+    pub fn plan(pattern:&Pattern,xyz:Option<&[[u32;3]]>) -> Result<Option<Layout>> {
+        let n=pattern.n;
+        let (mut order,_)=pattern.minimum_degree_order()?;
+        let (mut position,mut filled,work)=Self::filled_columns(pattern,&order);
+        if let Some(xyz)=xyz {
+            let mut spatial=order.clone();
+            Self::dissect(&mut spatial,xyz);
+            let (pos,cols,spatial_work)=Self::filled_columns(pattern,&spatial);
+            if spatial_work<work {order=spatial;position=pos;filled=cols;}
         }
         let mut fronts=Vec::new();
         let mut owner=vec![0;n];

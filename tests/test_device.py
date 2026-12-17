@@ -672,6 +672,7 @@ def test_three_dimensional_transport_reduces_to_the_planar_current_and_charge_de
               controls=dict(capacitance=True,tolerance=2e-8),physics=dict(tail_width=.0035))
     bias=device.sweep("gate",[.3,.5,.7,.9,1.1],drain=.05)
     xy=device.mosfet(temperature,bias,**args)
+    args["controls"]["device"]=os.environ.get("ELECTRONSIM_TEST_DEVICE","auto")
     xyz=device.extruded_mosfet(temperature,bias,planes=3,**args)
     assert xyz.grid==(*xy.grid,3) and xyz.contacts==xy.contacts
     np.testing.assert_allclose(xyz.current("drain"),xy.current("drain"),rtol=1e-6,atol=0)
