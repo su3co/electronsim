@@ -19,16 +19,20 @@ impl Fields {
     pub fn voltage(&self,k:usize) -> (&[Complex],&[usize]) {(&self.values[k],&self.lift)}
 
     pub fn drop(&self,k:usize,a:usize,b:usize) -> Complex {
-        Self::difference(&self.values[k],&self.low[k],&self.lift,k,[a,b])
+        let (hi,lo)=Self::difference(&self.values[k],&self.low[k],&self.lift,k,[a,b]);
+        hi+lo
     }
-    fn difference(x:&[Complex],low:&[Complex],lift:&[usize],k:usize,[a,b]:[usize;2]) -> Complex {
+    fn difference(x:&[Complex],low:&[Complex],lift:&[usize],k:usize,[a,b]:[usize;2]) -> (Complex,Complex) {
         let base=f64::from(i32::from(lift[a]==k)-i32::from(lift[b]==k));
         let va=x.get(a).copied().unwrap_or_default();
         let vb=x.get(b).copied().unwrap_or_default();
         let tail=low.get(a).copied().unwrap_or_default()-low.get(b).copied().unwrap_or_default();
         let (v,e)=two_sum(va.re,-vb.re);
         let (v,f)=two_sum(v,base);
-        Complex::new(v+(e+f+tail.re),(va.im-vb.im)+tail.im)
+        let (re,er)=two_sum(v,e+f+tail.re);
+        let (v,e)=two_sum(va.im,-vb.im);
+        let (im,ei)=two_sum(v,e+tail.im);
+        (Complex::new(re,im),Complex::new(er,ei))
     }
 }
 
@@ -66,7 +70,7 @@ impl Network {
             let (rs,cs)=ends(t);
             for r in rs {if r<n {for c in cs {top[r]=top[r].max(t.log-units[c]);}}}
         }
-        let mut pattern=Pattern::new(n);
+        let mut pattern=Pattern::stencil(n);
         let mut values=vec![];
         // The same row-scaled stamps form the matrix and its residual.
         let mut rows=vec![Vec::new();n];
@@ -76,12 +80,18 @@ impl Network {
                 if r>=n {continue;}
                 let v=t.unit*(sign*(t.log-top[r]).exp());
                 rows[r].push((cs,v));
-                for c in cs {
-                    if c>=n {continue;}
-                    let slot=pattern.slot(r,c);
+            }
+            // Preserve the forward stencil order for both factorizations.
+            // Pivoting the transposed matrix directly loses accuracy in
+            // the low-frequency carrier response of a depleted channel.
+            for (i,pr) in t.rows.into_iter().enumerate() {
+                for (j,pc) in t.cols.into_iter().enumerate() {
+                    if pr>=n || pc>=n {continue;}
+                    let (r,c)=if transpose {(pc,pr)} else {(pr,pc)};
+                    let slot=pattern.slot(pr,pc);
                     if slot==values.len() {values.push(Complex::default());}
-                    let weight=if c==cs[0] {sign} else {-sign};
-                    values[slot]+=t.unit*(weight*(t.log-top[r]-units[c]).exp());
+                    let sign=if i==j {1.} else {-1.};
+                    values[slot]+=t.unit*(sign*(t.log-top[r]-units[c]).exp());
                 }
             }
         }
@@ -95,21 +105,24 @@ impl Network {
         // columns many orders apart even after each row has unit scale.
         // Equilibrate the assembled columns before numerical pivoting.
         let mut column=vec![0.0f64;n];
-        for (&(_,c),v) in pattern.entries.iter().zip(&values) {column[c as usize]=column[c as usize].max(v.norm());}
+        let column_of=|&(r,c):&(u32,u32)|if transpose {r as usize} else {c as usize};
+        for (c,v) in pattern.entries.iter().map(column_of).zip(&values) {column[c]=column[c].max(v.norm());}
         ensure!(column.iter().all(|s|*s>0. && s.is_finite()),"empty AC column");
-        for (&(_,c),v) in pattern.entries.iter().zip(&mut values) {*v/=column[c as usize];}
+        for (c,v) in pattern.entries.iter().map(column_of).zip(&mut values) {*v/=column[c];}
         lu.factor_unchecked(&values).map_err(|_|anyhow::anyhow!("singular AC system"))?;
+        let max_corrections=if transpose && self.controlled() {16} else {5};
         for (k,(x,low)) in fields.values.iter_mut().zip(&mut fields.low).enumerate() {
             // A rounded CSR diagonal can differ from the sum of its faces
             // by more than the entire leakage of a floating region. Use
             // the uncombined face currents for residual correction.
             let mut rhs=vec![Complex::default();n];
-            for _ in 0..5 {
+            for _ in 0..max_corrections {
                 for (row,out) in rows.iter().zip(&mut rhs) {
                     let mut sum=Complex::default();
                     let mut err=Complex::default();
                     for &(cols,c) in row {
-                        let z=Fields::difference(x,low,lift,k,cols);
+                        let (z,small)=Fields::difference(x,low,lift,k,cols);
+                        err+=c*small;
                         let re=c.re*z.re;let im=c.re*z.im;
                         let a=two_sum(sum.re,re);let b=two_sum(sum.im,im);
                         let re2= -c.im*z.im;let im2=c.im*z.re;
@@ -120,7 +133,7 @@ impl Network {
                     }
                     *out= -(sum+err);
                 }
-                lu.solve(&mut rhs,false);
+                lu.solve(&mut rhs,transpose);
                 let mut settled=true;
                 for (row_index,(((v,tail),&step),&s)) in x.iter_mut().zip(low.iter_mut()).zip(&rhs).zip(&column).enumerate() {
                     let dv=(step/s)*(-units[row_index]).exp();
@@ -161,4 +174,34 @@ impl Network {
         y
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_controlled_branch_has_the_expected_forward_and_adjoint_voltage() {
+        // A stiff branch joins nodes 0 and 1. Its terminals are grounded
+        // through 1 S on the left and driven through 2 S on the right.
+        // A quadrature current into the left shunt senses the right shunt.
+        let stiffness=1e12_f64;
+        let gain=Complex::new(0.,3.);
+        let mut net=Network::new(2,2);
+        for (a,b,g) in [(0,2,1.),(1,3,2.),(0,1,stiffness)] {
+            net.add(a,b,a,b,Complex::from(g),0.);
+        }
+        net.add(0,2,1,3,gain,0.);
+        let denominator=3.+gain+2./stiffness;
+        let lift=[1,1,0,1];
+        let mut symbolic=None;
+        for transpose in [false,true] {
+            let units=if transpose {[-35.,0.,0.,0.]} else {[0.;4]};
+            let fields=net.solve(&lift,&units,transpose,&mut symbolic).unwrap();
+            let expected=if transpose {Complex::from(2.)} else {2.+gain};
+            assert!((fields.drop(1,0,2)-expected/denominator).norm()<1e-10);
+            // The differential voltage is twelve orders below the drive.
+            assert!((fields.drop(1,1,0)*stiffness-2./denominator).norm()<1e-10);
+        }
+    }
 }

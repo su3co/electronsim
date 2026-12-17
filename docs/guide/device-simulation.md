@@ -238,8 +238,11 @@ the independently computed one-sided noise divided by 4kT is 1.70 × 10⁻¹¹.
 
 At each frequency the forward calculation factors the complex continuity
 and Poisson system for all terminal drives. Noise uses a separate adjoint
-factorization. Both solves scale branch coefficients by row in logarithms
-and correct residuals using voltage differences. Under bias the adjoint
+factorization with the same symbolic ordering. It solves through the
+transposed factors so that the numerical pivots are selected in forward
+order. Both solves scale branch coefficients by row in logarithms
+and retain the rounding remainder of each branch voltage difference
+when correcting the current residual. Under bias the adjoint
 also scales each Poisson unknown by its local displacement admittance,
 which resolves the coupling between charge and current at low frequency.
 The `charge_response` matrix in each spectrum gives the complex electrode charge per volt.
