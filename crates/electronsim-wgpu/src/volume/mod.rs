@@ -89,6 +89,7 @@ impl VolumeDevice {
 
 pub struct VolumeMatrix {
     dev:Arc<VolumeDevice>,plan:Layout,buffers:Vec<wgpu::Buffer>,group:wgpu::BindGroup,
+    #[cfg(test)] inverse_dispatch_width:u32,
     rhs_capacity:usize, rhs_stride:u32, indirect:wgpu::Buffer, restart_hint:AtomicUsize,fenced_submissions:AtomicUsize,
 }
 
@@ -157,7 +158,7 @@ impl VolumeMatrix {
         let indirect=gpu.device.create_buffer(&wgpu::BufferDescriptor {label:Some("active GMRES dispatches"),size:INDIRECT_BYTES,
             usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::INDIRECT,mapped_at_creation:false});
         gpu.check().context("allocating volume solver")?;
-        Ok(Self {dev,plan,buffers,group,indirect,rhs_capacity,rhs_stride,restart_hint:AtomicUsize::new(4),fenced_submissions:AtomicUsize::new(0)})
+        Ok(Self {#[cfg(test)] inverse_dispatch_width:u32::MAX,dev,plan,buffers,group,indirect,rhs_capacity,rhs_stride,restart_hint:AtomicUsize::new(4),fenced_submissions:AtomicUsize::new(0)})
     }
 
     pub fn memory(&self) -> BTreeMap<String,u64> {
@@ -192,6 +193,7 @@ impl VolumeMatrix {
         if let Some(offset)=indirect {pass.dispatch_workgroups_indirect(&self.indirect,offset);}
         else {
             let width=groups.min(self.dev.gpu.info.max_workgroups);
+            #[cfg(test)] let width=if kernel==15 {width.min(self.inverse_dispatch_width)} else {width};
             pass.dispatch_workgroups(width,groups.div_ceil(width),1);
         }
     }
@@ -433,5 +435,37 @@ impl VolumeMatrix {
         ops.push(Dispatch::new(7,self.params(0,0,0,0),1,None));
         times.record(self,enc,&ops)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_padded_inverse_dispatch_visits_the_coarse_factor_once() {
+        let Ok(name)=std::env::var("ELECTRONSIM_WGPU_DEVICE") else {return};
+        let Some(name)=(if name=="auto" {VolumeDevice::automatic(1024)} else {Some(name)}) else {return};
+        let dev=VolumeDevice::open(&name).unwrap();
+        // Dense diagonal patches and one edge between each pair give both
+        // the patch and coarse bands a nontrivial diagonal-block inverse.
+        let (patches,side)=(37,32);
+        let mut p=Pattern::new(patches*side);
+        let groups:Vec<_>=(0..p.n).map(|i|3*(i/side)).collect();
+        for i in 0..p.n {
+            for j in 0..side {p.slot(i,(i/side)*side+j);}
+            if i%side==0 {for j in 0..patches {p.slot(i,j*side);}}
+        }
+        let mut m=VolumeMatrix::new(dev.clone(),&p,Some(&groups)).unwrap();
+        m.inverse_dispatch_width=13;
+        assert!(m.plan.inverse_tiles>13 && m.plan.inverse_tiles%13!=0);
+        let values=p.entries.iter().map(|&(i,j)|if i==j {4.} else {-0.01}).collect::<Vec<_>>();
+        m.factor(&values).unwrap();
+        let d=m.plan.index[2] as usize+4*patches;
+        let first_pivot=m.plan.index[d+3]+m.plan.index[d+2];
+        let read=m.submit_and_read(m.encoder(),&[(&m.buffers[2],8*u64::from(first_pivot),8)]).unwrap();
+        let inverse=f64::from_ne_bytes(read[0][..].try_into().unwrap());
+        let coarse_diagonal=side as f64*(4.-0.01*(side-1) as f64);
+        assert!((inverse*coarse_diagonal-1.).abs()<1e-12,"coarse diagonal inverse {inverse}");
     }
 }
