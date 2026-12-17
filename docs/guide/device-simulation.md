@@ -235,14 +235,16 @@ drain conductance of 4.1330, 4.7516 and 4.8390 aS on meshes with one, two
 and four subdivisions. Across four terminals, both gate biases and three
 temperatures (300, 77 and 4.2 K) the largest relative difference from
 the independently computed one-sided noise divided by 4kT is 1.70 × 10⁻¹¹.
+The transport equations use a rounded value of k in eV/K. Using that same
+thermal voltage to convert the noise to conductance reduces the largest
+difference across the 72 comparisons to 1.07 × 10⁻¹³.
 
 At each frequency the forward calculation factors the complex continuity
 and Poisson system for all terminal drives. Noise uses a separate adjoint
 factorization with the same symbolic ordering. All contact drives share
 the factors and can solve concurrently in the Rayon worker pool. The
-adjoint solves through the
-transposed factors so that the numerical pivots are selected in forward
-order. Both solves scale branch coefficients by row in logarithms
+adjoint solves through the transposed factors so that the numerical
+pivots are selected in forward order. Both solves scale branch coefficients by row in logarithms
 and retain the rounding remainder of each branch voltage difference
 when correcting the current residual. Under bias the adjoint
 also scales each Poisson unknown by its local displacement admittance,
