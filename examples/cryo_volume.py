@@ -186,6 +186,7 @@ def largest_wire_spacing(spacings,controls,patch_size,budget):
     # between adjacent grids. Check all remaining candidates that could
     # fit, even when a smaller mesh failed. Cheap lower bounds avoid
     # building host grids known to exceed memory.
+    candidates=[]
     for i in range(best+1,len(choices)):
         h=choices[i]
         method=controls["linear_solver"]
@@ -193,8 +194,11 @@ def largest_wire_spacing(spacings,controls,patch_size,budget):
         total,basis,factors=wire_storage_floor(h,patch_size,33*8 if iterative else 0,banded=iterative)
         if total>budget or basis>binding_limit or factors>factor_limit:
             break  # each floor increases as the wire is refined
-        if fits(h):
+        candidates.append(i)
+    for i in reversed(candidates):
+        if fits(choices[i]):
             best=i
+            break
     if best<0:
         raise ValueError("no benchmark mesh fits the device limits and buffer budget")
     return choices[best]

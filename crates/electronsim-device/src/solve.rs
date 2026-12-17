@@ -52,7 +52,7 @@ pub mod thermal;
 
 const NONE: usize = usize::MAX;
 // The cost benchmark brackets the volume crossover between 11k and 99k nodes.
-const KRYLOV_VOLUME_POINTS:usize = 20_000;
+pub(crate) const KRYLOV_VOLUME_POINTS:usize = 20_000;
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Serialize,Deserialize)]
 #[serde(rename_all="lowercase")]
@@ -458,7 +458,7 @@ impl Simulation {
         if controls.device=="auto" {
             controls.device="cpu".into();
             #[cfg(feature="vulkan")]
-            if volume && nn>=1_000_000 && controls.linear_solver!=LinearSolver::Lu {
+            if volume && nn>=48_000 && controls.linear_solver!=LinearSolver::Lu {
                 if let Some(id)=VolumeDevice::automatic(n) {controls.device=id;}
             }
         }

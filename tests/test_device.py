@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -778,3 +779,20 @@ def test_equilibrium_noise_equals_the_dissipative_admittance_on_each_terminal():
             thermal=r.noise()[:,0].real.diagonal(axis1=-2,axis2=-1)/(4*1.380649e-23*temperature)
             assert np.all(g>0.)
             np.testing.assert_allclose(g,thermal,rtol=1e-5,atol=0.)
+
+
+@pytest.mark.parametrize("spacing,patch,length",[(1.7e-7,4,20e-7),(.97e-7,8,30e-7),(1.3e-7,6,9e-7)])
+def test_wire_memory_plan_matches_allocations_across_partial_patches(spacing,patch,length):
+    adapter=os.environ.get("ELECTRONSIM_TEST_DEVICE")
+    if not adapter or adapter=="auto":
+        pytest.skip("requires an explicit Vulkan adapter")
+    geometry=dict(spacing=spacing,gate_length=length,height=5.1e-7,width=7.3e-7)
+    controls=dict(device=adapter,linear_solver="gmres",patch_size=patch,profile=True)
+    spec=dict(temperature=300.,structure=dict(wire=geometry),controls=controls,bias=[dict(drain=.001)])
+    size=device.volume_solver_bytes(spec)
+    profile=device.run(spec).run_profile()
+    buffers=profile["device_buffers"]
+    # The final readback contains the full coupled solution, count and status.
+    # The aligned basis is exactly 33 vectors plus at most eight padding bytes.
+    rows=buffers["coupled.arnoldi"]//(33*8)
+    assert size==sum(buffers.values())+rows*8+12

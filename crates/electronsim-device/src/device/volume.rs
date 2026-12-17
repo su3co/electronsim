@@ -168,7 +168,7 @@ impl Default for Wire {
 }
 
 impl Wire {
-    pub fn build(&self) -> Result<Device> {
+    pub(crate) fn axes(&self) -> Result<[Vec<f64>;3]> {
         ensure!([self.gate_length,self.extension,self.width,self.height,self.oxide_thickness,self.channel_doping,
             self.well_doping,self.junction_spread,self.spacing].iter().all(|v| v.is_finite() && *v>0.) &&
             self.gate_barrier.is_finite(),"wire dimensions, spacing and dopings must be positive and finite");
@@ -177,7 +177,13 @@ impl Wire {
         let axis=|breaks:&[f64]| super::graded(breaks,&[],1.,self.spacing);
         let x=axis(&[0.,left,right,right+left]);
         let cross=|size:f64| axis(&[-self.oxide_thickness,0.,size,size+self.oxide_thickness]);
-        let (y,z)=(cross(self.height),cross(self.width));
+        Ok([x,cross(self.height),cross(self.width)])
+    }
+
+    pub fn build(&self) -> Result<Device> {
+        let [x,y,z]=self.axes()?;
+        let left=self.extension;
+        let right=left+self.gate_length;
         let (nx,ny,nz)=(x.len(),y.len(),z.len());
         let mut contacts=vec![
             Contact {name:"source".into(),nodes:vec![],barrier:None},

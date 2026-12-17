@@ -79,6 +79,14 @@ fn neighbors(n:usize,edges:impl Iterator<Item=(usize,usize)>+Clone) -> Graph {
     Graph {offsets:ends,columns}
 }
 
+pub(super) fn band_width(n:usize,edges:&[(usize,usize)]) -> usize {
+    let graph=neighbors(n,edges.iter().copied());
+    let order=bandwidth_order(&(0..n).collect::<Vec<_>>(),&graph,&mut vec![false;n]);
+    let mut positions=vec![0;n];
+    for (i,row) in order.into_iter().enumerate() {positions[row]=i;}
+    edges.iter().map(|&(i,j)|positions[i].abs_diff(positions[j])).max().unwrap_or(0)
+}
+
 fn append(index:&mut Vec<u32>,slot:usize,words:impl IntoIterator<Item=u32>) {
     index[slot]=index.len() as u32;
     index.extend(words);

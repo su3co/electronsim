@@ -3,6 +3,7 @@
 //! rotations and convergence decisions stay on the selected adapter.
 mod pattern;
 mod front;
+mod wire;
 mod profile;
 use profile::{Dispatch,Timings};
 use super::{Api,Gpu,bytes_of};
@@ -36,6 +37,13 @@ impl VolumeDevice {
                 && rows.div_ceil(128)<=limits.max_compute_workgroups_per_dimension as usize)
                 .then(||format!("vulkan:{index}"))
         })
+    }
+
+    fn check_factor_bytes(&self,bytes:u64) -> Result<()> {
+        let page=page_bytes(&self.gpu);
+        ensure!(bytes<=page*self.factor_pages as u64,
+            "patch factors need {bytes} bytes on {} ({} bindings of {page} bytes)",self.gpu.info.name,self.factor_pages);
+        Ok(())
     }
 
     pub fn open(name:&str) -> Result<Arc<Self>> {
@@ -110,19 +118,23 @@ impl VolumeMatrix {
     }
 
     fn buffer_sizes(dev:&VolumeDevice,p:&Pattern,groups:Option<&[usize]>,plan:&Layout) -> Result<Vec<u64>> {
-        let n=p.n as u64;
+        Self::sizes(dev,p.n,plan.patches as usize,plan.fields as usize,p.len()+plan.coarse_entries,plan.index.len(),
+            plan.factors as u64,plan.front.as_ref().map_or(0,|f|f.work),groups.is_some())
+    }
+
+    fn sizes(dev:&VolumeDevice,rows:usize,patches:usize,fields:usize,entries:usize,index:usize,factors:u64,front_work:usize,iterative:bool) -> Result<Vec<u64>> {
+        let n=rows as u64;
         let gpu=&dev.gpu;
         let page_bytes=page_bytes(gpu);
-        let factor_bytes=plan.factors as u64*8;
-        ensure!(factor_bytes<=page_bytes*dev.factor_pages as u64,
-            "patch factors need {factor_bytes} bytes on {} ({} bindings of {page_bytes} bytes)",gpu.info.name,dev.factor_pages);
-        let mut sizes=vec![plan.index.len() as u64*4,(p.len()+plan.coarse_entries) as u64*8,factor_bytes.min(page_bytes),
-            (4*n+u64::from(plan.fields)+plan.front.as_ref().map_or(0,|f|f.work as u64))*8,if groups.is_some(){33*n*8}else{16},if groups.is_some(){(1221+33*u64::from(tiles(n)))*8}else{1187*8},4+INDIRECT_BYTES];
+        let factor_bytes=factors*8;
+        dev.check_factor_bytes(factor_bytes)?;
+        let mut sizes=vec![index as u64*4,entries as u64*8,factor_bytes.min(page_bytes),
+            (4*n+fields as u64+front_work as u64)*8,if iterative {33*n*8}else{16},if iterative {(1221+33*u64::from(tiles(n)))*8}else{1187*8},4+INDIRECT_BYTES];
         for (name,&size) in ["topology","Jacobian","patch and coarse factors","vectors","Arnoldi basis","Hessenberg matrix","status"].iter().zip(&sizes) {
             ensure!(size.next_multiple_of(16)<=gpu.info.max_buffer,
                 "{name} needs {size} bytes on {}, storage binding limit {} bytes",gpu.info.name,gpu.info.max_buffer);
         }
-        ensure!(n.div_ceil(128)<=u64::from(gpu.info.max_workgroups) && plan.patches<gpu.info.max_workgroups,"volume exceeds compute dispatch limits on {}",gpu.info.name);
+        ensure!(n.div_ceil(128)<=u64::from(gpu.info.max_workgroups) && patches<(gpu.info.max_workgroups as usize),"volume exceeds compute dispatch limits on {}",gpu.info.name);
         for page in 1..dev.factor_pages {
             sizes.push(factor_bytes.saturating_sub(page as u64*page_bytes).min(page_bytes));
         }
