@@ -444,13 +444,22 @@ fn block_substitution(lane:u32,size:u32,bw:u32,base:u32,vecbase:u32) {
     }
 }
 
+// On large-binding adapters every admitted frontal plan fits in the
+// first factor buffer. Let those kernels use a single storage access.
+fn front_lu(i:u32)->f64 {
+    if FRONT_IN_ONE_PAGE || i<FACTOR_PAGE_SIZE {return lu[i];}
+    return get_lu(i);
+}
+fn write_front_lu(i:u32,x:f64) {
+    if FRONT_IN_ONE_PAGE || i<FACTOR_PAGE_SIZE {lu[i]=x;} else {set_lu(i,x);}
+}
 fn front_desc(id:u32)->u32 {return idx[7]+8u*id;}
 fn front_read(base:u32,size:u32,slot:u32)->f64 {
     if size<=32u {return window[slot];}
-    return get_lu(base+slot);
+    return front_lu(base+slot);
 }
 fn front_write(base:u32,size:u32,slot:u32,x:f64) {
-    if size<=32u {window[slot]=x;} else {set_lu(base+slot,x);}
+    if size<=32u {window[slot]=x;} else {write_front_lu(base+slot,x);}
 }
 fn front_barrier(size:u32) {
     if size<=32u {workgroupBarrier();} else {storageBarrier();}
@@ -465,16 +474,49 @@ fn front_assemble(@builtin(workgroup_id) id:vec3<u32>,@builtin(num_workgroups) d
     let r=idx[spec+1u]+lane.x;let c=idx[spec+2u]+lane.y;
     if r>=size || c>=size {return;}
     let slot=idx[d]+c*size+r;
-    var x=get_lu(slot);
+    var x=front_lu(slot);
     let kids=idx[d+5u];
     for(var k=0u;k<idx[d+6u];k++) {
         let child=front_desc(idx[kids+2u*k]);
         let cs=idx[child+1u];let cw=idx[child+2u];
         let map=idx[kids+2u*k+1u]+cs-cw;
         let i=idx[map+r];let j=idx[map+c];
-        if i<cs && j<cs {x+=get_lu(idx[child]+j*cs+i);}
+        if i<cs && j<cs {x+=front_lu(idx[child]+j*cs+i);}
     }
-    set_lu(slot,x);
+    write_front_lu(slot,x);
+}
+
+// One group factors the diagonal (at most 16 pivots) in shared memory.
+// Each remaining row of L and column of U then solves independently
+// against that tile, reading and writing each global panel entry once.
+fn front_panels(base:u32,size:u32,w:u32,lane:u32) {
+    for(var i=lane;i<w*w;i+=128u) {window[i]=front_lu(base+(i/w)*size+i%w);}
+    workgroupBarrier();
+    for(var k=0u;k<w;k++) {
+        let pivot=window[k*w+k];
+        if lane==0u && (bad(pivot) || pivot==0.0lf) {atomicStore(&ctl[0],2u);}
+        let tail=w-k-1u;
+        if lane<tail {window[k*w+k+1u+lane]/=pivot;}
+        workgroupBarrier();
+        for(var t=lane;t<tail*tail;t+=128u) {
+            let r=k+1u+t%tail;let c=k+1u+t/tail;
+            window[c*w+r]-=window[k*w+r]*window[c*w+k];
+        }
+        workgroupBarrier();
+    }
+    for(var i=lane;i<w*w;i+=128u) {write_front_lu(base+(i/w)*size+i%w,window[i]);}
+    for(var r=w+lane;r<size;r+=128u) {
+        var lower:array<f64,16>;var upper:array<f64,16>;
+        for(var k=0u;k<w;k++) {
+            var a=front_lu(base+k*size+r);var b=front_lu(base+r*size+k);
+            for(var j=0u;j<k;j++) {
+                a-=lower[j]*window[k*w+j];
+                b-=window[j*w+k]*upper[j];
+            }
+            lower[k]=a/window[k*w+k];upper[k]=b;
+            write_front_lu(base+k*size+r,lower[k]);write_front_lu(base+r*size+k,b);
+        }
+    }
 }
 
 @compute @workgroup_size(128)
@@ -482,7 +524,7 @@ fn front_factor(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_in
     let d=front_desc(idx[p.first+id.x]);
     let base=idx[d];let size=idx[d+1u];let w=idx[d+2u];
     if size<=32u {
-        for(var s=lane;s<size*size;s+=128u) {window[s]=get_lu(base+s);}
+        for(var s=lane;s<size*size;s+=128u) {window[s]=front_lu(base+s);}
         workgroupBarrier();
     }
     let kids=idx[d+5u];
@@ -492,36 +534,32 @@ fn front_factor(@builtin(workgroup_id) id:vec3<u32>,@builtin(local_invocation_in
         for(var s=lane;s<tail*tail;s+=128u) {
             let r=s%tail;let c=s/tail;
             let pos=idx[map+c]*size+idx[map+r];
-            front_write(base,size,pos,front_read(base,size,pos)+get_lu(cb+(c+cw)*cs+r+cw));
+            front_write(base,size,pos,front_read(base,size,pos)+front_lu(cb+(c+cw)*cs+r+cw));
         }
         front_barrier(size);
     }
-    for(var k=0u;k<w;k++) {
-        let pivot=front_read(base,size,k*size+k);
-        if lane==0u && (bad(pivot) || pivot==0.0lf) {atomicStore(&ctl[0],2u);}
-        let tail=size-k-1u;
-        for(var i=lane;i<tail;i+=128u) {
-            let slot=k*size+k+1u+i;
-            front_write(base,size,slot,front_read(base,size,slot)/pivot);
-        }
-        front_barrier(size);
-        let tiled=size>=64u && size-w>=32u;
-        let panel=w-k-1u;
-        let left=panel*tail;
-        let entries=select(tail*tail,left+panel*(size-w),tiled);
-        for(var s=lane;s<entries;s+=128u) {
-            var r=k+1u+s%tail;var c=k+1u+s/tail;
-            if tiled && s>=left {
-                r=k+1u+(s-left)%panel;
-                c=w+(s-left)/panel;
+    if size>=64u {
+        front_panels(base,size,w,lane);
+    } else {
+        for(var k=0u;k<w;k++) {
+            let pivot=front_read(base,size,k*size+k);
+            if lane==0u && (bad(pivot) || pivot==0.0lf) {atomicStore(&ctl[0],2u);}
+            let tail=size-k-1u;
+            for(var i=lane;i<tail;i+=128u) {
+                let slot=k*size+k+1u+i;
+                front_write(base,size,slot,front_read(base,size,slot)/pivot);
             }
-            let value=front_read(base,size,c*size+r)-front_read(base,size,k*size+r)*front_read(base,size,c*size+k);
-            front_write(base,size,c*size+r,value);
+            front_barrier(size);
+            for(var s=lane;s<tail*tail;s+=128u) {
+                let r=k+1u+s%tail;let c=k+1u+s/tail;
+                let value=front_read(base,size,c*size+r)-front_read(base,size,k*size+r)*front_read(base,size,c*size+k);
+                front_write(base,size,c*size+r,value);
+            }
+            front_barrier(size);
         }
-        front_barrier(size);
     }
     if size<=32u {
-        for(var s=lane;s<size*size;s+=128u) {set_lu(base+s,window[s]);}
+        for(var s=lane;s<size*size;s+=128u) {write_front_lu(base+s,window[s]);}
     }
     // At a Newton step the right-hand side is already available. Its
     // forward solve follows the same tree as factorization and a parent
@@ -543,13 +581,13 @@ fn front_update(@builtin(workgroup_id) id:vec3<u32>,@builtin(num_workgroups) dim
     let base=idx[d];let size=idx[d+1u];let w=idx[d+2u];
     let r=idx[spec+1u]+lane.x;let c=idx[spec+2u]+lane.y;
     let slot=lane.x+16u*lane.y;
-    if r<size && lane.y<w {left_tile[slot]=get_lu(base+lane.y*size+r);}
-    if c<size && lane.x<w {right_tile[slot]=get_lu(base+c*size+lane.x);}
+    if r<size && lane.y<w {left_tile[slot]=front_lu(base+lane.y*size+r);}
+    if c<size && lane.x<w {right_tile[slot]=front_lu(base+c*size+lane.x);}
     workgroupBarrier();
     if r<size && c<size {
-        var x=get_lu(base+c*size+r);
+        var x=front_lu(base+c*size+r);
         for(var k=0u;k<w;k++) {x-=left_tile[lane.x+16u*k]*right_tile[k+16u*lane.y];}
-        set_lu(base+c*size+r,x);
+        write_front_lu(base+c*size+r,x);
     }
 }
 
@@ -588,7 +626,7 @@ fn front_forward(d:u32,rhs_base:u32,lane:u32,lanes:u32) {
     }
     for(var k=0u;k<w;k++) {
         let x=rhs_get(fits,work,k);
-        for(var i=k+1u+lane;i<size;i+=lanes) {rhs_set(fits,work,i,rhs_get(fits,work,i)-get_lu(base+k*size+i)*x);}
+        for(var i=k+1u+lane;i<size;i+=lanes) {rhs_set(fits,work,i,rhs_get(fits,work,i)-front_lu(base+k*size+i)*x);}
         rhs_barrier(fits);
     }
     if fits {
@@ -613,14 +651,14 @@ fn front_substitute(@builtin(workgroup_id) id:vec3<u32>,@builtin(num_workgroups)
     } else {
         for(var i=lane;i<w;i+=64u) {
             var x=v[work+i];
-            for(var c=w;c<size;c++) {x-=get_lu(base+c*size+i)*v[rhs_base+p.n+idx[vars+c]];}
+            for(var c=w;c<size;c++) {x-=front_lu(base+c*size+i)*v[rhs_base+p.n+idx[vars+c]];}
             rhs_set(fits,work,i,x);
         }
         rhs_barrier(fits);
         for(var j=w;j>0u;j--) {
-            let k=j-1u;let x=rhs_get(fits,work,k)/get_lu(base+k*size+k);
+            let k=j-1u;let x=rhs_get(fits,work,k)/front_lu(base+k*size+k);
             if lane==0u {v[rhs_base+p.n+first+k]=x;}
-            for(var i=lane;i<k;i+=64u) {rhs_set(fits,work,i,rhs_get(fits,work,i)-get_lu(base+k*size+i)*x);}
+            for(var i=lane;i<k;i+=64u) {rhs_set(fits,work,i,rhs_get(fits,work,i)-front_lu(base+k*size+i)*x);}
             rhs_barrier(fits);
         }
     }

@@ -67,7 +67,8 @@ impl VolumeDevice {
         // A storage binding can be much smaller than device memory. Factor
         // pages span bindings; the same pivot indices still address the LU.
         let factor_pages=(gpu.info.max_storage_buffers as usize-6).min(4);
-        let mut source=SHADER.replace("FACTOR_PAGE_SIZE",&format!("{}u",page_bytes(&gpu)/8));
+        let mut source=SHADER.replace("FACTOR_PAGE_SIZE",&format!("{}u",page_bytes(&gpu)/8))
+            .replace("FRONT_IN_ONE_PAGE",if front::MAX_FACTORS<=page_bytes(&gpu)/8 {"true"} else {"false"});
         let mut declarations=String::new();
         let mut read=String::new();
         let mut write=String::new();

@@ -6,6 +6,8 @@ use anyhow::Result;
 use electronsim_core::sparse::Pattern;
 use std::collections::BTreeSet;
 
+pub(super) const MAX_FACTORS:u64=1<<27;
+
 pub(super) struct Fronts {
     pub levels:Vec<(u32,u32)>, pub assembly:Vec<(u32,u32)>, pub updates:Vec<(u32,u32)>, pub work:usize,
     pub factor_bytes:u64, pub assembly_bytes:u64, pub update_bytes:u64, pub forward_bytes:u64, pub backward_bytes:u64,
@@ -51,7 +53,7 @@ impl Fronts {
             let size=variables.len();
             // Retain the band solver for structures whose dense frontal
             // workspace would exceed one GiB or the shader index range.
-            if size>4096 || factors as u64+(size as u64).pow(2)>1<<27 {return Ok(None);}
+            if size>4096 || factors as u64+(size as u64).pow(2)>MAX_FACTORS {return Ok(None);}
             owner[first..=last].fill(fronts.len());
             fronts.push(Front {first,width,variables,children:vec![],level:0,base:factors,vector:workspace});
             factors+=size*size;
@@ -89,8 +91,9 @@ impl Fronts {
             // A front has at most sixteen pivots. Factor its two panels in
             // one group, then distribute the trailing product across tiles.
             let tail=rows-width;
-            let tiled=rows>=64 && tail>=32;
+            let tiled=rows>=64;
             if tiled {
+                factor_bytes+=16*width*width+32*width*tail;
                 for col in (f.width..f.variables.len()).step_by(16) {
                     for row in (f.width..f.variables.len()).step_by(16) {
                         tiles[f.level].extend([id as u32,row as u32,col as u32]);
@@ -143,9 +146,8 @@ impl Fronts {
                 f.first as u32,vars as u32,kids as u32,f.children.len() as u32,f.vector as u32]);
             for i in 1..=f.width {
                 let tail=(size-i) as u64;
-                if rows>32 {
-                    let trailing=if tiled {(rows-width).pow(2)} else {0};
-                    factor_bytes+=8+16*tail+32*(tail*tail-trailing);
+                if rows>32 && !tiled {
+                    factor_bytes+=8+16*tail+32*tail*tail;
                 }
                 forward_bytes+=if local_rhs {8*tail} else {24*tail};
             }
