@@ -865,7 +865,10 @@ impl Simulation {
             let (f, g) = occupation(z.v);
             z.chain(total * f, -total * g)
         };
-        let mobile=if self.sheet_reservoir || self.empty_dot.get(i)==Some(&true) {Dual::c(0.)} else {free(1)-free(0)};
+        // Ohmic ends impose the neutral potential of the bulk doped contact.
+        // Retain its compensating carriers in the terminal Gauss charge.
+        let depleted=self.contact_of[i]==NONE && (self.sheet_reservoir || self.empty_dot.get(i)==Some(&true));
+        let mobile=if depleted {Dual::c(0.)} else {free(1)-free(0)};
         mobile + ionised(0, self.device.donors[i]) - ionised(1, self.device.acceptors[i])
     }
 
@@ -873,7 +876,7 @@ impl Simulation {
     /// including its share of each adjoining Si/oxide face.
     fn box_charge(&self, i: usize, psi: f64) -> Dual<3> {
         let mut charge = self.charge(i, psi) * self.geometry.area[i];
-        if self.sheet_reservoir && !self.empty_dot[i] && self.geometry.interface_length[i]>0. {
+        if self.sheet_reservoir && self.contact_of[i]==NONE && !self.empty_dot[i] && self.geometry.interface_length[i]>0. {
             let energy=Dual::var(psi,0)-Dual::var(self.state.phi[0][i],1);
             let vt=self.material.vt;
             let eta=energy.v/vt;

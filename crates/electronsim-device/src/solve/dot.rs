@@ -182,6 +182,23 @@ mod tests {
     use crate::solve::{Controls,LinearSolver};
 
     #[test]
+    fn the_sheet_terminates_in_neutral_bulk_ohmic_contacts() {
+        let dot=QuantumDot {reservoir:crate::device::Reservoir::Sheet,..Default::default()};
+        let mut sim=Simulation::new(dot.build().unwrap(),Material::silicon(4.2,&Physics::default()).unwrap(),
+            Controls {carriers:Some("none".into()),device:"cpu".into(),..Default::default()}).unwrap();
+        sim.set_empty_dot(&dot).unwrap();
+        sim.hold_contacts();
+        for c in &sim.device.contacts {
+            if c.barrier.is_some() {continue;}
+            for &i in &c.nodes {
+                let charge=sim.box_charge(i,sim.state.psi[i]).v;
+                let donors=sim.device.donors[i]*sim.geometry.area[i];
+                assert!(charge.abs()<1e-8*donors,"uncompensated contact charge {charge} for {donors} donors");
+            }
+        }
+    }
+
+    #[test]
     fn a_uniform_gated_sheet_has_oxide_and_quantum_capacitance_in_series() {
         // Periodicity follows from the uniform metal and insulating side faces.
         // Use the gate flux from two independent nonlinear Poisson solutions.
