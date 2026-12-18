@@ -141,8 +141,8 @@ def angus_dot(states,voltages):
           f"empty U={1000*r.charging_energies()[0,0,0]:.5f} meV. Measured 2–4 meV, 0.30.", flush=True)
 
     if len(voltages) == 3:
-        mu = np.diff(r.island_total_energies(),axis=1)[:,1]
-        print(f"Angus full plunger derivative {-(mu[2]-mu[1])/(voltages[2]-voltages[1]):.6f}", flush=True)
+        alpha = r.island_lever_arms("plunger", between=(1,2))
+        print(f"Angus full plunger derivative {alpha:.6f}", flush=True)
     return r
 
 
@@ -265,6 +265,50 @@ def diamond_height():
         assert abs(height/expected-1)<.01
 
 
+def spin_spectrum():
+    # Thermal conductance peaks resolve the ordered spin-valley sublevels.
+    b = dict(plunger=.17,barrier_left=.07,barrier_right=.07,lead_left=.19,lead_right=.19)
+    r = device.quantum_dot(.1,[b],states=1)
+    u, ag = r.charging_energies()[0,0,0], r.lever_arms("plunger")[0,0]
+    g, field, valley = 1.8, 2., .00035
+    z = g*5.7883818e-5*field
+    offsets = np.sort([-.5*z,.5*z,valley-.5*z,valley+.5*z])
+    kt = 8.617333262e-5*r.temperature
+    for n,offset in enumerate(offsets):
+        predicted = r.levels()[0,0]+n*u+offset
+        energies = predicted+np.linspace(-2*kt,2*kt,101)
+        gates = b["plunger"]+energies/ag
+        curve = device.diamonds(r,gates,[0],rates=(1e6,1e6),magnetic_field=field,g_factor=g,valley_splitting=valley)
+        peak = energies[np.argmax(curve["conductance"][0])]
+        print(f"N={n+1} measured peak {1000*peak:.6f} meV vs {1000*predicted:.6f} meV")
+        assert abs(peak-predicted)<.05*kt
+
+
+def exchange_sweep():
+    b = dict(left=.19,right=.19,barrier=.055,lead_left=.16,lead_right=.16,barrier_left=.07,barrier_right=.07)
+    r = device.quantum_dot(4.2,[b],double=True)
+    u,t = r.charging_energies()[0],r.tunnel_couplings()[0]
+    mutual = (u[1,0]+u[0,1])/2
+    delta = np.linspace(-1.25,1.25,101)*(u[0,0]-mutual)
+    j = device.exchange_energy(r,delta)
+    # For the triplet minus singlet matrix, center the characteristic
+    # cubic at the trace/3. Its largest real root is the spin gap.
+    a,d = mutual-u[0,0]-delta,mutual-u[1,1]+delta
+    center = (a+d)/3
+    a,d = a-center,d-center
+    k2 = 2*t*t
+    scale = np.sqrt((a*a+center*center+d*d+4*k2)/6)
+    det = -a*center*d-k2*(a+d)
+    angle = np.arccos(np.clip(det/(2*scale**3),-1,1))/3
+    exact = center+2*scale*np.cos(angle)
+    print("detuning (meV)    J (µeV)")
+    for i in (0,10,30,50,70,90,100):
+        print(f"{delta[i]*1000:10.5f}    {j[i]*1e6:12.6g}")
+    print(f"t={t*1e6:.6g} µeV, U_L/U_R/mutual={1000*u[0,0]:.6g}/{1000*u[1,1]:.6g}/{1000*mutual:.6g} meV, "
+          f"worst closed-form difference {max(abs(j-exact)):.3g} eV")
+    np.testing.assert_allclose(j,exact,rtol=1e-8,atol=1e-14)
+
+
 def plot_maps(path):
     import matplotlib.pyplot as plt
     from matplotlib.colors import ListedColormap, SymLogNorm
@@ -295,7 +339,7 @@ def plot_maps(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=["harmonic","rotated","splitting","cost","barrier","refinement","measured","island","stability","transport","diamonds","maps"])
+    parser.add_argument("case", choices=["harmonic","rotated","splitting","cost","barrier","refinement","measured","island","stability","transport","diamonds","spin","exchange","maps"])
     parser.add_argument("--mesh", type=int, nargs="+")
     parser.add_argument("--output", default="cryo_dot.png", help="figure path for maps (requires matplotlib)")
     args = parser.parse_args()
@@ -313,6 +357,10 @@ def main():
         double_well()
     elif args.case == "maps":
         plot_maps(args.output)
+    elif args.case == "spin":
+        spin_spectrum()
+    elif args.case == "exchange":
+        exchange_sweep()
     elif args.case == "stability":
         stability()
     elif args.case == "diamonds":

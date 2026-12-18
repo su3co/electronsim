@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Dot stability, sequential transport and diamonds resolve Zeeman and input valley splittings. Double dots expose the two-electron Hubbard exchange versus detuning.
+
 - Confined orbitals use sparse Cholesky in general geometries. Gate-aligned mesh grading supports tunnel-coupling refinement and Richardson estimates.
 
 - Fixed-number Hartree islands return relaxed energies, box charges and transition lever arms. A floating metal disk uses the same screened electrostatics.

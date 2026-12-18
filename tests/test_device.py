@@ -1008,3 +1008,73 @@ def test_rotated_oscillator_converges_on_the_general_hamiltonian():
         levels = device.confined_states(axes,band,masses=mass,states=6).levels()[0]
         errors.append(max(abs(levels/ideal-1)))
     assert errors[1] < .026 and 1.9 < np.log(errors[0]/errors[1])/np.log(20/14) < 2.2
+
+
+def test_spin_valley_transport_equals_an_explicit_spectrum_and_repeats_orbital_rates():
+    levels = np.array([0.,.001])
+    field,g,valley = 2.,1.8,.00035
+    dz = 5.7883818e-5*field*g/2
+    offsets = np.array([-dz,dz,valley-dz,valley+dz])
+    rates = np.array([[1e6,4e6],[2e6,3e6]])
+    args = (.006,1.,[0.,.006,.012],[-.001,0.,.002])
+    calc = device.sequential_tunnelling(levels,*args,rates=rates,magnetic_field=-field,g_factor=g,valley_splitting=valley)
+    ref = device.sequential_tunnelling((levels[:,None]+offsets).ravel(),*args,rates=np.repeat(rates,4,axis=1))
+    for key in calc:
+        np.testing.assert_allclose(calc[key],ref[key],rtol=1e-9,atol=1e-30)
+
+
+def test_stability_fills_the_lower_spin_and_then_both_valleys():
+    b = dict(left=.19,right=.19,barrier=.055,lead_left=.16,lead_right=.16,barrier_left=.07,barrier_right=.07)
+    r = device.quantum_dot(.1,[b],double=True)
+    a = np.column_stack([r.lever_arms(g)[0] for g in ("left","right")])
+    e = r.points[0]["site_energies"]
+    u = r.charging_energies()[0,0,0]
+    field,valley = 1.,.00025
+    dz = 5.7883818e-5*field
+    for count,energy in [(0,2*dz),(1,dz/2),(2,-u-2*dz),(3,-2*u-valley),(4,-3*u-valley-2*dz)]:
+        left,right = np.array([b["left"],b["right"]])+np.linalg.solve(a,e-np.array([energy,.1]))
+        charge = device.stability_diagram(r,[left],[right],magnetic_field=field,valley_splitting=valley)
+        np.testing.assert_array_equal(charge[0,0],[count,0])
+
+
+def test_hubbard_exchange_equals_the_two_electron_fock_space_gap():
+    from itertools import combinations
+    b = dict(left=.19,right=.185,barrier=.055,lead_left=.16,lead_right=.16,barrier_left=.07,barrier_right=.07)
+    r = device.quantum_dot(4.2,[b],double=True)
+    t = r.tunnel_couplings()[0]
+    u = r.charging_energies()[0]
+    v = (u[0,1]+u[1,0])/2
+    states = [sum(1 << i for i in pair) for pair in combinations(range(4),2)]
+    for delta in [-.030,-.011,0.,.008,.030]:
+        h = np.zeros((6,6))
+        for j,state in enumerate(states):
+            left = (state & 3).bit_count()
+            right = 2-left
+            h[j,j] = delta*(left-right)/2 + (left==2)*u[0,0] + (right==2)*u[1,1] + left*right*v
+            for i in range(4):
+                dest = i^2
+                if state & (1<<i) and not state & (1<<dest):
+                    parity = (state >> (min(i,dest)+1)) & 1
+                    moved = state^(1<<i)^(1<<dest)
+                    h[states.index(moved),j] = -t*(-1)**parity
+        np.testing.assert_allclose(device.exchange_energy(r,delta), v-np.linalg.eigvalsh(h)[0],atol=1e-14)
+    np.testing.assert_allclose(device.exchange_energy(r), device.exchange_energy(r,-np.diff(r.points[0]["site_energies"])[0]))
+
+
+def test_a_spin_field_sweep_keeps_its_two_states_through_zero():
+    args = ([0.],.004,1.,[-.0001,.004],[0.,.0001])
+    legacy_spin = device.sequential_tunnelling(*args,rates=(1e6,2e6),degeneracy=2)
+    zero = device.sequential_tunnelling(*args,rates=(1e6,2e6),magnetic_field=0.)
+    np.testing.assert_array_equal(zero["conductance"],legacy_spin["conductance"])
+    with pytest.raises(ValueError,match="divisible by 4"):
+        device.sequential_tunnelling(*args,rates=(1e6,2e6),valley_splitting=.0002,degeneracy=2)
+
+
+def test_island_lever_arm_can_include_basis_and_screening_changes():
+    b = dict(plunger=.17,barrier_left=.07,barrier_right=.07,lead_left=.19,lead_right=.19)
+    r = device.quantum_dot(.1,[b,dict(plunger=.17001),dict(lead_left=.18)],states=3,island=dict(electrons=2))
+    e = r.island_total_energies()
+    expected = ((e[0,2]-e[0,1])-(e[1,2]-e[1,1]))/1e-5
+    np.testing.assert_allclose(r.island_lever_arms("plunger",between=(0,1)),expected,rtol=1e-10)
+    with pytest.raises(ValueError,match="only"):
+        r.island_lever_arms("plunger",between=(0,2))

@@ -8,6 +8,7 @@ import numpy as np
 
 _Q = 1.602176634e-19
 _KB = 8.617333262e-5
+_MU_B = 5.7883818e-5  # eV/T
 
 
 def _axis(values, name):
@@ -17,21 +18,37 @@ def _axis(values, name):
     return axis
 
 
-def _multiplicity(degeneracy):
-    copies = operator.index(degeneracy)
+def _state_offsets(degeneracy, default, magnetic_field, g_factor, valley_splitting):
+    field = 0. if magnetic_field is None else magnetic_field
+    if not np.isfinite([field, g_factor]).all():
+        raise ValueError("magnetic field and g factor must be finite")
+    if valley_splitting is not None and (not np.isfinite(valley_splitting) or valley_splitting < 0):
+        raise ValueError("valley splitting must be finite and nonnegative")
+    resolved = magnetic_field is not None or valley_splitting is not None
+    minimum = 4 if valley_splitting is not None else 2
+    copies = (minimum if resolved else default) if degeneracy is None else operator.index(degeneracy)
     if copies < 1:
         raise ValueError("orbital degeneracy must be a positive integer")
-    return copies
+    if not resolved:
+        return np.zeros(copies)
+    if copies % minimum:
+        raise ValueError(f"resolved spectrum needs a multiplicity divisible by {minimum}")
+    zeeman = abs(g_factor*field)*_MU_B/2
+    spin = np.array([-zeeman, zeeman])
+    levels = spin if valley_splitting is None else np.concatenate((spin, spin+valley_splitting))
+    return np.repeat(np.sort(levels), copies//minimum)
 
 
-def stability_diagram(result, left, right, *, point=0, degeneracy=2):
+def stability_diagram(result, left, right, *, point=0, degeneracy=None, magnetic_field=None,
+                      g_factor=2., valley_splitting=None):
     """Ground-state electron counts (right voltage, left voltage, site) at equilibrium.
-    Each localized orbital can hold 'degeneracy' electrons. The site energies,
+    Site energies acquire spin and optional valley offsets in eV. The
     screened interaction matrix and lever arms are frozen at the reference bias.
     Both voltage axes are absolute plunger voltages in V.
     """
     left, right = _axis(left, "left"), _axis(right, "right")
-    copies = _multiplicity(degeneracy)
+    offsets = _state_offsets(degeneracy, 2, magnetic_field, g_factor, valley_splitting)
+    shells = np.r_[0.,np.cumsum(offsets)]
     u = result.charging_energies()[point]
     if u.shape != (2,2):
         raise ValueError("charge stability needs a double dot")
@@ -44,9 +61,9 @@ def stability_diagram(result, left, right, *, point=0, degeneracy=2):
     site = site - (left[None,:,None]-v["left"])*a[:,0] - (right[:,None,None]-v["right"])*a[:,1]
     ground = np.full(site.shape[:-1], np.inf)
     charge = np.zeros(site.shape, dtype=int)
-    for l in range(copies+1):
-        for r in range(copies+1):
-            energy = l*site[...,0]+r*site[...,1]+u[0,0]*l*(l-1)/2+u[1,1]*r*(r-1)/2+u[0,1]*l*r
+    for l in range(len(shells)):
+        for r in range(len(shells)):
+            energy = shells[l]+shells[r]+l*site[...,0]+r*site[...,1]+u[0,0]*l*(l-1)/2+u[1,1]*r*(r-1)/2+u[0,1]*l*r
             lower = energy < ground
             ground[lower] = energy[lower]
             charge[lower] = (l,r)
@@ -73,7 +90,8 @@ def _canonical(levels, kt):
 
 
 def sequential_tunnelling(levels, charging_energy, temperature, gate, drain, *, rates,
-                          alpha_gate=1., alpha_drain=0., source=0., degeneracy=1):
+                          alpha_gate=1., alpha_drain=0., source=0., degeneracy=None,
+                          magnetic_field=None, g_factor=2., valley_splitting=None):
     """Charge master equation with rapid thermalization within each charge sector.
     Levels (eV) refer to zero gate and drain. Adding electron N+1 costs its
     orbital energy plus N*charging_energy. 'rates' are the source and drain
@@ -84,7 +102,8 @@ def sequential_tunnelling(levels, charging_energy, temperature, gate, drain, *, 
     levels, gate, drain = _axis(levels, "levels"), _axis(gate, "gate"), _axis(drain, "drain")
     if not np.isfinite([charging_energy, temperature, alpha_gate, alpha_drain, source]).all() or temperature<=0 or charging_energy<0:
         raise ValueError("supply positive temperature, nonnegative charging energy and finite voltages and lever arms")
-    copies = _multiplicity(degeneracy)
+    offsets = _state_offsets(degeneracy, 1, magnetic_field, g_factor, valley_splitting)
+    copies = len(offsets)
     if len(rates) != 2:
         raise ValueError("supply source and drain rates")
     source_rates, drain_rates = [np.broadcast_to(np.asarray(a,dtype=float), levels.shape) for a in rates]
@@ -95,7 +114,7 @@ def sequential_tunnelling(levels, charging_energy, temperature, gate, drain, *, 
         return dict(current=np.zeros(shape), conductance=np.zeros(shape))
     with np.errstate(divide="ignore"):
         gamma = [np.repeat(np.log(r), copies) for r in (source_rates,drain_rates)]
-    states = np.repeat(levels, copies)
+    states = (levels[:,None]+offsets).ravel()
     m = len(states)
     kt = _KB*temperature
     empty, occupied = _canonical(states, kt)
@@ -135,7 +154,8 @@ def sequential_tunnelling(levels, charging_energy, temperature, gate, drain, *, 
     return dict(current=current, conductance=conductance)
 
 
-def diamonds(result, gate, drain, *, rates, point=0, degeneracy=2):
+def diamonds(result, gate, drain, *, rates, point=0, degeneracy=None, magnetic_field=None,
+             g_factor=2., valley_splitting=None):
     """Single-dot current and differential conductance against absolute plunger
     and drain voltages. Other electrodes remain at the reference bias.
     """
@@ -145,5 +165,38 @@ def diamonds(result, gate, drain, *, rates, point=0, degeneracy=2):
     bias = result.points[point]["bias"]
     ag, ad = (result.lever_arms(c)[point,0] for c in ("plunger","drain"))
     energies = result.levels()[point]+ag*bias["plunger"]+ad*bias["drain"]
+    if degeneracy is None and valley_splitting is None:
+        degeneracy = 2
     return sequential_tunnelling(energies, u[0,0], result.temperature, gate, drain, rates=rates,
-                                 alpha_gate=ag, alpha_drain=ad, source=bias["source"], degeneracy=degeneracy)
+                                 alpha_gate=ag, alpha_drain=ad, source=bias["source"], degeneracy=degeneracy,
+                                 magnetic_field=magnetic_field, g_factor=g_factor, valley_splitting=valley_splitting)
+
+
+def exchange_energy(result, detuning=None, *, point=0):
+    """Two-electron triplet minus singlet ground energy (eV).
+    Detuning is the total left minus right site energy in eV. Omit it to
+    use the computed detuning. Tunnel and Coulomb integrals stay fixed.
+    """
+    u = result.charging_energies()[point]
+    if u.shape != (2,2):
+        raise ValueError("exchange requires a double dot")
+    if detuning is None:
+        left,right = result.points[point]["site_energies"]
+        detuning = left-right
+    delta = np.asarray(detuning,dtype=float)
+    if not np.isfinite(delta).all():
+        raise ValueError("detuning must be finite")
+    t = result.tunnel_couplings()[point]
+    mutual = (u[0,1]+u[1,0])/2
+    a,b = u[0,0]-mutual+delta, u[1,1]-mutual-delta
+    # Singlets (2,0), (1,1), (0,2), relative to the (1,1) triplet.
+    singlet = np.zeros((*delta.shape,3,3))
+    singlet[...,0,0],singlet[...,2,2] = a,b
+    singlet[...,0,1] = singlet[...,1,0] = singlet[...,2,1] = singlet[...,1,2] = np.sqrt(2.)*t
+    j = -np.linalg.eigvalsh(singlet)[...,0]
+    # Recover very small gaps through the secular equation. Subtraction
+    # near the singly occupied triplet costs precision for opaque barriers.
+    inside = (a>0) & (b>0) & (j < .1*np.minimum(a,b))
+    correction = (np.divide(t,a+j,out=np.zeros_like(j),where=inside)
+                  + np.divide(t,b+j,out=np.zeros_like(j),where=inside))
+    return np.where(inside,2*t*correction,j)

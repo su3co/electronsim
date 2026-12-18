@@ -28,9 +28,9 @@ import math
 import numpy as np
 
 from . import _core
-from ._dot_transport import diamonds, sequential_tunnelling, stability_diagram
+from ._dot_transport import diamonds, exchange_energy, sequential_tunnelling, stability_diagram
 
-__all__ = ["diamonds", "sequential_tunnelling", "stability_diagram", "quantum_dot", "confined_states", "run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "grid_spectrum", "Result"]
+__all__ = ["diamonds", "exchange_energy", "sequential_tunnelling", "stability_diagram", "quantum_dot", "confined_states", "run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "grid_spectrum", "Result"]
 
 
 class Result:
@@ -97,8 +97,23 @@ class Result:
         """Second differences of the relaxed island energies (eV), by bias."""
         return np.asarray([s["addition_energy"] for s in self._dot_values("island")])
 
-    def island_lever_arms(self, contact=None):
-        """Gate response of the N to N+1 transition in the screened basis."""
+    def island_lever_arms(self, contact=None, *, between=None):
+        """Response of the N to N+1 chemical potential to a gate.
+        The default holds the basis and screening fixed. With a contact and
+        between=(i,j), return the secant from two independently relaxed points.
+        All other contact voltages must agree at the two points.
+        """
+        if between is not None:
+            i,j = between
+            if contact not in self.contacts:
+                raise ValueError("select one contact for an island voltage difference")
+            vi,vj = self.points[i]["bias"],self.points[j]["bias"]
+            dv = vj[contact]-vi[contact]
+            if dv == 0 or any(vi[c] != vj[c] for c in self.contacts if c != contact):
+                raise ValueError("vary only the selected contact between the two bias points")
+            totals = self.island_total_energies()
+            mu = totals[:,2]-totals[:,1]
+            return -(mu[j]-mu[i])/dv
         values = np.asarray([s["lever_arms"] for s in self._dot_values("island")])
         return values if contact is None else values[:, self.contacts.index(contact)]
 
