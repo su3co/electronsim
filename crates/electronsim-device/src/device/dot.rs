@@ -6,15 +6,42 @@ use serde::{Deserialize,Serialize};
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct QuantumDot {
+    pub gate_layers:Vec<GateLayer>,
     pub double:bool, pub common_top:bool, pub states:usize, pub region:Option<[[f64;2];3]>,
     pub plunger_length:f64, pub gate_width:f64, pub barrier_length:f64, pub center_length:f64,
     pub gap:f64, pub lead_length:f64, pub margin:f64, pub oxide_thickness:f64, pub depth:f64,
     pub spacing:f64, pub vertical_spacing:f64, pub gate_barrier:f64, pub contact_doping:f64,
 }
 
+/// Each dielectric runs up from the previous plane (silicon for the first).
+/// Rectangles on its top face may extend up into the next slab.
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateLayer {
+    pub thickness:f64, pub permittivity:f64, pub gates:Vec<GatePatch>,
+}
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatePatch {
+    pub name:String, pub x:Option<[f64;2]>, pub z:Option<[f64;2]>,
+    #[serde(default)] pub metal_thickness:f64,
+}
+
+fn in_patch(coord:f64,bounds:Option<[f64;2]>) -> bool {
+    bounds.is_none_or(|[lo,hi]|lo<=coord && coord<=hi)
+}
+
+fn add_edges(mut breaks:Vec<f64>,extra:impl Iterator<Item=f64>,spacing:f64) -> Vec<f64> {
+    breaks.extend(extra);
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup_by(|a,b|(*a-*b).abs()<spacing*1e-10);
+    axis(&breaks,spacing)
+}
+
 impl Default for QuantumDot {
     fn default() -> Self {
-        Self {double:false,common_top:false,states:4,region:None,plunger_length:20e-7,gate_width:22e-7,
+        Self {gate_layers:vec![],double:false,common_top:false,states:4,region:None,plunger_length:20e-7,gate_width:22e-7,
             barrier_length:10e-7,center_length:12e-7,gap:3e-7,lead_length:15e-7,margin:8e-7,
             oxide_thickness:5e-7,depth:16e-7,spacing:3e-7,vertical_spacing:2e-7,gate_barrier:0.1,contact_doping:1e19}
     }
@@ -49,7 +76,7 @@ impl QuantumDot {
         ensure!([self.plunger_length,self.gate_width,self.barrier_length,self.center_length,self.lead_length,self.margin,
             self.oxide_thickness,self.depth,self.spacing,self.vertical_spacing,self.contact_doping].iter().all(|v|v.is_finite() && *v>0.)
             && self.gap.is_finite() && self.gap>=0. && self.gate_barrier.is_finite(),"invalid dot dimension, doping or gate barrier");
-        ensure!(self.gap>0. || self.common_top,"coplanar gate fingers need a positive gap");
+        ensure!(self.gap>0. || self.common_top || !self.gate_layers.is_empty(),"coplanar gate fingers need a positive gap");
         ensure!(!self.double || !self.common_top,"a double dot needs two independent plungers");
         ensure!(self.states>=if self.double {2} else {1},"too few dot orbitals");
         let edge=self.plunger_end();
@@ -58,30 +85,76 @@ impl QuantumDot {
         let mut breaks=vec![0.];
         if self.double {breaks.extend([self.center_length/2.,self.center_length/2.+self.gap]);}
         breaks.extend([edge,barrier,barrier+self.barrier_length/2.,barrier+self.barrier_length,lead,lead+self.lead_length]);
-        let x=symmetric(axis(&breaks,self.spacing));
-        let y=axis(&[-self.oxide_thickness,0.,self.depth],self.vertical_spacing);
-        let z=symmetric(axis(&[0.,self.gate_width/2.,self.gate_width/2.+self.margin],self.spacing));
+        let extent=lead+self.lead_length;
+        let half_width=self.gate_width/2.+self.margin;
+        let mut planes=vec![];
+        let mut height=0.;
+        let mut y_breaks=vec![0.,self.depth];
+        for layer in &self.gate_layers {
+            ensure!(layer.thickness.is_finite() && layer.thickness>0. && layer.permittivity.is_finite() && layer.permittivity>0.,
+                "gate layers need positive thickness and relative permittivity");
+            height+=layer.thickness;
+            y_breaks.push(-height);
+            planes.push(height);
+            for patch in &layer.gates {
+                ensure!(!patch.name.is_empty() && !["source","drain"].contains(&patch.name.as_str()),"invalid metal gate name");
+                for (bounds,limit) in [(patch.x,extent),(patch.z,half_width)] {
+                    ensure!(bounds.is_none_or(|[lo,hi]|-limit-1e-18<=lo && lo<hi && hi<=limit+1e-18),"gate footprint outside dot grid");
+                }
+                ensure!(patch.metal_thickness.is_finite() && patch.metal_thickness>=0.,"invalid metal thickness");
+                y_breaks.push(-height-patch.metal_thickness);
+            }
+        }
+        let patches=||self.gate_layers.iter().flat_map(|l|&l.gates);
+        let x=add_edges(symmetric(breaks),patches().flat_map(|p|p.x.into_iter().flatten()),self.spacing);
+        let z=add_edges(symmetric(vec![0.,self.gate_width/2.,half_width]),patches().flat_map(|p|p.z.into_iter().flatten()),self.spacing);
+        let y=if planes.is_empty() {axis(&[-self.oxide_thickness,0.,self.depth],self.vertical_spacing)}
+            else {add_edges(y_breaks,std::iter::empty(),self.vertical_spacing)};
         let (nx,ny,nz)=(x.len(),y.len(),z.len());
         let mut contacts=vec![];
-        let mut terminal=|name:&str,b|{contacts.push(Contact {name:name.into(),nodes:vec![],barrier:b});contacts.len()-1};
+        let mut terminal=|name:&str,b| {
+            if let Some(k)=contacts.iter().position(|c:&Contact|c.name==name) {return k;}
+            contacts.push(Contact {name:name.into(),nodes:vec![],barrier:b});
+            contacts.len()-1
+        };
         let source=terminal("source",None);
         let drain=terminal("drain",None);
         let metal=Some(self.gate_barrier);
-        let left=terminal(if self.double {"left"} else {"plunger"},metal);
-        let right=if self.double {terminal("right",metal)} else {left};
-        let outer=[terminal("barrier_left",metal),terminal("barrier_right",metal)];
-        let accumulation=if self.common_top {[left;2]} else {[terminal("lead_left",metal),terminal("lead_right",metal)]};
-        let center=self.double.then(||terminal("barrier",metal));
+        let default_gates=planes.is_empty().then(||{
+            let left=terminal(if self.double {"left"} else {"plunger"},metal);
+            let right=if self.double {terminal("right",metal)} else {left};
+            let outer=[terminal("barrier_left",metal),terminal("barrier_right",metal)];
+            let accumulation=if self.common_top {[left;2]} else {[terminal("lead_left",metal),terminal("lead_right",metal)]};
+            let center=self.double.then(||terminal("barrier",metal));
+            (left,right,outer,accumulation,center)
+        });
+        let mut metals=vec![];
+        for (layer,&h) in self.gate_layers.iter().zip(&planes) {
+            for patch in &layer.gates {metals.push((patch,h,terminal(&patch.name,metal)));}
+        }
+        ensure!(default_gates.is_some() || !metals.is_empty(),"empty metal stack");
         let mut cells=vec![];
         let mut donors=vec![0.;nx*ny*nz];
         for (k,&zz) in z.iter().enumerate() {for (j,&yy) in y.iter().enumerate() {for (i,&xx) in x.iter().enumerate() {
             let n=i+nx*(j+ny*k);
-            if i+1<nx && j+1<ny && k+1<nz {cells.push(if yy<0. {Cell::Insulator(3.9)} else {Cell::Silicon});}
+            if i+1<nx && j+1<ny && k+1<nz {cells.push(if yy<0. {{let slab=planes.partition_point(|&h|h < -(yy+y[j+1])/2.);
+                Cell::Insulator(self.gate_layers.get(slab).map_or(if planes.is_empty(){3.9}else{1.},|l|l.permittivity))}} else {Cell::Silicon});}
             let end=i==0 || i+1==nx;
             if end && yy>=0. {
                 donors[n]=self.contact_doping;
                 contacts[if i==0 {source} else {drain}].nodes.push(n);
             }
+            let Some((left,right,outer,accumulation,center))=default_gates else {
+                let mut owner=None;
+                for &(patch,h,g) in &metals {
+                    if -yy>=h-1e-18 && -yy<=h+patch.metal_thickness+1e-18 && in_patch(xx,patch.x) && in_patch(zz,patch.z) {
+                        ensure!(owner.is_none_or(|old|old==g),"metal gates touch at ({xx},{yy},{zz})");
+                        owner=Some(g);
+                    }
+                }
+                if let Some(g)=owner {contacts[g].nodes.push(n);}
+                continue;
+            };
             if j!=0 {continue;}
             let pos=xx.abs();
             let side=usize::from(xx>0.);

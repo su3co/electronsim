@@ -943,3 +943,19 @@ def test_a_single_dot_diamond_uses_the_lever_arms_of_its_reference_bias():
     ref = device.sequential_tunnelling(r.levels()[0]-r.levels()[0,0],r.charging_energies()[0,0,0],4.2,
             [0.],[b["drain"]],alpha_drain=0.,degeneracy=2,rates=(1e6,2e6))
     np.testing.assert_allclose(out["current"],ref["current"],rtol=1e-10)
+
+
+def test_overlapping_gates_hold_independent_voltages_and_screen_the_upper_plate():
+    layers = [dict(thickness=5e-7, permittivity=3.9, gates=[dict(name="shield")]),
+              dict(thickness=4e-7, permittivity=9., gates=[dict(name="plunger")])]
+    r = device.quantum_dot(4.2, [dict(shield=.16, plunger=.10), dict(plunger=.12)],
+                           gate_layers=layers, spacing=5e-7, states=1)
+    assert np.max(abs(r.lever_arms("plunger"))) < 1e-10
+    np.testing.assert_allclose(r.levels()[0], r.levels()[1], atol=1e-12)
+    x,y,z = r.axes
+    field = r.potential()[1]-r.potential()[0]
+    np.testing.assert_allclose(field[:,0,:], .02, atol=1e-12)
+    np.testing.assert_allclose(field[:,np.argmin(abs(y+5e-7)),:], 0., atol=1e-12)
+    layers[0]["gates"][0]["x"] = [-9e-7,9e-7]
+    r = device.quantum_dot(4.2, [dict(shield=.16,plunger=.10)], gate_layers=layers, spacing=5e-7, states=1)
+    assert r.lever_arms("plunger")[0,0] > 1e-4

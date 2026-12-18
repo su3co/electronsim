@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Gate-defined dots accept overlapping rectangular electrodes in a stack of dielectrics.
+
 - Constant-interaction charge stability diagrams and sequential single-dot transport with orbital multiplicity, finite-bias current and differential conductance.
 
 - Single and double silicon MOS dots with screened reservoir electrostatics, lever arms, on-site and mutual charging energies and interdot tunnel coupling.
