@@ -21,6 +21,7 @@ pub struct DotPoint {
     pub lever_arms:Vec<Vec<f64>>,
     pub charging_energies:Vec<Vec<f64>>,
     pub site_energies:Vec<f64>,
+    #[serde(skip_serializing_if="Option::is_none")] pub site_valley_splittings:Option<Vec<f64>>,
     pub tunnel_coupling:Option<f64>,
 }
 
@@ -97,8 +98,15 @@ impl Simulation {
     pub(crate) fn dot_observables(&mut self,dot:&QuantumDot) -> Result<DotPoint> {
         let d=&self.device;
         let band=self.state.psi.iter().map(|v|-v).collect::<Vec<_>>();
-        let orbitals=orbitals::solve([&d.x,&d.y,&d.z],&d.cells,dot.bounds(d),&band,SILICON_MASSES,dot.states)?;
+        let mut orbitals=orbitals::solve([&d.x,&d.y,&d.z],&d.cells,dot.bounds(d),&band,SILICON_MASSES,dot.states)?;
         let (weights,site_energies,tunnel_coupling)=localized(&d.x,&orbitals,dot.double)?;
+        let site_valley_splittings=if dot.interface_valleys {
+            let bounds=dot.bounds(d)[1];
+            ensure!(bounds[0]==0.,"valley coupling needs the quantum wall at the silicon-oxide interface");
+            let interface=orbitals::ValleyInterface::new(d.nx(),&d.y,bounds)?;
+            interface.resolve(&mut orbitals);
+            Some(weights.iter().map(|p|interface.site_splitting(&orbitals.nodes,p)).collect())
+        } else {None};
         let drives=self.dot_drives()?;
         let lever_arms=weights.iter().map(|w|self.contact_projection(&orbitals.nodes,w,&drives)).collect();
         let mut charging_energies=vec![];
@@ -127,7 +135,7 @@ impl Simulation {
             self.state.psi=saved;
             Some([empty,loaded?])
         } else {None};
-        Ok(DotPoint {island,screening,orbitals,potential:self.state.psi.clone(),lever_arms,charging_energies,site_energies,tunnel_coupling})
+        Ok(DotPoint {island,screening,site_valley_splittings,orbitals,potential:self.state.psi.clone(),lever_arms,charging_energies,site_energies,tunnel_coupling})
     }
 
     fn screening_response(&mut self,nodes:&[usize],probe:&[f64],fields:&[Vec<f64>]) -> Result<ScreeningResponse> {

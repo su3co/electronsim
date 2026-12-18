@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A flat silicon–oxide interface can split each orbital’s normal valleys. Transport diamonds and stability maps use the computed orbital and localized-site gaps.
+
 - Fixed-number islands can enrich the orbital basis against the self-consistent Hartree potential and report a variational energy gap for each electron count.
 
 - Gate stacks accept local dielectric footprints. The measured-dot examples print contact budgets and isolate the effects of reservoir, box and gate geometry.

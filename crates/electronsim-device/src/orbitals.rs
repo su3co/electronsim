@@ -16,12 +16,44 @@ pub const SILICON_MASSES:[f64;3]=[0.19,0.916,0.19];
 
 #[derive(Clone,Debug,Serialize)]
 pub struct Orbitals {
+    #[serde(skip_serializing_if="Option::is_none")] pub valley_splittings:Option<Vec<f64>>,
     pub levels:Vec<f64>,
     /// x-fast grid indices and physical integration volumes in cm³.
     pub nodes:Vec<usize>,
     pub volumes:Vec<f64>,
     /// Real envelopes in cm^(-3/2), in the order of nodes.
     pub amplitudes:Vec<Vec<f64>>,
+}
+
+/// Flat (001)-equivalent Si/SiO2 boundary, Ruskov et al., PRB 98,
+/// 245424 (2018), Eqs. 23–28, footnote 55. The hard-wall envelope
+/// vanishes at the interface. Integrate its squared normal derivative.
+pub struct ValleyInterface {nx:usize,ny:usize,first:usize,scale:f64}
+
+impl ValleyInterface {
+    /// Use the lower y wall of an already discretized silicon orbital box.
+    pub fn new(nx:usize,y:&[f64],bounds:[f64;2]) -> Result<Self> {
+        ensure!(nx>0 && y.len()>=3 && y[0]<=bounds[0] && bounds[0]<bounds[1] && bounds[1]<=y[y.len()-1],"invalid valley interface grid or bounds");
+        let first=y.partition_point(|&v|v<=bounds[0]);
+        ensure!(first+1<y.len() && y[first]<bounds[1],"interface needs an interior silicon plane");
+        let height=y[first]-bounds[0];
+        let width=0.5*(y[first+1].min(bounds[1])-bounds[0]);
+        // |V|=2160 meV Å from the extrapolated tight-binding estimate,
+        // R=0.1 nm from the boundary-length estimate in Appendix C3.
+        let scale=2.*2.16e-8*(1e-8_f64).powi(2)/(width*height.powi(2));
+        Ok(Self {nx,ny:y.len(),first,scale})
+    }
+
+    fn on_first_plane(&self,i:usize) -> bool {(i/self.nx)%self.ny==self.first}
+
+    pub fn resolve(&self,o:&mut Orbitals) {
+        o.valley_splittings=Some(o.amplitudes.iter().map(|v|self.scale*o.nodes.iter().enumerate()
+            .filter(|(_,i)|self.on_first_plane(**i)).map(|(j,_)|v[j]*v[j]*o.volumes[j]).sum::<f64>()).collect());
+    }
+
+    pub(crate) fn site_splitting(&self,nodes:&[usize],weights:&[f64]) -> f64 {
+        self.scale*nodes.iter().zip(weights).filter(|(i,_)|self.on_first_plane(**i)).map(|(_,w)|w).sum::<f64>()
+    }
 }
 
 struct Axis {
@@ -113,5 +145,5 @@ pub fn solve(axes:[&[f64];3],cells:&[Cell],bounds:[[f64;2];3],band:&[f64],masses
     };
     for e in &mut levels {*e+=shift;}
     for v in &mut amplitudes {for (u,vol) in v.iter_mut().zip(&volumes) {*u/=vol.sqrt();}}
-    Ok(Orbitals {levels,nodes,volumes,amplitudes})
+    Ok(Orbitals {valley_splittings:None,levels,nodes,volumes,amplitudes})
 }

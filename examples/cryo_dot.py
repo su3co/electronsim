@@ -370,6 +370,32 @@ def spin_spectrum():
         assert abs(peak-predicted)<.05*kt
 
 
+def valley_sweep():
+    # Yang et al., Nat. Commun. 4, 2069 (2013), Fig. 4c. Coordinates
+    # are the centres of the markers in the 1600-pixel-high arXiv page.
+    px = np.array([489,518,544,568,595,619,631,643,657,674,695,720,743,766])
+    py = np.array([593,567,550,531,512,493,482,473,460,443,423,410,391,354])
+    field = 27.+(px-520)*3/(775-520)      # MV/m, authors' TCAD axis
+    measured = .4+(552-py)*.4/(552-335)   # meV, measured left axis
+    gate = 1.4+(px-487)*.6/(744-487)
+    # Flat triangular inversion layer with the reported ~8 meV lateral
+    # shell spacing. For a uniform vertical field lateral shape factors out.
+    lateral = np.linspace(-30.,30.,11)*1e-7
+    depth = np.linspace(0.,16.,161)*1e-7
+    planar = .008**2*(lateral[:,None]**2+lateral**2)/(4*KINETIC/.19)
+    calculated = []
+    print("Plunger (V)   |F| (MV/m)   calculated / measured (meV)")
+    for v,f,obs in zip(gate,field,measured):
+        band = planar[:,None,:]+f*1e4*depth[None,:,None]
+        r = device.confined_states((lateral,depth,lateral),band,states=1,interface_valleys=True)
+        calculated.append(1000*r.valley_splittings()[0,0])
+        print(f"{v:.3f}  {f:.3f}  {calculated[-1]:.5f}  {obs:.3f}")
+    for axis,unit in [(field,"meV/(MV/m)"),(gate,"meV/V")]:
+        print(f"Slopes ({unit}): calculated {np.polyfit(axis,calculated,1)[0]:.5f}, "
+              f"measured markers {np.polyfit(axis,measured,1)[0]:.5f}")
+    print("Published measured gate slope 0.640 meV/V. No fitted offset.")
+
+
 def exchange_sweep():
     b = dict(left=.19,right=.19,barrier=.055,lead_left=.16,lead_right=.16,barrier_left=.07,barrier_right=.07)
     r = device.quantum_dot(4.2,[b],double=True)
@@ -425,7 +451,7 @@ def plot_maps(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=["harmonic","rotated","splitting","cost","barrier","refinement","measured","capacitance","island","stability","transport","diamonds","spin","exchange","maps"])
+    parser.add_argument("case", choices=["harmonic","rotated","splitting","cost","barrier","refinement","measured","capacitance","island","stability","transport","diamonds","spin","valley","exchange","maps"])
     parser.add_argument("--mesh", type=int, nargs="+")
     parser.add_argument("--angus-states", type=int, help="initial Angus basis (8 for measured, 64 for capacitance controls)")
     parser.add_argument("--control", choices=["bulk","sheet","loaded","bulk-loaded","wall","reach","near","profile",
@@ -448,6 +474,8 @@ def main():
         plot_maps(args.output)
     elif args.case == "spin":
         spin_spectrum()
+    elif args.case == "valley":
+        valley_sweep()
     elif args.case == "exchange":
         exchange_sweep()
     elif args.case == "stability":

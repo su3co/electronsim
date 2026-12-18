@@ -6,6 +6,7 @@ use serde::{Deserialize,Serialize};
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct QuantumDot {
+    pub interface_valleys:bool,
     pub reservoir:Reservoir,
     pub reservoir_gap:Option<[f64;2]>,
     pub screening_load:Option<f64>,
@@ -88,7 +89,7 @@ fn add_edges(mut breaks:Vec<f64>,extra:impl Iterator<Item=f64>,spacing:f64,refin
 
 impl Default for QuantumDot {
     fn default() -> Self {
-        Self {reservoir:Reservoir::Bulk,reservoir_gap:None,screening_load:None,edge_refinement:None,island:None,gate_layers:vec![],double:false,common_top:false,states:4,region:None,plunger_length:20e-7,gate_width:22e-7,
+        Self {interface_valleys:false,reservoir:Reservoir::Bulk,reservoir_gap:None,screening_load:None,edge_refinement:None,island:None,gate_layers:vec![],double:false,common_top:false,states:4,region:None,plunger_length:20e-7,gate_width:22e-7,
             barrier_length:10e-7,center_length:12e-7,gap:3e-7,lead_length:15e-7,margin:8e-7,
             oxide_thickness:5e-7,depth:16e-7,spacing:3e-7,vertical_spacing:2e-7,gate_barrier:0.1,contact_doping:1e19}
     }

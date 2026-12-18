@@ -75,6 +75,14 @@ class Result:
             raise ValueError("this run has no quantum region")
         return np.array([p["orbitals"]["levels"] for p in self.points])
 
+    def valley_splittings(self, *, sites=False):
+        """Interface-induced valley gaps (eV) by bias and spatial orbital or site."""
+        if sites:
+            return self._dot_values("site_valley_splittings")
+        if any("valley_splittings" not in p.get("orbitals", {}) for p in self.points):
+            raise ValueError("valley splittings require interface_valleys=True")
+        return np.array([p["orbitals"]["valley_splittings"] for p in self.points])
+
     def _dot_values(self, key):
         if not self.points or key not in self.points[0]:
             raise ValueError("this observable requires a gate-defined quantum dot")
@@ -396,10 +404,11 @@ class Result:
         return float(np.min(1e3 * np.abs(dv[rising]) / dl[rising]))
 
 
-def confined_states(axes, band, *, region=None, states=4, masses=(0.19, 0.916, 0.19), silicon=None):
+def confined_states(axes, band, *, region=None, states=4, masses=(0.19, 0.916, 0.19), silicon=None, interface_valleys=False):
     """Solve a supplied conduction edge (eV) on three increasing axes (x,y,z in cm).
     Band values have shape (nz,ny,nx). Optional silicon flags have cell shape
     (nz-1,ny-1,nx-1). Region lists two hard-wall coordinates per axis.
+    interface_valleys treats the lower y wall as a flat Si/SiO2 interface.
     """
     axes = tuple(np.asarray(a, dtype=float) for a in axes)
     if len(axes) != 3 or any(a.ndim != 1 or len(a) < 3 for a in axes):
@@ -412,7 +421,7 @@ def confined_states(axes, band, *, region=None, states=4, masses=(0.19, 0.916, 0
         raise ValueError("silicon must have one flag per cell")
     cells = [] if silicon is None else np.asarray(silicon, dtype=bool).ravel()
     bounds = [(a[0], a[-1]) for a in axes] if region is None else region
-    data = _core.device_confined_states(axes, band.ravel(), cells, bounds, masses, states)
+    data = _core.device_confined_states(axes, band.ravel(), cells, bounds, masses, states, interface_valleys)
     return Result(dict(grid=grid, axes=axes, points=[dict(bias={}, terminals=[], orbitals=json.loads(data))]))
 
 

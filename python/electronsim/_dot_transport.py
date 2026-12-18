@@ -18,25 +18,27 @@ def _axis(values, name):
     return axis
 
 
-def _state_offsets(degeneracy, default, magnetic_field, g_factor, valley_splitting):
+def _state_offsets(degeneracy, default, magnetic_field, g_factor, valley_splitting, orbitals):
     field = 0. if magnetic_field is None else magnetic_field
     if not np.isfinite([field, g_factor]).all():
         raise ValueError("magnetic field and g factor must be finite")
-    if valley_splitting is not None and (not np.isfinite(valley_splitting) or valley_splitting < 0):
-        raise ValueError("valley splitting must be finite and nonnegative")
+    if valley_splitting is not None:
+        valley = np.broadcast_to(np.asarray(valley_splitting,dtype=float),(orbitals,))
+        if not np.isfinite(valley).all() or np.any(valley < 0):
+            raise ValueError("valley splitting must be finite and nonnegative")
     resolved = magnetic_field is not None or valley_splitting is not None
     minimum = 4 if valley_splitting is not None else 2
     copies = (minimum if resolved else default) if degeneracy is None else operator.index(degeneracy)
     if copies < 1:
         raise ValueError("orbital degeneracy must be a positive integer")
     if not resolved:
-        return np.zeros(copies)
+        return np.zeros((orbitals,copies))
     if copies % minimum:
         raise ValueError(f"resolved spectrum needs a multiplicity divisible by {minimum}")
     zeeman = abs(g_factor*field)*_MU_B/2
-    spin = np.array([-zeeman, zeeman])
-    levels = spin if valley_splitting is None else np.concatenate((spin, spin+valley_splitting))
-    return np.repeat(np.sort(levels), copies//minimum)
+    spin = np.broadcast_to([-zeeman,zeeman],(orbitals,2))
+    levels = spin if valley_splitting is None else np.column_stack((spin,spin+valley[:,None]))
+    return np.repeat(np.sort(levels,axis=1),copies//minimum,axis=1)
 
 
 def stability_diagram(result, left, right, *, point=0, degeneracy=None, magnetic_field=None,
@@ -47,12 +49,14 @@ def stability_diagram(result, left, right, *, point=0, degeneracy=None, magnetic
     Both voltage axes are absolute plunger voltages in V.
     """
     left, right = _axis(left, "left"), _axis(right, "right")
-    offsets = _state_offsets(degeneracy, 2, magnetic_field, g_factor, valley_splitting)
-    shells = np.r_[0.,np.cumsum(offsets)]
     u = result.charging_energies()[point]
     if u.shape != (2,2):
         raise ValueError("charge stability needs a double dot")
     ref = result.points[point]
+    if valley_splitting is None:
+        valley_splitting = ref.get("site_valley_splittings")
+    offsets = _state_offsets(degeneracy, 2, magnetic_field, g_factor, valley_splitting, 2)
+    shells = np.column_stack((np.zeros(2),np.cumsum(offsets,axis=1)))
     v = ref["bias"]
     if v["source"] != v["drain"]:
         raise ValueError("ground-state charge stability needs a common lead voltage")
@@ -61,9 +65,9 @@ def stability_diagram(result, left, right, *, point=0, degeneracy=None, magnetic
     site = site - (left[None,:,None]-v["left"])*a[:,0] - (right[:,None,None]-v["right"])*a[:,1]
     ground = np.full(site.shape[:-1], np.inf)
     charge = np.zeros(site.shape, dtype=int)
-    for l in range(len(shells)):
-        for r in range(len(shells)):
-            energy = shells[l]+shells[r]+l*site[...,0]+r*site[...,1]+u[0,0]*l*(l-1)/2+u[1,1]*r*(r-1)/2+u[0,1]*l*r
+    for l in range(shells.shape[1]):
+        for r in range(shells.shape[1]):
+            energy = shells[0,l]+shells[1,r]+l*site[...,0]+r*site[...,1]+u[0,0]*l*(l-1)/2+u[1,1]*r*(r-1)/2+u[0,1]*l*r
             lower = energy < ground
             ground[lower] = energy[lower]
             charge[lower] = (l,r)
@@ -102,8 +106,8 @@ def sequential_tunnelling(levels, charging_energy, temperature, gate, drain, *, 
     levels, gate, drain = _axis(levels, "levels"), _axis(gate, "gate"), _axis(drain, "drain")
     if not np.isfinite([charging_energy, temperature, alpha_gate, alpha_drain, source]).all() or temperature<=0 or charging_energy<0:
         raise ValueError("supply positive temperature, nonnegative charging energy and finite voltages and lever arms")
-    offsets = _state_offsets(degeneracy, 1, magnetic_field, g_factor, valley_splitting)
-    copies = len(offsets)
+    offsets = _state_offsets(degeneracy, 1, magnetic_field, g_factor, valley_splitting, len(levels))
+    copies = offsets.shape[1]
     if len(rates) != 2:
         raise ValueError("supply source and drain rates")
     source_rates, drain_rates = [np.broadcast_to(np.asarray(a,dtype=float), levels.shape) for a in rates]
@@ -165,6 +169,8 @@ def diamonds(result, gate, drain, *, rates, point=0, degeneracy=None, magnetic_f
     bias = result.points[point]["bias"]
     ag, ad = (result.lever_arms(c)[point,0] for c in ("plunger","drain"))
     energies = result.levels()[point]+ag*bias["plunger"]+ad*bias["drain"]
+    if valley_splitting is None:
+        valley_splitting = result.points[point]["orbitals"].get("valley_splittings")
     if degeneracy is None and valley_splitting is None:
         degeneracy = 2
     return sequential_tunnelling(energies, u[0,0], result.temperature, gate, drain, rates=rates,
