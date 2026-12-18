@@ -946,8 +946,10 @@ def test_a_single_dot_diamond_uses_the_lever_arms_of_its_reference_bias():
 
 
 def test_overlapping_gates_hold_independent_voltages_and_screen_the_upper_plate():
+    # An explicit full-span footprint can differ from the nominal grid edge by one ulp.
+    span = np.nextafter(np.array([-41e-7,41e-7]),0.).tolist()
     layers = [dict(thickness=5e-7, permittivity=3.9, gates=[dict(name="shield")]),
-              dict(thickness=4e-7, material="al2o3", gates=[dict(name="plunger")])]
+              dict(thickness=4e-7, material="al2o3", gates=[dict(name="plunger",x=span)])]
     r = device.quantum_dot(4.2, [dict(shield=.16, plunger=.10), dict(plunger=.12)],
                            gate_layers=layers, spacing=5e-7, states=1)
     assert np.max(abs(r.lever_arms("plunger"))) < 1e-10

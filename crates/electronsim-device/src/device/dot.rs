@@ -56,14 +56,19 @@ pub struct GatePatch {
     #[serde(default)] pub metal_thickness:f64,
 }
 
-fn in_patch(coord:f64,bounds:Option<[f64;2]>) -> bool {
-    bounds.is_none_or(|[lo,hi]|lo<=coord && coord<=hi)
+// A footprint boundary and a nominal device edge can round to slightly
+// different coordinates. Use the grid merge tolerance for membership too.
+const EDGE_TOLERANCE:f64=1e-10;
+
+fn in_patch(coord:f64,bounds:Option<[f64;2]>,spacing:f64) -> bool {
+    let tol=spacing*EDGE_TOLERANCE;
+    bounds.is_none_or(|[lo,hi]|lo-tol<=coord && coord<=hi+tol)
 }
 
 fn add_edges(mut breaks:Vec<f64>,extra:impl Iterator<Item=f64>,spacing:f64,refinement:Option<usize>) -> Result<Vec<f64>> {
     breaks.extend(extra);
     breaks.sort_by(f64::total_cmp);
-    breaks.dedup_by(|a,b|(*a-*b).abs()<spacing*1e-10);
+    breaks.dedup_by(|a,b|(*a-*b).abs()<spacing*EDGE_TOLERANCE);
     axis(&breaks,spacing,refinement)
 }
 
@@ -202,7 +207,7 @@ impl QuantumDot {
             let Some((left,right,outer,accumulation,center))=default_gates else {
                 let mut owner=None;
                 for &(patch,h,g) in &metals {
-                    if -yy>=h-1e-18 && -yy<=h+patch.metal_thickness+1e-18 && in_patch(xx,patch.x) && in_patch(zz,patch.z) {
+                    if -yy>=h-1e-18 && -yy<=h+patch.metal_thickness+1e-18 && in_patch(xx,patch.x,self.spacing) && in_patch(zz,patch.z,self.spacing) {
                         ensure!(owner.is_none_or(|old|old==g),"metal gates touch at ({xx},{yy},{zz})");
                         owner=Some(g);
                     }
