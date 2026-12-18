@@ -1086,11 +1086,12 @@ The remaining candidates are checked because bandwidth ordering can give
 different widths on adjacent grids.
 
 On the tested card, `cost --device vulkan:0 --solver gmres --largest-gib 16`
-selected 3,481,740 points in 0.69 s. The previous driver took 625 s to
+selected 3,481,740 points in 0.82 s. The previous driver took 625 s to
 select the same grid. The eight-node patch plan includes 15,070,373,864
 bytes of resident buffers and 44,517,548 bytes of transient readback,
-14.08 GiB in total. At 5,013,288 points the eight-node coupled patch factors alone
-need 11,940,973,728 bytes. Including the coarse LU raises this to
+14.08 GiB in total. Peak host RSS on this grid was 7.16 GiB with the card
+and 27.81 GiB on the CPU. At 5,013,288 points the eight-node coupled patch
+factors alone need 11,940,973,728 bytes. Including the coarse LU raises this to
 12,024,346,512 bytes. The solver currently provides four factor bindings
 of up to 2,147,483,632 bytes each on the tested adapter. Keeping eight-node
 patches at this size would require six factor bindings and a 20.43 GiB
@@ -1113,6 +1114,20 @@ For the automatic choice, the 16-thread CPU and card took 1.185 and
 the 48,000-point selection threshold. The 11,368-point cost example
 selects the CPU in automatic mode; explicit adapter selection is available
 for both LU and GMRES.
+
+At `cab0fd6`, the card and 16-thread CPU runs used the same reserved host
+cores. Each pair used the 1 mV bias described above. The last column gives
+the one-minute host load before and after the pair.
+
+| Points | Whole card / CPU (s) | Requested GMRES card / CPU (s) | Card / CPU iterations | Relative drain-current error | One-minute load before / after |
+|---:|---:|---:|---:|---:|---:|
+| 11,368 | 0.96 / 0.32 | 0.28 / 0.09 | 235 / 235 | 7.11e-15 | 35.83 / 35.83 |
+| 99,144 | 2.24 / 7.06 | 0.66 / 3.29 | 267 / 267 | 7.11e-15 | 35.83 / 35.14 |
+| 301,158 | 5.20 / 24.41 | 1.39 / 10.03 | 310 / 310 | 7.11e-15 | 35.14 / 32.49 |
+| 605,052 | 9.34 / 48.82 | 2.91 / 22.13 | 373 / 373 | 0 | 32.49 / 31.21 |
+| 1,012,564 | 16.25 / 80.10 | 4.20 / 35.90 | 347 / 347 | 7.11e-15 | 31.21 / 40.28 |
+| 1,910,539 | 31.60 / 122.08 | 8.74 / 60.46 | 339 / 339 | 7.11e-15 | 40.28 / 38.47 |
+| 3,481,740 | 76.70 / 404.73 | 18.66 / 196.47 | 362 / 362 | 0 | 38.37 / 38.41 |
 
 For the direct parity sweeps, both the CPU process and the card's host
 process were pinned to the same single core. The six ordinary cases took
@@ -1157,6 +1172,11 @@ software Vulkan adapter, all six ordinary and all twelve saturation rows
 pass the same comparisons. Maximum current and capacitance errors were
 2.37e−12 and 2.05e−11 on the ordinary sweep, and 3.20e−11 and 4.89e−12
 in saturation.
+
+With eight host threads on the discrete card at `cab0fd6`, the maximum
+relative errors in current and capacitance were 2.37e−12 and 2.20e−11
+across the six ordinary cases, and 2.28e−11 and 5.06e−12 across the
+twelve saturation cases.
 
 The 30 nm gate surrounds an 8 nm square wire with 1 nm of oxide. At 300 K
 the simulated swing is 60.19 mV/dec, 0.68% above the 59.79 mV/dec estimate
