@@ -12,7 +12,8 @@ For a measured multi-length calibration of the same cross-section solver, run
 cryo_joint_lengths.py with the process kit and calibrated warm sections.
 
 For confined electron orbitals run cryo_dot.py harmonic. Its maps command draws
-the double-dot charge configurations and single-dot transport diamonds.
+the double-dot charge configurations and single-dot transport diamonds. Run
+cryo_dot.py measured for gate stacks and cryo_dot.py island for charge relaxation.
 For transverse isolation and gate-all-around wires run cryo_volume.py.
 Its cost case times the whole process, including construction, equilibrium
 and the requested drain bias. Select the solver with --solver and the

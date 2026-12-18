@@ -92,18 +92,66 @@ def barrier_sweep():
     assert np.all(np.diff(coupling)<0) and coupling[0]/coupling[-1]>100 and r2>.99 and error<1e-10
 
 
-def measured_dot():
-    """Angus et al., Nano Letters (2007), Fig. 4b, DOI 10.1021/nl070949k.
-    Effective coplanar metal footprints. The common top gate also accumulates
-    both reservoirs. The SEM bound on barrier width is <30 nm; use 25 nm.
-    """
-    for h,hy in [(4,1.5),(3,1.)]:
-        result = device.quantum_dot(.1, [dict(plunger=1.2, barrier_left=.43, barrier_right=.37)],
-            common_top=True, plunger_length=35e-7, gate_width=65e-7, gap=0., barrier_length=25e-7,
-            oxide_thickness=5e-7, depth=24e-7, margin=12e-7, lead_length=20e-7,
-            spacing=h*1e-7, vertical_spacing=hy*1e-7)
-        print(f"{result.grid} U={1000*result.charging_energies()[0,0,0]:.5g} meV "
-              f"alpha={result.lever_arms('plunger')[0,0]:.6g}. Measured 2–4 meV and 0.30.")
+def gate_patch(name, x=None, width=None, metal=0.):
+    nm = 1e-7
+    return dict(name=name, x=None if x is None else [v*nm for v in x],
+                z=None if width is None else [-width*nm/2, width*nm/2], metal_thickness=metal*nm)
+
+
+def angus_dot(states,voltages):
+    # Angus Fig. 4b. The native oxide coats the barrier, so the top
+    # gate descends to the gate oxide between and beyond the fingers.
+    nm = 1e-7
+    base = [gate_patch("barrier_left", [-42.5,-17.5], metal=15),
+            gate_patch("barrier_right", [17.5,42.5], metal=15)]
+    for span in [(-62.5,-45.5), (-14.5,14.5), (45.5,62.5)]:
+        base.append(gate_patch("plunger", span, 65, metal=18))
+    layers = [dict(thickness=5*nm, permittivity=3.9, gates=base),
+              dict(thickness=18*nm, permittivity=9., gates=[gate_patch("plunger", width=65)])]
+    r = device.quantum_dot(.1, [dict(plunger=v, barrier_left=.43, barrier_right=.37) for v in voltages],
+        plunger_length=35*nm, gate_width=65*nm, gap=0., barrier_length=25*nm,
+        depth=24*nm, margin=12*nm, lead_length=20*nm, spacing=4*nm, vertical_spacing=1.5*nm,
+        gate_layers=layers, states=states, island=dict(electrons=30))
+    print(f"Angus N=30 {states=} {r.grid} total_eV={r.island_total_energies()[0]} "
+          f"addition={1000*r.addition_energies()[0]:.5f} meV, alpha={r.island_lever_arms('plunger')[0]:.6f}, "
+          f"empty U={1000*r.charging_energies()[0,0,0]:.5f} meV. Measured 2–4 meV, 0.30.", flush=True)
+
+    if len(voltages) == 3:
+        mu = np.diff(r.island_total_energies(),axis=1)[:,1]
+        print(f"Angus full plunger derivative {-(mu[2]-mu[1])/(voltages[2]-voltages[1]):.6f}", flush=True)
+    return r
+
+
+def lim_dot():
+    nm = 1e-7
+    # Lim et al., Nanotechnology 22, 335704. The three electrodes
+    # overlap vertically. The plunger reaches the gate oxide in the gap.
+    base = [gate_patch("barrier_left", [-45,-15], metal=15), gate_patch("barrier_right",[15,45],metal=15),
+            gate_patch("plunger",[-10,10],60,metal=40),
+            gate_patch("lead_left",[-65,-50],60,metal=20),gate_patch("lead_right",[50,65],60,metal=20)]
+    leads = [gate_patch("lead_left",[-65,-30],60,metal=15),gate_patch("lead_right",[30,65],60,metal=15)]
+    layers = [dict(thickness=10*nm, permittivity=3.9, gates=base),
+              dict(thickness=20*nm, permittivity=9., gates=leads),
+              dict(thickness=20*nm, permittivity=9., gates=[gate_patch("plunger",[-40,40],60)])]
+    r = device.quantum_dot(.1, [dict(plunger=1.18, barrier_left=.78, barrier_right=.74,
+            lead_left=2.45, lead_right=2.45)], plunger_length=30*nm, gate_width=60*nm,
+            barrier_length=30*nm, lead_length=20*nm, gap=0., gate_layers=layers, states=3,
+            depth=24*nm, margin=12*nm, spacing=3*nm, vertical_spacing=1.5*nm)
+    u = 1000*r.charging_energies()[0,0,0]
+    # At B=0 electrons 1 and 2 share the lowest valley-orbit state.
+    # Electron 3 occupies the next valley-orbit state, 0.10 meV higher.
+    print(f"Lim {r.grid} Eadd(2)={u:.5f}, Eadd(3)={u+.10:.5f} meV "
+          f"alpha={r.lever_arms('plunger')[0,0]:.6f}, lateral orbital gap={1000*np.diff(r.levels()[0])[0]:.5f} meV. "
+          "Fig. 1c tips approximately 8–11 and 4–6 meV, Fig. 2b plunger lever arm about 0.13.")
+
+
+def island_series():
+    bias = dict(plunger=.17, barrier_left=.07, barrier_right=.07, lead_left=.19, lead_right=.19)
+    for n in [16,8,4,2,1]:
+        r = device.quantum_dot(.1,[bias],states=12,island=dict(electrons=n))
+        print(f"N={n:2} E(N-1,N,N+1)={r.island_total_energies()[0]} eV "
+              f"addition={1000*r.addition_energies()[0]:.6f} meV U={1000*r.charging_energies()[0,0,0]:.6f} meV "
+              f"plunger alpha={r.island_lever_arms('plunger')[0]:.6f}", flush=True)
 
 
 def stability():
@@ -223,7 +271,7 @@ def plot_maps(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=["harmonic","splitting","cost","barrier","measured","stability","transport","diamonds","maps"])
+    parser.add_argument("case", choices=["harmonic","splitting","cost","barrier","measured","island","stability","transport","diamonds","maps"])
     parser.add_argument("--mesh", type=int, nargs="+")
     parser.add_argument("--output", default="cryo_dot.png", help="figure path for maps (requires matplotlib)")
     args = parser.parse_args()
@@ -246,8 +294,12 @@ def main():
         transport_limits()
     elif args.case == "barrier":
         barrier_sweep()
+    elif args.case == "island":
+        island_series()
     elif args.case == "measured":
-        measured_dot()
+        angus_dot(16,[1.2])
+        angus_dot(32,[1.2,1.1999,1.2001])
+        lim_dot()
     else:
         for n in args.mesh or [11, 17, 25]:
             load = os.getloadavg()[0] if hasattr(os, "getloadavg") else math.nan
