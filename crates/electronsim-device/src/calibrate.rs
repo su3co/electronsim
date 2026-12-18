@@ -144,11 +144,11 @@ pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],n
         if std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some() {
             eprintln!("external bias {v:?} mesh {divisions} drop {drop} DC {dc:.3} s spectrum {:.3} s",begin.elapsed().as_secs_f64()-dc);
         }
-        let point=Point {bias,terminals,charges,effective_mobility,effective_field,capacitance:None,
+        let point=Point {dot:None,bias,terminals,charges,effective_mobility,effective_field,capacitance:None,
             spectrum,cutoff_frequency,heat:None,effort,linear_profile:None};
         Ok((grid,point))
     }).collect::<Result<Vec<_>>>()?;
-    Ok(Output {temperature:t,grid:result[0].0.clone(),points:result.into_iter().map(|(_,p)|p).collect(),transient:None,run_profile:None})
+    Ok(Output {axes:None,temperature:t,grid:result[0].0.clone(),points:result.into_iter().map(|(_,p)|p).collect(),transient:None,run_profile:None})
 }
 
 #[derive(Clone,Copy,Deserialize,Hash,PartialEq,Eq)]

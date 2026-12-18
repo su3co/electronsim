@@ -891,3 +891,24 @@ def test_confined_states_respect_oxide_faces_and_an_off_grid_wall():
             hpsi -= 3.80998211e-16/(mass*1e-14)*(np.roll(u,-1,axis)+np.roll(u,1,axis)-2*u)
         inside = np.s_[1:-1,1:-1,1:4]
         assert np.max(abs((hpsi-e*u)[inside])) < 1e-7*np.max(abs(e*u))
+
+
+def test_dot_gate_responses_follow_screened_poisson_and_sum_to_one():
+    bias = dict(plunger=.17, barrier_left=.07, barrier_right=.07, lead_left=.19, lead_right=.19)
+    r = device.quantum_dot(4.2, [bias, {"plunger":.170001}, {"plunger":.17, "source":1e-6}])
+    alpha = r.lever_arms()[0,0]
+    np.testing.assert_allclose(alpha.sum(), 1., atol=1e-10, rtol=0)
+    shifts = -(r.levels()[1:,0]-r.levels()[0,0])/1e-6
+    np.testing.assert_allclose(shifts, alpha[[r.contacts.index("plunger"), r.contacts.index("source")]], rtol=2e-4)
+    assert r.charging_energies()[0,0,0] > 0
+    assert r.potential().shape == (3, *r.grid[::-1])
+
+
+def test_a_symmetric_pair_has_reciprocal_charging_and_half_splitting():
+    bias = dict(left=.19, right=.19, barrier=.055, lead_left=.16, lead_right=.16, barrier_left=.07, barrier_right=.07)
+    r = device.quantum_dot(4.2, [bias], double=True)
+    u = r.charging_energies()[0]
+    np.testing.assert_allclose(u, u[::-1,::-1], rtol=1e-8)
+    assert 0 < u[0,1] < u[0,0]
+    np.testing.assert_allclose(r.lever_arms().sum(axis=2), 1., atol=1e-10, rtol=0)
+    np.testing.assert_allclose(r.tunnel_couplings()[0], np.diff(r.levels()[0,:2])[0]/2, rtol=1e-9)

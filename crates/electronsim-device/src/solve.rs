@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature="vulkan")]
 use electronsim_wgpu::volume::{VolumeBudget,VolumeDevice,VolumeMatrix};
 
+pub mod dot;
 mod krylov;
 pub mod dynamics;
 pub mod thermal;
@@ -334,6 +335,7 @@ pub struct Simulation {
     pub geometry: Geometry,
     pub material: Material,
     local: Vec<Material>,
+    empty_dot:Vec<bool>,
     pub heat: Option<thermal::Heat>,
     pub controls: Controls,
     /// The carriers solved (electrons, holes).
@@ -492,7 +494,7 @@ impl Simulation {
             device,
             geometry,
             material,
-            local:vec![], heat:None,
+            local:vec![], empty_dot:vec![], heat:None,
             controls,
             solved,
             contact_of,
@@ -861,7 +863,8 @@ impl Simulation {
             let (f, g) = occupation(z.v);
             z.chain(total * f, -total * g)
         };
-        free(1) - free(0) + ionised(0, self.device.donors[i]) - ionised(1, self.device.acceptors[i])
+        let mobile=if self.empty_dot.get(i)==Some(&true) {Dual::c(0.)} else {free(1)-free(0)};
+        mobile + ionised(0, self.device.donors[i]) - ionised(1, self.device.acceptors[i])
     }
 
     /// Number of elementary charges per unit depth in a silicon box,
@@ -1767,6 +1770,7 @@ impl Simulation {
     /// in the order of the device), reached from the present solution in
     /// steps no larger than the controls allow, halved where a step fails.
     pub fn solve(&mut self, to: &[f64]) -> Result<Effort> {
+        if !self.empty_dot.is_empty() {return self.dot_bias(to);}
         self.check_selected_device()?;
         if to.len() != self.bias.len() {
             bail!("{} voltages for {} contacts", to.len(), self.bias.len());

@@ -1,0 +1,99 @@
+//! Patterned planar MOS dot. The reservoir gates reach the end contacts.
+use super::{Cell,Contact,Device};
+use anyhow::{Result,ensure};
+use serde::{Deserialize,Serialize};
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(default,deny_unknown_fields)]
+pub struct QuantumDot {
+    pub double:bool, pub common_top:bool, pub states:usize, pub region:Option<[[f64;2];3]>,
+    pub plunger_length:f64, pub gate_width:f64, pub barrier_length:f64, pub center_length:f64,
+    pub gap:f64, pub lead_length:f64, pub margin:f64, pub oxide_thickness:f64, pub depth:f64,
+    pub spacing:f64, pub vertical_spacing:f64, pub gate_barrier:f64, pub contact_doping:f64,
+}
+
+impl Default for QuantumDot {
+    fn default() -> Self {
+        Self {double:false,common_top:false,states:4,region:None,plunger_length:20e-7,gate_width:22e-7,
+            barrier_length:10e-7,center_length:12e-7,gap:3e-7,lead_length:15e-7,margin:8e-7,
+            oxide_thickness:5e-7,depth:16e-7,spacing:3e-7,vertical_spacing:2e-7,gate_barrier:0.1,contact_doping:1e19}
+    }
+}
+
+/// Mirror the positive grid exactly, including the metal edges.
+fn symmetric(positive:Vec<f64>) -> Vec<f64> {
+    positive[1..].iter().rev().map(|&v|-v).chain(positive.iter().copied()).collect()
+}
+
+fn axis(breaks:&[f64],h:f64) -> Vec<f64> {
+    let mut out=vec![breaks[0]];
+    for b in breaks.windows(2) {
+        let n=((b[1]-b[0])/h-1e-12).ceil().max(1.) as usize;
+        for j in 1..n {out.push(b[0]+(b[1]-b[0])*j as f64/n as f64);}
+        if b[1]>b[0] {out.push(b[1]);}
+    }
+    out
+}
+
+impl QuantumDot {
+    fn plunger_end(&self) -> f64 {
+        if self.double {self.center_length/2.+self.gap+self.plunger_length} else {self.plunger_length/2.}
+    }
+
+    pub fn bounds(&self,d:&Device) -> [[f64;2];3] {
+        let end=self.plunger_end()+self.gap+self.barrier_length/2.;
+        self.region.unwrap_or([[-end,end],[0.,self.depth],[d.z[0],*d.z.last().unwrap()]])
+    }
+
+    pub fn build(&self) -> Result<Device> {
+        ensure!([self.plunger_length,self.gate_width,self.barrier_length,self.center_length,self.lead_length,self.margin,
+            self.oxide_thickness,self.depth,self.spacing,self.vertical_spacing,self.contact_doping].iter().all(|v|v.is_finite() && *v>0.)
+            && self.gap.is_finite() && self.gap>=0. && self.gate_barrier.is_finite(),"invalid dot dimension, doping or gate barrier");
+        ensure!(self.gap>0. || self.common_top,"coplanar gate fingers need a positive gap");
+        ensure!(!self.double || !self.common_top,"a double dot needs two independent plungers");
+        ensure!(self.states>=if self.double {2} else {1},"too few dot orbitals");
+        let edge=self.plunger_end();
+        let barrier=edge+self.gap;
+        let lead=barrier+self.barrier_length+self.gap;
+        let mut breaks=vec![0.];
+        if self.double {breaks.extend([self.center_length/2.,self.center_length/2.+self.gap]);}
+        breaks.extend([edge,barrier,barrier+self.barrier_length/2.,barrier+self.barrier_length,lead,lead+self.lead_length]);
+        let x=symmetric(axis(&breaks,self.spacing));
+        let y=axis(&[-self.oxide_thickness,0.,self.depth],self.vertical_spacing);
+        let z=symmetric(axis(&[0.,self.gate_width/2.,self.gate_width/2.+self.margin],self.spacing));
+        let (nx,ny,nz)=(x.len(),y.len(),z.len());
+        let mut contacts=vec![];
+        let mut terminal=|name:&str,b|{contacts.push(Contact {name:name.into(),nodes:vec![],barrier:b});contacts.len()-1};
+        let source=terminal("source",None);
+        let drain=terminal("drain",None);
+        let metal=Some(self.gate_barrier);
+        let left=terminal(if self.double {"left"} else {"plunger"},metal);
+        let right=if self.double {terminal("right",metal)} else {left};
+        let outer=[terminal("barrier_left",metal),terminal("barrier_right",metal)];
+        let accumulation=if self.common_top {[left;2]} else {[terminal("lead_left",metal),terminal("lead_right",metal)]};
+        let center=self.double.then(||terminal("barrier",metal));
+        let mut cells=vec![];
+        let mut donors=vec![0.;nx*ny*nz];
+        for (k,&zz) in z.iter().enumerate() {for (j,&yy) in y.iter().enumerate() {for (i,&xx) in x.iter().enumerate() {
+            let n=i+nx*(j+ny*k);
+            if i+1<nx && j+1<ny && k+1<nz {cells.push(if yy<0. {Cell::Insulator(3.9)} else {Cell::Silicon});}
+            let end=i==0 || i+1==nx;
+            if end && yy>=0. {
+                donors[n]=self.contact_doping;
+                contacts[if i==0 {source} else {drain}].nodes.push(n);
+            }
+            if j!=0 {continue;}
+            let pos=xx.abs();
+            let side=usize::from(xx>0.);
+            let gate=if pos>=barrier && pos<=barrier+self.barrier_length {Some(outer[side])}
+                else if self.double && pos<=self.center_length/2. {center}
+                else if zz.abs()>self.gate_width/2. {None}
+                else if self.common_top || pos>=lead {Some(accumulation[side])}
+                else if pos<=edge && (!self.double || pos>=self.center_length/2.+self.gap) {Some([left,right][side])}
+                else {None};
+            if let Some(g)=gate {contacts[g].nodes.push(n);}
+        }}}
+        let width=z[nz-1]-z[0];
+        Ok(Device {x,y,z,cells,donors,acceptors:vec![0.;nx*ny*nz],contacts,width,reference:[Some("source".into()),Some("source".into())]})
+    }
+}

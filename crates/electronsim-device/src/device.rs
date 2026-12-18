@@ -647,3 +647,6 @@ mod tests {
         assert!(d.nodes() < 12_000 && g.exists.iter().filter(|e| **e).count() > 1000, "{} nodes", d.nodes());
     }
 }
+
+mod dot;
+pub use dot::QuantumDot;

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Single and double silicon MOS dots with screened reservoir electrostatics, lever arms, on-site and mutual charging energies and interdot tunnel coupling.
+
 - CPU effective-mass orbitals in a three-dimensional silicon sub-box, with anisotropic masses, hard material walls and volume-normalized wavefunctions.
 
 - Automatic volume solves account for live device buffers and readback against the adapter memory budget. If the adapter is unavailable or the GPU solve fails, the CPU continues and the run profile records the reason.

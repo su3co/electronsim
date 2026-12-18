@@ -29,7 +29,7 @@ import numpy as np
 
 from . import _core
 
-__all__ = ["confined_states", "run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "grid_spectrum", "Result"]
+__all__ = ["quantum_dot", "confined_states", "run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "grid_spectrum", "Result"]
 
 
 class Result:
@@ -73,6 +73,31 @@ class Result:
         if any("orbitals" not in p for p in self.points):
             raise ValueError("this run has no quantum region")
         return np.array([p["orbitals"]["levels"] for p in self.points])
+
+    def _dot_values(self, key):
+        if not self.points or key not in self.points[0]:
+            raise ValueError("this observable requires a gate-defined quantum dot")
+        return np.asarray([p[key] for p in self.points])
+
+    def lever_arms(self, contact=None):
+        """Dimensionless responses indexed by bias, site (left first), contact."""
+        values = self._dot_values("lever_arms")
+        return values if contact is None else values[..., self.contacts.index(contact)]
+
+    def charging_energies(self):
+        """Screened Hartree energy matrices (eV) indexed by bias, site and site."""
+        return self._dot_values("charging_energies")
+
+    def tunnel_couplings(self):
+        """Absolute localized-site tunnel matrix element in eV at each double-dot bias."""
+        values = self._dot_values("tunnel_coupling")
+        if values.dtype == object:
+            raise ValueError("tunnel coupling requires a double dot")
+        return values
+
+    def potential(self):
+        """Empty-dot electrostatic potential (V) indexed by bias, z, y and x."""
+        return self._dot_values("potential").reshape(len(self), *reversed(self.grid))
 
     def wavefunctions(self) -> np.ndarray:
         """Real envelopes in cm^(-3/2), with axes (bias, state, z, y, x)."""
@@ -363,6 +388,13 @@ def extruded_mosfet(temperature: float, bias, *, planes=3, trench_width=0., tren
     """Volume with planes across the active width and optional oxide trenches at its sides (cm)."""
     volume=dict(mosfet=structure,planes=planes,trench_width=trench_width,trench_depth=trench_depth)
     return run(_spec(temperature, {"extruded_mosfet":volume}, bias, physics, controls))
+
+
+def quantum_dot(temperature, bias, *, double=False, physics=None, controls=None, **structure):
+    """Gate-defined silicon MOS dot. Set double=True for left and right plungers
+    and a central barrier. All dimensions and quantum-region bounds are in cm.
+    """
+    return run(_spec(temperature, {"quantum_dot": dict(structure, double=double)}, bias, physics, controls))
 
 
 def wire(temperature: float, bias, *, physics: dict | None = None, controls: dict | None = None, **structure) -> Result:

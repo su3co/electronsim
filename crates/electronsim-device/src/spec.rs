@@ -1,7 +1,7 @@
 //! A simulation as data: a structure, its physics and the bias points to
 //! solve, in and out as JSON.
 
-use crate::device::{ExtrudedMosfet, Mosfet, Soi, Stack, Wire};
+use crate::device::{ExtrudedMosfet, Mosfet, Soi, Stack, Wire, QuantumDot};
 use crate::material::{Material, Physics};
 use crate::solve::{Controls, Effort, Simulation, Terminal};
 use anyhow::{Context, Result};
@@ -19,6 +19,7 @@ pub enum Structure {
     Mosfet(Mosfet),
     ExtrudedMosfet(ExtrudedMosfet),
     Wire(Wire),
+    QuantumDot(QuantumDot),
     Soi(Soi),
     /// Layers on top of one another, in one dimension (currents per cm^2).
     Stack(Stack),
@@ -43,6 +44,8 @@ pub struct Spec {
 /// One bias point.
 #[derive(Clone, Debug, Serialize)]
 pub struct Point {
+    #[serde(flatten,skip_serializing_if="Option::is_none")]
+    pub dot:Option<crate::solve::dot::DotPoint>,
     /// The voltage of every contact.
     pub bias: BTreeMap<String, f64>,
     pub terminals: Vec<Terminal>,
@@ -79,6 +82,8 @@ pub struct RunProfile {
 #[derive(Clone, Debug, Serialize)]
 pub struct Output {
     #[serde(skip_serializing_if="Option::is_none")]
+    pub axes:Option<[Vec<f64>;3]>,
+    #[serde(skip_serializing_if="Option::is_none")]
     pub run_profile:Option<RunProfile>,
     /// Bath temperature (K) used by this run.
     pub temperature:f64,
@@ -104,12 +109,22 @@ fn initialize(spec:&Spec) -> Result<(Simulation,f64,f64)> {
         Structure::Mosfet(m) => m.build(material.gap)?,
         Structure::ExtrudedMosfet(m) => m.build(material.gap)?,
         Structure::Wire(w) => w.build()?,
+        Structure::QuantumDot(dot) => dot.build()?,
         Structure::Soi(s) => s.build(material.gap)?,
         Structure::Stack(s) => s.build()?,
     };
     let grid_seconds=start.elapsed().as_secs_f64();
     let start=Instant::now();
-    let sim = Simulation::new(device, material, spec.controls.clone())?;
+    let mut controls=spec.controls.clone();
+    if let Structure::QuantumDot(_) = &spec.structure {
+        anyhow::ensure!(matches!(controls.device.as_str(),"auto"|"cpu") && !controls.capacitance && controls.frequencies.is_empty() &&
+            controls.carriers.as_deref().is_none_or(|c|c=="none"),"quantum dots use CPU electrostatics with fixed reservoir Fermi levels");
+        controls.device="cpu".into();
+        controls.carriers=Some("none".into());
+        if controls.linear_solver==crate::solve::LinearSolver::Auto {controls.linear_solver=crate::solve::LinearSolver::Lu;}
+    }
+    let mut sim = Simulation::new(device, material, controls)?;
+    if let Structure::QuantumDot(dot)=&spec.structure {sim.set_empty_dot(dot.bounds(&sim.device))?;}
     Ok((sim,grid_seconds,start.elapsed().as_secs_f64()))
 }
 
@@ -188,7 +203,8 @@ pub fn run(spec: &Spec) -> Result<Output> {
             }
             trace = Some(sim.transient(&levels,control)?);
         }
-        points.push(Point { bias: names.iter().cloned().zip(to).collect(), terminals: sim.terminals(), charges: sim.contact_charges(),
+        let dot=if let Structure::QuantumDot(dot)=&spec.structure {Some(sim.dot_observables(dot)?)} else {None};
+        points.push(Point { dot,bias: names.iter().cloned().zip(to).collect(), terminals: sim.terminals(), charges: sim.contact_charges(),
             effective_mobility, effective_field, capacitance, spectrum, cutoff_frequency, heat:sim.heat.clone(), effort,linear_profile:spec.controls.profile.then(|| sim.take_linear_profile()) });
         if let Some(p)=&mut profile {p.observables_seconds+=start.elapsed().as_secs_f64();}
     }
@@ -200,9 +216,10 @@ pub fn run(spec: &Spec) -> Result<Output> {
         p.device_reason=sim.device_reason.clone();
         p.device_buffers=sim.device_buffers();
     }
+    let axes=matches!(spec.structure,Structure::QuantumDot(_)).then(||[sim.device.x.clone(),sim.device.y.clone(),sim.device.z.clone()]);
     drop(sim);
     if let Some(p)=&mut profile {p.release_seconds=start.elapsed().as_secs_f64();}
-    Ok(Output { run_profile:profile, temperature:spec.temperature, grid, points, transient:trace })
+    Ok(Output { axes, run_profile:profile, temperature:spec.temperature, grid, points, transient:trace })
 }
 
 /// [`run`] from JSON to JSON. A current too small to be a number is 0 with

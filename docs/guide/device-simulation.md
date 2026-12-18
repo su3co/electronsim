@@ -1193,9 +1193,29 @@ devices default to LU.
 
 The two silicon Δ valleys along the (100) interface normal, y, have the same envelope. Each spatial orbital is returned once. The box-integrated Hamiltonian uses the square root of the node volumes to form a symmetric matrix. Shift-invert Lanczos uses a sparse LU below the spectrum, two passes of reorthogonalization, locking and a direct Hamiltonian residual. In a homogeneous rectangular box with an additive potential, a transverse basis rotation reduces the same sparse inverse to independent line factors. General layouts use one volume LU.
 
+### Gate-defined MOS dots
+
+| Option or result | Meaning |
+|---|---|
+| `device.quantum_dot(T, bias, double=False, **structure)` | CPU empty-dot Poisson solve at each bias followed by electron orbitals. A single dot has a `plunger`; a double dot has `left`, `right` and central `barrier`. Both have `barrier_left`, `barrier_right`, `lead_left`, `lead_right`, and ohmic `source` and `drain`. |
+| Gate dimensions (cm) | `plunger_length`, `gate_width`, outer `barrier_length`, central `center_length`, intergate `gap`, `lead_length`. Set `common_top=True` on a single dot to tie the accumulating and plunger footprints into one top gate named `plunger`. |
+| Cross-section and mesh (cm) | `oxide_thickness`, silicon `depth`, transverse `margin`, in-plane `spacing`, `vertical_spacing`. Positive y points into silicon. Exposed edges are insulating. Set `gate_barrier` in eV and end `contact_doping` in cm⁻³. |
+| `region`, `states` | Optional pairs of hard-wall coordinates in (x,y,z) and the number of orbital states. The default region extends between outer barrier centers across the silicon. Mobile charge is excluded throughout the region. Outside it each reservoir follows the quasi-Fermi potential of the lead on its side of the dot. |
+| `result.potential()` | Empty-dot potential in V on (bias,z,y,x). |
+| `result.lever_arms(contact=None)` | Dimensionless orbital-weighted unit-voltage responses on (bias,site,contact). A named contact selects its column. |
+| `result.charging_energies()` | Matrix in eV on (bias,site,site). Diagonal entries are the Hartree cost for two electrons sharing one envelope. Off-diagonals are the mutual cost. |
+| `result.tunnel_couplings()` | The magnitude of the double-dot tunnelling matrix element in eV. The two lowest states must span the two sites. |
+
+The nonlinear Poisson solve includes the mobile carriers in the reservoirs. Its converged Jacobian propagates both electrode voltages and changes in reservoir chemical potential. The same factorization gives the screened potential of each orbital charge while all electrodes are held fixed. For a double dot, diagonalizing position along the channel in the lowest pair gives the localized charges. At zero detuning the tunnel matrix element equals half the bonding–antibonding splitting.
+
 ## What was checked
 
-`python examples/cryo_dot.py harmonic` compares six orbital energies on three meshes to the anisotropic harmonic oscillator. `splitting` matches even and odd wavefunctions across finite square wells and the central barrier. `cost` measures six states of a nonseparable potential using the full volume LU. The Python tests check a degenerate triplet, normalization, oxide walls and a sub-box that cuts an edge.
+`python examples/cryo_dot.py harmonic` compares six orbital energies on three meshes to the anisotropic harmonic oscillator. `splitting` matches even and odd wavefunctions across finite square wells and the central barrier. `cost` measures six states of a nonseparable potential using the full volume LU. The maximum harmonic error on 121 nodes per axis was 0.0707%, with observed orders 2.016 and 2.006. The double-well splitting was 2.39215 meV against 2.39031 meV. The Python tests check a degenerate triplet, normalization, oxide walls and a sub-box that cuts an edge.
+
+The grounded-sphere test gives 13.8674 meV for a 4 nm Gaussian inside a 32 nm sphere, against 13.8040 meV analytically (0.459%). `examples/cryo_dot.py barrier` sweeps the middle gate at equal plunger voltages and tests log-linearity over more than two decades. The single-dot lever arms are also checked against independently re-solved plunger and ohmic bias perturbations.
+
+`examples/cryo_dot.py measured` models sample 2 of Angus et al. with a 35 × 65 nm footprint, 5 nm SiO₂, and the Figure 4b barrier voltages (0.43 and 0.37 V). At 1.2 V top gate the computed empty-orbital U is 23.61 meV and the top-gate lever arm is 0.541. The measured many-electron U ranges from 2 to 4 meV and the lever arm is 0.30 at 1.2 V. The 4 nm lateral / 1.5 nm vertical mesh gave 24.81 meV and 0.540, the 3 nm / 1 nm repeat gave the quoted values. The one-orbital calculation omits the spread and screening of the occupied island. It projects the overlapping metal onto the oxide surface, takes a 25 nm barrier width within the reported bound, and uses the default work-function offset. No parameter was fitted. [Angus et al., Nano Letters 7, 2051 (2007)](https://doi.org/10.1021/nl070949k)
+
 
 `python examples/cryo_volume.py spectrum --device cpu` compares 0.6 µm extrusions against width-scaled 1 µm planar nMOS and pMOS sections. It checks every terminal pair at 1 Hz and 1 MHz, at equilibrium and 50 mV drain magnitude, at 300, 77 and 4.2 K. The entrywise relative limit is 2.3e−11, including charge response, diffusion, oxide and total current noise. At equilibrium each terminal also satisfies the independent SI Nyquist check at that tolerance. The volume bar test uses the analytic conductance qμnA/L on a nonuniform cross-section. The gate-all-around example halves the nominal spacing from 1.5 to 0.75 nm at 0.65 V gate and 10 mV drain. The white drain PSD changes by 0.536% at both frequencies against a 5% mesh criterion.
 
