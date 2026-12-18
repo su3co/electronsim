@@ -124,6 +124,10 @@ class Result:
             row.ravel()[island["nodes"]] = island["electron_counts"]
         return counts
 
+    def exchange_energy(self, detuning=None, *, point=0):
+        """Two-electron Hubbard exchange (eV) at a double-dot bias point."""
+        return exchange_energy(self, detuning, point=point)
+
     def tunnel_couplings(self):
         """Absolute localized-site tunnel matrix element in eV at each double-dot bias."""
         values = self._dot_values("tunnel_coupling")

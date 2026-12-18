@@ -1060,7 +1060,7 @@ def test_hubbard_exchange_equals_the_two_electron_fock_space_gap():
                     moved = state^(1<<i)^(1<<dest)
                     h[states.index(moved),j] = -t*(-1)**parity
         np.testing.assert_allclose(device.exchange_energy(r,delta), v-np.linalg.eigvalsh(h)[0],atol=1e-14)
-    np.testing.assert_allclose(device.exchange_energy(r), device.exchange_energy(r,-np.diff(r.points[0]["site_energies"])[0]))
+    np.testing.assert_allclose(r.exchange_energy(), device.exchange_energy(r,-np.diff(r.points[0]["site_energies"])[0]))
 
 
 def test_a_spin_field_sweep_keeps_its_two_states_through_zero():

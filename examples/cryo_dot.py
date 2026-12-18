@@ -290,7 +290,7 @@ def exchange_sweep():
     u,t = r.charging_energies()[0],r.tunnel_couplings()[0]
     mutual = (u[1,0]+u[0,1])/2
     delta = np.linspace(-1.25,1.25,101)*(u[0,0]-mutual)
-    j = device.exchange_energy(r,delta)
+    j = r.exchange_energy(delta)
     # For the triplet minus singlet matrix, center the characteristic
     # cubic at the trace/3. Its largest real root is the spin gap.
     a,d = mutual-u[0,0]-delta,mutual-u[1,1]+delta
