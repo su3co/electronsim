@@ -162,13 +162,22 @@ impl Network {
         // is a conductance times a squared quasi-Fermi voltage drop.
         let mut y=vec![vec![Complex::default();self.terminals];self.terminals];
         let mut drives=vec![Complex::default();self.terminals];
+        let biased=self.controlled();
         for t in &self.terms {
             // Ordinary dimensional coefficients are representable. For an
             // extreme logarithmic scale, fold the two drops in before exp.
             let coef=(t.log.abs()<690.).then(||t.unit*t.log.exp());
             for (j,v) in drives.iter_mut().enumerate() {*v=fields.drop(j,t.cols[0],t.cols[1]);}
             for (k,row) in y.iter_mut().enumerate() {
-                let test=fields.drop(k,t.rows[0],t.rows[1]).conj();
+                // At equilibrium use complex power for the tiny dissipative
+                // part. Under bias, integrate current across the contact's
+                // lifted region. KCL cancels its internal branches exactly,
+                // including drift currents unrelated to a gate displacement.
+                let test=if biased {
+                    let [a,b]=t.rows;
+                    Complex::from(f64::from(i32::from(fields.lift[a]==k)-i32::from(fields.lift[b]==k)))
+                } else {fields.drop(k,t.rows[0],t.rows[1]).conj()};
+                if test==Complex::default() {continue;}
                 for (y,&drive) in row.iter_mut().zip(&drives) {
                     if let Some(c)=coef {*y+=c*(test*drive);}
                     else {

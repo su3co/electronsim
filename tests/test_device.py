@@ -814,3 +814,37 @@ def test_wire_memory_plan_matches_allocations_across_partial_patches(spacing,pat
     # The aligned basis is exactly 33 vectors plus at most eight padding bytes.
     rows=buffers["coupled.arnoldi"]//(33*8)
     assert size==sum(buffers.values())+rows*8+12
+
+
+@pytest.mark.parametrize("temperature",[300.,77.,4.2])
+@pytest.mark.parametrize("polarity",["n","p"])
+def test_volume_ac_and_noise_reproduce_the_planar_matrices_and_obey_nyquist(temperature,polarity,monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/"examples"))
+    from cryo_volume import spectrum_parity
+    spectrum_parity(temperature,polarity)
+
+
+def test_volume_noise_maps_sum_over_three_axes_and_use_all_oxide_faces():
+    oxide={"density":1e17,"lambda":1e-8,"depth":3e-7,"tau0":1e-9}
+    r=device.wire(300.,[dict(gate=.65,drain=.01)],spacing=3e-7,
+                  controls=dict(frequencies=[1.,1e6],noise=dict(spatial=True,oxide_traps=oxide),profile=True))
+    spatial=r.noise("drain",spatial=True)
+    assert spatial.shape==(1,2,*r.grid[::-1])
+    np.testing.assert_allclose(spatial.sum(axis=(2,3,4)),r.noise("drain"),rtol=2.3e-11,atol=0.)
+    assert np.all(r.noise("drain",source="oxide_traps").real>0)
+    assert r.gate_referred_noise().shape==(1,2)
+    p=r.run_profile()
+    assert p["device"]=="cpu" and 0<p["ac_seconds"]+p["noise_seconds"]<=p["observables_seconds"]
+    # Rotating a rectangular wire interchanges its transverse face pairs.
+    # The integrated oxide spectrum is invariant under that rotation.
+    controls=dict(frequencies=[1.],noise=dict(oxide_traps=oxide))
+    def rotated(width,height):
+        return device.wire(300.,[dict(gate=.65,drain=.01)],width=width,height=height,spacing=2e-7,
+                           physics=TEXTBOOK,controls=controls).noise("drain",source="oxide_traps")
+    np.testing.assert_allclose(rotated(6e-7,10e-7),rotated(10e-7,6e-7),rtol=2.3e-11,atol=0.)
+
+
+def test_the_wire_white_drain_spectrum_converges_on_two_meshes(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/"examples"))
+    from cryo_volume import wire_spectrum
+    np.testing.assert_allclose(wire_spectrum(1.5),wire_spectrum(.75),rtol=.05,atol=0.)

@@ -91,7 +91,7 @@ impl Noise {
 }
 
 impl Simulation {
-    pub(super) fn terminal_noise(&self,cfg:&NoiseControls,ac:&Spectrum,fields:&ac::Fields,pop:&Populations) -> Result<Noise> {
+    pub(super) fn terminal_noise(&self,cfg:&NoiseControls,ac:&Spectrum,fields:&ac::Fields,pop:&Populations,reciprocal:bool) -> Result<Noise> {
         let contacts=self.bias.len();
         let w=TAU*ac.frequency;
         let iw=Complex::new(0.,w);
@@ -152,6 +152,23 @@ impl Simulation {
                         scaled(iw*sign*fields.drop(k,cols[0],cols[c+1]),amp+Q.ln())
                     }).collect();
                     noise.add(source,&[i],&h);
+                }
+            }
+        }
+        if reciprocal {
+            // Detailed balance gives a real terminal cross-spectrum for the
+            // complete thermal bath of a reciprocal network. If a single
+            // mechanism supplies that bath, its integrated quadrature is
+            // exactly zero. Local sources can still have quadrature, as can
+            // the independent oxide forcing. Keep those projections intact.
+            let mut thermal=noise.sources.iter().filter(|(name,s)|**name!="oxide_traps" &&
+                s.iter().enumerate().any(|(k,row)|row[k].re>0.)).map(|(&name,_)|name);
+            if let Some(name)=thermal.next().filter(|_|thermal.next().is_none()) {
+                for i in 0..contacts {
+                    for j in 0..contacts {
+                        noise.sources.get_mut(name).unwrap()[i][j].im=0.;
+                        noise.current[i][j].im=noise.sources["oxide_traps"][i][j].im;
+                    }
                 }
             }
         }

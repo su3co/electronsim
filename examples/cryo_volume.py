@@ -38,6 +38,55 @@ def parity(polarity, width_um, planes, drains=(.05,), gates=(.3,.5,.7,.9,1.1), m
               "charge",xy.contacts[charge],"drive",xy.contacts[drive],flush=True)
 
 
+
+def spectrum_parity(t,polarity,backend="cpu"):
+    """The same physical section at two widths, including each terminal pair."""
+    sign=1 if polarity=="n" else -1
+    carrier="electron" if polarity=="n" else "hole"
+    oxide={"density":1e17,"lambda":1e-8,"depth":3e-7,"tau0":1e-9,"carrier":carrier}
+    for drain,noise in [(0.,{}),(.05,dict(oxide_traps=oxide))]:
+        fraction=.6
+        bias=[dict(gate=sign*.7,drain=sign*drain)]
+        controls=dict(frequencies=[1.,1e6],noise=noise,tolerance=1e-10,device="cpu")
+        args=dict(**SECTION,polarity=polarity,physics=PHYSICS,controls=controls)
+        xy=device.mosfet(t,bias,width=1e-4,**args)
+        controls["device"]=backend
+        xyz=device.extruded_mosfet(t,bias,width=fraction*1e-4,planes=3,**args)
+        assert xyz.grid==(*xy.grid,3) and xyz.contacts==xy.contacts
+        matrices={"Y":(xyz.admittance(),xy.admittance()),"Q/V":(xyz.charge_response(),xy.charge_response()),
+                  "total":(xyz.noise(),xy.noise())}
+        for source in (carrier+"_diffusion","oxide_traps"):
+            matrices[source]=(xyz.noise(source=source),xy.noise(source=source))
+        errors={}
+        for label,(volume,planar) in matrices.items():
+            expected=fraction*planar
+            np.testing.assert_allclose(volume,expected,rtol=2.3e-11,atol=0.,equal_nan=False,err_msg=label)
+            errors[label]=float(np.max(np.divide(abs(volume-expected),abs(expected),out=np.zeros(expected.shape),where=expected!=0)))
+        if drain==0.:
+            g=xyz.admittance().diagonal(axis1=-2,axis2=-1).real
+            psd=xyz.noise().diagonal(axis1=-2,axis2=-1).real
+            assert np.all(g>0)
+            ratio=psd/(4*1.380649e-23*t*g)
+            np.testing.assert_allclose(ratio,1.,rtol=2.3e-11,atol=0.)
+            errors["Nyquist"]=float(np.max(abs(ratio-1)))
+        print(polarity,t,"K",xyz.grid,"drain V",sign*drain,"maximum relative errors",errors,flush=True)
+
+
+def wire_spectrum(spacing,backend="cpu"):
+    """Time a biased volume at two frequencies and return its drain white PSD."""
+    load=os.getloadavg()[0] if hasattr(os,"getloadavg") else None
+    start=perf_counter()
+    r=device.wire(300.,[dict(gate=.65,drain=.01)],spacing=spacing*1e-7,
+                  controls=dict(device=backend,frequencies=[1.,1e6],noise={},profile=True,tolerance=2e-8))
+    psd=r.noise("drain",source="electron_diffusion")[0].real
+    profile=r.run_profile()
+    print(json.dumps(dict(device=profile["device"],spacing_nm=spacing,grid=r.grid,points=int(np.prod(r.grid)),
+                          frequencies_Hz=r.frequencies().tolist(),drain_white_A2_Hz=psd.tolist(),
+                          ac_seconds=profile["ac_seconds"],noise_seconds=profile["noise_seconds"],
+                          wall_seconds=perf_counter()-start,load_before=load,
+                          load_after=os.getloadavg()[0] if load is not None else None)),flush=True)
+    return psd
+
 def narrow(planes,temp,solver,backend="cpu"):
     for t in temp:
         for w in (1.,.5,.22,.15):
@@ -221,7 +270,7 @@ def cost(target,solver,backend="cpu",patch_size=8,largest_gib=None):
     r=device.wire(300.,[dict(drain=.001)],spacing=spacing*1e-7,controls=controls)
     profile=r.run_profile()
     wall=perf_counter()-PROCESS_START
-    stages={k:v for k,v in profile.items() if k.endswith("_seconds")}
+    stages={k:v for k,v in profile.items() if k.endswith("_seconds") and k not in ("ac_seconds","noise_seconds")}
     stages["driver_seconds"]=start-PROCESS_START
     print("whole run",json.dumps(dict(wall=wall,accounted=sum(stages.values()),stages=stages,
           equilibrium=profile["equilibrium"],steps=profile["bias_steps"],device_buffers=profile.get("device_buffers",{}))),flush=True)
@@ -232,7 +281,7 @@ def cost(target,solver,backend="cpu",patch_size=8,largest_gib=None):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("case",choices=("parity","width","wire","cost"))
+    p.add_argument("case",choices=("parity","width","wire","cost","spectrum","spectrum-cost"))
     p.add_argument("--saturation",action="store_true",
                    help="parity at 0.6 and 1.2 V drain with both mobility models instead of 50 mV")
     p.add_argument("--planes",type=int,default=9,help="transverse planes in the active silicon of the isolated device")
@@ -243,6 +292,7 @@ if __name__=="__main__":
     p.add_argument("--kernel-timing",choices=("timestamp","isolated"),
                    help="record volume dispatch times, operand bytes and waits on the selected adapter")
     p.add_argument("--target",type=int,default=10000)
+    p.add_argument("--spacing-nm",type=float,nargs="+",help="wire spacings for the CPU spectrum-cost rows")
     p.add_argument("--largest-gib",type=float,help="size the cost wire to the device solver buffer budget")
     p.add_argument("--patch-size",type=int,default=8,help="spatial nodes per axis in a GMRES patch")
     p.add_argument("--solver",choices=("auto","lu","gmres"),default="auto")
@@ -260,6 +310,17 @@ if __name__=="__main__":
     elif a.case=="parity":
         parity("n",1.,3,backend=a.device)
         parity("p",.37,4,backend=a.device)
+    elif a.case=="spectrum":
+        for t in a.temperature or [300.,77.,4.2]:
+            for polarity in "np":
+                spectrum_parity(t,polarity,a.device)
+        coarse=wire_spectrum(1.5,a.device)
+        fine=wire_spectrum(.75,a.device)
+        np.testing.assert_allclose(coarse,fine,rtol=.05,atol=0.,equal_nan=False)
+        print("wire maximum relative white PSD change",float(np.max(abs(coarse/fine-1))))
+    elif a.case=="spectrum-cost":
+        for spacing in a.spacing_nm or [3.,1.5,.75,.5]:
+            wire_spectrum(spacing,a.device)
     elif a.case=="width":
         narrow(a.planes,a.temperature or [300.,4.2],a.solver,a.device)
     elif a.case=="cost":

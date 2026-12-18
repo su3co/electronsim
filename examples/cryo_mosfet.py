@@ -15,7 +15,9 @@ For transverse isolation and gate-all-around wires run cryo_volume.py.
 Its cost case times the whole process, including construction, equilibrium
 and the requested drain bias. Select the solver with --solver and the
 volume adapter with --device. With automatic selection, run_profile()
-reports the backend and the reason for a fallback to the CPU. cryo_noise_limits.py checks absolute planar
+reports the backend and the reason for a fallback to the CPU. Run
+cryo_volume.py spectrum for the width-scaled AC and noise matrices, or
+spectrum-cost for the forward and adjoint timings. cryo_noise_limits.py checks absolute planar
 diffusion noise on nested resistor and saturated MOSFET meshes.
 """
 

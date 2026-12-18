@@ -159,7 +159,7 @@ class Result:
     def noise(self, contact=None, other=None, *, source=None, spatial=False) -> np.ndarray:
         """One-sided current cross-spectrum in A²/Hz, indexed by bias, frequency and
         contact pair. Select a source by name, or set spatial=True for total
-        contributions on the (y, x) grid requested by controls.noise.spatial."""
+        contributions on the (y, x) or volume (z, y, x) grid requested by controls.noise.spatial."""
         if spatial and source is not None:
             raise ValueError("spatial maps include all source types")
         self.frequencies()

@@ -31,7 +31,7 @@ fn direct_volume_calls_reject_unsupported_physics_before_solving() {
     let classical = Material::silicon(300., &Physics::default()).unwrap();
     let mut sim = Simulation::new(wire, classical, Controls::default()).unwrap();
     let step = TransientControls { duration:1e-9, tolerance:1e-6 };
-    assert!(sim.admittance(&[1e6]).unwrap_err().to_string().contains("classical isothermal"));
+    assert!(sim.admittance(&[0.]).unwrap_err().to_string().contains("positive"));
     assert!(sim.transient(&[vec![0.;3]], &step).unwrap_err().to_string().contains("classical isothermal"));
     sim.controls.device = "vulkan:999".into();
     assert!(sim.solve(&[0.;3]).unwrap_err().to_string().contains("constructed on cpu"));
@@ -769,4 +769,41 @@ fn adjoint_diffusion_noise_obeys_nyquist_and_the_ideal_diode_shot_law() {
     let shot = 2.*Q*sim.terminals()[0].current;
     let ac = sim.admittance(&[1.]).unwrap().remove(0);
     assert!((ac.noise.unwrap().current[0][0].re/shot-1.).abs()<0.05);
+}
+
+#[test]
+fn a_volume_bar_has_the_nyquist_noise_of_its_physical_cross_section() {
+    use electronsim_device::device::{Cell,Contact,Device};
+    use electronsim_device::solve::dynamics::noise::NoiseControls;
+    let (length,height,width)=(1e-4,2e-5,3e-5);
+    let x:Vec<_>=(0..=8).map(|i|length*i as f64/8.).collect();
+    let y=vec![0.,0.2*height,height];
+    let z=vec![0.,0.4*width,width];
+    let (nx,ny,nz)=(x.len(),y.len(),z.len());
+    let contacts=[("a",0),("b",nx-1)].map(|(name,ix)|Contact {name:name.into(),barrier:None,
+        nodes:(0..ny*nz).map(|i|i*nx+ix).collect()}).to_vec();
+    let bar=Device {x,y,z,contacts,width,cells:vec![Cell::Silicon;(nx-1)*(ny-1)*(nz-1)],
+        donors:vec![1e17;nx*ny*nz],acceptors:vec![0.;nx*ny*nz],reference:[None,Some("b".into())]};
+    let conductance=Q*400.*1e17*width*height/length;
+    for t in [300.,77.,4.2] {
+        let m=Material::silicon(t,&textbook()).unwrap();
+        let controls=Controls {noise:Some(NoiseControls::default()),frequencies:vec![1.,1e6],..Default::default()};
+        let mut sim=Simulation::new(bar.clone(),m,controls).unwrap();
+        for v in [0.,0.05] {
+            sim.solve(&[v,0.]).unwrap();
+            let expected=4.*1.380649e-23*t*conductance;
+            for s in sim.admittance(&[1.,1e6]).unwrap() {
+                let noise=s.noise.unwrap();
+                let ratio=noise.current[0][0].re/expected;
+                println!("volume bar {t} K {v} V {} Hz S/(4kT/R) {ratio:.12}",s.frequency);
+                // Nyquist is an equilibrium identity. Under bias use the
+                // finite-field bar tolerance of the planar noise benchmark.
+                let limit=if v==0. {2.3e-11} else {1e-2};
+                assert!((ratio-1.).abs()<limit);
+                assert!((noise.current[1][1].re/expected-1.).abs()<limit);
+                assert!((noise.current[0][1].re/expected+1.).abs()<limit);
+                assert!((s.y[0][0].re/conductance-1.).abs()<2.3e-11);
+            }
+        }
+    }
 }

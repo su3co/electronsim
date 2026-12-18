@@ -94,12 +94,11 @@ pub struct Controls {
     pub newton_iterations: usize,
 }
 
-const VOLUME_ANALYSES:&str = "the 3-D box solver supports classical isothermal DC and quasi-static capacitance";
+const VOLUME_ANALYSES:&str = "the 3-D box solver supports classical isothermal DC, quasi-static capacitance, AC and noise";
 
 impl Controls {
     pub(crate) fn check_volume(&self, quantum:bool) -> Result<()> {
-        anyhow::ensure!(!quantum && self.transient.is_none() && self.thermal.is_none() &&
-            self.frequencies.is_empty() && self.noise.is_none(), VOLUME_ANALYSES);
+        anyhow::ensure!(!quantum && self.transient.is_none() && self.thermal.is_none(), VOLUME_ANALYSES);
         Ok(())
     }
 }

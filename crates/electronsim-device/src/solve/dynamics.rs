@@ -87,12 +87,24 @@ type Populations = Vec<[Population;2]>;
 
 impl Simulation {
     fn dynamic_copy(&self) -> Result<Self> {
-        ensure!(self.device.z.is_empty(), VOLUME_ANALYSES);
         ensure!(self.heat.is_none(), "dynamic transport requires an isothermal operating point");
         ensure!(!self.material.physics.quantum, "dynamic transport currently requires classical carrier statistics without quantum confinement");
-        let mut sim = Self::build(self.device.clone(), self.material.clone(), self.controls.clone(), true)?;
+        // A single-reservoir device can acquire carrier unknowns for AC.
+        // The complex operator and its transpose use CPU sparse LU.
+        let mut controls=self.controls.clone();
+        controls.device="cpu".into();
+        let mut sim = Self::build(self.device.clone(), self.material.clone(), controls, true)?;
         sim.state = self.state.clone();
         sim.bias = self.bias.clone();
+        // With all carrier reservoirs at one voltage the exact isothermal
+        // DC Fermi levels are constant, including under a biased oxide gate.
+        // Newton roundoff in those levels would stamp spurious drift sources.
+        let mut reservoirs=sim.device.contacts.iter().zip(&sim.bias)
+            .filter(|(c,_)|c.barrier.is_none()).map(|(_,v)|*v);
+        if let Some(v)=reservoirs.next().filter(|v|reservoirs.all(|w|w==*v) &&
+            (0..2).all(|c|sim.solved[c] || sim.bias[sim.reference[c]]==*v)) {
+            for phi in &mut sim.state.phi {phi.fill(v);}
+        }
         sim.refresh_mobility();
         Ok(sim)
     }
@@ -196,9 +208,17 @@ impl Simulation {
 
     /// The complex short-circuit terminal admittance for frequencies in Hz.
     pub fn admittance(&self, frequencies: &[f64]) -> Result<Vec<Spectrum>> {
+        Ok(self.profiled_admittance(frequencies)?.0)
+    }
+
+    pub(crate) fn profiled_admittance(&self,frequencies:&[f64]) -> Result<(Vec<Spectrum>,f64,f64)> {
+        self.check_selected_device()?;
         ensure!(frequencies.iter().all(|f| f.is_finite() && *f>0.0) && frequencies.windows(2).all(|f| f[1]>f[0]),
             "frequencies must be positive, finite and strictly increasing");
-        self.dynamic_copy()?.linear_spectrum(frequencies)
+        let start=std::time::Instant::now();
+        let mut noise_seconds=0.;
+        let spectrum=self.dynamic_copy()?.linear_spectrum(frequencies,&mut noise_seconds)?;
+        Ok((spectrum,start.elapsed().as_secs_f64()-noise_seconds,noise_seconds))
     }
 
     // A calibrated point has already returned its DC observables. Release
@@ -206,10 +226,10 @@ impl Simulation {
     pub(crate) fn into_admittance(self,frequencies:&[f64]) -> Result<Vec<Spectrum>> {
         let dynamic=self.dynamic_copy()?;
         drop(self);
-        dynamic.linear_spectrum(frequencies)
+        dynamic.linear_spectrum(frequencies,&mut 0.)
     }
 
-    fn linear_spectrum(&self,frequencies:&[f64]) -> Result<Vec<Spectrum>> {
+    fn linear_spectrum(&self,frequencies:&[f64],noise_seconds:&mut f64) -> Result<Vec<Spectrum>> {
         let pop = self.populations();
         let n=self.coupled.pattern.n;
         let count=self.bias.len();
@@ -243,10 +263,12 @@ impl Simulation {
             }
             drop(fields);
             if let Some(cfg)=&self.controls.noise {
+                let start=std::time::Instant::now();
                 // Solve for charge-conjugate Poisson weights and current-
                 // conjugate carrier weights. Under bias the physical Poisson
                 // test voltage grows as 1/ω while their charge response is finite.
-                if net.controlled() {
+                let controlled=net.controlled();
+                if controlled {
                     for (i,&r) in self.psi_index.iter().enumerate() {
                         if r!=NONE {
                             let c=iw.im*self.device.width*self.diagonal[i];
@@ -255,7 +277,8 @@ impl Simulation {
                     }
                 }
                 let weight=net.solve(&lift,&units,true,&mut symbolic)?;
-                result.noise=Some(self.terminal_noise(cfg,&result,&weight,&pop)?);
+                result.noise=Some(self.terminal_noise(cfg,&result,&weight,&pop,!controlled)?);
+                *noise_seconds+=start.elapsed().as_secs_f64();
             }
             Ok(result)
         }).collect()
@@ -422,6 +445,8 @@ impl Simulation {
     /// Ideal voltage steps following an initial DC operating point. Accepted
     /// steps include the displacement impulse of an abrupt voltage change.
     pub fn transient(&self, levels:&[Vec<f64>], controls:&TransientControls) -> Result<Vec<TimePoint>> {
+        self.check_selected_device()?;
+        ensure!(self.device.z.is_empty(), VOLUME_ANALYSES);
         ensure!(controls.duration.is_finite() && controls.duration>0.0 && controls.tolerance.is_finite() && controls.tolerance>0.0,
             "transient duration and voltage error tolerance must be positive and finite");
         let mut sim = self.dynamic_copy()?;

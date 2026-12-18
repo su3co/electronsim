@@ -216,7 +216,7 @@ a second drain bias is supplied. Rust exposes the same extraction in
 
 | Control or result | Meaning |
 |---|---|
-| `controls.frequencies` | Increasing positive frequencies in Hz. Each DC bias gets a spectrum. |
+| `controls.frequencies` | Increasing positive frequencies in Hz. Each planar or volume DC bias gets a spectrum. |
 | `result.frequencies()` | Frequency grid in Hz shared by all bias points. |
 | `result.charge_response(contact, drive)` | Complex Gauss-law electrode charge per applied volt in F (F/cm² for stacks). With no arguments, returns the full matrix at each frequency and bias. |
 | `result.admittance(contact, drive)` | Complex short-circuit terminal current per applied volt, including displacement and carrier injection. JSON encodes complex numbers as real/imaginary pairs. |
@@ -266,7 +266,7 @@ classical isothermal transport.
 | `controls.noise` | Pass `{}` with `controls.frequencies` to request one-sided spectra at each bias and frequency. Uses the classical isothermal AC system. |
 | `result.noise(contact, other)` | Short-circuit current cross-spectrum E[Iᵢ Iⱼ*] in A²/Hz. One contact selects an autospectrum. With no contacts the last two axes are the full contact matrix. Stack noise refers to 1 cm² of area. |
 | `result.noise(source=...)` | Select `electron_diffusion`, `hole_diffusion`, `bulk_recombination`, `interface_traps`, `band_edge_traps` or `oxide_traps`. |
-| `controls.noise.spatial` | Store a matrix per grid node. `result.noise(spatial=True)` has axes (bias, frequency, y, x, contact, contact). An edge contributes half to each end. |
+| `controls.noise.spatial` | Store a matrix per grid node. `result.noise(spatial=True)` has axes (bias, frequency, y, x, contact, contact) in a section and (bias, frequency, z, y, x, contact, contact) in a volume. An edge contributes half to each end. |
 | `result.gate_referred_noise()` | Total drain noise divided by squared gate-to-drain admittance, in V²/Hz. An undefined gain gives NaN. |
 | `physics.interface_traps.acceptor.level`, `donor.level` | An optional discrete level with `density` in cm⁻² and `depth` in eV inward from its band edge. Uses the shared interface occupation time constant. |
 | `physics.interface_traps.acceptor.edge_time_constant`, `donor.edge_time_constant` | Optional relaxation time in s for each exponential edge DOS. An explicit value puts its noise in `band_edge_traps`. Omit it to use the shared kinetics and the `interface_traps` spectrum. The same times apply to AC and transient occupancy. |
@@ -1010,6 +1010,8 @@ The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.
 | `controls.patch_size` | Nodes per axis of a spatial GMRES patch (default 8). Smaller patches reduce the band-factor storage and increase the number of coarse unknowns. |
 | `controls.device` | The default `auto` selects CPU for planar grids, explicit LU and volumes below 48,000 grid points. At or above that size, iterative DC tries the first eligible discrete double-precision Vulkan adapter. A machine with no eligible GPU, including one with only integrated or software adapters, runs on the CPU. A small card falls back to the CPU when any required binding, dispatch or combined buffer allocation exceeds its limits. A large card runs the solve when its buffers fit. If opening the adapter or using it fails, the solver retries on the CPU. An explicit `vulkan:N` propagates errors. With `profile=True`, `result.run_profile()` records the final `device` and the `device_reason` for a fallback. |
 | `controls.profile`, `result.linear_profile()` | Per-bias assembly (including the first stamp pattern), symbolic analysis, numeric factorization and solve times in seconds, with Newton and Krylov counts. `device_submissions` and `device_host_waits` count actual submissions and synchronous fences, including diagnostic readbacks when enabled. `result.run_profile()` also times construction, equilibrium, each accepted or retried ramp step, observables and teardown. Step and linear times break down the enclosing stages. |
+| `controls.frequencies`, `controls.noise` | The same Hz grid and noise specification as for a section. `admittance()`, `charge_response()` and `noise()` return full complex terminal matrices in S, F and A²/Hz. |
+| `result.run_profile()` | `ac_seconds` includes preparation of the small-signal state, branch stamps, forward solves and terminal responses. `noise_seconds` measures the adjoint and source projections. Both are subdivisions of `observables_seconds`. |
 | `result.grid` | Returns (nx, ny, nz) for a volume. Currents are in A and capacitances in F for the complete device. |
 
 For automatic selection, the planner counts all live matrix buffers and the largest readback. It allows three quarters of the remaining device-local Vulkan heap budget when reported, or one quarter of the local heap size when only capacity is available. Without heap information it allows at most one storage binding or 256 MiB, whichever is smaller. Allocation errors can still occur when another application claims memory after the check.
@@ -1017,9 +1019,14 @@ For automatic selection, the planner counts all live matrix buffers and the larg
 The box face areas and semiconductor volumes enter the same logarithmic
 transport equations as the cross-section. Interface traps use the areas of
 the exposed silicon faces. Tangential transport uses the nearest interface
-normal for surface mobility. Volumes support classical isothermal DC and
-quasi-static capacitance. Requests for quantum confinement, AC, noise,
-electrothermal or transient volume solutions raise an error.
+normal for surface mobility. At each frequency the complex operator stamps displacement
+and carrier flux on edges in all three directions, carrier storage in each box,
+and trap charge on silicon–oxide faces. The transpose solve projects the
+independent white and flicker sources onto each terminal. At equilibrium,
+a reciprocal network with a single intrinsic noise mechanism has a real
+integrated thermal cross-spectrum. Local source contributions retain their phase.
+Under bias the terminal admittance sums branch currents across each contact
+region, where internal currents cancel by Kirchhoff’s law.
 
 #### Cost of a three-dimensional bias point
 
@@ -1161,6 +1168,8 @@ devices default to LU.
 
 ## What was checked
 
+`python examples/cryo_volume.py spectrum --device cpu` compares 0.6 µm extrusions against width-scaled 1 µm planar nMOS and pMOS sections. It checks every terminal pair at 1 Hz and 1 MHz, at equilibrium and 50 mV drain magnitude, at 300, 77 and 4.2 K. The entrywise relative limit is 2.3e−11, including charge response, diffusion, oxide and total current noise. At equilibrium each terminal also satisfies the independent SI Nyquist check at that tolerance. The volume bar test uses the analytic conductance qμnA/L on a nonuniform cross-section. The gate-all-around example halves the nominal spacing from 1.5 to 0.75 nm at 0.65 V gate and 10 mV drain. The white drain PSD changes by 0.536% at both frequencies against a 5% mesh criterion.
+
 `python examples/cryo_noise_limits.py resistor` checks a uniform constant-mobility silicon bar at 300 and 4.2 K on 9, 17 and 33 nodes, from equilibrium through 100 mV. Its one-sided terminal noise follows 4kT/R. `transistor` compares the saturated noise of a 2 µm Boltzmann MOSFET at 0.9 V gate and 0.8 V drain with the conductance measured at the same gate and zero drain. At 300 K the factors γ on the three meshes are 0.66545, 0.66425 and 0.66394. At 4.2 K they are 0.69409, 0.68821 and 0.68528. The finest cold mesh gives a saturated differential conductance of 0.00321 times the zero-drain value.
 
 `shot` biases the same transistor below threshold at 0.3 V drain: 0 and 0.1 V gate at 300 K and 0.2 V gate at 77 K. There the drain current crosses the source barrier by diffusion, and its white noise is full shot noise 2qI ([Sarpeshkar, Delbrück and Mead 1993](https://doi.org/10.1109/101.261888)). The finest mesh gives S/(2qI) = 0.99979 and 0.99581 at 300 K and 0.99992 at 77 K. The three meshes converge toward 1.
@@ -1259,6 +1268,8 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 - The lattice heat balance passes at bath temperatures of 1, 4.2 and 300 K. In an 11 nm SOI film on 145 nm of buried oxide with source, drain and back held at 4.2 K, the calculated mean channel rise is 38.4 K at 0.100 mW/µm and 83.4 K at 0.501 mW/µm. The corresponding experimental rises are about 44 and 169 K. For the 10 µm-wide device, assigning each 45 nm-long source/drain contact 35,556 K/W, the back 488 K/W, and each internal Si/oxide interface 2e-4 K cm²/W gives rises of 41.1, 116.4 and 215.6 K at 0.1, 0.5 and 1 mW/µm. The measurements are 44, 169 and 255 K. The middle point misses the 25% target. The source/drain value uses an independently published UTBB contact resistivity. Its extrapolation to 4.2 K and the contact footprint are process assumptions. [Costa et al.](https://doi.org/10.29292/jics.v15i2.194) · [Triantopoulos et al., Fig. 5(a)](https://doi.org/10.1109/TED.2019.2919924)
 
 ## What it does not do yet
+
+The complex volume forward and adjoint solves use CPU sparse LU. The Vulkan volume GMRES and its preconditioner accept real coefficients and lack complex transposed solves. An explicit Vulkan device still runs the DC and quasi-static Jacobians there. Transient, quantum-confinement and electrothermal volume analyses remain open.
 
 The CPU device solver covers two-dimensional sections, extruded planar devices and rectangular silicon wires. Open areas
 include raised source/drain and metal interconnect thermal meshes, process-specific cold validation, multiband quantum wells, thermoelectric transport, gate-induced drain leakage, oxide tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.

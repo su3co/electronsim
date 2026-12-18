@@ -73,7 +73,7 @@ pub struct RunProfile {
     pub device_buffers:BTreeMap<String,u64>,
     pub grid_seconds:f64, pub initialization_seconds:f64, pub neutral_seconds:f64, pub mobility_table_seconds:f64, pub equilibrium_seconds:f64,
     pub equilibrium:crate::solve::LinearProfile, pub bias_steps:Vec<Vec<crate::solve::StepProfile>>,
-    pub bias_seconds:f64, pub observables_seconds:f64, pub release_seconds:f64,
+    pub bias_seconds:f64, pub observables_seconds:f64, pub ac_seconds:f64, pub noise_seconds:f64, pub release_seconds:f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -148,7 +148,7 @@ fn prepare(spec:&Spec) -> Result<(Simulation,Option<RunProfile>)> {
     let equilibrium_seconds=start.elapsed().as_secs_f64();
     let profile=spec.controls.profile.then(|| RunProfile {device:sim.controls.device.clone(),device_reason:sim.device_reason.clone(),device_buffers:BTreeMap::new(),grid_seconds,initialization_seconds:initialization_seconds-sim.neutral_seconds-sim.mobility_table_seconds,
         neutral_seconds:sim.neutral_seconds,mobility_table_seconds:sim.mobility_table_seconds,equilibrium_seconds,
-        equilibrium:sim.take_linear_profile(),bias_steps:vec![],bias_seconds:0.,observables_seconds:0.,release_seconds:0.});
+        equilibrium:sim.take_linear_profile(),bias_steps:vec![],bias_seconds:0.,observables_seconds:0.,ac_seconds:0.,noise_seconds:0.,release_seconds:0.});
     sim.step_profiles.clear();
     Ok((sim,profile))
 }
@@ -173,7 +173,11 @@ pub fn run(spec: &Spec) -> Result<Output> {
         let start=Instant::now();
         let (effective_mobility, effective_field) = sim.effective_mobility();
         let capacitance = if spec.controls.capacitance { Some(sim.capacitance().with_context(|| format!("capacitance at bias point {k}"))?) } else { None };
-        let spectrum = if spec.controls.frequencies.is_empty() { vec![] } else { sim.admittance(&spec.controls.frequencies)? };
+        let spectrum = if spec.controls.frequencies.is_empty() { vec![] } else {
+            let (spectrum,ac_seconds,noise_seconds)=sim.profiled_admittance(&spec.controls.frequencies)?;
+            if let Some(p)=&mut profile {p.ac_seconds+=ac_seconds;p.noise_seconds+=noise_seconds;}
+            spectrum
+        };
         let cutoff_frequency = sim.device.contact("gate").ok().zip(sim.device.contact("drain").ok()).and_then(|(g,d)| cutoff(&spectrum,g,d));
         if let Some(control) = spec.controls.transient.as_ref().filter(|_| k==0) {
             let mut target = to.clone();
