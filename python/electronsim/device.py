@@ -29,7 +29,7 @@ import numpy as np
 
 from . import _core
 
-__all__ = ["run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "grid_spectrum", "Result"]
+__all__ = ["confined_states", "run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "grid_spectrum", "Result"]
 
 
 class Result:
@@ -38,6 +38,7 @@ class Result:
     def __init__(self, out: dict):
         #: The grid: points along and across.
         self.grid = tuple(out["grid"])
+        self.axes = tuple(np.asarray(a) for a in out.get("axes", ()))
         self.temperature = out.get("temperature")
         #: Every bias point as data: `bias` (the voltage of each contact),
         #: `terminals` (the current into the device at each contact) and
@@ -66,6 +67,21 @@ class Result:
         if contact not in self.contacts:
             raise KeyError(f"no contact named {contact!r}: this device has {', '.join(self.contacts) or 'no bias points'}")
         return np.array([p["bias"][contact] for p in self.points])
+
+    def levels(self) -> np.ndarray:
+        """Orbital energies (eV), with axes (bias, state)."""
+        if any("orbitals" not in p for p in self.points):
+            raise ValueError("this run has no quantum region")
+        return np.array([p["orbitals"]["levels"] for p in self.points])
+
+    def wavefunctions(self) -> np.ndarray:
+        """Real envelopes in cm^(-3/2), with axes (bias, state, z, y, x)."""
+        shape = (*self.levels().shape, *reversed(self.grid))
+        waves = np.zeros(shape)
+        for row, p in zip(waves, self.points):
+            o = p["orbitals"]
+            row.reshape(len(row), -1)[:, o["nodes"]] = o["amplitudes"]
+        return waves
 
     def run_profile(self):
         """Final device, optional device_reason for CPU fallback, buffer sizes and stage timings."""
@@ -286,6 +302,26 @@ class Result:
         if not rising.any():
             raise ValueError(f"the current at {contact} never rises with {gate} in this run")
         return float(np.min(1e3 * np.abs(dv[rising]) / dl[rising]))
+
+
+def confined_states(axes, band, *, region=None, states=4, masses=(0.19, 0.916, 0.19), silicon=None):
+    """Solve a supplied conduction edge (eV) on three increasing axes (x,y,z in cm).
+    Band values have shape (nz,ny,nx). Optional silicon flags have cell shape
+    (nz-1,ny-1,nx-1). Region lists two hard-wall coordinates per axis.
+    """
+    axes = tuple(np.asarray(a, dtype=float) for a in axes)
+    if len(axes) != 3 or any(a.ndim != 1 or len(a) < 3 for a in axes):
+        raise ValueError("supply three grid axes with at least three nodes each")
+    grid = tuple(map(len, axes))
+    band = np.asarray(band, dtype=float)
+    if band.shape != grid[::-1]:
+        raise ValueError("band shape must be (nz, ny, nx)")
+    if silicon is not None and np.shape(silicon) != tuple(n-1 for n in grid[::-1]):
+        raise ValueError("silicon must have one flag per cell")
+    cells = [] if silicon is None else np.asarray(silicon, dtype=bool).ravel()
+    bounds = [(a[0], a[-1]) for a in axes] if region is None else region
+    data = _core.device_confined_states(axes, band.ravel(), cells, bounds, masses, states)
+    return Result(dict(grid=grid, axes=axes, points=[dict(bias={}, terminals=[], orbitals=json.loads(data))]))
 
 
 def volume_solver_bytes(spec: dict) -> int:

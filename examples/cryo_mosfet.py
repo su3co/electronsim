@@ -11,6 +11,7 @@ below about 40 K, as measured transistors do.
 For a measured multi-length calibration of the same cross-section solver, run
 cryo_joint_lengths.py with the process kit and calibrated warm sections.
 
+For confined three-dimensional electron orbitals run cryo_dot.py harmonic.
 For transverse isolation and gate-all-around wires run cryo_volume.py.
 Its cost case times the whole process, including construction, equilibrium
 and the requested drain bias. Select the solver with --solver and the

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- CPU effective-mass orbitals in a three-dimensional silicon sub-box, with anisotropic masses, hard material walls and volume-normalized wavefunctions.
+
 - Automatic volume solves account for live device buffers and readback against the adapter memory budget. If the adapter is unavailable or the GPU solve fails, the CPU continues and the run profile records the reason.
 
 - Classical volume devices expose complex terminal admittance, charge response, white and flicker noise, and three-dimensional source maps using CPU sparse LU. The run profile times forward AC and noise separately.

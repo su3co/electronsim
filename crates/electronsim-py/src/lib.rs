@@ -168,6 +168,17 @@ fn device_run(py: Python<'_>, spec_json: &str) -> PyResult<String> {
     py.detach(|| electronsim_device::spec::run_json(spec_json)).map_err(err)
 }
 
+/// Lowest orbital states of an explicitly supplied conduction band.
+#[pyfunction]
+fn device_confined_states(py:Python<'_>, axes:[Vec<f64>;3], band:Vec<f64>, silicon:Vec<bool>, bounds:[[f64;2];3], masses:[f64;3], states:usize) -> PyResult<String> {
+    py.detach(||{
+        use electronsim_device::device::Cell;
+        let cells=silicon.into_iter().map(|si|if si {Cell::Silicon} else {Cell::Insulator(3.9)}).collect::<Vec<_>>();
+        let solution=electronsim_device::orbitals::solve(axes.each_ref().map(Vec::as_slice),&cells,bounds,&band,masses,states)?;
+        Ok(serde_json::to_string(&solution)?)
+    }).map_err(err)
+}
+
 #[cfg(feature="vulkan")]
 #[pyfunction]
 fn device_volume_bytes(py:Python<'_>, spec_json:&str) -> PyResult<u64> {
@@ -259,6 +270,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(device_grid_spectrum,m)?)?;
     #[cfg(feature="vulkan")]
     m.add_function(wrap_pyfunction!(device_volume_bytes,m)?)?;
+    m.add_function(wrap_pyfunction!(device_confined_states,m)?)?;
     m.add_function(wrap_pyfunction!(device_run, m)?)?;
     Ok(())
 }

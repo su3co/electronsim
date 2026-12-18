@@ -1183,7 +1183,19 @@ agreed within 7.2e−15 relative at that size. The automatic policy switches
 to GMRES at 20,000 volume points, inside this measured interval. Planar
 devices default to LU.
 
+### Confined electron orbitals
+
+| Interface | Meaning |
+|---|---|
+| `device.confined_states((x,y,z), band, region=None, states=4, masses=(.19,.916,.19), silicon=None)` | Solve a conduction edge in eV on increasing grid axes in cm. Supply the band in (z,y,x) order and optional silicon flags per cell in the same axis order. Each pair of region bounds places hard walls, also between nodes. The default region spans the grid. |
+| `result.levels()` | Energies in eV, indexed by bias and orbital. |
+| `result.wavefunctions()`, `result.axes` | Real envelopes on (bias,state,z,y,x), zero on and outside a wall. Their squared magnitude integrates to one with the physical box volumes. The axes are in (x,y,z) order. |
+
+The two silicon Δ valleys along the (100) interface normal, y, have the same envelope. Each spatial orbital is returned once. The box-integrated Hamiltonian uses the square root of the node volumes to form a symmetric matrix. Shift-invert Lanczos uses a sparse LU below the spectrum, two passes of reorthogonalization, locking and a direct Hamiltonian residual. In a homogeneous rectangular box with an additive potential, a transverse basis rotation reduces the same sparse inverse to independent line factors. General layouts use one volume LU.
+
 ## What was checked
+
+`python examples/cryo_dot.py harmonic` compares six orbital energies on three meshes to the anisotropic harmonic oscillator. `splitting` matches even and odd wavefunctions across finite square wells and the central barrier. `cost` measures six states of a nonseparable potential using the full volume LU. The Python tests check a degenerate triplet, normalization, oxide walls and a sub-box that cuts an edge.
 
 `python examples/cryo_volume.py spectrum --device cpu` compares 0.6 µm extrusions against width-scaled 1 µm planar nMOS and pMOS sections. It checks every terminal pair at 1 Hz and 1 MHz, at equilibrium and 50 mV drain magnitude, at 300, 77 and 4.2 K. The entrywise relative limit is 2.3e−11, including charge response, diffusion, oxide and total current noise. At equilibrium each terminal also satisfies the independent SI Nyquist check at that tolerance. The volume bar test uses the analytic conductance qμnA/L on a nonuniform cross-section. The gate-all-around example halves the nominal spacing from 1.5 to 0.75 nm at 0.65 V gate and 10 mV drain. The white drain PSD changes by 0.536% at both frequencies against a 5% mesh criterion.
 
@@ -1286,7 +1298,7 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 
 ## What it does not do yet
 
-The complex volume forward and adjoint solves use CPU sparse LU. The Vulkan volume GMRES and its preconditioner accept real coefficients and lack complex transposed solves. An explicit Vulkan device still runs the DC and quasi-static Jacobians there. Transient, quantum-confinement and electrothermal volume analyses remain open.
+The complex volume forward and adjoint solves use CPU sparse LU. The Vulkan volume GMRES and its preconditioner accept real coefficients and lack complex transposed solves. An explicit Vulkan device still runs the DC and quasi-static Jacobians there. Transient and electrothermal volume analyses remain open. Orbital envelopes omit valley splitting, spin dynamics, exchange, disorder and cotunnelling.
 
 The CPU device solver covers two-dimensional sections, extruded planar devices and rectangular silicon wires. Open areas
 include raised source/drain and metal interconnect thermal meshes, process-specific cold validation, multiband quantum wells, thermoelectric transport, gate-induced drain leakage, oxide tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.

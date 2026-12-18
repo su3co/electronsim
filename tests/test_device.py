@@ -859,3 +859,35 @@ def test_equilibrium_wire_noise_includes_the_loss_in_relaxing_interface_charge(t
     psd=r.noise().real.diagonal(axis1=-2,axis2=-1)
     assert np.all(conductance>0) and np.all(r.noise("drain",source="interface_traps").real>0)
     np.testing.assert_allclose(psd,4*1.380649e-23*temperature*conductance,rtol=2.3e-11,atol=0.)
+
+
+def test_confined_states_resolve_a_degenerate_box_and_normalize_each_envelope():
+    axis = np.linspace(0., 12e-7, 11)
+    r = device.confined_states([axis]*3, np.zeros((11,11,11)), masses=[1.]*3, states=4)
+    h = axis[1]
+    kinetic = 3.80998211e-16/h**2
+    e1, e2 = 4*kinetic*np.sin(np.pi*np.array([1,2])/20)**2
+    np.testing.assert_allclose(r.levels()[0], [3*e1]+[2*e1+e2]*3, rtol=1e-7)
+    waves = r.wavefunctions()[0].reshape(4,-1)*h**1.5
+    np.testing.assert_allclose(waves@waves.T, np.eye(4), atol=2e-12)
+
+
+def test_confined_states_respect_oxide_faces_and_an_off_grid_wall():
+    axes = [np.array([0.,1.,2.5,4.,6.,9.])*1e-7, np.arange(5)*1e-7, np.arange(5)*1e-7]
+    x,y,z = axes
+    band = .002*(z[:,None,None]/1e-7)*(x[None,None,:]/1e-7)+np.zeros((5,5,6))
+    silicon = np.ones((4,4,5), dtype=bool)
+    silicon[:,:,-1] = False
+    r = device.confined_states(axes, band, states=3, region=[(.4e-7,x[-1]),(y[0],y[-1]),(z[0],z[-1])], silicon=silicon)
+    w = r.wavefunctions()[0]
+    assert np.all(w[:,:,:,4:] == 0)
+    # Independent pointwise finite differences on the surviving nodes.
+    for e, u in zip(r.levels()[0], w):
+        hpsi = band*u
+        for i in [1,2,3]:
+            a, b = x[i]-max(x[i-1],.4e-7), x[i+1]-x[i]
+            hpsi[:,:,i] -= 2*3.80998211e-16/.19*((u[:,:,i+1]-u[:,:,i])/b-(u[:,:,i]-u[:,:,i-1])/a)/(a+b)
+        for axis,mass in [(0,.19),(1,.916)]:
+            hpsi -= 3.80998211e-16/(mass*1e-14)*(np.roll(u,-1,axis)+np.roll(u,1,axis)-2*u)
+        inside = np.s_[1:-1,1:-1,1:4]
+        assert np.max(abs((hpsi-e*u)[inside])) < 1e-7*np.max(abs(e*u))
