@@ -449,6 +449,13 @@ to a depth of 0.4 nm from 64 to 128 subdivisions gives white PSDs of
 1.54144 × 10⁻²³ and 1.53949 × 10⁻²³ A²/Hz. The largest oxide change is
 0.000971%.
 
+This drain-side peak produces the largest white-noise correction in the
+regenerated 130 nm cards. At 4.2 K the nMOS white coefficient at 1.2 V
+drain and 0.6 V gate is 24.23 times its value in the previous family.
+The largest pMOS white correction is a factor of 2.07 at 50 mV drain
+and 0.4 V gate magnitude. Using the regenerated grid noise tables in the
+four-stage clock raises rms edge jitter from 19.35 to 19.93 fs. [Circuit noise results](analyses.md#oscillator-phase-noise)
+
 Weak-inversion noise extends into the channel. At 1.2 V drain and
 0.4 V gate, the middle 80% of the nMOS 1 Hz diffusion noise lies at
 x = 115.58–142.87 nm on the diagnostic twofold grid. The 1 Hz oxide
