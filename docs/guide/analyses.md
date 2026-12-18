@@ -264,8 +264,8 @@ PSP induced gate noise remains unresolved through 63 sidebands because its
 internal conductance switches by many orders of magnitude. The example
 checks mesh convergence before reporting a noise figure. On the same
 8,192-step grid the calibrated card mixer’s worst contribution at 63 Fourier
-sidebands differs from the time solver by 1.88% at 300 K and 1.80% at 4.2 K.
-Both fall below 1% with 127 sidebands.
+sidebands differs from the time solver by 1.88% at 300 K and 2.76% at 4.2 K.
+With 127 sidebands the differences fall to 0.0064% and 0.634%, respectively.
 
 For a sampled output, `Circuit.sampled_noise(output, phase, sweep, points, fstart, fstop)`
 computes the voltage spectrum observed once per period. Phase is a fraction
