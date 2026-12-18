@@ -469,9 +469,9 @@ impl Simulation {
             controls.device="cpu".into();
             if volume && nn>=48_000 && controls.linear_solver!=LinearSolver::Lu {
                 #[cfg(feature="vulkan")]
-                match VolumeDevice::automatic(n) {
-                    Some(id)=>controls.device=id,
-                    None=>device_reason=Some("no eligible discrete double-precision Vulkan adapter for this grid".into()),
+                match VolumeDevice::automatic_candidate(n) {
+                    Ok(id)=>controls.device=id,
+                    Err(e)=>device_reason=Some(e.to_string()),
                 }
                 #[cfg(not(feature="vulkan"))]
                 {device_reason=Some("this build has no Vulkan volume support".into());}
@@ -2211,6 +2211,24 @@ mod selection_tests {
             assert!(sim.device_buffers().is_empty());
             assert!((sim.terminals()[1].current/current-1.).abs()<1e-9);
             sim.solve(&[0.,0.002,0.]).unwrap();
+        }
+        // The DC plan fits exactly. Adding the capacitance Jacobian
+        // crosses the aggregate limit only after DC has succeeded.
+        let bytes={
+            let mut plan=cpu();
+            plan.attach_volume(&name,false,VolumeDevice::automatic_budget).unwrap();
+            plan.planned_device_bytes().unwrap()
+        };
+        let mut sim=cpu();
+        sim.attach_volume(&name,true,|_|VolumeBudget::new(bytes,u64::MAX)).unwrap();
+        sim.solve(&bias).unwrap();
+        assert_eq!(sim.controls.device,name);
+        let c=sim.capacitance().unwrap();
+        assert_eq!(sim.controls.device,"cpu");
+        assert!(sim.device_reason.unwrap().contains("memory budget"));
+        let expected=reference.capacitance().unwrap();
+        for (row,reference) in c.iter().zip(expected) {
+            for (a,b) in row.iter().zip(reference) {assert!((a-b).abs()<1e-8*b.abs());}
         }
         let mut explicit=cpu();
         explicit.attach_volume(&name,false,VolumeDevice::automatic_budget).unwrap();

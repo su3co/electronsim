@@ -29,16 +29,26 @@ impl VolumeDevice {
     /// Automatic volume solves use a discrete, double-precision adapter.
     /// A software or integrated device is still available by explicit ID.
     pub fn automatic(rows:usize) -> Option<String> {
-        let basis=(rows as u64).checked_mul(33*8)?.next_multiple_of(16);
-        super::adapters(Api::Vulkan).iter().enumerate().find_map(|(index,a)| {
-            let features=wgpu::Features::SHADER_F64 | wgpu::Features::IMMEDIATES;
+        Self::automatic_candidate(rows).ok()
+    }
+
+    pub fn automatic_candidate(rows:usize) -> Result<String> {
+        let basis=(rows as u64).checked_mul(33*8).context("Arnoldi basis exceeds addressable storage")?.next_multiple_of(16);
+        let features=wgpu::Features::SHADER_F64 | wgpu::Features::IMMEDIATES;
+        let mut reason="no eligible discrete double-precision Vulkan adapter for this grid".to_string();
+        for (index,a) in super::adapters(Api::Vulkan).iter().enumerate() {
+            if a.get_info().device_type!=wgpu::DeviceType::DiscreteGpu || !a.features().contains(features) {continue;}
             let limits=a.limits();
-            (a.get_info().device_type==wgpu::DeviceType::DiscreteGpu && a.features().contains(features)
-                && limits.max_storage_buffers_per_shader_stage>=8 && limits.max_immediate_size>=32
-                && basis<=limits.max_buffer_size.min(limits.max_storage_buffer_binding_size)
-                && rows.div_ceil(128)<=limits.max_compute_workgroups_per_dimension as usize)
-                .then(||format!("vulkan:{index}"))
-        })
+            let binding=limits.max_buffer_size.min(limits.max_storage_buffer_binding_size);
+            if limits.max_storage_buffers_per_shader_stage<8 || limits.max_immediate_size<32 {
+                reason=format!("vulkan:{index} lacks eight storage bindings or 32 bytes of immediates");
+            } else if basis>binding {
+                reason=format!("vulkan:{index} Arnoldi basis needs {basis} bytes, binding limit is {binding}");
+            } else if rows.div_ceil(128)>limits.max_compute_workgroups_per_dimension as usize {
+                reason=format!("vulkan:{index} grid exceeds the compute dispatch limit");
+            } else {return Ok(format!("vulkan:{index}"));}
+        }
+        anyhow::bail!("{reason}")
     }
 
     fn check_factor_bytes(&self,bytes:u64) -> Result<()> {

@@ -39,6 +39,12 @@ impl Drop for Reservation {
     }
 }
 
+// These are the native targets on which wgpu's vulkan feature enables
+// the Vulkan HAL. Other backends can still build the volume library.
+#[cfg(not(any(windows,target_os="linux",target_os="android",target_os="freebsd")))]
+pub(super) fn available(_: &wgpu::Adapter) -> Option<u64> {None}
+
+#[cfg(any(windows,target_os="linux",target_os="android",target_os="freebsd"))]
 pub(super) fn available(adapter:&wgpu::Adapter) -> Option<u64> {
     use ash::vk;
     // The guard keeps the instance and its physical device alive. These
