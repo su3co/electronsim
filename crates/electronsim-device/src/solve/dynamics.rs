@@ -96,16 +96,6 @@ impl Simulation {
         let mut sim = Self::build(self.device.clone(), self.material.clone(), controls, true)?;
         sim.state = self.state.clone();
         sim.bias = self.bias.clone();
-        // With all carrier reservoirs at one voltage the exact isothermal
-        // DC Fermi levels are constant, including under a biased oxide gate.
-        // Newton roundoff in those levels would stamp spurious drift sources.
-        let mut reservoirs=sim.device.contacts.iter().zip(&sim.bias)
-            .filter(|(c,_)|c.barrier.is_none()).map(|(_,v)|*v);
-        if let Some(v)=reservoirs.next().filter(|v|reservoirs.all(|w|w==*v) &&
-            (0..2).all(|c|sim.solved[c] || sim.bias[sim.reference[c]]==*v)) {
-            for phi in &mut sim.state.phi {phi.fill(v);}
-        }
-        sim.refresh_mobility();
         Ok(sim)
     }
 
@@ -216,8 +206,7 @@ impl Simulation {
         ensure!(frequencies.iter().all(|f| f.is_finite() && *f>0.0) && frequencies.windows(2).all(|f| f[1]>f[0]),
             "frequencies must be positive, finite and strictly increasing");
         let start=std::time::Instant::now();
-        let mut noise_seconds=0.;
-        let spectrum=self.dynamic_copy()?.linear_spectrum(frequencies,&mut noise_seconds)?;
+        let (spectrum,noise_seconds)=self.dynamic_copy()?.linear_spectrum(frequencies)?;
         Ok((spectrum,start.elapsed().as_secs_f64()-noise_seconds,noise_seconds))
     }
 
@@ -226,10 +215,20 @@ impl Simulation {
     pub(crate) fn into_admittance(self,frequencies:&[f64]) -> Result<Vec<Spectrum>> {
         let dynamic=self.dynamic_copy()?;
         drop(self);
-        dynamic.linear_spectrum(frequencies,&mut 0.)
+        Ok(dynamic.linear_spectrum(frequencies)?.0)
     }
 
-    fn linear_spectrum(&self,frequencies:&[f64],noise_seconds:&mut f64) -> Result<Vec<Spectrum>> {
+    fn linear_spectrum(mut self,frequencies:&[f64]) -> Result<(Vec<Spectrum>,f64)> {
+        // With all carrier reservoirs at one voltage the exact isothermal
+        // DC Fermi levels are constant, including under a biased oxide gate.
+        // Newton roundoff in those levels would stamp spurious drift sources.
+        let mut reservoirs=self.device.contacts.iter().zip(&self.bias)
+            .filter(|(c,_)|c.barrier.is_none()).map(|(_,v)|*v);
+        let equilibrium=reservoirs.next().filter(|v|reservoirs.all(|w|w==*v) &&
+            (0..2).all(|c|self.solved[c] || self.bias[self.reference[c]]==*v));
+        if let Some(v)=equilibrium {for phi in &mut self.state.phi {phi.fill(v);}}
+        self.refresh_mobility();
+        let mut noise_seconds=0.;
         let pop = self.populations();
         let n=self.coupled.pattern.n;
         let count=self.bias.len();
@@ -243,7 +242,7 @@ impl Simulation {
         }
         lift.extend(0..count);
         let mut symbolic=None;
-        frequencies.iter().map(|&frequency| {
+        let spectrum=frequencies.iter().map(|&frequency| {
             let iw=Complex::new(0.,TAU*frequency);
             let traps=self.trap_times().map(|times|times.map(|tau|1./(1.+iw*tau)));
             let net=self.ac_network(&pop,iw,traps);
@@ -277,11 +276,12 @@ impl Simulation {
                     }
                 }
                 let weight=net.solve(&lift,&units,true,&mut symbolic)?;
-                result.noise=Some(self.terminal_noise(cfg,&result,&weight,&pop,!controlled)?);
-                *noise_seconds+=start.elapsed().as_secs_f64();
+                result.noise=Some(self.terminal_noise(cfg,&result,&weight,&pop,equilibrium.is_some() && !controlled)?);
+                noise_seconds+=start.elapsed().as_secs_f64();
             }
             Ok(result)
-        }).collect()
+        }).collect::<Result<_>>()?;
+        Ok((spectrum,noise_seconds))
     }
 }
 
@@ -450,6 +450,7 @@ impl Simulation {
         ensure!(controls.duration.is_finite() && controls.duration>0.0 && controls.tolerance.is_finite() && controls.tolerance>0.0,
             "transient duration and voltage error tolerance must be positive and finite");
         let mut sim = self.dynamic_copy()?;
+        sim.refresh_mobility();
         let zeros = vec![0.0; self.bias.len()];
         let mut old = History { state:sim.state.clone(),pop:sim.populations(),charge:sim.contact_charges(),h:0.,injection:zeros.clone(),transferred:zeros.clone() };
         let mut time = 0.0;

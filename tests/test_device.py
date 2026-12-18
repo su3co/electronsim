@@ -848,3 +848,14 @@ def test_the_wire_white_drain_spectrum_converges_on_two_meshes(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/"examples"))
     from cryo_volume import wire_spectrum
     np.testing.assert_allclose(wire_spectrum(1.5),wire_spectrum(.75),rtol=.05,atol=0.)
+
+
+@pytest.mark.parametrize("temperature",[300.,77.,4.2])
+def test_equilibrium_wire_noise_includes_the_loss_in_relaxing_interface_charge(temperature):
+    traps=dict(time_constant=1e-6,acceptor=dict(uniform=1e11))
+    r=device.wire(temperature,[dict(gate=.65)],physics=dict(tail_width=.0035,interface_traps=traps),
+                  controls=dict(frequencies=[1.,1e6],noise={},tolerance=1e-9))
+    conductance=r.admittance().real.diagonal(axis1=-2,axis2=-1)
+    psd=r.noise().real.diagonal(axis1=-2,axis2=-1)
+    assert np.all(conductance>0) and np.all(r.noise("drain",source="interface_traps").real>0)
+    np.testing.assert_allclose(psd,4*1.380649e-23*temperature*conductance,rtol=2.3e-11,atol=0.)
