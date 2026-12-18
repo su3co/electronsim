@@ -325,6 +325,7 @@ name = "electronsim-wgpu"
 version = "0.1.2"
 dependencies = [
  "anyhow",
+ "ash",
  "electronsim-core",
  "num-complex",
  "pollster",

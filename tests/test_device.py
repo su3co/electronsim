@@ -716,6 +716,23 @@ def test_the_wire_iterative_jacobian_reproduces_lu_currents_and_contact_capacita
     assert sum(step["seconds"] for step in steps)<=whole["bias_seconds"]
 
 
+def test_an_automatic_volume_runs_on_the_cpu_with_no_vulkan_driver(tmp_path):
+    import subprocess
+    import sys
+    # Adapter enumeration is cached per process. Hide every ICD before import.
+    env=dict(os.environ,VK_DRIVER_FILES=str(tmp_path/"missing-icd.json"),
+             VK_ICD_FILENAMES=str(tmp_path/"missing-icd.json"))
+    script="""from electronsim import device
+import numpy as np
+r=device.wire(300.,[dict(drain=.001)],spacing=.5e-7,controls=dict(profile=True))
+p=r.run_profile()
+assert np.prod(r.grid)>=48000 and r.current('drain')[0]>0.
+assert p['device']=='cpu' and ('Vulkan' in p['device_reason'])
+assert not p['device_buffers']
+"""
+    subprocess.run([sys.executable,"-c",script],env=env,check=True)
+
+
 def test_volume_device_selection_rejects_an_unavailable_adapter():
     with pytest.raises(RuntimeError,match="Vulkan volume support|was requested"):
         device.wire(300.,[{}],controls=dict(device="vulkan:999999"))

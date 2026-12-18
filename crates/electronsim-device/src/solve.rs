@@ -44,7 +44,7 @@ use electronsim_core::sparse::{General, Pattern};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature="vulkan")]
-use electronsim_wgpu::volume::{VolumeDevice,VolumeMatrix};
+use electronsim_wgpu::volume::{VolumeBudget,VolumeDevice,VolumeMatrix};
 
 mod krylov;
 pub mod dynamics;
@@ -131,9 +131,13 @@ struct Stamps {
     #[cfg(feature="vulkan")]
     adapter:Option<Arc<VolumeDevice>>,
     #[cfg(feature="vulkan")]
+    budget:Option<Arc<VolumeBudget>>,
+    #[cfg(feature="vulkan")]
     gpu:Option<VolumeMatrix>,
     #[cfg(feature="vulkan")]
     rhs_capacity:usize,
+    #[cfg(all(test,feature="vulkan"))]
+    allocation_failure:bool,
     #[cfg(feature="vulkan")]
     grid_coordinates:Option<Arc<[[u32;3]]>>,
     profile:LinearProfile,
@@ -141,7 +145,7 @@ struct Stamps {
 
 impl Stamps {
     fn new(n:usize,volume:bool) -> Stamps {
-        Stamps { #[cfg(feature="vulkan")] adapter:None, #[cfg(feature="vulkan")] gpu:None, #[cfg(feature="vulkan")] rhs_capacity:1, #[cfg(feature="vulkan")] grid_coordinates:None, pattern:if volume {Pattern::stencil(n)} else {Pattern::new(n)}, plan: vec![], values: vec![], cursor: 0, lu: None, groups:None,gmres:None,profile:LinearProfile::default() }
+        Stamps { #[cfg(feature="vulkan")] adapter:None, #[cfg(feature="vulkan")] budget:None, #[cfg(feature="vulkan")] gpu:None, #[cfg(feature="vulkan")] rhs_capacity:1, #[cfg(all(test,feature="vulkan"))] allocation_failure:false, #[cfg(feature="vulkan")] grid_coordinates:None, pattern:if volume {Pattern::stencil(n)} else {Pattern::new(n)}, plan: vec![], values: vec![], cursor: 0, lu: None, groups:None,gmres:None,profile:LinearProfile::default() }
     }
     fn recording(&self) -> bool {
         #[cfg(feature="vulkan")]
@@ -175,8 +179,10 @@ impl Stamps {
     fn prepare_gpu(&mut self) -> Result<()> {
         if self.gpu.is_none() {
             let start=std::time::Instant::now();
+            #[cfg(test)]
+            anyhow::ensure!(!self.allocation_failure,"allocating device storage: out of memory");
             let dev=self.adapter.as_ref().expect("device matrix");
-            self.gpu=Some(VolumeMatrix::with_grid(dev.clone(),&self.pattern,self.groups.as_deref(),self.rhs_capacity,self.grid_coordinates.as_deref())?);
+            self.gpu=Some(VolumeMatrix::with_budget(dev.clone(),&self.pattern,self.groups.as_deref(),self.rhs_capacity,self.grid_coordinates.as_deref(),self.budget.as_ref())?);
             self.profile.symbolic_seconds+=start.elapsed().as_secs_f64();
         }
         Ok(())
@@ -323,6 +329,7 @@ pub struct Simulation {
     trace_steps:bool,
     interpolated:bool,
     selected_device:String,
+    pub(crate) device_reason:Option<String>,
     pub(crate) step_profiles:Vec<StepProfile>,
     pub device: Device,
     pub geometry: Geometry,
@@ -457,17 +464,22 @@ impl Simulation {
         }).collect();
         let quantum_lines = if material.physics.quantum { crate::quantum::Line::build(&device, &geometry) } else { vec![] };
         let volume=!device.z.is_empty();
-        if controls.device=="auto" {
+        let automatic=controls.device=="auto";
+        let mut device_reason=None;
+        if automatic {
             controls.device="cpu".into();
-            #[cfg(feature="vulkan")]
             if volume && nn>=48_000 && controls.linear_solver!=LinearSolver::Lu {
-                if let Some(id)=VolumeDevice::automatic(n) {controls.device=id;}
+                #[cfg(feature="vulkan")]
+                match VolumeDevice::automatic(n) {
+                    Some(id)=>controls.device=id,
+                    None=>device_reason=Some("no eligible discrete double-precision Vulkan adapter for this grid".into()),
+                }
+                #[cfg(not(feature="vulkan"))]
+                {device_reason=Some("this build has no Vulkan volume support".into());}
             }
         }
-        #[cfg(feature="vulkan")]
-        let adapter=(controls.device!="cpu").then(||VolumeDevice::open(&controls.device)).transpose()?;
         let mut sim = Simulation {
-            selected_device:controls.device.clone(),interpolated:false,trace_steps:std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some(),
+            selected_device:controls.device.clone(),device_reason,interpolated:false,trace_steps:std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some(),
             step_profiles:vec![],neutral_seconds:0.,mobility_table_seconds:0.,
             state: State { psi: vec![0.0; nn], phi: [vec![0.0; nn], vec![0.0; nn]] },
             bias: vec![0.0; device.contacts.len()],
@@ -504,11 +516,14 @@ impl Simulation {
             phi_index,
         };
         #[cfg(feature="vulkan")]
-        for m in [&mut sim.poisson,&mut sim.coupled].into_iter().chain(sim.continuity.iter_mut()) {m.adapter=adapter.clone();}
+        if sim.controls.device!="cpu" {
+            let name=sim.controls.device.clone();
+            sim.attach_volume(&name,automatic,VolumeDevice::automatic_budget)?;
+        }
         let iterative=sim.controls.linear_solver==LinearSolver::Gmres ||
             sim.controls.linear_solver==LinearSolver::Auto && !sim.device.z.is_empty() && nn>=KRYLOV_VOLUME_POINTS;
         #[cfg(feature="vulkan")]
-        if !iterative && adapter.is_some() && n>np && (128..=20000).contains(&n) {
+        if !iterative && sim.coupled.adapter.is_some() && n>np && (128..=20000).contains(&n) {
             let (nx,ny)=(sim.device.nx(),sim.device.ny());
             let mut xyz=vec![[0;3];n];
             for (i,cols) in sim.columns.iter().enumerate() {
@@ -552,6 +567,28 @@ impl Simulation {
         sim.regions();
         sim.start();
         Ok(sim)
+    }
+
+    #[cfg(feature="vulkan")]
+    fn attach_volume(&mut self,name:&str,automatic:bool,budget:impl FnOnce(&VolumeDevice)->Arc<VolumeBudget>) -> Result<()> {
+        let adapter=match VolumeDevice::open(name) {
+            Ok(dev)=>dev,
+            Err(e) if automatic=>{
+                self.device_reason=Some(format!("opening {name}: {e:#}"));
+                self.selected_device="cpu".into();
+                self.controls.device="cpu".into();
+                return Ok(());
+            }
+            Err(e)=>return Err(e),
+        };
+        let budget=automatic.then(||budget(&adapter));
+        for m in [&mut self.poisson,&mut self.coupled].into_iter().chain(self.continuity.iter_mut()) {
+            m.adapter=Some(adapter.clone());
+            m.budget=budget.clone();
+        }
+        self.selected_device=name.into();
+        self.controls.device=name.into();
+        Ok(())
     }
 
     fn init_mobility(&mut self) {
@@ -1695,6 +1732,32 @@ impl Simulation {
         p
     }
 
+    // Return to the last accepted bias on the CPU. Discard the GPU stamp
+    // plans as a failed allocation may have interrupted their first use.
+    fn fallback(&mut self,error:&anyhow::Error) -> bool {
+        #[cfg(feature="vulkan")]
+        if self.poisson.budget.is_some() {
+            self.device_reason=Some(format!("{}: {error:#}",self.selected_device));
+            self.selected_device="cpu".into();
+            self.controls.device="cpu".into();
+            self.capacitance_stamps=None;
+            for m in [&mut self.poisson,&mut self.coupled].into_iter().chain(self.continuity.iter_mut()) {
+                let mut cpu=Stamps::new(m.pattern.n,true);
+                cpu.groups=m.groups.take();
+                cpu.profile=m.profile;
+                if let Some(gpu)=&m.gpu {
+                    let count=gpu.take_fenced_submissions();
+                    cpu.profile.device_submissions+=count;
+                    cpu.profile.device_host_waits+=count;
+                }
+                *m=cpu;
+            }
+            return true;
+        }
+        let _=error;
+        false
+    }
+
     fn check_selected_device(&self) -> Result<()> {
         anyhow::ensure!(self.controls.device==self.selected_device,
             "the simulation was constructed on {}, construct a new simulation to use {}",self.selected_device,self.controls.device);
@@ -1740,11 +1803,21 @@ impl Simulation {
             } else { self.move_contacts(&target); }
             // The secant predicts the coupled solution. A separate Poisson
             // solve would discard its change along the transport tangent.
-            let solved = if transferred && self.quantum_lines.is_empty() && self.correct_section()? {
-                Ok(1)
-            } else if predicted && self.quantum_lines.is_empty() && self.solved.iter().any(|&s| s) && self.newton()? {
-                Ok(1)
-            } else { self.settle() };
+            let correction=if transferred && self.quantum_lines.is_empty() {self.correct_section()}
+                else {Ok(false)};
+            let prediction=correction.and_then(|done| {
+                if !done && predicted && self.quantum_lines.is_empty() && self.solved.iter().any(|&s|s) {self.newton()}
+                else {Ok(done)}
+            });
+            let solved=match prediction {
+                Ok(true)=>Ok(1),
+                Ok(false)=>self.settle(),
+                Err(e)=>{
+                    (self.state,self.bias)=saved;
+                    if self.fallback(&e) {self.refresh_mobility();continue;}
+                    return Err(e);
+                }
+            };
             if let Some((start,old))=timing {
                 let mut linear=self.linear_profile();
                 linear.assembly_seconds-=old.assembly_seconds;
@@ -1775,6 +1848,7 @@ impl Simulation {
                     effort.retries += 1;
                     (self.state, self.bias) = saved;
                     if let Some(old) = old_shift { self.shift = old; }
+                    if self.fallback(&e) { self.refresh_mobility(); continue; }
                     piece *= 0.5;
                     if piece * span < 1e-6 {
                         self.refresh_mobility();
@@ -1942,7 +2016,7 @@ impl Simulation {
         lift.extend(0..count);
         let matrix=Stamps::new(n,!self.device.z.is_empty());
         #[cfg(feature="vulkan")]
-        let matrix={let mut m=matrix;m.adapter=self.coupled.adapter.clone();m.rhs_capacity=count;m.grid_coordinates=self.coupled.grid_coordinates.clone();m};
+        let matrix={let mut m=matrix;m.adapter=self.coupled.adapter.clone();m.budget=self.coupled.budget.clone();m.rhs_capacity=count;m.grid_coordinates=self.coupled.grid_coordinates.clone();m};
         SmallSignal { lift, matrix, rhs: vec![vec![0.0; n]; count] }
     }
 
@@ -1951,6 +2025,13 @@ impl Simulation {
     pub fn capacitance(&mut self) -> Result<Vec<Vec<f64>>> {
         self.check_selected_device()?;
         anyhow::ensure!(self.heat.is_none(),"capacitance requires an isothermal operating point");
+        match self.contact_capacitance() {
+            Err(e) if self.fallback(&e)=>self.contact_capacitance(),
+            result=>result,
+        }
+    }
+
+    fn contact_capacitance(&mut self) -> Result<Vec<Vec<f64>>> {
         let mut ac = self.small_signal();
         let mobility=self.material.physics.mobility_model!=MobilityModel::Constant;
         let recombination=self.recombines();
@@ -2095,5 +2176,47 @@ impl Simulation {
     /// potentials.
     pub fn neutral(&self, i: usize) -> f64 {
         self.neutral[i]
+    }
+}
+
+
+#[cfg(all(test,feature="vulkan"))]
+mod selection_tests {
+    use super::*;
+    use crate::device::Wire;
+
+    #[test]
+    fn automatic_resource_failures_resume_the_wire_on_the_cpu() {
+        let Ok(name)=std::env::var("ELECTRONSIM_TEST_DEVICE") else {return};
+        let wire=Wire::default().build().unwrap();
+        let material=Material::silicon(300.,&Default::default()).unwrap();
+        let cpu=||Simulation::new(wire.clone(),material.clone(),Controls {device:"cpu".into(),
+            linear_solver:LinearSolver::Gmres,..Default::default()}).unwrap();
+        let mut reference=cpu();
+        let bias=[0.,0.001,0.];
+        reference.solve(&bias).unwrap();
+        let current=reference.terminals()[1].current;
+        for (adapter,total,binding,allocation,reason) in [
+            ("vulkan:999999",u64::MAX,u64::MAX,false,"opening"),
+            (name.as_str(),u64::MAX,1024,false,"binding limit"),
+            (name.as_str(),1024,u64::MAX,false,"memory budget"),
+            (name.as_str(),u64::MAX,u64::MAX,true,"out of memory"),
+        ] {
+            let mut sim=cpu();
+            sim.attach_volume(adapter,true,|_|VolumeBudget::new(total,binding)).unwrap();
+            // Poisson succeeds first. The subsequent coupled allocation fails.
+            sim.coupled.allocation_failure=allocation;
+            sim.solve(&bias).unwrap();
+            assert_eq!(sim.controls.device,"cpu");
+            assert!(sim.device_reason.as_ref().unwrap().contains(reason));
+            assert!(sim.device_buffers().is_empty());
+            assert!((sim.terminals()[1].current/current-1.).abs()<1e-9);
+            sim.solve(&[0.,0.002,0.]).unwrap();
+        }
+        let mut explicit=cpu();
+        explicit.attach_volume(&name,false,VolumeDevice::automatic_budget).unwrap();
+        explicit.coupled.allocation_failure=true;
+        assert!(format!("{:#}",explicit.solve(&bias).unwrap_err()).contains("out of memory"));
+        assert_eq!(explicit.controls.device,name);
     }
 }

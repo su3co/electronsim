@@ -5,6 +5,8 @@ mod pattern;
 mod front;
 mod wire;
 mod profile;
+mod budget;
+pub use budget::VolumeBudget;
 use profile::{Dispatch,Timings};
 use super::{Api,Gpu,bytes_of};
 use anyhow::{Result,Context,ensure};
@@ -44,6 +46,13 @@ impl VolumeDevice {
         ensure!(bytes<=page*self.factor_pages as u64,
             "patch factors need {bytes} bytes on {} ({} bindings of {page} bytes)",self.gpu.info.name,self.factor_pages);
         Ok(())
+    }
+
+    /// Share one allowance between all live matrices of an automatic run.
+    pub fn automatic_budget(&self) -> Arc<VolumeBudget> {
+        let adapter=&super::adapters(self.gpu.info.api)[self.gpu.info.index];
+        let bytes=budget::available(adapter).unwrap_or(self.gpu.info.max_buffer.min(256<<20));
+        VolumeBudget::new(bytes,self.gpu.info.max_buffer)
     }
 
     pub fn open(name:&str) -> Result<Arc<Self>> {
@@ -97,6 +106,7 @@ impl VolumeDevice {
 }
 
 pub struct VolumeMatrix {
+    _reservation:Option<budget::Reservation>,
     dev:Arc<VolumeDevice>,plan:Layout,buffers:Vec<wgpu::Buffer>,group:wgpu::BindGroup,
     #[cfg(test)] inverse_dispatch_width:u32,
     rhs_capacity:usize, rhs_stride:u32, indirect:wgpu::Buffer, restart_hint:AtomicUsize,fenced_submissions:AtomicUsize,
@@ -162,6 +172,10 @@ impl VolumeMatrix {
 
     /// Coordinates allow a geometric separator ordering of coupled fields.
     pub fn with_grid(dev:Arc<VolumeDevice>,p:&Pattern,groups:Option<&[usize]>,requested:usize,xyz:Option<&[[u32;3]]>) -> Result<Self> {
+        Self::with_budget(dev,p,groups,requested,xyz,None)
+    }
+
+    pub fn with_budget(dev:Arc<VolumeDevice>,p:&Pattern,groups:Option<&[usize]>,requested:usize,xyz:Option<&[[u32;3]]>,budget:Option<&Arc<VolumeBudget>>) -> Result<Self> {
         let (plan,mut sizes)=Self::layout(&dev,p,groups,xyz)?;
         let gpu=&dev.gpu;
         let stride=sizes[3]/8;
@@ -171,6 +185,7 @@ impl VolumeMatrix {
         let rhs_capacity=requested.max(1).min(capacity.max(1));
         let rhs_stride=stride as u32;
         sizes[3]*=rhs_capacity as u64;
+        let reservation=budget.map(|b|b.reserve(&sizes,p.n as u64*8*rhs_capacity as u64+12)).transpose()?;
         let mut buffers=vec![];
         for (i,&bytes) in sizes.iter().enumerate() {
             buffers.push(gpu.buffer(bytes,(i==0).then(||bytes_of(&plan.index)))?);
@@ -180,7 +195,7 @@ impl VolumeMatrix {
         let indirect=gpu.device.create_buffer(&wgpu::BufferDescriptor {label:Some("active GMRES dispatches"),size:INDIRECT_BYTES,
             usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::INDIRECT,mapped_at_creation:false});
         gpu.check().context("allocating volume solver")?;
-        Ok(Self {#[cfg(test)] inverse_dispatch_width:u32::MAX,dev,plan,buffers,group,indirect,rhs_capacity,rhs_stride,restart_hint:AtomicUsize::new(4),fenced_submissions:AtomicUsize::new(0)})
+        Ok(Self {#[cfg(test)] inverse_dispatch_width:u32::MAX,_reservation:reservation,dev,plan,buffers,group,indirect,rhs_capacity,rhs_stride,restart_hint:AtomicUsize::new(4),fenced_submissions:AtomicUsize::new(0)})
     }
 
     pub fn memory(&self) -> BTreeMap<String,u64> {

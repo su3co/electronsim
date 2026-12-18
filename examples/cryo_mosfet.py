@@ -14,7 +14,8 @@ cryo_joint_lengths.py with the process kit and calibrated warm sections.
 For transverse isolation and gate-all-around wires run cryo_volume.py.
 Its cost case times the whole process, including construction, equilibrium
 and the requested drain bias. Select the solver with --solver and the
-volume adapter with --device. cryo_noise_limits.py checks absolute planar
+volume adapter with --device. With automatic selection, run_profile()
+reports the backend and the reason for a fallback to the CPU. cryo_noise_limits.py checks absolute planar
 diffusion noise on nested resistor and saturated MOSFET meshes.
 """
 

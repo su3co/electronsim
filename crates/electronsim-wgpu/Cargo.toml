@@ -11,5 +11,6 @@ repository.workspace = true
 electronsim-core = { path = "../electronsim-core" }
 wgpu.workspace = true
 pollster.workspace = true
+ash = { version = "0.38", default-features = false }
 anyhow.workspace = true
 num-complex.workspace = true

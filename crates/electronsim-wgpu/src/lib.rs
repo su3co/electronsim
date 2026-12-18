@@ -263,6 +263,7 @@ impl Gpu {
             bail!("a buffer of {:.2} GB exceeds the largest storage buffer of {} ({:.2} GB)", size as f64 / 1e9, self.info.name, self.info.max_buffer as f64 / 1e9);
         }
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        self.check().context("creating device storage")?;
         if let Some(d) = data.filter(|d| !d.is_empty()) {
             let mut padded;
             let bytes = if d.len().is_multiple_of(4) {
@@ -292,6 +293,7 @@ impl Gpu {
     fn submit_and_read(&self,mut enc:wgpu::CommandEncoder,parts:&[(&wgpu::Buffer,u64,u64)]) -> Result<Vec<Vec<u8>>> {
         let total:u64=parts.iter().map(|p| p.2.next_multiple_of(4)).sum();
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: total.max(4), usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        self.check().context("creating readback storage")?;
         let mut off = 0;
         for (b, start, bytes) in parts {
             enc.copy_buffer_to_buffer(b, *start, &staging, off, bytes.next_multiple_of(4));

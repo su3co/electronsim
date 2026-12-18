@@ -68,7 +68,7 @@ class Result:
         return np.array([p["bias"][contact] for p in self.points])
 
     def run_profile(self):
-        """Selected device, buffer sizes and time spent in each stage of the run."""
+        """Final device, optional device_reason for CPU fallback, buffer sizes and stage timings."""
         if self._profile is None:
             raise ValueError("request controls.profile to record the whole run")
         return self._profile
