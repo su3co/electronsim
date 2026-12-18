@@ -237,7 +237,7 @@ temperatures (300, 77 and 4.2 K) the largest relative difference from
 the independently computed one-sided noise divided by 4kT is 1.70 × 10⁻¹¹.
 The transport equations use a rounded value of k in eV/K. Using that same
 thermal voltage to convert the noise to conductance reduces the largest
-difference across the 72 comparisons to 1.07 × 10⁻¹³.
+difference across the 72 comparisons to 1.06 × 10⁻¹³.
 
 At each frequency the forward calculation factors the complex continuity
 and Poisson system for all terminal drives. Noise uses a separate adjoint
@@ -496,8 +496,9 @@ The command reports each signed change above 5% and exits with status 1 when any
 
 At 1.2 V drain and 0.4 V gate, tightening the DC tolerance on a fixed
 twofold nMOS mesh from 10⁻⁶ to 10⁻⁸ and 10⁻¹⁰ changed the 1 Hz white
-PSD by less than 6.3 × 10⁻¹² relative. The drain current differed by
-less than 6.4 × 10⁻¹⁴. On a fixed fourfold grid with eight subdivisions
+PSD by less than 2.63 × 10⁻¹³ relative. The 1 and 10 Hz oxide values
+changed by less than 3.46 × 10⁻¹² and the drain current by less than
+6.4 × 10⁻¹⁴. On a fixed fourfold grid with eight subdivisions
 in the overlaps and sixteen along the channel, changing the adjoint
 pivot order at five residual corrections moved the 1 Hz white PSD by
 +0.311% and the oxide PSD by +0.182%. The squared gate-to-drain gain
