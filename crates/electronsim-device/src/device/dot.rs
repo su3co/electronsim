@@ -6,7 +6,7 @@ use serde::{Deserialize,Serialize};
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct QuantumDot {
-    pub island:Option<Island>,
+    pub edge_refinement:Option<usize>, pub island:Option<Island>,
     pub gate_layers:Vec<GateLayer>,
     pub double:bool, pub common_top:bool, pub states:usize, pub region:Option<[[f64;2];3]>,
     pub plunger_length:f64, pub gate_width:f64, pub barrier_length:f64, pub center_length:f64,
@@ -47,16 +47,16 @@ fn in_patch(coord:f64,bounds:Option<[f64;2]>) -> bool {
     bounds.is_none_or(|[lo,hi]|lo<=coord && coord<=hi)
 }
 
-fn add_edges(mut breaks:Vec<f64>,extra:impl Iterator<Item=f64>,spacing:f64) -> Vec<f64> {
+fn add_edges(mut breaks:Vec<f64>,extra:impl Iterator<Item=f64>,spacing:f64,refinement:Option<usize>) -> Result<Vec<f64>> {
     breaks.extend(extra);
     breaks.sort_by(f64::total_cmp);
     breaks.dedup_by(|a,b|(*a-*b).abs()<spacing*1e-10);
-    axis(&breaks,spacing)
+    axis(&breaks,spacing,refinement)
 }
 
 impl Default for QuantumDot {
     fn default() -> Self {
-        Self {island:None,gate_layers:vec![],double:false,common_top:false,states:4,region:None,plunger_length:20e-7,gate_width:22e-7,
+        Self {edge_refinement:None,island:None,gate_layers:vec![],double:false,common_top:false,states:4,region:None,plunger_length:20e-7,gate_width:22e-7,
             barrier_length:10e-7,center_length:12e-7,gap:3e-7,lead_length:15e-7,margin:8e-7,
             oxide_thickness:5e-7,depth:16e-7,spacing:3e-7,vertical_spacing:2e-7,gate_barrier:0.1,contact_doping:1e19}
     }
@@ -67,14 +67,23 @@ fn symmetric(positive:Vec<f64>) -> Vec<f64> {
     positive[1..].iter().rev().map(|&v|-v).chain(positive.iter().copied()).collect()
 }
 
-fn axis(breaks:&[f64],h:f64) -> Vec<f64> {
+fn axis(breaks:&[f64],h:f64,refinement:Option<usize>) -> Result<Vec<f64>> {
     let mut out=vec![breaks[0]];
     for b in breaks.windows(2) {
-        let n=((b[1]-b[0])/h-1e-12).ceil().max(1.) as usize;
-        for j in 1..n {out.push(b[0]+(b[1]-b[0])*j as f64/n as f64);}
-        if b[1]>b[0] {out.push(b[1]);}
+        if b[1]<=b[0] {continue;}
+        let base=((b[1]-b[0])/h-1e-12).ceil().max(1.) as usize;
+        let n=base.checked_mul(refinement.unwrap_or(1)).ok_or_else(||anyhow::anyhow!("dot mesh size overflow"))?;
+        out.try_reserve(n)?;
+        for j in 1..n {
+            let t=j as f64/n as f64;
+            // Resolve the mixed boundary at a metal edge and the thin
+            // inversion layer on the silicon side of the oxide interface.
+            let fraction=if refinement.is_some() {(0.5*std::f64::consts::PI*t).sin().powi(2)} else {t};
+            out.push(b[0]+(b[1]-b[0])*fraction);
+        }
+        out.push(b[1]);
     }
-    out
+    Ok(out)
 }
 
 impl QuantumDot {
@@ -98,6 +107,7 @@ impl QuantumDot {
             ensure!(!self.double && island.electrons>0 && island.electrons<usize::MAX && island.multiplicity>0,"an island needs a single dot and positive electron count and multiplicity");
             ensure!(island.metal_disk.is_some() || self.states.saturating_mul(island.multiplicity)>island.electrons,"increase states to hold N+1 electrons");
         }
+        ensure!(self.edge_refinement!=Some(0),"edge refinement must be positive");
         let edge=self.plunger_end();
         let barrier=edge+self.gap;
         let lead=barrier+self.barrier_length+self.gap;
@@ -125,11 +135,17 @@ impl QuantumDot {
             }
         }
         let patches=||self.gate_layers.iter().flat_map(|l|&l.gates);
-        let x=add_edges(symmetric(breaks),patches().flat_map(|p|p.x.into_iter().flatten()),self.spacing);
-        let z=add_edges(symmetric(vec![0.,self.gate_width/2.,half_width]),patches().flat_map(|p|p.z.into_iter().flatten()),self.spacing);
-        let y=if planes.is_empty() {axis(&[-self.oxide_thickness,0.,self.depth],self.vertical_spacing)}
-            else {add_edges(y_breaks,std::iter::empty(),self.vertical_spacing)};
+        let z_breaks=vec![0.,self.gate_width/2.,half_width];
+        let lateral=|breaks:Vec<f64>,edges:Vec<f64>| {
+            if planes.is_empty() {Ok(symmetric(axis(&breaks,self.spacing,self.edge_refinement)?))}
+            else {add_edges(symmetric(breaks),edges.into_iter(),self.spacing,self.edge_refinement)}
+        };
+        let x=lateral(breaks,patches().flat_map(|p|p.x.into_iter().flatten()).collect())?;
+        let z=lateral(z_breaks,patches().flat_map(|p|p.z.into_iter().flatten()).collect())?;
+        let y=if planes.is_empty() {axis(&[-self.oxide_thickness,0.,self.depth],self.vertical_spacing,self.edge_refinement)?}
+            else {add_edges(y_breaks,std::iter::empty(),self.vertical_spacing,self.edge_refinement)?};
         let (nx,ny,nz)=(x.len(),y.len(),z.len());
+        let nn=nx.checked_mul(ny).and_then(|n|n.checked_mul(nz)).ok_or_else(||anyhow::anyhow!("dot mesh size overflow"))?;
         let mut contacts=vec![];
         let mut terminal=|name:&str,b| {
             if let Some(k)=contacts.iter().position(|c:&Contact|c.name==name) {return k;}
@@ -153,11 +169,16 @@ impl QuantumDot {
         }
         ensure!(default_gates.is_some() || !metals.is_empty(),"empty metal stack");
         let mut cells=vec![];
-        let mut donors=vec![0.;nx*ny*nz];
+        let mut donors=vec![0.;nn];
         for (k,&zz) in z.iter().enumerate() {for (j,&yy) in y.iter().enumerate() {for (i,&xx) in x.iter().enumerate() {
             let n=i+nx*(j+ny*k);
-            if i+1<nx && j+1<ny && k+1<nz {cells.push(if yy<0. {{let slab=planes.partition_point(|&h|h < -(yy+y[j+1])/2.);
-                Cell::Insulator(self.gate_layers.get(slab).map_or(if planes.is_empty(){3.9}else{1.},|l|l.permittivity))}} else {Cell::Silicon});}
+            if i+1<nx && j+1<ny && k+1<nz {
+                let cell=if yy>=0. {Cell::Silicon} else if planes.is_empty() {Cell::Insulator(3.9)} else {
+                    let slab=planes.partition_point(|&h|h < -(yy+y[j+1])/2.);
+                    Cell::Insulator(self.gate_layers.get(slab).map_or(1.,|l|l.permittivity))
+                };
+                cells.push(cell);
+            }
             let end=i==0 || i+1==nx;
             if end && yy>=0. {
                 donors[n]=self.contact_doping;
@@ -186,6 +207,6 @@ impl QuantumDot {
             if let Some(g)=gate {contacts[g].nodes.push(n);}
         }}}
         let width=z[nz-1]-z[0];
-        Ok(Device {x,y,z,cells,donors,acceptors:vec![0.;nx*ny*nz],contacts,width,reference:[Some("source".into()),Some("source".into())]})
+        Ok(Device {x,y,z,cells,donors,acceptors:vec![0.;nn],contacts,width,reference:[Some("source".into()),Some("source".into())]})
     }
 }

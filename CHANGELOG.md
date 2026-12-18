@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Confined orbitals use sparse Cholesky in general geometries. Gate-aligned mesh grading supports tunnel-coupling refinement and Richardson estimates.
+
 - Fixed-number Hartree islands return relaxed energies, box charges and transition lever arms. A floating metal disk uses the same screened electrostatics.
 
 - Gate-defined dots accept overlapping rectangular electrodes in a stack of dielectrics.

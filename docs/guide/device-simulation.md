@@ -1191,18 +1191,20 @@ devices default to LU.
 | `result.levels()` | Energies in eV, indexed by bias and orbital. |
 | `result.wavefunctions()`, `result.axes` | Real envelopes on (bias,state,z,y,x), zero on and outside a wall. Their squared magnitude integrates to one with the physical box volumes. The axes are in (x,y,z) order. |
 
-The two silicon Δ valleys along the (100) interface normal, y, have the same envelope. Each spatial orbital is returned once. The box-integrated Hamiltonian uses the square root of the node volumes to form a symmetric matrix. Shift-invert Lanczos uses a sparse LU below the spectrum, two passes of reorthogonalization, locking and a direct Hamiltonian residual. In a homogeneous rectangular box with an additive potential, a transverse basis rotation reduces the same sparse inverse to independent line factors. General layouts use one volume LU.
+The two silicon Δ valleys along the (100) interface normal, y, have the same envelope. Each spatial orbital is returned once. The box-integrated Hamiltonian uses the square root of the node volumes to form a symmetric matrix. Shift-invert Lanczos uses sparse Cholesky below the spectrum, two passes of reorthogonalization, locking and a direct Hamiltonian residual. In a homogeneous rectangular box with an additive potential, a transverse basis rotation reduces the same sparse inverse to independent line factors. General layouts factor the lower triangle of the positive-definite shifted Hamiltonian.
 
 #### CPU eigensolve cost
 
-A nonseparable oscillator with xz and xy cross terms exercises the full sparse LU. Each row uses one CPU worker and six states. Seconds measure the Rust orbital solve. Peak resident memory covers the native process, and load is the one-minute host load before and after each run. The public `cryo_dot.py cost --mesh N` case uses the same Hamiltonian and also times conversion through the Python interface.
+A nonseparable oscillator with xz and xy cross terms exercises sparse Cholesky. Each row uses one CPU worker and six states. Seconds measure the Rust orbital solve. Peak resident memory covers the native process, and load is the one-minute host load before and after each run. The public `cryo_dot.py cost --mesh N` case uses the same Hamiltonian and also times conversion through the Python interface.
 
 | Nodes per axis | Interior points | States | Seconds | Peak RSS (MiB) | Host load |
 |---:|---:|---:|---:|---:|---|
-| 11 | 729 | 6 | 0.041 | 6.1 | 21.2 → 21.2 |
-| 17 | 3,375 | 6 | 0.099 | 21.3 | 21.2 → 21.2 |
-| 25 | 12,167 | 6 | 2.217 | 123.6 | 21.2 → 21.6 |
-| 33 | 29,791 | 6 | 11.450 | 519.2 | 21.6 → 23.7 |
+| 11 | 729 | 6 | 0.046 | 5.1 | 39.9 → 39.9 |
+| 17 | 3,375 | 6 | 0.100 | 9.2 | 39.9 → 39.9 |
+| 25 | 12,167 | 6 | 0.604 | 29.1 | 39.9 → 39.9 |
+| 33 | 29,791 | 6 | 3.917 | 95.7 | 39.9 → 39.0 |
+| 41 | 59,319 | 6 | 10.434 | 256.0 | 39.0 → 37.6 |
+| 61 | 205,379 | 6 | 65.369 | 1483.9 | 37.6 → 36.2 |
 
 ### Gate-defined MOS dots
 
@@ -1212,6 +1214,7 @@ A nonseparable oscillator with xz and xy cross terms exercises the full sparse L
 | Gate dimensions (cm) | `plunger_length`, `gate_width`, outer `barrier_length`, central `center_length`, intergate `gap`, `lead_length`. Set `common_top=True` on a single dot to tie the accumulating and plunger footprints into one top gate named `plunger`. |
 | `gate_layers` | Optional replacement for the coplanar pattern. List dielectric slabs upward from silicon. Each has a positive `thickness` (cm), relative `permittivity`, and `gates` on its top face. Each gate has a terminal `name`, optional [min,max] bounds `x` and `z` (cm, default full span), and optional upward `metal_thickness` (cm). Joining rectangles with one name makes a stepped electrode. Distinct electrodes must be disjoint. |
 | Cross-section and mesh (cm) | `oxide_thickness`, silicon `depth`, transverse `margin`, in-plane `spacing`, `vertical_spacing`. Positive y points into silicon. Exposed edges are insulating. Set `gate_barrier` in eV and end `contact_doping` in cm⁻³. |
+| `edge_refinement` | Positive integer multiplier of the interval counts. Enabling it grades each interval with a cosine toward gate edges, material interfaces and walls in all three directions. Omit it for uniform subdivisions between geometric boundaries. |
 | `region`, `states` | Optional pairs of hard-wall coordinates in (x,y,z) and the number of orbital states. The default region extends between outer barrier centers across the silicon. Mobile charge is excluded throughout the region. Outside it each reservoir follows the quasi-Fermi potential of the lead on its side of the dot. |
 | `result.potential()` | Empty-dot potential in V on (bias,z,y,x). |
 | `result.lever_arms(contact=None)` | Dimensionless orbital-weighted unit-voltage responses on (bias,site,contact). A named contact selects its column. |
@@ -1240,20 +1243,20 @@ Sequential transport uses a thermal canonical distribution within each fixed ele
 
 ## What was checked
 
-`python examples/cryo_dot.py harmonic` compares six orbital energies on three meshes to the anisotropic harmonic oscillator. `splitting` matches even and odd wavefunctions across finite square wells and the central barrier. `cost` measures six states of a nonseparable potential using the full volume LU. The `rotated` case compares six levels against the eigenfrequencies of the mass-weighted spring matrix. Its maximum errors were 2.583%, 1.126% and 0.630% at 21, 31 and 41 nodes per axis. The maximum harmonic error on 121 nodes per axis was 0.0707%, with observed orders 2.016 and 2.006. The double-well splitting was 2.39215 meV against 2.39031 meV. The Python tests check a degenerate triplet, normalization, oxide walls and a sub-box that cuts an edge.
+`python examples/cryo_dot.py harmonic` compares six orbital energies on three meshes to the anisotropic harmonic oscillator. `splitting` matches even and odd wavefunctions across finite square wells and the central barrier. `cost` measures six states of a nonseparable potential using sparse Cholesky. The `rotated` case compares six levels against the eigenfrequencies of the mass-weighted spring matrix. Its maximum errors were 2.583%, 1.126% and 0.630% at 21, 31 and 41 nodes per axis. The maximum harmonic error on 121 nodes per axis was 0.0707%, with observed orders 2.016 and 2.006. The double-well splitting was 2.39215 meV against 2.39031 meV. The Python tests check a degenerate triplet, normalization, oxide walls and a sub-box that cuts an edge.
 
 The grounded-sphere test gives 13.8674 meV for a 4 nm Gaussian inside a 32 nm sphere, against 13.8040 meV analytically (0.459%). `examples/cryo_dot.py barrier` sweeps the middle gate at equal plunger voltages and tests log-linearity over more than two decades. The single-dot lever arms are also checked against independently re-solved plunger and ohmic bias perturbations.
 
-At 4.2 K and equal 0.19 V plungers, the central barrier controls the coupling over 3.325 decades on the default mesh. Refining lateral and vertical spacings from 3 and 2 nm to 2 and 1.5 nm gives 3.430 decades.
+At 4.2 K and 0.19 V on both plungers, `cryo_dot.py refinement` scales the subdivisions in all three directions at fixed metal positions. Base spacings are 7 nm laterally and 5 nm vertically. Multipliers 2, 3 and 4 give grids of 49×11×17, 73×16×25 and 97×21×33. The two finest differ by at most 4.13% of the finest coupling. The estimates extrapolate linearly in the square of the nominal mesh spacing. The two extrapolations show how sensitive the estimate is to that assumption.
 
-| Barrier (V) | Default coupling (µeV) | Refined coupling (µeV) |
-|---:|---:|---:|
-| +0.080 | 138.55 | 160.76 |
-| +0.055 | 36.442 | 42.093 |
-| +0.030 | 9.5092 | 10.705 |
-| 0.000 | 1.9839 | 2.1304 |
-| −0.035 | 0.34507 | 0.34421 |
-| −0.070 | 0.065584 | 0.059727 |
+| Central gate (V) | t₂ (µeV) | t₃ (µeV) | t₄ (µeV) | Richardson 2/3 (µeV) | Richardson 3/4 (µeV) | Fine change (%) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.08 | 150.473 | 166.016 | 172.756 | 178.449 | 181.422 | 3.90155 |
+| 0.055 | 38.8024 | 43.3433 | 45.2103 | 46.976 | 47.6107 | 4.1296 |
+| 0.03 | 9.81176 | 10.9017 | 11.3215 | 11.7736 | 11.8614 | 3.70867 |
+| 0 | 1.98088 | 2.13911 | 2.19259 | 2.26569 | 2.26135 | 2.43914 |
+| -0.035 | 0.332868 | 0.34075 | 0.341043 | 0.347056 | 0.341419 | 0.0857611 |
+| -0.07 | 0.0610075 | 0.0585209 | 0.0568151 | 0.0565317 | 0.0546218 | 3.00245 |
 
 The floating-disk test places a 20 nm metal disk between Si and SiO₂. It gives 11.032 aF against 10.875 aF from 8εr with the mean permittivity (1.44%). The island tests check fixed charge, the second energy difference, the rigid-orbital limit and the lever-arm sum. With 12 orbitals, `cryo_dot.py island` gives 11.278, 10.643, 15.659, 12.289 and 15.250 meV for N = 16, 8, 4, 2 and 1. At N=1 the two-electron state relaxes, lowering the addition energy from the frozen U of 16.846 meV.
 

@@ -4,7 +4,9 @@ use crate::device::Cell;
 use crate::material::Q;
 use crate::mobility::{HBAR,M0};
 use anyhow::{Result,ensure};
-use electronsim_core::sparse::{General,Pattern};
+use faer::{MatMut,Side};
+use faer::linalg::solvers::Solve;
+use faer::sparse::{SparseColMat,Triplet};
 use serde::Serialize;
 
 mod lanczos;
@@ -83,27 +85,29 @@ pub fn solve(axes:[&[f64];3],cells:&[Cell],bounds:[[f64;2];3],band:&[f64],masses
         for v in &mut u {modes.to_grid(v);}
         (e,u)
     } else {
-        let mut pattern=Pattern::stencil(nodes.len());
-        let mut values=vec![];
+        // The Dirichlet kinetic energy is positive definite and the shifted
+        // band is nonnegative. Store each face once, including beside holes.
+        let mut lower=Vec::with_capacity(4*nodes.len());
         for (site,&row) in index.iter().enumerate().filter(|(_,r)|**r!=usize::MAX) {
             let xyz=[site%sx,(site/sx)%sy,site/(sx*sy)];
-            pattern.slot(row,row);
-            values.push(potential[row]+(0..3).map(|k|lines[k].diagonal[xyz[k]]).sum::<f64>());
+            let diagonal=potential[row]+(0..3).map(|k|lines[k].diagonal[xyz[k]]).sum::<f64>();
+            lower.push(Triplet::new(row,row,diagonal));
             for (k,stride) in [1,sx,sx*sy].into_iter().enumerate() {
-                let i=xyz[k];
-                for (edge,other) in [(i.checked_sub(1),site.wrapping_sub(stride)),((i+1<lines[k].volume.len()).then_some(i),site+stride)] {
-                    if let Some(edge)=edge && index[other]!=usize::MAX {
-                        pattern.slot(row,index[other]);
-                        values.push(lines[k].upper[edge]);
-                    }
+                if xyz[k]>0 {
+                    let other=index[site-stride];
+                    if other!=usize::MAX {lower.push(Triplet::new(row,other,lines[k].upper[xyz[k]-1]));}
                 }
             }
         }
-        let mut lu=General::new(&pattern,true)?;
-        lu.factor(&values).map_err(|_|anyhow::anyhow!("singular confined Hamiltonian"))?;
-        lanczos::lowest(nodes.len(),states,|v|lu.solve(v,false),|v|{
+        let matrix=SparseColMat::try_new_from_triplets(nodes.len(),nodes.len(),&lower)
+            .map_err(|e|anyhow::anyhow!("confined Hamiltonian: {e:?}"))?;
+        let llt=matrix.sp_cholesky(Side::Lower).map_err(|e|anyhow::anyhow!("confined Cholesky: {e:?}"))?;
+        lanczos::lowest(nodes.len(),states,|v|llt.solve_in_place(MatMut::from_column_major_slice_mut(v,nodes.len(),1)),|v|{
             let mut result=vec![0.;v.len()];
-            for (&(r,c),&h) in pattern.entries.iter().zip(&values) {result[r as usize]+=h*v[c as usize];}
+            for &Triplet {row,col,val} in &lower {
+                result[row]+=val*v[col];
+                if row!=col {result[col]+=val*v[row];}
+            }
             result
         })?
     };

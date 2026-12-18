@@ -82,10 +82,10 @@ def double_well():
     return error
 
 
-def barrier_sweep():
+def barrier_sweep(**mesh):
     volts = np.array([.08, .055, .03, 0., -.035, -.07])
     bias = dict(left=.19, right=.19, lead_left=.16, lead_right=.16, barrier_left=.07, barrier_right=.07)
-    r = device.quantum_dot(4.2, [dict(bias, barrier=v) for v in volts], double=True)
+    r = device.quantum_dot(4.2, [dict(bias, barrier=v) for v in volts], double=True, **mesh)
     coupling = r.tunnel_couplings()*1000
     slope, intercept = np.polyfit(volts, np.log(coupling), 1)
     fit = slope*volts+intercept
@@ -96,6 +96,24 @@ def barrier_sweep():
     error = abs(r.lever_arms().sum(axis=-1)-1).max()
     print(f"log slope {slope:.5f} /V, R² {r2:.7f}, span {np.log10(coupling[0]/coupling[-1]):.5f} decades, lever sum error {error:.3g}")
     assert np.all(np.diff(coupling)<0) and coupling[0]/coupling[-1]>100 and r2>.99 and error<1e-10
+    return volts,coupling
+
+
+def barrier_refinement():
+    rows = []
+    for scale in (2,3,4):
+        volts,coupling = barrier_sweep(spacing=7e-7,vertical_spacing=5e-7,edge_refinement=scale,states=2)
+        rows.append(coupling*1000)
+    coarse,medium,fine = rows
+    # h is proportional to 1/scale along every coordinate. Print both
+    # extrapolations so departure from the assumed h² law is visible.
+    first = medium+(medium-coarse)/((3/2)**2-1)
+    last = fine+(fine-medium)/((4/3)**2-1)
+    difference = np.abs(medium/fine-1)
+    print("barrier V    t2, t3, t4 (µeV)    Richardson 2/3, 3/4 (µeV)    |t3/t4-1|")
+    for row in zip(volts,coarse,medium,fine,first,last,difference):
+        print(" ".join(f"{v:.8g}" for v in row))
+    assert np.max(difference) < .05, difference
 
 
 def gate_patch(name, x=None, width=None, metal=0.):
@@ -277,7 +295,7 @@ def plot_maps(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=["harmonic","rotated","splitting","cost","barrier","measured","island","stability","transport","diamonds","maps"])
+    parser.add_argument("case", choices=["harmonic","rotated","splitting","cost","barrier","refinement","measured","island","stability","transport","diamonds","maps"])
     parser.add_argument("--mesh", type=int, nargs="+")
     parser.add_argument("--output", default="cryo_dot.png", help="figure path for maps (requires matplotlib)")
     args = parser.parse_args()
@@ -301,6 +319,8 @@ def main():
         diamond_height()
     elif args.case == "transport":
         transport_limits()
+    elif args.case == "refinement":
+        barrier_refinement()
     elif args.case == "barrier":
         barrier_sweep()
     elif args.case == "island":
