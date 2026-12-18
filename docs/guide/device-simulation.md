@@ -1208,6 +1208,18 @@ The two silicon Δ valleys along the (100) interface normal, y, have the same en
 
 The nonlinear Poisson solve includes the mobile carriers in the reservoirs. Its converged Jacobian propagates both electrode voltages and changes in reservoir chemical potential. The same factorization gives the screened potential of each orbital charge while all electrodes are held fixed. For a double dot, diagonalizing position along the channel in the lowest pair gives the localized charges. At zero detuning the tunnel matrix element equals half the bonding–antibonding splitting.
 
+### Charge stability and sequential tunnelling
+
+| Function | Inputs and results |
+|---|---|
+| `device.stability_diagram(result, left, right, point=0, degeneracy=2)` | Absolute left and right plunger voltage axes. Returns integer occupations on (right,left,site), with the left site first. Uses the two localized orbitals and allows up to the specified number of equivalent copies per site. At a tie it returns the first minimizing configuration in ascending (left,right) count order. |
+| `device.diamonds(result, gate, drain, rates=(Γs,Γd), point=0, degeneracy=2)` | Single-dot current (A) and differential conductance (S) in a dictionary on (drain,gate) axes. Voltages are absolute. The source and remaining gates stay at the reference bias. Rates in s⁻¹ are scalars or one per spatial orbital. |
+| `device.sequential_tunnelling(levels, U, T, gate, drain, rates=..., alpha_gate=1., alpha_drain=0., source=0., degeneracy=1)` | Same master equation for a supplied orbital spectrum (eV at zero gate and drain), Hartree cost (eV), and bath temperature (K). |
+
+The interaction energy for charges (l,r) is U_LL l(l−1)/2 + U_RR r(r−1)/2 + U_LR lr. The first addition to an empty site costs its computed orbital energy. The stability map minimizes the sum of orbital and interaction energies at a common reservoir Fermi level. Electrostatic parameters remain fixed at the specified expansion point. Choose a new reference solve when the gate sweep changes the confinement appreciably.
+
+Sequential transport uses a thermal canonical distribution within each fixed electron number. Orbital occupations and lead Fermi functions set the up and down rates of a stationary charge master equation. Positive current counts electrons going from source to drain. A symmetric drain difference with step 10⁻⁴ kT/e gives differential conductance. The multiplicity parameter counts equivalent states. The default two copies represent spin for one valley envelope. Use four to include both equivalent valleys. The spectrum and the supplied copies determine the available charge sectors. The model assumes rapid orbital relaxation and weak tunnelling (ℏΓ ≪ kT). `python examples/cryo_dot.py maps --output cryo_dot.png` plots both diagrams with Matplotlib.
+
 ## What was checked
 
 `python examples/cryo_dot.py harmonic` compares six orbital energies on three meshes to the anisotropic harmonic oscillator. `splitting` matches even and odd wavefunctions across finite square wells and the central barrier. `cost` measures six states of a nonseparable potential using the full volume LU. The maximum harmonic error on 121 nodes per axis was 0.0707%, with observed orders 2.016 and 2.006. The double-well splitting was 2.39215 meV against 2.39031 meV. The Python tests check a degenerate triplet, normalization, oxide walls and a sub-box that cuts an edge.
@@ -1216,6 +1228,10 @@ The grounded-sphere test gives 13.8674 meV for a 4 nm Gaussian inside a 32 nm sp
 
 `examples/cryo_dot.py measured` models sample 2 of Angus et al. with a 35 × 65 nm footprint, 5 nm SiO₂, and the Figure 4b barrier voltages (0.43 and 0.37 V). At 1.2 V top gate the computed empty-orbital U is 23.61 meV and the top-gate lever arm is 0.541. The measured many-electron U ranges from 2 to 4 meV and the lever arm is 0.30 at 1.2 V. The 4 nm lateral / 1.5 nm vertical mesh gave 24.81 meV and 0.540, the 3 nm / 1 nm repeat gave the quoted values. The one-orbital calculation omits the spread and screening of the occupied island. It projects the overlapping metal onto the oxide surface, takes a 25 nm barrier width within the reported bound, and uses the default work-function offset. No parameter was fitted. [Angus et al., Nano Letters 7, 2051 (2007)](https://doi.org/10.1021/nl070949k)
 
+
+The `stability` example locates triple points from adjacent integer charge regions and compares their separation and period with the inverse plunger lever-arm matrix applied to the mutual and on-site charging energies. Both coordinates agree within two grid steps. The `diamonds` example finds the last blocked row of the N=1 diamond at 0.1 K. With two spin copies it gives 16.776 mV for a 16.846 meV addition energy. With one copy it gives 21.869 mV for 21.948 meV, including the orbital spacing.
+
+The `transport` example checks absolute conductance against Eqs. (6.3)–(6.8) of Beenakker. The resolved-level peak and both peaks of the spin doublet agree within 1.6×10⁻⁹ in relative conductance. The doublet extrema occur at opposite shifts of 0.348 kT on a 0.004 kT grid, against ln(2)/2 = 0.34657. For a dense ladder the computed conductance approaches the classical x/sinh(x) shape and its phase-space peak height. At ΔE/kT = 0.05 the worst relative difference is 0.838%. [Beenakker, Phys. Rev. B 44, 1646 (1991)](https://doi.org/10.1103/PhysRevB.44.1646)
 
 `python examples/cryo_volume.py spectrum --device cpu` compares 0.6 µm extrusions against width-scaled 1 µm planar nMOS and pMOS sections. It checks every terminal pair at 1 Hz and 1 MHz, at equilibrium and 50 mV drain magnitude, at 300, 77 and 4.2 K. The entrywise relative limit is 2.3e−11, including charge response, diffusion, oxide and total current noise. At equilibrium each terminal also satisfies the independent SI Nyquist check at that tolerance. The volume bar test uses the analytic conductance qμnA/L on a nonuniform cross-section. The gate-all-around example halves the nominal spacing from 1.5 to 0.75 nm at 0.65 V gate and 10 mV drain. The white drain PSD changes by 0.536% at both frequencies against a 5% mesh criterion.
 
@@ -1318,7 +1334,7 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 
 ## What it does not do yet
 
-The complex volume forward and adjoint solves use CPU sparse LU. The Vulkan volume GMRES and its preconditioner accept real coefficients and lack complex transposed solves. An explicit Vulkan device still runs the DC and quasi-static Jacobians there. Transient and electrothermal volume analyses remain open. Orbital envelopes omit valley splitting, spin dynamics, exchange, disorder and cotunnelling.
+The complex volume forward and adjoint solves use CPU sparse LU. The Vulkan volume GMRES and its preconditioner accept real coefficients and lack complex transposed solves. An explicit Vulkan device still runs the DC and quasi-static Jacobians there. Transient and electrothermal volume analyses remain open. Orbital envelopes omit valley splitting, spin dynamics, exchange, disorder and cotunnelling. Charge stability uses the localized ground orbital on each site and neglects coherent many-body mixing. Sequential transport omits lifetime broadening and excited-state relaxation dynamics.
 
 The CPU device solver covers two-dimensional sections, extruded planar devices and rectangular silicon wires. Open areas
 include raised source/drain and metal interconnect thermal meshes, process-specific cold validation, multiband quantum wells, thermoelectric transport, gate-induced drain leakage, oxide tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.

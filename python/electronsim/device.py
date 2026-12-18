@@ -28,8 +28,9 @@ import math
 import numpy as np
 
 from . import _core
+from ._dot_transport import diamonds, sequential_tunnelling, stability_diagram
 
-__all__ = ["quantum_dot", "confined_states", "run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "grid_spectrum", "Result"]
+__all__ = ["diamonds", "sequential_tunnelling", "stability_diagram", "quantum_dot", "confined_states", "run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "grid_spectrum", "Result"]
 
 
 class Result:

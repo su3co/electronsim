@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Constant-interaction charge stability diagrams and sequential single-dot transport with orbital multiplicity, finite-bias current and differential conductance.
+
 - Single and double silicon MOS dots with screened reservoir electrostatics, lever arms, on-site and mutual charging energies and interdot tunnel coupling.
 
 - CPU effective-mass orbitals in a three-dimensional silicon sub-box, with anisotropic masses, hard material walls and volume-normalized wavefunctions.

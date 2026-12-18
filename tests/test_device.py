@@ -912,3 +912,34 @@ def test_a_symmetric_pair_has_reciprocal_charging_and_half_splitting():
     assert 0 < u[0,1] < u[0,0]
     np.testing.assert_allclose(r.lever_arms().sum(axis=2), 1., atol=1e-10, rtol=0)
     np.testing.assert_allclose(r.tunnel_couplings()[0], np.diff(r.levels()[0,:2])[0]/2, rtol=1e-9)
+
+
+def test_stationary_tunnelling_resolves_spin_multiplicity_and_reverses_the_current():
+    kt = 8.617333262e-5*4.2
+    eps = np.array([-2.,0.,np.log(2.)/2,1.])
+    rates = (1e6,2e6)
+    out = device.sequential_tunnelling([0.],50*kt,4.2,-kt*eps,[-kt,0.,kt],rates=rates,degeneracy=2)
+    g = Q*2e6/3/kt/(1.5+np.exp(-eps)+.5*np.exp(eps))
+    np.testing.assert_allclose(out["conductance"][1],g,rtol=1e-8)
+    assert np.all(out["current"][0]<0) and np.all(out["current"][1]==0) and np.all(out["current"][2]>0)
+
+
+def test_stability_counts_the_three_ground_states_around_a_triple_point():
+    b = dict(left=.19,right=.19,barrier=.055,lead_left=.16,lead_right=.16,barrier_left=.07,barrier_right=.07)
+    r = device.quantum_dot(4.2,[b],double=True)
+    a = np.column_stack([r.lever_arms(g)[0] for g in ("left","right")])
+    origin = np.array([b["left"],b["right"]]) + np.linalg.solve(a,r.points[0]["site_energies"])
+    for energy,charge in [([.0001,.0001],(0,0)), ([-.0001,.0001],(1,0)), ([.0001,-.0001],(0,1))]:
+        l,h = origin-np.linalg.solve(a,energy)
+        np.testing.assert_array_equal(device.stability_diagram(r,[l],[h])[0,0],charge)
+
+
+def test_a_single_dot_diamond_uses_the_lever_arms_of_its_reference_bias():
+    b = dict(plunger=.17,barrier_left=.07,barrier_right=.07,lead_left=.19,lead_right=.19,drain=.0003)
+    r = device.quantum_dot(4.2,[b])
+    a = r.lever_arms("plunger")[0,0]
+    gate = b["plunger"]+r.levels()[0,0]/a
+    out = device.diamonds(r,[gate],[b["drain"]],rates=(1e6,2e6))
+    ref = device.sequential_tunnelling(r.levels()[0]-r.levels()[0,0],r.charging_energies()[0,0,0],4.2,
+            [0.],[b["drain"]],alpha_drain=0.,degeneracy=2,rates=(1e6,2e6))
+    np.testing.assert_allclose(out["current"],ref["current"],rtol=1e-10)
