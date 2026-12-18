@@ -40,8 +40,14 @@ pub struct MetalDisk {pub center:[f64;3],pub radius:f64}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateLayer {
+    #[serde(default)] pub dielectric_regions:Vec<DielectricRegion>,
     pub thickness:f64, pub material:Option<Dielectric>, pub permittivity:Option<f64>, pub gates:Vec<GatePatch>,
 }
+
+/// Rectangular dielectric footprints spanning the layer, e.g. a local oxide coat.
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DielectricRegion {pub x:Option<[f64;2]>, pub z:Option<[f64;2]>, pub permittivity:f64}
 
 #[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 #[serde(rename_all="lowercase")]
@@ -154,6 +160,12 @@ impl QuantumDot {
             height+=layer.thickness;
             y_breaks.push(-height);
             planes.push(height);
+            for r in &layer.dielectric_regions {
+                ensure!(r.permittivity.is_finite() && r.permittivity>0., "invalid local dielectric permittivity");
+                for (bounds,limit) in [(r.x,extent),(r.z,half_width)] {
+                    ensure!(bounds.is_none_or(|[lo,hi]|-limit-1e-18<=lo && lo<hi && hi<=limit+1e-18),"dielectric footprint outside dot grid");
+                }
+            }
             for patch in &layer.gates {
                 ensure!(!patch.name.is_empty() && !["source","drain"].contains(&patch.name.as_str()),"invalid metal gate name");
                 for (bounds,limit) in [(patch.x,extent),(patch.z,half_width)] {
@@ -164,13 +176,14 @@ impl QuantumDot {
             }
         }
         let patches=||self.gate_layers.iter().flat_map(|l|&l.gates);
+        let regions=||self.gate_layers.iter().flat_map(|l|&l.dielectric_regions);
         let z_breaks=vec![0.,self.gate_width/2.,half_width];
         let lateral=|breaks:Vec<f64>,edges:Vec<f64>| {
             if planes.is_empty() {Ok(symmetric(axis(&breaks,self.spacing,self.edge_refinement)?))}
             else {add_edges(symmetric(breaks),edges.into_iter(),self.spacing,self.edge_refinement)}
         };
-        let x=lateral(breaks,patches().flat_map(|p|p.x.into_iter().flatten()).collect())?;
-        let z=lateral(z_breaks,patches().flat_map(|p|p.z.into_iter().flatten()).collect())?;
+        let x=lateral(breaks,patches().flat_map(|p|p.x.into_iter().flatten()).chain(regions().flat_map(|r|r.x.into_iter().flatten())).collect())?;
+        let z=lateral(z_breaks,patches().flat_map(|p|p.z.into_iter().flatten()).chain(regions().flat_map(|r|r.z.into_iter().flatten())).collect())?;
         let y=if planes.is_empty() {axis(&[-self.oxide_thickness,0.,self.depth],self.vertical_spacing,self.edge_refinement)?}
             else {add_edges(y_breaks,std::iter::empty(),self.vertical_spacing,self.edge_refinement)?};
         let (nx,ny,nz)=(x.len(),y.len(),z.len());
@@ -204,7 +217,17 @@ impl QuantumDot {
             if i+1<nx && j+1<ny && k+1<nz {
                 let cell=if yy>=0. {Cell::Silicon} else if planes.is_empty() {Cell::Insulator(3.9)} else {
                     let slab=planes.partition_point(|&h|h < -(yy+y[j+1])/2.);
-                    Cell::Insulator(permittivities.get(slab).copied().unwrap_or(1.))
+                    let mut local=None;
+                    if let Some(layer)=self.gate_layers.get(slab) {
+                        let (cx,cz)=((xx+x[i+1])*0.5,(zz+z[k+1])*0.5);
+                        for r in &layer.dielectric_regions {
+                            if in_patch(cx,r.x,self.spacing) && in_patch(cz,r.z,self.spacing) {
+                                ensure!(local.is_none_or(|e|e==r.permittivity),"conflicting local dielectrics");
+                                local=Some(r.permittivity);
+                            }
+                        }
+                    }
+                    Cell::Insulator(local.unwrap_or_else(||permittivities.get(slab).copied().unwrap_or(1.)))
                 };
                 cells.push(cell);
             }

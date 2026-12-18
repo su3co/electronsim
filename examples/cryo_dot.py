@@ -122,19 +122,36 @@ def gate_patch(name, x=None, width=None, metal=0.):
                 z=None if width is None else [-width*nm/2, width*nm/2], metal_thickness=metal*nm)
 
 
-def angus_structure():
+def oxide_coat(layer, metal, thickness):
+    """Restrict the intergate oxide to the tops and sides of the lower fingers."""
+    layer.pop("material")
+    layer["permittivity"] = 1.
+    regions = []
+    for patch in metal:
+        region = dict(permittivity=9.)
+        for axis in ("x","z"):
+            if patch[axis] is not None:
+                region[axis] = [patch[axis][0]-thickness,patch[axis][1]+thickness]
+        regions.append(region)
+    layer["dielectric_regions"] = regions
+
+
+def angus_structure(*, local_oxide=True, metal=15., bridge=False):
     # Angus Fig. 4b. The native oxide coats the barrier, so the top
     # gate descends to the gate oxide between and beyond the fingers.
     nm = 1e-7
-    base = [gate_patch("barrier_left", [-42.5,-17.5], metal=15),
-            gate_patch("barrier_right", [17.5,42.5], metal=15)]
+    base = [gate_patch("barrier_left", [-42.5,-17.5], metal=metal),
+            gate_patch("barrier_right", [17.5,42.5], metal=metal)]
     for span in [(-62.5,-45.5), (-14.5,14.5), (45.5,62.5)]:
-        base.append(gate_patch("plunger", span, 65, metal=18))
+        if not bridge:
+            base.append(gate_patch("plunger", span, 65, metal=metal+3))
     layers = [dict(thickness=5*nm, material="sio2", gates=base),
-              dict(thickness=18*nm, material="al2o3", gates=[gate_patch("plunger", width=65)])]
+              dict(thickness=(metal+3)*nm, material="al2o3", gates=[gate_patch("plunger", width=65)])]
+    if local_oxide:
+        oxide_coat(layers[1], base[:2], 3*nm)
     return dict(plunger_length=35*nm, gate_width=65*nm, gap=0., barrier_length=25*nm,
         depth=24*nm, margin=12*nm, lead_length=20*nm, spacing=4*nm, vertical_spacing=1.5*nm,
-        gate_layers=layers, island=dict(electrons=30))
+        gate_layers=layers, reservoir="sheet", island=dict(electrons=30))
 
 
 def print_capacitances(result, *, island=False):
@@ -158,18 +175,27 @@ def angus_dot(states,voltages, **structure):
     return r
 
 
-def lim_structure():
+def lim_structure(*, local_oxide=True, metal=15., draped=True):
     nm = 1e-7
     # Lim et al., Nanotechnology 22, 335704. The three electrodes
     # overlap vertically. The plunger reaches the gate oxide in the gap.
-    base = [gate_patch("barrier_left", [-45,-15], metal=15), gate_patch("barrier_right",[15,45],metal=15),
-            gate_patch("plunger",[-10,10],60,metal=40),
-            gate_patch("lead_left",[-65,-50],60,metal=20),gate_patch("lead_right",[50,65],60,metal=20)]
+    base = [gate_patch("barrier_left", [-45,-15], metal=metal), gate_patch("barrier_right",[15,45],metal=metal),
+            gate_patch("plunger",[-10,10],60,metal=metal+25),
+            gate_patch("lead_left",[-65,-50],60,metal=metal+5),gate_patch("lead_right",[50,65],60,metal=metal+5)]
     leads = [gate_patch("lead_left",[-65,-30],60,metal=15),gate_patch("lead_right",[30,65],60,metal=15)]
+    if draped:
+        # Fig. 1b places P directly above the inner shoulders of B1 and B2.
+        leads.append(gate_patch("plunger",[-25,25],60,metal=20))
     layers = [dict(thickness=10*nm, material="sio2", gates=base),
-              dict(thickness=20*nm, material="al2o3", gates=leads),
+              dict(thickness=(metal+5)*nm, material="al2o3", gates=leads),
               dict(thickness=20*nm, material="al2o3", gates=[gate_patch("plunger",[-40,40],60)])]
-    return dict(plunger_length=30*nm, gate_width=60*nm,
+    if local_oxide:
+        oxide_coat(layers[1],base[:2],5*nm)
+        # The leads reach the simulation boundary. Clip the coat to the domain.
+        oxide_coat(layers[2], leads[:2],5*nm)
+        for r in layers[2]["dielectric_regions"]:
+            r["x"] = [max(-65*nm,r["x"][0]),min(65*nm,r["x"][1])]
+    return dict(reservoir="sheet", plunger_length=30*nm, gate_width=60*nm,
             barrier_length=30*nm, lead_length=20*nm, gap=0., gate_layers=layers, states=3,
             depth=24*nm, margin=12*nm, spacing=3*nm, vertical_spacing=1.5*nm)
 
@@ -187,6 +213,37 @@ def lim_dot(**structure):
           "Fig. 1c tips approximately 8–11 and 4–6 meV, Fig. 2b plunger lever arm about 0.13.")
     print_capacitances(r)
     return r
+
+
+def capacitance_control(case, states):
+    """Repeat a single change from the original full-slab reservoir model."""
+    for name in ("Angus","Lim"):
+        local = case in ("coat","matched-grid","corrected")
+        height = 10. if case == "metal" else 15.
+        if name == "Angus":
+            spec = angus_structure(local_oxide=local,metal=height,bridge=case=="profile")
+        else:
+            spec = lim_structure(local_oxide=local,metal=height,draped=case in ("profile","corrected"))
+        spec["reservoir"] = "bulk" if case in ("bulk","bulk-loaded") else "sheet"
+        if case == "matched-grid":
+            for layer in spec["gate_layers"][1:]:
+                layer["permittivity"] = 9.
+        if case in ("wall","reach"):
+            x = spec["plunger_length"]/2+spec["barrier_length"]
+            z = spec["gate_width"]/2+spec["margin"]
+            spec["region"] = [[-x,x],[0,spec["depth"]],[-z,z]]
+            if case == "wall":
+                gap = (spec["plunger_length"]+spec["barrier_length"])/2
+                spec["reservoir_gap"] = [-gap,gap]
+        if case == "near":
+            spec["reservoir_gap"] = [-spec["plunger_length"]/2,spec["plunger_length"]/2]
+        if case in ("loaded","bulk-loaded"):
+            spec["screening_load"] = 30 if name == "Angus" else 1
+        r = angus_dot(states,[1.2],**spec) if name == "Angus" else lim_dot(**spec)
+        if "screening_load" in spec:
+            energy,alpha = r.screening_response()
+            print("Frozen probe before and after loading (meV, plunger response)",
+                  energy[0]*1000,alpha[0,:,r.contacts.index("plunger")])
 
 
 def island_series():
@@ -359,9 +416,11 @@ def plot_maps(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=["harmonic","rotated","splitting","cost","barrier","refinement","measured","island","stability","transport","diamonds","spin","exchange","maps"])
+    parser.add_argument("case", choices=["harmonic","rotated","splitting","cost","barrier","refinement","measured","capacitance","island","stability","transport","diamonds","spin","exchange","maps"])
     parser.add_argument("--mesh", type=int, nargs="+")
     parser.add_argument("--angus-states", type=int, default=64, help="orbital basis size for the measured Angus island")
+    parser.add_argument("--control", choices=["bulk","sheet","loaded","bulk-loaded","wall","reach","near","profile",
+                        "metal","coat","matched-grid","corrected"], default="corrected", help="contact capacitance control")
     parser.add_argument("--output", default="cryo_dot.png", help="figure path for maps (requires matplotlib)")
     args = parser.parse_args()
     if args.case in ("harmonic","rotated"):
@@ -394,6 +453,8 @@ def main():
         barrier_sweep()
     elif args.case == "island":
         island_series()
+    elif args.case == "capacitance":
+        capacitance_control(args.control,args.angus_states)
     elif args.case == "measured":
         angus_dot(args.angus_states,[1.2,1.1999,1.2001])
         lim_dot()

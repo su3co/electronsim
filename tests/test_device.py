@@ -963,6 +963,19 @@ def test_overlapping_gates_hold_independent_voltages_and_screen_the_upper_plate(
     assert r.lever_arms("plunger")[0,0] > 1e-4
 
 
+def test_a_local_dielectric_reproduces_a_whole_slab_and_changes_the_gate_response():
+    bias = dict(plunger=.17)
+    layer = dict(thickness=5e-7, permittivity=3.9, gates=[dict(name="plunger", x=[-8e-7,8e-7])])
+    opts = dict(states=1,spacing=6e-7)
+    def alpha(**changes):
+        return device.quantum_dot(4.2,[bias],gate_layers=[dict(layer,**changes)],**opts).lever_arms("plunger")
+    uniform = alpha()
+    np.testing.assert_allclose(alpha(permittivity=1.,dielectric_regions=[dict(permittivity=3.9)]),uniform)
+    assert alpha(permittivity=1.)[0,0] < uniform[0,0]
+    partly = alpha(permittivity=1.,dielectric_regions=[dict(x=[-8e-7,8e-7],permittivity=3.9)])
+    assert alpha(permittivity=1.)[0,0] < partly[0,0] < uniform[0,0]
+
+
 def test_island_relaxes_at_fixed_charge_and_one_rigid_orbital_costs_u():
     b = dict(plunger=.17, barrier_left=.07, barrier_right=.07, lead_left=.19, lead_right=.19)
     opts = dict(spacing=4e-7, vertical_spacing=2e-7, island=dict(electrons=1))
