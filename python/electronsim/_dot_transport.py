@@ -56,6 +56,9 @@ def stability_diagram(result, left, right, *, point=0, degeneracy=None, magnetic
     if valley_splitting is None:
         valley_splitting = ref.get("site_valley_splittings")
     offsets = _state_offsets(degeneracy, 2, magnetic_field, g_factor, valley_splitting, 2)
+    if "site_valley_splittings" in ref:
+        # The off-diagonal interface coupling gives eigenvalues ±Δ/2.
+        offsets -= np.broadcast_to(valley_splitting,(2,))[:,None]/2
     shells = np.column_stack((np.zeros(2),np.cumsum(offsets,axis=1)))
     v = ref["bias"]
     if v["source"] != v["drain"]:
@@ -169,8 +172,12 @@ def diamonds(result, gate, drain, *, rates, point=0, degeneracy=None, magnetic_f
     bias = result.points[point]["bias"]
     ag, ad = (result.lever_arms(c)[point,0] for c in ("plunger","drain"))
     energies = result.levels()[point]+ag*bias["plunger"]+ad*bias["drain"]
-    if valley_splitting is None:
-        valley_splitting = result.points[point]["orbitals"].get("valley_splittings")
+    interface_gaps = result.points[point]["orbitals"].get("valley_splittings")
+    if interface_gaps is not None:
+        if valley_splitting is None:
+            valley_splitting = interface_gaps
+        # The master equation takes the lower valley as its input level.
+        energies = energies - np.asarray(valley_splitting,dtype=float)/2
     if degeneracy is None and valley_splitting is None:
         degeneracy = 2
     return sequential_tunnelling(energies, u[0,0], result.temperature, gate, drain, rates=rates,

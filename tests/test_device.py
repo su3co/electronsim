@@ -1070,9 +1070,10 @@ def test_flat_interface_samples_the_normal_orbital_derivative():
 
 def test_computed_valleys_feed_each_orbital_and_localized_site():
     bias = dict(plunger=.17,barrier_left=.07,barrier_right=.07,lead_left=.19,lead_right=.19)
-    r = device.quantum_dot(4.2,[bias],states=2,interface_valleys=True)
+    r = device.quantum_dot(4.2,[bias,dict(bias,plunger=.20)],states=2,interface_valleys=True)
     v = r.valley_splittings()[0]
     assert np.all(v>0)
+    assert np.all(r.valley_splittings()[1]>v)
     u = r.charging_energies()[0,0,0]
     ag,ad = (r.lever_arms(c)[0,0] for c in ("plunger","drain"))
     base = r.levels()[0]+ag*bias["plunger"]
@@ -1080,7 +1081,7 @@ def test_computed_valleys_feed_each_orbital_and_localized_site():
     drain = [-.0005,.0005]
     result = device.diamonds(r,gate,drain,rates=[1e7,1e7],magnetic_field=.5)
     dz = .5*5.7883818e-5
-    levels = (base[:,None]+np.column_stack((-dz*np.ones(2),dz*np.ones(2),v-dz,v+dz))).ravel()
+    levels = (base[:,None]+np.column_stack((-v/2-dz,-v/2+dz,v/2-dz,v/2+dz))).ravel()
     ref = device.sequential_tunnelling(levels,u,4.2,gate,drain,rates=[1e7,1e7],alpha_gate=ag,alpha_drain=ad)
     np.testing.assert_allclose(result["current"],ref["current"],atol=1e-22,rtol=1e-6)
     del bias["plunger"]
@@ -1088,8 +1089,12 @@ def test_computed_valleys_feed_each_orbital_and_localized_site():
     sites = d.valley_splittings(sites=True)[0]
     np.testing.assert_allclose(sites,sites[::-1],rtol=1e-6)
     assert sites.sum() == pytest.approx(d.valley_splittings()[0,:2].sum())
-    np.testing.assert_array_equal(device.stability_diagram(d,[.19],[.19]),
-                                  device.stability_diagram(d,[.19],[.19],valley_splitting=sites))
+    # Put the unsplit left orbital just above the reservoir. The lower
+    # valley then lies below it, with the right site and second addition empty.
+    a = d.lever_arms()[0][:,[d.contacts.index("left"),d.contacts.index("right")]]
+    gates = .19+np.linalg.solve(a,d.points[0]["site_energies"]-np.array([sites[0]/4,.01]))
+    np.testing.assert_array_equal(device.stability_diagram(d,[gates[0]],[gates[1]]),[[[1,0]]])
+    np.testing.assert_array_equal(device.stability_diagram(d,[gates[0]],[gates[1]],valley_splitting=0),[[[0,0]]])
 
 
 def test_spin_valley_transport_equals_an_explicit_spectrum_and_repeats_orbital_rates():
