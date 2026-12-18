@@ -1028,6 +1028,23 @@ integrated thermal cross-spectrum. Local source contributions retain their phase
 Under bias the terminal admittance sums branch currents across each contact
 region, where internal currents cancel by Kirchhoff’s law.
 
+#### Cost of volume AC and noise
+
+One 300 K wire at 0.65 V gate and 10 mV drain, three terminal excitations,
+and two frequencies (1 Hz and 1 MHz). The CPU run used four worker threads.
+AC includes both forward factorizations, solves and charge responses. Noise
+adds the transposed solves and white source projections. Whole-run time also
+includes grid setup and DC. The complex solver runs on the CPU at all sizes.
+
+| Grid | Points | AC (s) | Noise (s) | Whole run (s) | 1-minute load before → after |
+|---|---:|---:|---:|---:|---:|
+| 20 × 6 × 6 | 720 | 0.012 | 0.008 | 0.100 | 36.9 → 36.9 |
+| 38 × 9 × 9 | 3,078 | 0.089 | 0.065 | 0.505 | 36.9 → 36.9 |
+| 73 × 16 × 16 | 18,688 | 1.957 | 1.770 | 12.696 | 36.9 → 36.2 |
+| 111 × 23 × 23 | 58,719 | 24.102 | 23.821 | 61.774 | 36.2 → 28.5 |
+
+Run `python examples/cryo_volume.py spectrum-cost --device cpu --spacing-nm 3 1.5 .75 .5` with `RAYON_NUM_THREADS=4` to repeat these rows.
+
 #### Cost of a three-dimensional bias point
 
 The large-volume solver uses restarted GMRES with one coarse degree of freedom
