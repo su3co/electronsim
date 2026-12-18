@@ -947,7 +947,7 @@ def test_a_single_dot_diamond_uses_the_lever_arms_of_its_reference_bias():
 
 def test_overlapping_gates_hold_independent_voltages_and_screen_the_upper_plate():
     layers = [dict(thickness=5e-7, permittivity=3.9, gates=[dict(name="shield")]),
-              dict(thickness=4e-7, permittivity=9., gates=[dict(name="plunger")])]
+              dict(thickness=4e-7, material="al2o3", gates=[dict(name="plunger")])]
     r = device.quantum_dot(4.2, [dict(shield=.16, plunger=.10), dict(plunger=.12)],
                            gate_layers=layers, spacing=5e-7, states=1)
     assert np.max(abs(r.lever_arms("plunger"))) < 1e-10
@@ -1078,3 +1078,23 @@ def test_island_lever_arm_can_include_basis_and_screening_changes():
     np.testing.assert_allclose(r.island_lever_arms("plunger",between=(0,1)),expected,rtol=1e-10)
     with pytest.raises(ValueError,match="only"):
         r.island_lever_arms("plunger",between=(0,2))
+
+
+def test_high_orbitals_in_a_coupled_box_have_small_full_residuals():
+    nm = 1e-7
+    side = 8
+    axis = np.arange(side)*nm
+    z,y,x = np.indices((side,side,side))
+    band = .0002*(x*y+y*z)+.0003*z
+    r = device.confined_states([axis]*3,band,states=48,masses=[.19,.191,.192])
+    u = r.wavefunctions()[0]*nm**1.5
+    interior = u[:,1:-1,1:-1,1:-1]
+    h = interior*band[1:-1,1:-1,1:-1]
+    for axis_index,m in [(3,.19),(2,.191),(1,.192)]:
+        second = np.roll(u,1,axis_index)+np.roll(u,-1,axis_index)-2*u
+        h -= 3.80998211e-16/(m*nm**2)*second[:,1:-1,1:-1,1:-1]
+    levels = r.levels()[0]
+    residual = (h-interior*levels[:,None,None,None]).reshape(len(levels),-1)
+    assert np.max(np.linalg.norm(residual,axis=1)) < 3e-8
+    weights = interior.reshape(len(levels),-1)
+    np.testing.assert_allclose(weights @ weights.T,np.eye(len(levels)),atol=1e-10)

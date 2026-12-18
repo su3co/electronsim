@@ -130,8 +130,8 @@ def angus_dot(states,voltages):
             gate_patch("barrier_right", [17.5,42.5], metal=15)]
     for span in [(-62.5,-45.5), (-14.5,14.5), (45.5,62.5)]:
         base.append(gate_patch("plunger", span, 65, metal=18))
-    layers = [dict(thickness=5*nm, permittivity=3.9, gates=base),
-              dict(thickness=18*nm, permittivity=9., gates=[gate_patch("plunger", width=65)])]
+    layers = [dict(thickness=5*nm, material="sio2", gates=base),
+              dict(thickness=18*nm, material="al2o3", gates=[gate_patch("plunger", width=65)])]
     r = device.quantum_dot(.1, [dict(plunger=v, barrier_left=.43, barrier_right=.37) for v in voltages],
         plunger_length=35*nm, gate_width=65*nm, gap=0., barrier_length=25*nm,
         depth=24*nm, margin=12*nm, lead_length=20*nm, spacing=4*nm, vertical_spacing=1.5*nm,
@@ -154,9 +154,9 @@ def lim_dot():
             gate_patch("plunger",[-10,10],60,metal=40),
             gate_patch("lead_left",[-65,-50],60,metal=20),gate_patch("lead_right",[50,65],60,metal=20)]
     leads = [gate_patch("lead_left",[-65,-30],60,metal=15),gate_patch("lead_right",[30,65],60,metal=15)]
-    layers = [dict(thickness=10*nm, permittivity=3.9, gates=base),
-              dict(thickness=20*nm, permittivity=9., gates=leads),
-              dict(thickness=20*nm, permittivity=9., gates=[gate_patch("plunger",[-40,40],60)])]
+    layers = [dict(thickness=10*nm, material="sio2", gates=base),
+              dict(thickness=20*nm, material="al2o3", gates=leads),
+              dict(thickness=20*nm, material="al2o3", gates=[gate_patch("plunger",[-40,40],60)])]
     r = device.quantum_dot(.1, [dict(plunger=1.18, barrier_left=.78, barrier_right=.74,
             lead_left=2.45, lead_right=2.45)], plunger_length=30*nm, gate_width=60*nm,
             barrier_length=30*nm, lead_length=20*nm, gap=0., gate_layers=layers, states=3,
@@ -341,6 +341,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=["harmonic","rotated","splitting","cost","barrier","refinement","measured","island","stability","transport","diamonds","spin","exchange","maps"])
     parser.add_argument("--mesh", type=int, nargs="+")
+    parser.add_argument("--angus-states", type=int, default=64, help="orbital basis size for the measured Angus island")
     parser.add_argument("--output", default="cryo_dot.png", help="figure path for maps (requires matplotlib)")
     args = parser.parse_args()
     if args.case in ("harmonic","rotated"):
@@ -374,8 +375,7 @@ def main():
     elif args.case == "island":
         island_series()
     elif args.case == "measured":
-        angus_dot(16,[1.2])
-        angus_dot(32,[1.2,1.1999,1.2001])
+        angus_dot(args.angus_states,[1.2,1.1999,1.2001])
         lim_dot()
     else:
         for n in args.mesh or [11, 17, 25]:

@@ -33,7 +33,20 @@ pub struct MetalDisk {pub center:[f64;3],pub radius:f64}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateLayer {
-    pub thickness:f64, pub permittivity:f64, pub gates:Vec<GatePatch>,
+    pub thickness:f64, pub material:Option<Dielectric>, pub permittivity:Option<f64>, pub gates:Vec<GatePatch>,
+}
+
+#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
+#[serde(rename_all="lowercase")]
+pub enum Dielectric {SiO2,Al2O3}
+
+impl GateLayer {
+    fn relative_permittivity(&self) -> Result<f64> {
+        let value=self.permittivity.or(self.material.map(|m|match m {Dielectric::SiO2=>3.9,Dielectric::Al2O3=>9.0}))
+            .ok_or_else(||anyhow::anyhow!("gate layer needs a material or relative permittivity"))?;
+        ensure!(value.is_finite() && value>0.,"gate layer needs a positive relative permittivity");
+        Ok(value)
+    }
 }
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -117,11 +130,13 @@ impl QuantumDot {
         let extent=lead+self.lead_length;
         let half_width=self.gate_width/2.+self.margin;
         let mut planes=vec![];
+        let mut permittivities=vec![];
         let mut height=0.;
         let mut y_breaks=vec![0.,self.depth];
         for layer in &self.gate_layers {
-            ensure!(layer.thickness.is_finite() && layer.thickness>0. && layer.permittivity.is_finite() && layer.permittivity>0.,
-                "gate layers need positive thickness and relative permittivity");
+            ensure!(layer.thickness.is_finite() && layer.thickness>0.,
+                "gate layers need positive thickness");
+            permittivities.push(layer.relative_permittivity()?);
             height+=layer.thickness;
             y_breaks.push(-height);
             planes.push(height);
@@ -175,7 +190,7 @@ impl QuantumDot {
             if i+1<nx && j+1<ny && k+1<nz {
                 let cell=if yy>=0. {Cell::Silicon} else if planes.is_empty() {Cell::Insulator(3.9)} else {
                     let slab=planes.partition_point(|&h|h < -(yy+y[j+1])/2.);
-                    Cell::Insulator(self.gate_layers.get(slab).map_or(1.,|l|l.permittivity))
+                    Cell::Insulator(permittivities.get(slab).copied().unwrap_or(1.))
                 };
                 cells.push(cell);
             }

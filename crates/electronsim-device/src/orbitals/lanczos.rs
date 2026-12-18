@@ -15,15 +15,17 @@ fn remove(v:&mut [f64],basis:&[Vec<f64>]) {
 pub(super) fn lowest(n:usize,count:usize,inverse:impl Fn(&mut [f64]),apply:impl Fn(&[f64])->Vec<f64>) -> Result<(Vec<f64>,Vec<Vec<f64>>)> {
     let mut locked=Vec::new();
     let mut levels=Vec::new();
+    let mut refine_space=false;
     let mut seed=72315631u64;
     for state in 0..count {
         let mut start=(0..n).map(|_|{
             seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;
             ((seed>>11) as f64)*2f64.powi(-52)-1.
         }).collect::<Vec<_>>();
-        let limit=(n-state).min(40);
         let mut converged=false;
-        for _ in 0..12 {
+        let mut best=f64::INFINITY;
+        for restart in 0..12 {
+            let limit=(n-state).min(40+8*restart);
             remove(&mut start,&locked);
             remove(&mut start,&locked);
             let norm=dot(&start,&start).sqrt();
@@ -48,8 +50,16 @@ pub(super) fn lowest(n:usize,count:usize,inverse:impl Fn(&mut [f64]),apply:impl 
                     }
                     let h=apply(&u);
                     let energy=dot(&u,&h);
-                    let residual=h.iter().zip(&u).map(|(a,b)|(a-energy*b).powi(2)).sum::<f64>().sqrt();
-                    if residual<=2e-10*energy.abs().max(1e-6) {
+                    let mut residual=h.iter().zip(&u).map(|(a,b)|a-energy*b).collect::<Vec<_>>();
+                    let tolerance=2e-10*energy.abs().max(1e-6);
+                    let full=dot(&residual,&residual).sqrt();
+                    // A locked, nearly degenerate state can leave a residual
+                    // inside the locked span. A final Ritz rotation removes it.
+                    remove(&mut residual,&locked);
+                    let outside=dot(&residual,&residual).sqrt();
+                    best=best.min(outside);
+                    if outside<=tolerance/(count as f64).sqrt() {
+                        refine_space|=full>tolerance;
                         locked.push(u);
                         levels.push(energy);
                         converged=true;
@@ -63,7 +73,29 @@ pub(super) fn lowest(n:usize,count:usize,inverse:impl Fn(&mut [f64]),apply:impl 
             }
             if converged {break;}
         }
-        if !converged {bail!("shift-invert Lanczos did not converge for orbital {state}");}
+        if !converged {bail!("shift-invert Lanczos did not converge for orbital {state} (projected residual {best:e} eV)");}
+    }
+    if refine_space {
+        let mut projected=Mat::zeros(count,count);
+        for (j,u) in locked.iter().enumerate() {
+            let h=apply(u);
+            for i in j..count {projected[(i,j)]=dot(&locked[i],&h);}
+        }
+        let ev=projected.self_adjoint_eigen(Side::Lower).map_err(|e|anyhow::anyhow!("locked Ritz solve: {e:?}"))?;
+        let mut rotated=Vec::with_capacity(count);
+        for j in 0..count {
+            let mut u=vec![0.;n];
+            for (k,q) in locked.iter().enumerate() {
+                let c=ev.U()[(k,j)];
+                for (v,&w) in u.iter_mut().zip(q) {*v+=c*w;}
+            }
+            let e=ev.S()[j];
+            let residual=apply(&u).iter().zip(&u).map(|(a,b)|(a-e*b).powi(2)).sum::<f64>().sqrt();
+            ensure!(residual<=2e-10*e.abs().max(1e-6),"orbital {j} residual {residual:e} eV after Ritz rotation");
+            levels[j]=e;
+            rotated.push(u);
+        }
+        locked=rotated;
     }
     Ok((levels,locked))
 }
