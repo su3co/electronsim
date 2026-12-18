@@ -89,6 +89,26 @@ class Result:
         """Screened Hartree energy matrices (eV) indexed by bias, site and site."""
         return self._dot_values("charging_energies")
 
+    def island_total_energies(self):
+        """Ground-state energies (eV) at N-1, N and N+1 for each bias."""
+        return np.asarray([s["total_energies"] for s in self._dot_values("island")])
+
+    def addition_energies(self):
+        """Second differences of the relaxed island energies (eV), by bias."""
+        return np.asarray([s["addition_energy"] for s in self._dot_values("island")])
+
+    def island_lever_arms(self, contact=None):
+        """Gate response of the N to N+1 transition in the screened basis."""
+        values = np.asarray([s["lever_arms"] for s in self._dot_values("island")])
+        return values if contact is None else values[:, self.contacts.index(contact)]
+
+    def island_electron_counts(self):
+        """Electron number integrated over each box on (bias,z,y,x)."""
+        counts = np.zeros((len(self), *reversed(self.grid)))
+        for row, island in zip(counts, self._dot_values("island")):
+            row.ravel()[island["nodes"]] = island["electron_counts"]
+        return counts
+
     def tunnel_couplings(self):
         """Absolute localized-site tunnel matrix element in eV at each double-dot bias."""
         values = self._dot_values("tunnel_coupling")

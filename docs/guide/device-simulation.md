@@ -1216,9 +1216,15 @@ A nonseparable oscillator with xz and xy cross terms exercises the full sparse L
 | `result.potential()` | Empty-dot potential in V on (bias,z,y,x). |
 | `result.lever_arms(contact=None)` | Dimensionless orbital-weighted unit-voltage responses on (bias,site,contact). A named contact selects its column. |
 | `result.charging_energies()` | Matrix in eV on (bias,site,site). Diagonal entries are the Hartree cost for two electrons sharing one envelope. Off-diagonals are the mutual cost. |
+| `island={"electrons": N, "multiplicity": 4}` | Optional fixed-number island on a single dot. Set `states` large enough to converge the occupied density as well as to hold N+1 electrons. Multiplicity counts the independent spin and valley copies of each spatial orbital. |
+| `result.island_total_energies()`, `result.addition_energies()` | Ground-state energies in eV at N−1, N, N+1 in that order, and their second difference at each bias. |
+| `result.island_electron_counts()`, `result.island_lever_arms(contact=None)` | Electrons per box on (bias,z,y,x) and the dimensionless response of the N→N+1 chemical potential on (bias,contact). |
+| `island.metal_disk` | Optional ideal conducting disk with `center=[x,y,z]` and `radius` in cm. Its y coordinate must coincide with a silicon grid plane. Signed excess charge redistributes until the disk is equipotential. |
 | `result.tunnel_couplings()` | The magnitude of the double-dot tunnelling matrix element in eV. The two lowest states must span the two sites. |
 
 The nonlinear Poisson solve includes the mobile carriers in the reservoirs. Its converged Jacobian propagates both electrode voltages and changes in reservoir chemical potential. The same factorization gives the screened potential of each orbital charge while all electrodes are held fixed. For a double dot, diagonalizing position along the channel in the lowest pair gives the localized charges. At zero detuning the tunnel matrix element equals half the bonding–antibonding splitting.
+
+The occupied island uses a zero-temperature ensemble Hartree approximation in the requested spatial basis. A positive density matrix P has trace N and eigenvalues bounded by the multiplicity. Minimization includes orbital mixing and fractional occupation. Its energy is Tr(PH₀) + (1−1/N) qᵀGq/2, where q integrates the density over each box and G is the screened response of the empty-dot Poisson solution. The pair factor counts N(N−1)/2 pairs and eliminates self-interaction for one electron. An energy-gap bound checks convergence within the basis. The transition lever arm weights each contact's unit potential by q(N+1)−q(N), holding the basis and screening kernel fixed. Changes in reservoir screening or in the truncated basis with gate voltage can affect finite-bias slopes. The metallic option solves the fixed-charge equipotential condition in the same Green function.
 
 ### Charge stability and sequential tunnelling
 
@@ -1357,7 +1363,7 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 
 ## What it does not do yet
 
-The complex volume forward and adjoint solves use CPU sparse LU. The Vulkan volume GMRES and its preconditioner accept real coefficients and lack complex transposed solves. An explicit Vulkan device still runs the DC and quasi-static Jacobians there. Transient and electrothermal volume analyses remain open. Orbital envelopes omit valley splitting, spin dynamics, exchange, disorder and cotunnelling. Charge stability uses the localized ground orbital on each site and neglects coherent many-body mixing. Sequential transport omits lifetime broadening and excited-state relaxation dynamics.
+The complex volume forward and adjoint solves use CPU sparse LU. The Vulkan volume GMRES and its preconditioner accept real coefficients and lack complex transposed solves. An explicit Vulkan device still runs the DC and quasi-static Jacobians there. Transient and electrothermal volume analyses remain open. The occupied island uses linear reservoir screening and omits correlation and orbital-specific exchange. Orbital envelopes omit valley splitting, spin dynamics, exchange, disorder and cotunnelling. Charge stability uses the localized ground orbital on each site and neglects coherent many-body mixing. Sequential transport omits lifetime broadening and excited-state relaxation dynamics.
 
 The CPU device solver covers two-dimensional sections, extruded planar devices and rectangular silicon wires. Open areas
 include raised source/drain and metal interconnect thermal meshes, process-specific cold validation, multiband quantum wells, thermoelectric transport, gate-induced drain leakage, oxide tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.

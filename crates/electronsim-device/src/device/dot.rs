@@ -6,12 +6,27 @@ use serde::{Deserialize,Serialize};
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct QuantumDot {
+    pub island:Option<Island>,
     pub gate_layers:Vec<GateLayer>,
     pub double:bool, pub common_top:bool, pub states:usize, pub region:Option<[[f64;2];3]>,
     pub plunger_length:f64, pub gate_width:f64, pub barrier_length:f64, pub center_length:f64,
     pub gap:f64, pub lead_length:f64, pub margin:f64, pub oxide_thickness:f64, pub depth:f64,
     pub spacing:f64, pub vertical_spacing:f64, pub gate_barrier:f64, pub contact_doping:f64,
 }
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Island {
+    pub electrons:usize,
+    #[serde(default="spin_and_valley")] pub multiplicity:usize,
+    pub metal_disk:Option<MetalDisk>,
+}
+
+fn spin_and_valley() -> usize {4}
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetalDisk {pub center:[f64;3],pub radius:f64}
 
 /// Each dielectric runs up from the previous plane (silicon for the first).
 /// Rectangles on its top face may extend up into the next slab.
@@ -41,7 +56,7 @@ fn add_edges(mut breaks:Vec<f64>,extra:impl Iterator<Item=f64>,spacing:f64) -> V
 
 impl Default for QuantumDot {
     fn default() -> Self {
-        Self {gate_layers:vec![],double:false,common_top:false,states:4,region:None,plunger_length:20e-7,gate_width:22e-7,
+        Self {island:None,gate_layers:vec![],double:false,common_top:false,states:4,region:None,plunger_length:20e-7,gate_width:22e-7,
             barrier_length:10e-7,center_length:12e-7,gap:3e-7,lead_length:15e-7,margin:8e-7,
             oxide_thickness:5e-7,depth:16e-7,spacing:3e-7,vertical_spacing:2e-7,gate_barrier:0.1,contact_doping:1e19}
     }
@@ -79,6 +94,10 @@ impl QuantumDot {
         ensure!(self.gap>0. || self.common_top || !self.gate_layers.is_empty(),"coplanar gate fingers need a positive gap");
         ensure!(!self.double || !self.common_top,"a double dot needs two independent plungers");
         ensure!(self.states>=if self.double {2} else {1},"too few dot orbitals");
+        if let Some(island)=&self.island {
+            ensure!(!self.double && island.electrons>0 && island.electrons<usize::MAX && island.multiplicity>0,"an island needs a single dot and positive electron count and multiplicity");
+            ensure!(island.metal_disk.is_some() || self.states.saturating_mul(island.multiplicity)>island.electrons,"increase states to hold N+1 electrons");
+        }
         let edge=self.plunger_end();
         let barrier=edge+self.gap;
         let lead=barrier+self.barrier_length+self.gap;

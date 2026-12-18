@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed-number Hartree islands return relaxed energies, box charges and transition lever arms. A floating metal disk uses the same screened electrostatics.
+
 - Gate-defined dots accept overlapping rectangular electrodes in a stack of dielectrics.
 
 - Constant-interaction charge stability diagrams and sequential single-dot transport with orbital multiplicity, finite-bias current and differential conductance.

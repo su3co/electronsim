@@ -1,6 +1,8 @@
 //! Empty-dot electrostatics and the constant-interaction matrix. Dirichlet
 //! data, reservoir charge susceptibility and the orbital source all use
 //! the Jacobian of the converged Poisson equation.
+mod island;
+use island::IslandPoint;
 use super::{Effort,Simulation,NONE};
 use crate::device::QuantumDot;
 use crate::material::Q;
@@ -11,6 +13,7 @@ use serde::Serialize;
 
 #[derive(Clone,Debug,Serialize)]
 pub struct DotPoint {
+    #[serde(skip_serializing_if="Option::is_none")] pub island:Option<IslandPoint>,
     pub orbitals:Orbitals,
     pub potential:Vec<f64>,
     /// One row per localized charge distribution, one column per contact.
@@ -119,7 +122,8 @@ impl Simulation {
             let response=self.hartree(&orbitals.nodes,p)?;
             charging_energies.push(weights.iter().map(|w|w.iter().zip(&response).map(|(p,v)|p*v).sum()).collect());
         }
-        Ok(DotPoint {orbitals,potential:self.state.psi.clone(),lever_arms,charging_energies,site_energies,tunnel_coupling})
+        let island=dot.island.as_ref().map(|spec|self.island_point(spec,&orbitals,&drives,dot.bounds(&self.device))).transpose()?;
+        Ok(DotPoint {island,orbitals,potential:self.state.psi.clone(),lever_arms,charging_energies,site_energies,tunnel_coupling})
     }
 }
 

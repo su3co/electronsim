@@ -959,3 +959,31 @@ def test_overlapping_gates_hold_independent_voltages_and_screen_the_upper_plate(
     layers[0]["gates"][0]["x"] = [-9e-7,9e-7]
     r = device.quantum_dot(4.2, [dict(shield=.16,plunger=.10)], gate_layers=layers, spacing=5e-7, states=1)
     assert r.lever_arms("plunger")[0,0] > 1e-4
+
+
+def test_island_relaxes_at_fixed_charge_and_one_rigid_orbital_costs_u():
+    b = dict(plunger=.17, barrier_left=.07, barrier_right=.07, lead_left=.19, lead_right=.19)
+    opts = dict(spacing=4e-7, vertical_spacing=2e-7, island=dict(electrons=1))
+    rigid = device.quantum_dot(.1,[b],states=1,**opts)
+    u = rigid.charging_energies()[0,0,0]
+    np.testing.assert_allclose(rigid.addition_energies(),u,atol=1e-10)
+    r = device.quantum_dot(.1,[b],states=7,**opts)
+    totals = r.island_total_energies()[0]
+    np.testing.assert_allclose(totals[:2],[0., r.levels()[0,0]], atol=1e-10)
+    np.testing.assert_allclose(np.diff(totals,n=2),r.addition_energies(), atol=1e-10)
+    assert 0 < r.addition_energies()[0] < u
+    np.testing.assert_allclose(r.island_lever_arms().sum(axis=1),1,atol=1e-9)
+    opts["island"] = dict(electrons=5)
+    r = device.quantum_dot(.1,[b],states=7,**opts)
+    counts = r.island_electron_counts()
+    assert counts.min() >= -1e-12
+    np.testing.assert_allclose(counts.sum(),5.,atol=1e-10)
+
+
+def test_floating_metal_disk_charge_and_transition_follow_total_energies():
+    b = dict(plunger=.17, barrier_left=.07, barrier_right=.07, lead_left=.19, lead_right=.19)
+    island = dict(electrons=8,metal_disk=dict(center=[0.,0.,0.],radius=8e-7))
+    r = device.quantum_dot(.1,[b],states=1,island=island)
+    np.testing.assert_allclose(r.island_electron_counts().sum(),8.,atol=1e-10)
+    np.testing.assert_allclose(r.island_lever_arms().sum(),1.,atol=1e-9)
+    assert r.addition_energies()[0] > 0
