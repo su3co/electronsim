@@ -1193,6 +1193,17 @@ devices default to LU.
 
 The two silicon Δ valleys along the (100) interface normal, y, have the same envelope. Each spatial orbital is returned once. The box-integrated Hamiltonian uses the square root of the node volumes to form a symmetric matrix. Shift-invert Lanczos uses a sparse LU below the spectrum, two passes of reorthogonalization, locking and a direct Hamiltonian residual. In a homogeneous rectangular box with an additive potential, a transverse basis rotation reduces the same sparse inverse to independent line factors. General layouts use one volume LU.
 
+#### CPU eigensolve cost
+
+A nonseparable oscillator with xz and xy cross terms exercises the full sparse LU. Each row uses one CPU worker and six states. Seconds measure the Rust orbital solve. Peak resident memory covers the native process, and load is the one-minute host load before and after each run. The public `cryo_dot.py cost --mesh N` case uses the same Hamiltonian and also times conversion through the Python interface.
+
+| Nodes per axis | Interior points | States | Seconds | Peak RSS (MiB) | Host load |
+|---:|---:|---:|---:|---:|---|
+| 11 | 729 | 6 | 0.041 | 6.1 | 21.2 → 21.2 |
+| 17 | 3,375 | 6 | 0.099 | 21.3 | 21.2 → 21.2 |
+| 25 | 12,167 | 6 | 2.217 | 123.6 | 21.2 → 21.6 |
+| 33 | 29,791 | 6 | 11.450 | 519.2 | 21.6 → 23.7 |
+
 ### Gate-defined MOS dots
 
 | Option or result | Meaning |
@@ -1225,6 +1236,17 @@ Sequential transport uses a thermal canonical distribution within each fixed ele
 `python examples/cryo_dot.py harmonic` compares six orbital energies on three meshes to the anisotropic harmonic oscillator. `splitting` matches even and odd wavefunctions across finite square wells and the central barrier. `cost` measures six states of a nonseparable potential using the full volume LU. The maximum harmonic error on 121 nodes per axis was 0.0707%, with observed orders 2.016 and 2.006. The double-well splitting was 2.39215 meV against 2.39031 meV. The Python tests check a degenerate triplet, normalization, oxide walls and a sub-box that cuts an edge.
 
 The grounded-sphere test gives 13.8674 meV for a 4 nm Gaussian inside a 32 nm sphere, against 13.8040 meV analytically (0.459%). `examples/cryo_dot.py barrier` sweeps the middle gate at equal plunger voltages and tests log-linearity over more than two decades. The single-dot lever arms are also checked against independently re-solved plunger and ohmic bias perturbations.
+
+At 4.2 K and equal 0.19 V plungers, the central barrier controls the coupling over 3.325 decades on the default mesh. Refining lateral and vertical spacings from 3 and 2 nm to 2 and 1.5 nm gives 3.430 decades.
+
+| Barrier (V) | Default coupling (µeV) | Refined coupling (µeV) |
+|---:|---:|---:|
+| +0.080 | 138.55 | 160.76 |
+| +0.055 | 36.442 | 42.093 |
+| +0.030 | 9.5092 | 10.705 |
+| 0.000 | 1.9839 | 2.1304 |
+| −0.035 | 0.34507 | 0.34421 |
+| −0.070 | 0.065584 | 0.059727 |
 
 `examples/cryo_dot.py measured` models sample 2 of Angus et al. with a 35 × 65 nm footprint, 5 nm SiO₂, and the Figure 4b barrier voltages (0.43 and 0.37 V). At 1.2 V top gate the computed empty-orbital U is 23.61 meV and the top-gate lever arm is 0.541. The measured many-electron U ranges from 2 to 4 meV and the lever arm is 0.30 at 1.2 V. The 4 nm lateral / 1.5 nm vertical mesh gave 24.81 meV and 0.540, the 3 nm / 1 nm repeat gave the quoted values. The one-orbital calculation omits the spread and screening of the occupied island. It projects the overlapping metal onto the oxide surface, takes a 25 nm barrier width within the reported bound, and uses the default work-function offset. No parameter was fitted. [Angus et al., Nano Letters 7, 2051 (2007)](https://doi.org/10.1021/nl070949k)
 
