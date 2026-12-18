@@ -89,6 +89,18 @@ class Result:
         """Screened Hartree energy matrices (eV) indexed by bias, site and site."""
         return self._dot_values("charging_energies")
 
+    def dot_capacitances(self, *, island=False):
+        """Single-dot constant-interaction equivalents in F on (bias, contact).
+        For a relaxed island, shell filling contributes to the addition energy.
+        """
+        if self.charging_energies().shape[1] != 1:
+            raise ValueError("contact decomposition requires a single dot")
+        energy = self.addition_energies() if island else self.charging_energies()[:,0,0]
+        alpha = self.island_lever_arms() if island else self.lever_arms()[:,0]
+        if np.any(energy <= 0):
+            raise ValueError("contact decomposition requires positive addition energy")
+        return alpha * (1.602176634e-19 / energy[:,None])
+
     def island_total_energies(self):
         """Ground-state energies (eV) at N-1, N and N+1 for each bias."""
         return np.asarray([s["total_energies"] for s in self._dot_values("island")])

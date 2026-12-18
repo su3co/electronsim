@@ -13,7 +13,7 @@ cryo_joint_lengths.py with the process kit and calibrated warm sections.
 
 For confined electron orbitals run cryo_dot.py harmonic. Its maps command draws
 the double-dot charge configurations and single-dot transport diamonds. Run
-cryo_dot.py measured for gate stacks and cryo_dot.py island for charge relaxation.
+cryo_dot.py measured for gate stacks and contact capacitances, and cryo_dot.py island for charge relaxation.
 Its rotated and refinement cases check the orbital and barrier meshes. The spin
 and exchange cases use magnetic splittings and the double-dot Hubbard model.
 For transverse isolation and gate-all-around wires run cryo_volume.py.

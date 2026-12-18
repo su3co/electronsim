@@ -968,6 +968,8 @@ def test_island_relaxes_at_fixed_charge_and_one_rigid_orbital_costs_u():
     opts = dict(spacing=4e-7, vertical_spacing=2e-7, island=dict(electrons=1))
     rigid = device.quantum_dot(.1,[b],states=1,**opts)
     u = rigid.charging_energies()[0,0,0]
+    np.testing.assert_allclose(rigid.dot_capacitances().sum(axis=1), 1.602176634e-19/u, atol=0, rtol=1e-9)
+    np.testing.assert_allclose(rigid.dot_capacitances(island=True), rigid.dot_capacitances(), atol=1e-28)
     np.testing.assert_allclose(rigid.addition_energies(),u,atol=1e-10)
     r = device.quantum_dot(.1,[b],states=7,**opts)
     totals = r.island_total_energies()[0]

@@ -122,7 +122,7 @@ def gate_patch(name, x=None, width=None, metal=0.):
                 z=None if width is None else [-width*nm/2, width*nm/2], metal_thickness=metal*nm)
 
 
-def angus_dot(states,voltages):
+def angus_structure():
     # Angus Fig. 4b. The native oxide coats the barrier, so the top
     # gate descends to the gate oxide between and beyond the fingers.
     nm = 1e-7
@@ -132,21 +132,33 @@ def angus_dot(states,voltages):
         base.append(gate_patch("plunger", span, 65, metal=18))
     layers = [dict(thickness=5*nm, material="sio2", gates=base),
               dict(thickness=18*nm, material="al2o3", gates=[gate_patch("plunger", width=65)])]
-    r = device.quantum_dot(.1, [dict(plunger=v, barrier_left=.43, barrier_right=.37) for v in voltages],
-        plunger_length=35*nm, gate_width=65*nm, gap=0., barrier_length=25*nm,
+    return dict(plunger_length=35*nm, gate_width=65*nm, gap=0., barrier_length=25*nm,
         depth=24*nm, margin=12*nm, lead_length=20*nm, spacing=4*nm, vertical_spacing=1.5*nm,
-        gate_layers=layers, states=states, island=dict(electrons=30))
+        gate_layers=layers, island=dict(electrons=30))
+
+
+def print_capacitances(result, *, island=False):
+    caps = result.dot_capacitances(island=island)[0]*1e18
+    print("Contact capacitances (aF)", " ".join(f"{c}={v:.5f}" for c,v in zip(result.contacts,caps)),
+          f"sum={caps.sum():.5f} substrate=0 (insulating boundary)")
+
+
+def angus_dot(states,voltages, **structure):
+    options = dict(angus_structure(), states=states)
+    options.update(structure)
+    r = device.quantum_dot(.1, [dict(plunger=v, barrier_left=.43, barrier_right=.37) for v in voltages], **options)
     print(f"Angus N=30 {states=} {r.grid} total_eV={r.island_total_energies()[0]} "
           f"addition={1000*r.addition_energies()[0]:.5f} meV, alpha={r.island_lever_arms('plunger')[0]:.6f}, "
           f"empty U={1000*r.charging_energies()[0,0,0]:.5f} meV. Measured 2–4 meV, 0.30.", flush=True)
 
+    print_capacitances(r, island=True)
     if len(voltages) == 3:
         alpha = r.island_lever_arms("plunger", between=(1,2))
         print(f"Angus full plunger derivative {alpha:.6f}", flush=True)
     return r
 
 
-def lim_dot():
+def lim_structure():
     nm = 1e-7
     # Lim et al., Nanotechnology 22, 335704. The three electrodes
     # overlap vertically. The plunger reaches the gate oxide in the gap.
@@ -157,16 +169,24 @@ def lim_dot():
     layers = [dict(thickness=10*nm, material="sio2", gates=base),
               dict(thickness=20*nm, material="al2o3", gates=leads),
               dict(thickness=20*nm, material="al2o3", gates=[gate_patch("plunger",[-40,40],60)])]
-    r = device.quantum_dot(.1, [dict(plunger=1.18, barrier_left=.78, barrier_right=.74,
-            lead_left=2.45, lead_right=2.45)], plunger_length=30*nm, gate_width=60*nm,
+    return dict(plunger_length=30*nm, gate_width=60*nm,
             barrier_length=30*nm, lead_length=20*nm, gap=0., gate_layers=layers, states=3,
             depth=24*nm, margin=12*nm, spacing=3*nm, vertical_spacing=1.5*nm)
+
+
+def lim_dot(**structure):
+    options = lim_structure()
+    options.update(structure)
+    r = device.quantum_dot(.1, [dict(plunger=1.18, barrier_left=.78, barrier_right=.74,
+        lead_left=2.45, lead_right=2.45)], **options)
     u = 1000*r.charging_energies()[0,0,0]
     # At B=0 electrons 1 and 2 share the lowest valley-orbit state.
     # Electron 3 occupies the next valley-orbit state, 0.10 meV higher.
     print(f"Lim {r.grid} Eadd(2)={u:.5f}, Eadd(3)={u+.10:.5f} meV "
           f"alpha={r.lever_arms('plunger')[0,0]:.6f}, lateral orbital gap={1000*np.diff(r.levels()[0])[0]:.5f} meV. "
           "Fig. 1c tips approximately 8–11 and 4–6 meV, Fig. 2b plunger lever arm about 0.13.")
+    print_capacitances(r)
+    return r
 
 
 def island_series():

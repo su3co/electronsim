@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Single dots expose the effective capacitance to each contact for a frozen orbital or relaxed charge transition.
+
 - Dot stability, sequential transport and diamonds resolve Zeeman and input valley splittings. Double dots expose the two-electron Hubbard exchange versus detuning.
 
 - Confined orbitals use sparse Cholesky in general geometries and refine closely spaced higher states for larger island bases. Gate-aligned mesh grading supports tunnel-coupling refinement and Richardson estimates.
