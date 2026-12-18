@@ -232,12 +232,12 @@ terminal current from the complex power summed over the finite-volume
 branches. Each resistive contribution to a diagonal is a conductance times
 a squared voltage drop. At 4.2 K and 0.4 V gate the short nMOS has a 1 Hz
 drain conductance of 4.1330, 4.7516 and 4.8390 aS on meshes with one, two
-and four subdivisions. Across four terminals, both gate biases and three
-temperatures (300, 77 and 4.2 K) the largest relative difference from
+and four subdivisions. Across the four terminals of the nMOS and pMOS,
+both gate biases and three temperatures (300, 77 and 4.2 K), the largest relative difference from
 the independently computed one-sided noise divided by 4kT is 1.70 × 10⁻¹¹.
 The transport equations use a rounded value of k in eV/K. Using that same
 thermal voltage to convert the noise to conductance reduces the largest
-difference across the 72 comparisons to 1.06 × 10⁻¹³.
+difference across the 144 comparisons to 1.06 × 10⁻¹³.
 
 At each frequency the forward calculation factors the complex continuity
 and Poisson system for all terminal drives. Noise uses a separate adjoint
