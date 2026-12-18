@@ -124,7 +124,7 @@ fn initialize(spec:&Spec) -> Result<(Simulation,f64,f64)> {
         if controls.linear_solver==crate::solve::LinearSolver::Auto {controls.linear_solver=crate::solve::LinearSolver::Lu;}
     }
     let mut sim = Simulation::new(device, material, controls)?;
-    if let Structure::QuantumDot(dot)=&spec.structure {sim.set_empty_dot(dot.bounds(&sim.device))?;}
+    if let Structure::QuantumDot(dot)=&spec.structure {sim.set_empty_dot(dot)?;}
     Ok((sim,grid_seconds,start.elapsed().as_secs_f64()))
 }
 

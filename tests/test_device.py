@@ -984,6 +984,19 @@ def test_island_relaxes_at_fixed_charge_and_one_rigid_orbital_costs_u():
     np.testing.assert_allclose(counts.sum(),5.,atol=1e-10)
 
 
+def test_dot_screening_compares_the_same_charge_probe_at_two_loads():
+    bias = dict(plunger=.17, barrier_left=.07, barrier_right=.07, lead_left=.16, lead_right=.16)
+    opts = dict(spacing=4e-7, reservoir="sheet", states=2)
+    r = device.quantum_dot(4.2, [bias,bias], screening_load=1., **opts)
+    energy, alpha = r.screening_response()
+    np.testing.assert_allclose(energy[:,0], r.charging_energies()[:,0,0])
+    np.testing.assert_allclose(alpha[:,0], r.lever_arms()[:,0])
+    np.testing.assert_allclose(alpha.sum(axis=-1), 1., atol=1e-9)
+    assert np.all(energy > 0)
+    np.testing.assert_allclose(energy[0],energy[1],atol=1e-12)
+    assert abs(energy[0,1]-energy[0,0]) > 1e-10
+
+
 def test_floating_metal_disk_charge_and_transition_follow_total_energies():
     b = dict(plunger=.17, barrier_left=.07, barrier_right=.07, lead_left=.19, lead_right=.19)
     island = dict(electrons=8,metal_disk=dict(center=[0.,0.,0.],radius=8e-7))

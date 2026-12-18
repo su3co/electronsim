@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Dot reservoirs can use a spin- and valley-degenerate 2D electron sheet. The orbital wall and reservoir edge can be varied independently, and a fixed-charge probe compares screening before and after loading.
+
 - Single dots expose the effective capacitance to each contact for a frozen orbital or relaxed charge transition.
 
 - Dot stability, sequential transport and diamonds resolve Zeeman and input valley splittings. Double dots expose the two-electron Hubbard exchange versus detuning.

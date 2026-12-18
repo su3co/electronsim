@@ -6,6 +6,9 @@ use serde::{Deserialize,Serialize};
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct QuantumDot {
+    pub reservoir:Reservoir,
+    pub reservoir_gap:Option<[f64;2]>,
+    pub screening_load:Option<f64>,
     pub edge_refinement:Option<usize>, pub island:Option<Island>,
     pub gate_layers:Vec<GateLayer>,
     pub double:bool, pub common_top:bool, pub states:usize, pub region:Option<[[f64;2];3]>,
@@ -13,6 +16,10 @@ pub struct QuantumDot {
     pub gap:f64, pub lead_length:f64, pub margin:f64, pub oxide_thickness:f64, pub depth:f64,
     pub spacing:f64, pub vertical_spacing:f64, pub gate_barrier:f64, pub contact_doping:f64,
 }
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Serialize,Deserialize)]
+#[serde(rename_all="lowercase")]
+pub enum Reservoir {#[default] Bulk,Sheet}
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,7 +81,7 @@ fn add_edges(mut breaks:Vec<f64>,extra:impl Iterator<Item=f64>,spacing:f64,refin
 
 impl Default for QuantumDot {
     fn default() -> Self {
-        Self {edge_refinement:None,island:None,gate_layers:vec![],double:false,common_top:false,states:4,region:None,plunger_length:20e-7,gate_width:22e-7,
+        Self {reservoir:Reservoir::Bulk,reservoir_gap:None,screening_load:None,edge_refinement:None,island:None,gate_layers:vec![],double:false,common_top:false,states:4,region:None,plunger_length:20e-7,gate_width:22e-7,
             barrier_length:10e-7,center_length:12e-7,gap:3e-7,lead_length:15e-7,margin:8e-7,
             oxide_thickness:5e-7,depth:16e-7,spacing:3e-7,vertical_spacing:2e-7,gate_barrier:0.1,contact_doping:1e19}
     }
@@ -125,6 +132,8 @@ impl QuantumDot {
             ensure!(!self.double && island.electrons>0 && island.electrons<usize::MAX && island.multiplicity>0,"an island needs a single dot and positive electron count and multiplicity");
             ensure!(island.metal_disk.is_some() || self.states.saturating_mul(island.multiplicity)>island.electrons,"increase states to hold N+1 electrons");
         }
+        ensure!(self.screening_load.is_none_or(|n|n.is_finite() && n>=0.) && !(self.screening_load.is_some() && self.double),
+            "screening load needs a single dot and a nonnegative electron count");
         ensure!(self.edge_refinement!=Some(0),"edge refinement must be positive");
         let edge=self.plunger_end();
         let barrier=edge+self.gap;

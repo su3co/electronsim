@@ -649,4 +649,4 @@ mod tests {
 }
 
 mod dot;
-pub use dot::{Island,QuantumDot};
+pub use dot::{Island,QuantumDot,Reservoir};

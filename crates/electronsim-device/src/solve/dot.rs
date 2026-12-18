@@ -14,6 +14,7 @@ use serde::Serialize;
 #[derive(Clone,Debug,Serialize)]
 pub struct DotPoint {
     #[serde(skip_serializing_if="Option::is_none")] pub island:Option<IslandPoint>,
+    #[serde(skip_serializing_if="Option::is_none")] pub screening:Option<[ScreeningResponse;2]>,
     pub orbitals:Orbitals,
     pub potential:Vec<f64>,
     /// One row per localized charge distribution, one column per contact.
@@ -22,6 +23,9 @@ pub struct DotPoint {
     pub site_energies:Vec<f64>,
     pub tunnel_coupling:Option<f64>,
 }
+
+#[derive(Clone,Debug,Serialize)]
+pub struct ScreeningResponse {pub energy:f64,pub lever_arms:Vec<f64>}
 
 // Diagonalize x within the low-energy pair. At zero detuning this returns
 // the sum and difference of the bonding and antibonding orbitals. Away from
@@ -49,7 +53,10 @@ fn localized(x:&[f64],o:&Orbitals,double:bool) -> Result<(Vec<Vec<f64>>,Vec<f64>
 }
 
 impl Simulation {
-    pub(crate) fn set_empty_dot(&mut self,bounds:[[f64;2];3]) -> Result<()> {
+    pub(crate) fn set_empty_dot(&mut self,dot:&QuantumDot) -> Result<()> {
+        let mut bounds=dot.bounds(&self.device);
+        if let Some(gap)=dot.reservoir_gap {bounds[0]=gap;}
+        self.sheet_reservoir=dot.reservoir==crate::device::Reservoir::Sheet;
         let axes=[&self.device.x,&self.device.y,&self.device.z];
         for (axis,[lo,hi]) in axes.iter().zip(bounds) {
             ensure!(axis[0]<=lo && lo<hi && hi<=axis[axis.len()-1],"quantum region outside dot grid");
@@ -92,6 +99,50 @@ impl Simulation {
         let band=self.state.psi.iter().map(|v|-v).collect::<Vec<_>>();
         let orbitals=orbitals::solve([&d.x,&d.y,&d.z],&d.cells,dot.bounds(d),&band,SILICON_MASSES,dot.states)?;
         let (weights,site_energies,tunnel_coupling)=localized(&d.x,&orbitals,dot.double)?;
+        let drives=self.dot_drives()?;
+        let lever_arms=weights.iter().map(|w|self.contact_projection(&orbitals.nodes,w,&drives)).collect();
+        let mut charging_energies=vec![];
+        for p in &weights {
+            let response=self.hartree(&orbitals.nodes,p)?;
+            charging_energies.push(weights.iter().map(|w|w.iter().zip(&response).map(|(p,v)|p*v).sum()).collect());
+        }
+        let island=dot.island.as_ref().map(|spec|self.island_point(spec,&orbitals,&drives,dot.bounds(&self.device))).transpose()?;
+        let screening=if let Some(load)=dot.screening_load {
+            // Hold the normalized spatial probe fixed to isolate the change in
+            // reservoir susceptibility. Rebuild Poisson at the occupied bias.
+            let (nodes,probe)=match &island {
+                Some(s)=>(&s.nodes,s.electron_counts.iter().map(|q|q/s.electrons as f64).collect()),
+                None=>(&orbitals.nodes,weights[0].clone()),
+            };
+            let empty=self.screening_response(nodes,&probe,&drives)?;
+            let saved=self.state.psi.clone();
+            self.fixed_electrons=vec![0.;saved.len()];
+            for (&i,q) in nodes.iter().zip(&probe) {self.fixed_electrons[i]=load*q;}
+            let loaded=(|| -> Result<_> {
+                self.solve_poisson()?;
+                let fields=self.dot_drives()?;
+                self.screening_response(nodes,&probe,&fields)
+            })();
+            self.fixed_electrons.clear();
+            self.state.psi=saved;
+            Some([empty,loaded?])
+        } else {None};
+        Ok(DotPoint {island,screening,orbitals,potential:self.state.psi.clone(),lever_arms,charging_energies,site_energies,tunnel_coupling})
+    }
+
+    fn screening_response(&mut self,nodes:&[usize],probe:&[f64],fields:&[Vec<f64>]) -> Result<ScreeningResponse> {
+        let field=self.hartree(nodes,probe)?;
+        let energy=probe.iter().zip(field).map(|(q,v)|q*v).sum();
+        let lever_arms=self.contact_projection(nodes,probe,fields);
+        Ok(ScreeningResponse {energy,lever_arms})
+    }
+
+    fn contact_projection(&self,nodes:&[usize],weights:&[f64],fields:&[Vec<f64>]) -> Vec<f64> {
+        fields.iter().enumerate().map(|(k,rhs)|nodes.iter().zip(weights).map(|(&i,w)|
+            w*if self.psi_index[i]==NONE {f64::from(self.contact_of[i]==k)} else {rhs[self.psi_index[i]]}).sum()).collect()
+    }
+
+    fn dot_drives(&mut self) -> Result<Vec<Vec<f64>>> {
         self.poisson_equation(&self.state.psi.clone(),true);
         self.poisson.factor()?;
         let mut drives=vec![vec![0.;self.poisson.pattern.n];self.bias.len()];
@@ -110,20 +161,8 @@ impl Simulation {
                 drives[lead][row]+=Q*(rho.d[1]+rho.d[2])/self.diagonal[i];
             }
         }
-        let mut lever_arms=vec![vec![0.;drives.len()];weights.len()];
-        for (k,rhs) in drives.iter_mut().enumerate() {
-            self.poisson.backsolve(rhs)?;
-            for (j,p) in weights.iter().enumerate() {
-                lever_arms[j][k]=orbitals.nodes.iter().zip(p).map(|(&i,w)|w*if self.psi_index[i]!=NONE {rhs[self.psi_index[i]]} else {f64::from(self.contact_of[i]==k)}).sum();
-            }
-        }
-        let mut charging_energies=vec![];
-        for p in &weights {
-            let response=self.hartree(&orbitals.nodes,p)?;
-            charging_energies.push(weights.iter().map(|w|w.iter().zip(&response).map(|(p,v)|p*v).sum()).collect());
-        }
-        let island=dot.island.as_ref().map(|spec|self.island_point(spec,&orbitals,&drives,dot.bounds(&self.device))).transpose()?;
-        Ok(DotPoint {island,orbitals,potential:self.state.psi.clone(),lever_arms,charging_energies,site_energies,tunnel_coupling})
+        for rhs in &mut drives {self.poisson.backsolve(rhs)?;}
+        Ok(drives)
     }
 }
 
@@ -133,6 +172,39 @@ mod tests {
     use crate::device::{Cell,Contact,Device};
     use crate::material::{Material,Physics};
     use crate::solve::{Controls,LinearSolver};
+
+    #[test]
+    fn a_uniform_gated_sheet_has_oxide_and_quantum_capacitance_in_series() {
+        // Periodicity follows from the uniform metal and insulating side faces.
+        // Use the gate flux from two independent nonlinear Poisson solutions.
+        let nm=1e-7;
+        let area=(4.*nm)*(7.*nm);
+        for temp in [4.2,1.,0.1] {
+            let x=vec![0.,1.3*nm,4.*nm];
+            let y=vec![-nm,0.,3.*nm,8.*nm];
+            let z=vec![0.,2.*nm,7.*nm];
+            let cells=(0..12).map(|i|if (i/2)%3==0 {Cell::Insulator(3.9)} else {Cell::Silicon}).collect();
+            let nodes=(0..36).filter(|i|(i/3)%4==0).collect();
+            let device=Device {x,y,z,width:7.*nm,cells,donors:vec![0.;36],acceptors:vec![0.;36],
+                reference:[None,None],contacts:vec![Contact {nodes,name:"gate".into(),barrier:Some(0.)}]};
+            let mut sim=Simulation::new(device,Material::silicon(temp,&Physics::default()).unwrap(),
+                Controls {carriers:Some("none".into()),device:"cpu".into(),..Default::default()}).unwrap();
+            sim.sheet_reservoir=true;
+            sim.empty_dot=vec![false;36];
+            let charges=[0.0999,0.1001].map(|v| {
+                for &i in &sim.device.contacts[0].nodes {sim.state.psi[i]=v;}
+                sim.solve_poisson().unwrap();
+                sim.contact_charges()[0]
+            });
+            let cap=(charges[1]-charges[0])/(0.0002*area);
+            // Independent SI DOS, with spin and valley degeneracies both two.
+            let cq=4.*Q.powi(2)*0.19*9.1093837e-31/(2.*std::f64::consts::PI*1.054571817e-34_f64.powi(2))*1e-4;
+            let cox=3.9*crate::material::EPS0/nm;
+            let expected=1./(1./cq+1./cox);
+            eprintln!("{temp} K: C/A={cap:.10e}, Cox={cox:.10e}, Cq={cq:.10e}, series={expected:.10e} F/cm², relative error {:.3e}",cap/expected-1.);
+            assert!((cap/expected-1.).abs()<0.03);
+        }
+    }
 
     #[test]
     fn a_gaussian_in_a_grounded_sphere_has_the_image_charge_energy() {

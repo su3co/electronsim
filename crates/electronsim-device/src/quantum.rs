@@ -12,6 +12,11 @@ use anyhow::Result;
 use faer::{Mat, Side};
 use rayon::prelude::*;
 
+/// States per eV per cm², including two spin states and the normal Si valleys.
+pub(crate) fn subband_dos(c:usize) -> f64 {
+    [2.0 * 0.19, 0.49][c] * M0 * Q * 1e-4 / (std::f64::consts::PI * HBAR.powi(2))
+}
+
 pub(crate) struct Line {
     nodes: Vec<usize>,
     c: usize,
@@ -81,7 +86,7 @@ impl Line {
         let ev = h.self_adjoint_eigen(Side::Lower).map_err(|e| anyhow::anyhow!("normal eigensolver: {e:?}"))?;
         // Spin degeneracy is included in m/(pi hbar²). Two equivalent normal
         // electron valleys, or one heavy-hole band.
-        let dos = [2.0 * 0.19, 0.49][c] * M0 * Q * 1e-4 / (std::f64::consts::PI * HBAR.powi(2));
+        let dos = subband_dos(c);
         let st = &m.mobile[c];
         let mobile_tail = m.physics.tail_mobile && m.physics.tail_width > 0.0;
         let log_sum = |a: f64, b: f64| {

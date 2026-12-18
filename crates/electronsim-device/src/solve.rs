@@ -336,6 +336,8 @@ pub struct Simulation {
     pub material: Material,
     local: Vec<Material>,
     empty_dot:Vec<bool>,
+    sheet_reservoir:bool,
+    fixed_electrons:Vec<f64>,
     pub heat: Option<thermal::Heat>,
     pub controls: Controls,
     /// The carriers solved (electrons, holes).
@@ -494,7 +496,7 @@ impl Simulation {
             device,
             geometry,
             material,
-            local:vec![], empty_dot:vec![], heat:None,
+            local:vec![], empty_dot:vec![], sheet_reservoir:false, fixed_electrons:vec![], heat:None,
             controls,
             solved,
             contact_of,
@@ -863,7 +865,7 @@ impl Simulation {
             let (f, g) = occupation(z.v);
             z.chain(total * f, -total * g)
         };
-        let mobile=if self.empty_dot.get(i)==Some(&true) {Dual::c(0.)} else {free(1)-free(0)};
+        let mobile=if self.sheet_reservoir || self.empty_dot.get(i)==Some(&true) {Dual::c(0.)} else {free(1)-free(0)};
         mobile + ionised(0, self.device.donors[i]) - ionised(1, self.device.acceptors[i])
     }
 
@@ -871,6 +873,15 @@ impl Simulation {
     /// including its share of each adjoining Si/oxide face.
     fn box_charge(&self, i: usize, psi: f64) -> Dual<3> {
         let mut charge = self.charge(i, psi) * self.geometry.area[i];
+        if self.sheet_reservoir && !self.empty_dot[i] && self.geometry.interface_length[i]>0. {
+            let energy=Dual::var(psi,0)-Dual::var(self.state.phi[0][i],1);
+            let vt=self.material.vt;
+            let eta=energy.v/vt;
+            let density=energy.v.max(0.)+vt*(-eta.abs()).exp().ln_1p();
+            let states=crate::quantum::subband_dos(0)*self.geometry.interface_length[i];
+            charge=charge-energy.chain(density,occupation(-eta).0)*states;
+        }
+        if let Some(count)=self.fixed_electrons.get(i) {charge=charge-*count/self.device.width;}
         if let Some(traps) = self.material.physics.interface_traps {
             let m = self.local.get(i).unwrap_or(&self.material);
             let length = self.geometry.interface_length[i];

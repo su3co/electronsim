@@ -89,6 +89,14 @@ class Result:
         """Screened Hartree energy matrices (eV) indexed by bias, site and site."""
         return self._dot_values("charging_energies")
 
+    def screening_response(self):
+        """Frozen probe curvature (eV) and contact responses before/after loading.
+        The returned arrays have axes (bias, load) and (bias, load, contact).
+        """
+        pairs = self._dot_values("screening")
+        return (np.asarray([[s["energy"] for s in pair] for pair in pairs]),
+                np.asarray([[s["lever_arms"] for s in pair] for pair in pairs]))
+
     def dot_capacitances(self, *, island=False):
         """Single-dot constant-interaction equivalents in F on (bias, contact).
         For a relaxed island, shell filling contributes to the addition energy.
