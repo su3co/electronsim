@@ -172,6 +172,8 @@ def angus_dot(states,voltages, **structure):
     if len(voltages) == 3:
         alpha = r.island_lever_arms("plunger", between=(1,2))
         print(f"Angus full plunger derivative {alpha:.6f}", flush=True)
+    if "energy_bounds" in r.points[0]["island"]:
+        print("Full-grid energy bounds (µeV)",1e6*r.island_energy_bounds()[0])
     return r
 
 
@@ -212,6 +214,13 @@ def lim_dot(**structure):
           f"alpha={r.lever_arms('plunger')[0,0]:.6f}, lateral orbital gap={1000*np.diff(r.levels()[0])[0]:.5f} meV. "
           "Fig. 1c tips approximately 8–11 and 4–6 meV, Fig. 2b plunger lever arm about 0.13.")
     print_capacitances(r)
+    if "island" in options:
+        n = options["island"]["electrons"]
+        # In this Si device spins pair in each valley at B=0.
+        gap = .10 if n == 2 else 0.
+        print(f"Lim relaxed μ{n+1}−μ{n}={1000*r.addition_energies()[0]+gap:.5f} meV "
+              f"including valley contribution {gap:.2f} meV, α={r.island_lever_arms('plunger')[0]:.6f}")
+        print_capacitances(r,island=True)
     return r
 
 
@@ -418,7 +427,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=["harmonic","rotated","splitting","cost","barrier","refinement","measured","capacitance","island","stability","transport","diamonds","spin","exchange","maps"])
     parser.add_argument("--mesh", type=int, nargs="+")
-    parser.add_argument("--angus-states", type=int, default=64, help="orbital basis size for the measured Angus island")
+    parser.add_argument("--angus-states", type=int, help="initial Angus basis (8 for measured, 64 for capacitance controls)")
     parser.add_argument("--control", choices=["bulk","sheet","loaded","bulk-loaded","wall","reach","near","profile",
                         "metal","coat","matched-grid","corrected"], default="corrected", help="contact capacitance control")
     parser.add_argument("--output", default="cryo_dot.png", help="figure path for maps (requires matplotlib)")
@@ -454,10 +463,11 @@ def main():
     elif args.case == "island":
         island_series()
     elif args.case == "capacitance":
-        capacitance_control(args.control,args.angus_states)
+        capacitance_control(args.control,64 if args.angus_states is None else args.angus_states)
     elif args.case == "measured":
-        angus_dot(args.angus_states,[1.2,1.1999,1.2001])
-        lim_dot()
+        angus_dot(8 if args.angus_states is None else args.angus_states,[1.2,1.1999,1.2001],island=dict(electrons=30,adaptive_basis=True))
+        for count in [1,2]:
+            lim_dot(states=4,island=dict(electrons=count,adaptive_basis=True))
     else:
         for n in args.mesh or [11, 17, 25]:
             load = os.getloadavg()[0] if hasattr(os, "getloadavg") else math.nan

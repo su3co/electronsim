@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed-number islands can enrich the orbital basis against the self-consistent Hartree potential and report a variational energy gap for each electron count.
+
 - Gate stacks accept local dielectric footprints. The measured-dot examples print contact budgets and isolate the effects of reservoir, box and gate geometry.
 
 - Dot reservoirs can use a spin- and valley-degenerate 2D electron sheet. The orbital wall and reservoir edge can be varied independently, and a fixed-charge probe compares screening before and after loading.

@@ -1010,6 +1010,19 @@ def test_dot_screening_compares_the_same_charge_probe_at_two_loads():
     assert abs(energy[0,1]-energy[0,0]) > 1e-10
 
 
+@pytest.mark.parametrize("count",[1,5])
+def test_an_adaptive_island_bounds_the_complete_orbital_basis(count):
+    bias = dict(plunger=.17,barrier_left=.07,barrier_right=.07,lead_left=.16,lead_right=.16)
+    opts = dict(region=[[-9e-7,9e-7],[0.,8e-7],[-9e-7,9e-7]],spacing=5e-7,vertical_spacing=2.5e-7)
+    adaptive = device.quantum_dot(4.2,[bias],**opts,states=2,island=dict(electrons=count,adaptive_basis=True))
+    size = len(adaptive.points[0]["orbitals"]["nodes"])
+    full = device.quantum_dot(4.2,[bias],**opts,states=size,island=dict(electrons=count))
+    error = adaptive.island_total_energies()-full.island_total_energies()
+    assert np.all(error >= -3e-9)
+    assert np.all(error <= adaptive.island_energy_bounds()+3e-9)
+    np.testing.assert_allclose(adaptive.addition_energies(),full.addition_energies(),rtol=1e-5)
+
+
 def test_floating_metal_disk_charge_and_transition_follow_total_energies():
     b = dict(plunger=.17, barrier_left=.07, barrier_right=.07, lead_left=.19, lead_right=.19)
     island = dict(electrons=8,metal_disk=dict(center=[0.,0.,0.],radius=8e-7))

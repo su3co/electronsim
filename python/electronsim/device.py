@@ -113,6 +113,13 @@ class Result:
         """Ground-state energies (eV) at N-1, N and N+1 for each bias."""
         return np.asarray([s["total_energies"] for s in self._dot_values("island")])
 
+    def island_energy_bounds(self):
+        """Remaining variational energy gaps (eV) for an adaptive island."""
+        islands = self._dot_values("island")
+        if "energy_bounds" not in islands[0]:
+            raise ValueError("full-grid energy bounds require adaptive_basis")
+        return np.asarray([s["energy_bounds"] for s in islands])
+
     def addition_energies(self):
         """Second differences of the relaxed island energies (eV), by bias."""
         return np.asarray([s["addition_energy"] for s in self._dot_values("island")])

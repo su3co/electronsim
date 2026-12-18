@@ -2,7 +2,7 @@
 //! Hartree functional removes the average self term at finite N.
 use super::{Simulation,NONE};
 use crate::device::Island;
-use crate::orbitals::Orbitals;
+use crate::orbitals::{self,Orbitals,SILICON_MASSES};
 use anyhow::{Result,bail,ensure};
 use faer::{Mat,Side};
 use serde::Serialize;
@@ -10,13 +10,14 @@ use serde::Serialize;
 #[derive(Clone,Debug,Serialize)]
 pub struct IslandPoint {
     pub electrons:usize, pub total_energies:[f64;3], pub addition_energy:f64,
+    #[serde(skip_serializing_if="Option::is_none")] pub energy_bounds:Option<[f64;3]>,
     pub lever_arms:Vec<f64>, pub nodes:Vec<usize>, pub electron_counts:Vec<f64>,
 }
 
 fn dot(a:&[f64],b:&[f64]) -> f64 {a.iter().zip(b).map(|(x,y)|x*y).sum()}
 
 struct Ground {energy:f64,charge:Vec<f64>}
-struct Basis<'a> {o:&'a Orbitals,waves:Mat<f64>,copies:usize}
+struct Basis<'a> {nodes:&'a [usize],waves:Mat<f64>,bare:Mat<f64>,copies:usize}
 
 impl Basis<'_> {
     fn evaluate(&self,sim:&mut Simulation,p:&Mat<f64>,n:usize) -> Result<(Ground,Mat<f64>)> {
@@ -24,20 +25,23 @@ impl Basis<'_> {
         let mixed=&self.waves*p;
         let mut charge=vec![0.;self.waves.nrows()];
         for j in 0..p.ncols() {for (i,q) in charge.iter_mut().enumerate() {*q+=mixed[(i,j)]*self.waves[(i,j)];}}
-        let field=sim.hartree(&self.o.nodes,&charge)?;
+        let field=sim.hartree(self.nodes,&charge)?;
         let pair=(n-1) as f64/n as f64;
         let driven=Mat::from_fn(charge.len(),p.ncols(),|i,j|self.waves[(i,j)]*field[i]*pair);
         let mut h=self.waves.transpose()*&driven;
         let mut energy=0.5*pair*dot(&charge,&field);
-        for (j,&level) in self.o.levels.iter().enumerate() {
-            energy+=level*p[(j,j)];
-            h[(j,j)]+=level-self.o.levels[0];
+        for j in 0..p.ncols() {
+            for i in 0..p.nrows() {
+                energy+=self.bare[(i,j)]*p[(i,j)];
+                h[(i,j)]+=self.bare[(i,j)];
+            }
+            h[(j,j)]-=self.bare[(0,0)];
         }
         Ok((Ground {energy,charge},h))
     }
 
     fn ground(&self,sim:&mut Simulation,n:usize) -> Result<Ground> {
-        let dim=self.o.levels.len();
+        let dim=self.waves.ncols();
         if n==0 {return Ok(Ground {energy:0.,charge:vec![0.;self.waves.nrows()]});}
         let occupation=|i:usize|n.saturating_sub(i.saturating_mul(self.copies)).min(self.copies) as f64;
         let mut p=Mat::from_fn(dim,dim,|i,j|if i==j {occupation(i)} else {0.});
@@ -97,6 +101,54 @@ impl Basis<'_> {
 }
 
 impl Simulation {
+    // Enrich the trial space with occupied orbitals of the current Hartree
+    // Hamiltonian. Its lowest eigenvalue sum bounds the linear functional
+    // over the entire real-space grid, including states outside our basis.
+    fn adaptive_ground(&mut self,o:&Orbitals,bounds:[[f64;2];3],copies:usize,n:usize) -> Result<(Ground,f64)> {
+        if n==0 {return Ok((Ground {energy:0.,charge:vec![0.;o.nodes.len()]},0.));}
+        if n==1 {
+            let charge=o.amplitudes[0].iter().zip(&o.volumes).map(|(u,v)|u*u*v).collect();
+            return Ok((Ground {energy:o.levels[0],charge},0.));
+        }
+        let mut waves:Vec<Vec<f64>>=o.amplitudes.iter().map(|v|v.iter().zip(&o.volumes).map(|(a,b)|a*b.sqrt()).collect()).collect();
+        let mut applied:Vec<Vec<f64>>=waves.iter().zip(&o.levels).map(|(v,e)|v.iter().map(|a|a*e).collect()).collect();
+        let pairs=(n-1) as f64/n as f64;
+        let mut last=f64::INFINITY;
+        for _ in 0..25 {
+            let dim=waves.len();
+            let basis=Basis {nodes:&o.nodes,copies,waves:Mat::from_fn(o.nodes.len(),dim,|i,j|waves[j][i]),
+                bare:Mat::from_fn(dim,dim,|i,j|0.5*(dot(&waves[i],&applied[j])+dot(&waves[j],&applied[i])))};
+            let ground=basis.ground(self,n)?;
+            let field=self.hartree(&o.nodes,&ground.charge)?.into_iter().map(|v|pairs*v).collect::<Vec<_>>();
+            let mut band=self.state.psi.iter().map(|v|-v).collect::<Vec<_>>();
+            for (&i,v) in o.nodes.iter().zip(&field) {band[i]+=v;}
+            let d=&self.device;
+            let next=orbitals::solve([&d.x,&d.y,&d.z],&d.cells,bounds,&band,SILICON_MASSES,n.div_ceil(copies))?;
+            let minimum=next.levels.iter().enumerate().map(|(i,e)|e*(n-i*copies).min(copies) as f64).sum::<f64>();
+            last=ground.energy+0.5*dot(&ground.charge,&field)-minimum;
+            ensure!(last >= -1e-8,"negative full-grid island energy gap {last} eV");
+            if last<=2e-7 {return Ok((ground,last.max(0.)));}
+            for (v,e) in next.amplitudes.iter().zip(next.levels) {
+                let mut w=v.iter().zip(&o.volumes).map(|(a,b)|a*b.sqrt()).collect::<Vec<_>>();
+                let mut h=w.iter().zip(&field).map(|(a,p)|a*(e-p)).collect::<Vec<_>>();
+                // Apply the same basis change to H0*w, so the physical
+                // one-body energy remains defined by the empty-dot potential.
+                for _ in 0..2 {for (q,hq) in waves.iter().zip(&applied) {
+                    let c=dot(q,&w);
+                    for i in 0..w.len() {w[i]-=c*q[i];h[i]-=c*hq[i];}
+                }}
+                let norm=dot(&w,&w).sqrt();
+                if norm>1e-5 {
+                    for (a,b) in w.iter_mut().zip(&mut h) {*a/=norm;*b/=norm;}
+                    waves.push(w);
+                    applied.push(h);
+                }
+            }
+            ensure!(waves.len()>dim,"full-grid island basis stalled, energy gap {last} eV");
+        }
+        bail!("full-grid island energy gap {last} eV after basis enrichment")
+    }
+
     // Solve G q = potential on a floating metal sheet. G uses the same
     // screened response, units and boundary conditions as the orbitals.
     fn metal_charge(&mut self,nodes:&[usize],voltage:&[f64]) -> Result<Vec<f64>> {
@@ -122,6 +174,7 @@ impl Simulation {
 
     pub(super) fn island_point(&mut self,spec:&Island,o:&Orbitals,drives:&[Vec<f64>],bounds:[[f64;2];3]) -> Result<IslandPoint> {
         let n=spec.electrons;
+        let mut energy_bounds=None;
         let (nodes,states)=if let Some(disk)=&spec.metal_disk {
             let [cx,cy,cz]=disk.center;
             ensure!(disk.radius.is_finite() && disk.radius>0. && cx-disk.radius>=bounds[0][0] && cx+disk.radius<=bounds[0][1]
@@ -149,9 +202,15 @@ impl Simulation {
                 Ground {energy,charge}
             });
             (nodes,states)
+        } else if spec.adaptive_basis {
+            let mut ground=|count|self.adaptive_ground(o,bounds,spec.multiplicity,count);
+            let [(left,a),(center,b),(right,c)]=[ground(n-1)?,ground(n)?,ground(n+1)?];
+            energy_bounds=Some([a,b,c]);
+            (o.nodes.clone(),[left,center,right])
         } else {
             let waves=Mat::from_fn(o.nodes.len(),o.levels.len(),|i,j|o.amplitudes[j][i]*o.volumes[i].sqrt());
-            let basis=Basis {o,waves,copies:spec.multiplicity};
+            let bare=Mat::from_fn(o.levels.len(),o.levels.len(),|i,j|if i==j {o.levels[j]} else {0.});
+            let basis=Basis {nodes:&o.nodes,waves,bare,copies:spec.multiplicity};
             (o.nodes.clone(),[basis.ground(self,n-1)?,basis.ground(self,n)?,basis.ground(self,n+1)?])
         };
         let total_energies=states.each_ref().map(|s|s.energy);
@@ -161,7 +220,7 @@ impl Simulation {
             (states[2].charge[j]-states[1].charge[j])*field
         }).sum()).collect();
         let [_,occupied,_]=states;
-        Ok(IslandPoint {electrons:n,total_energies,addition_energy,lever_arms,nodes,electron_counts:occupied.charge})
+        Ok(IslandPoint {energy_bounds,electrons:n,total_energies,addition_energy,lever_arms,nodes,electron_counts:occupied.charge})
     }
 }
 

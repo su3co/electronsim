@@ -24,6 +24,7 @@ pub enum Reservoir {#[default] Bulk,Sheet}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Island {
+    #[serde(default)] pub adaptive_basis:bool,
     pub electrons:usize,
     #[serde(default="spin_and_valley")] pub multiplicity:usize,
     pub metal_disk:Option<MetalDisk>,
@@ -136,6 +137,7 @@ impl QuantumDot {
         ensure!(self.states>=if self.double {2} else {1},"too few dot orbitals");
         if let Some(island)=&self.island {
             ensure!(!self.double && island.electrons>0 && island.electrons<usize::MAX && island.multiplicity>0,"an island needs a single dot and positive electron count and multiplicity");
+            ensure!(!(island.adaptive_basis && island.metal_disk.is_some()),"a metal disk has no orbital basis");
             ensure!(island.metal_disk.is_some() || self.states.saturating_mul(island.multiplicity)>island.electrons,"increase states to hold N+1 electrons");
         }
         ensure!(self.screening_load.is_none_or(|n|n.is_finite() && n>=0.) && !(self.screening_load.is_some() && self.double),
