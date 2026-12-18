@@ -1129,6 +1129,14 @@ the one-minute host load before and after the pair.
 | 1,910,539 | 31.60 / 122.08 | 8.74 / 60.46 | 339 / 339 | 7.11e-15 | 40.28 / 38.47 |
 | 3,481,740 | 76.70 / 404.73 | 18.66 / 196.47 | 362 / 362 | 0 | 38.37 / 38.41 |
 
+An independent repeat at `e521ca8` on the same card model, with the host's
+one-minute load between 30 and 34, gave 15.64 s on the card against
+57.76 s on 16 CPU threads at 1,012,564 points (requested GMRES 4.19 and
+24.10 s), and 69.43 s against 229.91 s at 3,481,740 points, the card run
+including the `--largest-gib 16` grid choice. Iteration counts and drain
+currents were the same as in the table. The CPU rows depend on how busy
+the host is; the card rows hardly do.
+
 For the direct parity sweeps, both the CPU process and the card's host
 process were pinned to the same single core. The six ordinary cases took
 10.85 s on the card and 22.61 s on the CPU. The twelve saturation cases
