@@ -26,12 +26,18 @@ def harmonic(n, coupled=False):
     start = time.perf_counter()
     r = device.confined_states(axes, band, masses=MASSES, states=6)
     seconds = time.perf_counter()-start
-    ideal = sorted(sum(quanta*(np.array(v)+.5)) for v in itertools.product(range(6), repeat=3))[:6]
+    frequencies = quanta
+    if coupled:
+        springs = np.diag(quanta)
+        springs[0,2] = springs[2,0] = .0004
+        springs[0,1] = springs[1,0] = .0002
+        scale = np.diag(np.sqrt(quanta))
+        frequencies = np.sqrt(np.linalg.eigvalsh(scale @ springs @ scale))
+    ideal = sorted(sum(frequencies*(np.array(v)+.5)) for v in itertools.product(range(6), repeat=3))[:6]
     levels = r.levels()[0]
     error = np.max(abs(levels/ideal-1))
     print(f"{n=} interior={(n-2)**3} states=6 seconds={seconds:.4f} levels_meV={levels*1000}", flush=True)
-    if not coupled:
-        print(f"harmonic max relative error {error:.7g}")
+    print(f"harmonic max relative error {error:.7g}")
     return error
 
 
@@ -271,17 +277,20 @@ def plot_maps(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=["harmonic","splitting","cost","barrier","measured","island","stability","transport","diamonds","maps"])
+    parser.add_argument("case", choices=["harmonic","rotated","splitting","cost","barrier","measured","island","stability","transport","diamonds","maps"])
     parser.add_argument("--mesh", type=int, nargs="+")
     parser.add_argument("--output", default="cryo_dot.png", help="figure path for maps (requires matplotlib)")
     args = parser.parse_args()
-    if args.case == "harmonic":
-        meshes = args.mesh or [31, 61, 121]
-        errors = [harmonic(n) for n in meshes]
+    if args.case in ("harmonic","rotated"):
+        coupled = args.case == "rotated"
+        meshes = args.mesh or ([21,31,41] if coupled else [31,61,121])
+        errors = [harmonic(n,coupled) for n in meshes]
         for i in range(1,len(meshes)):
             print("observed order", math.log(errors[i-1]/errors[i])/math.log((meshes[i]-1)/(meshes[i-1]-1)))
         if not args.mesh:
-            assert errors[-1] < .001
+            assert errors[-1] < (.0064 if coupled else .001)
+            assert all(1.9 < math.log(a/b)/math.log((j-1)/(i-1)) < 2.2
+                       for a,b,i,j in zip(errors,errors[1:],meshes,meshes[1:]))
     elif args.case == "splitting":
         double_well()
     elif args.case == "maps":

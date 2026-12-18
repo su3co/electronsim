@@ -987,3 +987,24 @@ def test_floating_metal_disk_charge_and_transition_follow_total_energies():
     np.testing.assert_allclose(r.island_electron_counts().sum(),8.,atol=1e-10)
     np.testing.assert_allclose(r.island_lever_arms().sum(),1.,atol=1e-9)
     assert r.addition_energies()[0] > 0
+
+
+def test_rotated_oscillator_converges_on_the_general_hamiltonian():
+    from itertools import product
+    quanta = np.array([.003,.00387,.00483])
+    mass = np.array([.19,.916,.24])
+    springs = np.diag(quanta)
+    springs[0,1] = springs[1,0] = .0002
+    springs[0,2] = springs[2,0] = .0004
+    d = np.diag(np.sqrt(quanta))
+    frequencies = np.sqrt(np.linalg.eigvalsh(d @ springs @ d))
+    ideal = sorted(np.dot(frequencies,np.array(t)+.5) for t in product(range(6),repeat=3))[:6]
+    errors = []
+    for n in (15,21):
+        s = np.linspace(-4.5,4.5,n)
+        x,y,z = s[None,None,:],s[None,:,None],s[:,None,None]
+        band = (quanta[0]*x*x+quanta[1]*y*y+quanta[2]*z*z)/2+.0002*x*y+.0004*x*z
+        axes = [s*length for length in np.sqrt(2*3.80998211e-16/(mass*quanta))]
+        levels = device.confined_states(axes,band,masses=mass,states=6).levels()[0]
+        errors.append(max(abs(levels/ideal-1)))
+    assert errors[1] < .026 and 1.9 < np.log(errors[0]/errors[1])/np.log(20/14) < 2.2
