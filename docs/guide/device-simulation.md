@@ -420,13 +420,13 @@ also depends on geometry and polarity. [Ohmori and Amakawa](https://doi.org/10.1
 
 #### 4.2 K spatial convergence
 
-With the contact-power admittance and the independently scaled noise
-adjoint, doubling the uniform subdivisions from four to eight changes
-four white PSDs and fourteen oxide coefficients by more than 5%. These
-values lie at seven of the 40 bias points. The white PSD is checked at
-1 Hz at every bias. Gate-referred oxide noise is checked at six
-frequencies for finite drain voltage. At zero drain the DC transconductance
-vanishes, leaving 220 spectral values to compare.
+Doubling the uniform subdivisions from four to eight changes four white PSDs
+and fourteen oxide coefficients by more than 5%, across seven of the 40 bias points.
+The comparison uses the 1 Hz white PSD at every bias and gate-referred oxide noise
+at six frequencies for each finite drain voltage. At zero drain the DC
+transconductance vanishes. Across all 220 spectral values, the largest
+absolute change on the final mesh pairs is 4.87%, in pMOS oxide noise at
+50 mV drain and 1.2 V gate magnitude. The largest nMOS change is 2.98%.
 
 Signed changes below are 100 × (fine/coarse − 1), at terminal voltage
 magnitudes. A dash means that a value passes the 5% limit. All bias
@@ -442,18 +442,12 @@ points omitted from the table pass on the two uniform meshes.
 | p | 1.2 | 0.4 | — | — | — | — | +23.91% | +8.98% | — |
 | p | 1.2 | 1.2 | -10.42% | — | — | — | — | — | — |
 
-The largest uniform change, −50.87% in nMOS white PSD at 1.2 V drain
-and 0.6 V gate, comes from a peak under the drain-side gate overlap.
-With eight uniform subdivisions and sixteen in the overlaps, refining
-x=196–203 nm to a depth of 0.4 nm gives 1.55468e−23, 1.59622e−23 and
-1.59432e−23 A²/Hz at local subdivisions 32, 64 and 128. The last step
-changes white noise by −0.119% and all six oxide values by less than
-0.00034%. At local subdivision 64, doubling the surrounding overlap
-subdivisions from 16 to 32 changes the white PSD by −3.43%.
-
-Keeping the wider overlap mesh at 32 subdivisions gives 1.54144e−23
-and 1.53949e−23 A²/Hz at 64 and 128 subdivisions within that peak.
-The white change is −0.126% and the largest oxide change is +0.00098%.
+The −50.87% uniform change in nMOS white PSD at 1.2 V drain and
+0.6 V gate comes from a peak under the drain-side gate overlap. With eight
+uniform subdivisions and 32 in the overlaps, refining x = 196–203 nm
+to a depth of 0.4 nm from 64 to 128 subdivisions gives white PSDs of
+1.54144 × 10⁻²³ and 1.53949 × 10⁻²³ A²/Hz. The largest oxide change is
+0.000971%.
 
 Weak-inversion noise extends into the channel. At 1.2 V drain and
 0.4 V gate, the middle 80% of the nMOS 1 Hz diffusion noise lies at
@@ -472,13 +466,13 @@ the largest absolute oxide change over six frequencies.
 
 | MOS | Drain, gate magnitudes (V) | Local subdivisions, coarse → fine | White change | Maximum oxide change |
 |---|---|---|---:|---:|
-| n | 0.05, 0.6 | Overlap 8 → 16 | +0.86% | 0.093% |
-| n | 0.6, 0.4 | Overlap 16, window `78 196 8` at 16 → 32 | +3.88% | 1.97% |
-| n | 1.2, 0.4 | Overlap 16, window `78 196 8` at 32, surface `174 192 0.4` at 32 → 64 | −0.067% | 1.23% |
-| p | 0.6, 0.4 | Overlap 16, window `78 153 8` at 16 → 32 | −0.25% | 1.05% |
-| p | 1.2, 0.4 | Overlap 16, window `78 153 8` at 32, surface `128 150 0.4` at 32 → 64 | −0.11% | 0.96% |
-| n | 1.2, 0.6 | Overlap 32, window `196 203 0.4` at 64 → 128 | −0.13% | 0.0010% |
-| p | 1.2, 1.2 | Overlap 8 → 16 | −1.01% | 0.20% |
+| n | 0.05, 0.6 | Overlap 8 → 16 | +0.858% | 0.0928% |
+| n | 0.6, 0.4 | Overlap 16, window `78 196 8` at 16 → 32 | +2.98% | 1.87% |
+| n | 1.2, 0.4 | Overlap 16, window `78 196 8` at 32, surface `109 192 0.4` at 32 → 64 | -0.0198% | 1.24% |
+| n | 1.2, 0.6 | Overlap 32, window `196 203 0.4` at 64 → 128 | -0.126% | 0.000971% |
+| p | 0.6, 0.4 | Overlap 16, window `78 153 8` at 16 → 32 | -0.506% | 1.05% |
+| p | 1.2, 0.4 | Overlap 16, window `78 153 8` at 32, surface `128 150 0.4` at 32 → 64 | -0.113% | 0.963% |
+| p | 1.2, 1.2 | Overlap 8 → 16 | -1.01% | 0.198% |
 
 Use `python examples/cryo_noise_cards.py --sections DIR --pdk KIT --temperature 4.2 --pol P --mesh-divisions M --out GRID`
 with P set to n or p and M to 4 or 8. Add `--batch-drains` to share all 20
@@ -515,9 +509,15 @@ the original five-correction adjoint gave 3.00336 × 10⁻³⁹ A²/Hz of
 white noise. The corrected adjoint gave 3.71133 × 10⁻³⁹ A²/Hz.
 The 1 Hz gate-referred oxide PSD rose from 4.34727 × 10⁻¹² to
 4.98793 × 10⁻¹² V²/Hz. At 10 Hz the oxide change was −0.00252%.
-With the corrected adjoint on both meshes, adding the fine surface
+With the corrected adjoint on both meshes, adding the narrow surface
 window moved the white PSD from 3.71382 to 3.71133 × 10⁻³⁹ A²/Hz.
 The largest oxide change across the six frequencies was +1.225% at 10 Hz.
+
+Widening the 64-fold surface window to x = 109–192 nm includes the
+channel diffusion peak and gives a 1,489 × 537 mesh. Relative to the narrow
+window, white noise changes by +0.0472% and oxide noise by at most
+0.0188%. The six-frequency run used 27.81 GiB of peak host
+memory. The calibrated family uses this wider mesh.
 
 At 0.6 V gate and 1.2 V drain on nMOS, the ten largest nodes contribute
 53.04%, 93.55% and 67.02% of the embedded intrinsic 1 Hz PSD on the twofold,
@@ -1185,8 +1185,7 @@ drop. The cold column is a prediction for the simulated geometry.
 
 The nested-mesh regression doubles the number of intervals on both axes and
 preserves the contact list. The library regression checks equilibrium and both
-noise selections for all 60 committed transistor cards. The completed 4.2 K
-extraction exceeds the 5% limit at the biases listed in the
+noise selections for all 60 committed transistor cards. All 40 operating points at 4.2 K meet the 5% limit on the mesh pairs in the
 [cold grid comparison](#42-k-spatial-convergence).
 
 - The kit's five-stage ring and cross-coupled LC oscillator were checked against long transients with PSP at 300 K and the cards at 300, 77 and 4.2 K. On the 300 K cards, charge pulses at 16 phases on each of two nodes agreed with the oscillator phase vector within 0.063% for the ring and 0.0084% for the LC. [Periodic analyses](analyses.md#oscillator-phase-noise)

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Planar small-signal terminal currents use finite-volume complex power. Equilibrium weak-inversion conductance remains positive at 4.2 K and agrees with the independent noise adjoint.
+- Planar small-signal terminal currents use finite-volume complex power. Equilibrium weak-inversion conductance remains positive at 4.2 K and agrees with the independent noise adjoint. The noise adjoint uses pivots in forward stencil order and compensated residual corrections in the depleted channel. The 60 SG13G2 cards use regenerated noise tables. Independent mesh checks cover all 40 cold bias points, with a maximum spectral change of 4.87%.
 
 - Planar diffusion noise uses the biased Scharfetter–Gummel edge conductivity. The uniform-bar and long-channel examples check the absolute noise on nested meshes. Calibrated planar spectra can continue from a coarser solution and linearize at the converged series-resistance operating point.
 
