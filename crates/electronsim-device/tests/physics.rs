@@ -774,19 +774,53 @@ fn adjoint_diffusion_noise_obeys_nyquist_and_the_ideal_diode_shot_law() {
     assert!((ac.noise.unwrap().current[0][0].re/shot-1.).abs()<0.05);
 }
 
-#[test]
-fn a_volume_bar_has_the_nyquist_noise_of_its_physical_cross_section() {
+fn volume_bar(length:f64,height:f64,width:f64) -> electronsim_device::device::Device {
     use electronsim_device::device::{Cell,Contact,Device};
-    use electronsim_device::solve::dynamics::noise::NoiseControls;
-    let (length,height,width)=(1e-4,2e-5,3e-5);
     let x:Vec<_>=(0..=8).map(|i|length*i as f64/8.).collect();
     let y=vec![0.,0.2*height,height];
     let z=vec![0.,0.4*width,width];
     let (nx,ny,nz)=(x.len(),y.len(),z.len());
     let contacts=[("a",0),("b",nx-1)].map(|(name,ix)|Contact {name:name.into(),barrier:None,
         nodes:(0..ny*nz).map(|i|i*nx+ix).collect()}).to_vec();
-    let bar=Device {x,y,z,contacts,width,cells:vec![Cell::Silicon;(nx-1)*(ny-1)*(nz-1)],
-        donors:vec![1e17;nx*ny*nz],acceptors:vec![0.;nx*ny*nz],reference:[None,Some("b".into())]};
+    Device {x,y,z,contacts,width,cells:vec![Cell::Silicon;(nx-1)*(ny-1)*(nz-1)],
+        donors:vec![1e17;nx*ny*nz],acceptors:vec![0.;nx*ny*nz],reference:[None,Some("b".into())]}
+}
+
+#[test]
+fn a_switched_volume_bar_transfers_the_analytic_dielectric_and_ohmic_charge() {
+    use electronsim_device::solve::dynamics::TransientControls;
+    let (length,height,width)=(1e-4,2e-5,3e-5);
+    let bar=volume_bar(length,height,width);
+    let material=Material::silicon(77.,&textbook()).unwrap();
+    let capacitance=material.eps*height*width/length;
+    let conductance=Q*400.*1e17*height*width/length;
+    let mut sim=Simulation::new(bar,material,Controls {tolerance:1e-10,..Default::default()}).unwrap();
+    sim.solve(&[0.,0.]).unwrap();
+    for v in [0.002,0.02] {
+        let trace=sim.transient(&[vec![v,0.]],&TransientControls {duration:2e-12,tolerance:1e-6}).unwrap();
+        let (mut worst,mut balance)=(0.0f64,0.0f64);
+        for point in &trace[1..] {
+            let (displacement,conduction)=(capacitance*v,conductance*v*point.time);
+            for (k,sign) in [(0,1.),(1,-1.)] {
+                let dq=point.charge[k]-trace[0].charge[k];
+                worst=worst.max((dq/displacement-sign).abs())
+                    .max((point.injected[k]/conduction-sign).abs())
+                    .max((point.transferred[k]/(displacement+conduction)-sign).abs());
+            }
+            let net_gauss=point.charge.iter().sum::<f64>()-trace[0].charge.iter().sum::<f64>();
+            balance=balance.max((point.transferred.iter().sum::<f64>()-net_gauss).abs()/(displacement+conduction));
+        }
+        println!("bar {v} V, C {capacitance:e} F, G {conductance:e} S, steps {}, maximum relative charge error {worst:e}, net transfer minus net Gauss over one terminal transfer {balance:e}",trace.len()-1);
+        let limit=if v==0.02 {2.3e-11} else {1e-10};
+        assert!(worst<limit && balance<limit);
+    }
+}
+
+#[test]
+fn a_volume_bar_has_the_nyquist_noise_of_its_physical_cross_section() {
+    use electronsim_device::solve::dynamics::noise::NoiseControls;
+    let (length,height,width)=(1e-4,2e-5,3e-5);
+    let bar=volume_bar(length,height,width);
     let conductance=Q*400.*1e17*width*height/length;
     for t in [300.,77.,4.2] {
         let m=Material::silicon(t,&textbook()).unwrap();
