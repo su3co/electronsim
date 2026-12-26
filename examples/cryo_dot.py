@@ -401,6 +401,36 @@ def valley_sweep():
     print("Published measured gate slope 0.640 meV/V. No fitted offset.")
 
 
+def print_transition(n,v,point,upper_shift=0.):
+    """Addition, capacitance split and two independent plunger roots."""
+    r = point(v)
+    mus = np.diff(r.island_total_energies()[0])
+    mus[1] += upper_shift
+    alpha = r.island_lever_arms("plunger")[0]
+    print(f"N={n} at {v:.6f} V: μ in meV {1000*mus}, addition {1000*np.diff(mus)[0]:.6f} meV, "
+          f"projected plunger response {alpha:.6f}",flush=True)
+    print_capacitances(r,island=True)
+    peaks = []
+    for i,mu in enumerate(mus):
+        # Use the tangent only as an initial guess. The peak itself is
+        # determined by independently solved energies at its own voltage.
+        trial,error,lever = v,mu,alpha
+        for _ in range(12):
+            if abs(error)<8e-6:
+                break
+            previous,old_error = trial,error
+            trial += error/lever
+            now = point(trial)
+            error = np.diff(now.island_total_energies()[0])[i]
+            if i==1:
+                error += upper_shift
+            lever = (old_error-error)/(trial-previous)
+        else:
+            raise RuntimeError("Coulomb peak did not converge")
+        peaks.append(trial)
+    print(f"Peaks {peaks[0]:.6f} and {peaks[1]:.6f} V, spacing {1000*(peaks[1]-peaks[0]):.4f} mV",flush=True)
+
+
 def threshold_predictions(name, occupancy, offset_delta=0., offset=None):
     """Fit a single transition, then re-solve both sides of each diamond."""
     angus = name == "angus"
@@ -424,33 +454,8 @@ def threshold_predictions(name, occupancy, offset_delta=0., offset=None):
 
     cases = [(occupancy,gate),(occupancy+4,1.24)] if angus else [(1,first),(2,second)]
     for n,v in cases:
-        r = point(n,v)
-        mus = np.diff(r.island_total_energies()[0])
-        if not angus and n==2:
-            mus[1] += .00010  # independent measured third-electron valley offset
-        alpha = r.island_lever_arms("plunger")[0]
-        print(f"N={n} at {v:.6f} V: μ in meV {1000*mus}, addition {1000*np.diff(mus)[0]:.6f} meV, "
-              f"projected plunger response {alpha:.6f}",flush=True)
-        print_capacitances(r,island=True)
-        peaks = []
-        for i,mu in enumerate(mus):
-            # Use the tangent only as an initial guess. The peak itself is
-            # determined by independently solved energies at its own voltage.
-            trial,error,lever = v,mu,alpha
-            for _ in range(12):
-                if abs(error)<8e-6:
-                    break
-                previous,old_error = trial,error
-                trial += error/lever
-                now = point(n,trial)
-                error = np.diff(now.island_total_energies()[0])[i]
-                if not angus and n==2 and i==1:
-                    error += .00010
-                lever = (old_error-error)/(trial-previous)
-            else:
-                raise RuntimeError("Coulomb peak did not converge")
-            peaks.append(trial)
-        print(f"Peaks {peaks[0]:.6f} and {peaks[1]:.6f} V, spacing {1000*(peaks[1]-peaks[0]):.4f} mV",flush=True)
+        # Only the third electron in Lim enters the measured upper valley.
+        print_transition(n,v,lambda gate:point(n,gate),.0001 if not angus and n==2 else 0.)
 
 
 def yang_structure(dy):
@@ -469,13 +474,20 @@ def yang_structure(dy):
                 interface_valleys=True)
 
 
-def yang_threshold_sweep(dy=1., offset_delta=0.):
+def yang_threshold_sweep(dy=1., offset_delta=0., *, graded=True):
     opts = yang_structure(dy)
+    if graded:
+        # The flat-wall valley integral samples the first plane of silicon.
+        opts["edge_refinement"] = 1
     tied = dict.fromkeys(["plunger","b","c1","c2","reservoir","sensor"],.625)
     offset = device.calibrate_dot_offset(.1,tied,transition=1,bracket=(.25,.75),**opts)
     def solve(bias,delta=0.):
         return device.quantum_dot(.1,[bias],flatband_offset=offset+delta,**opts)
     print(f"Yang all gates .625 V: offset {offset:.8f} V, μ1 {1000*solve(tied).levels()[0,0]:.6f} meV",flush=True)
+    def first_diamond(v):
+        return device.quantum_dot(.1,[dict(tied,plunger=v)],flatband_offset=offset+offset_delta,
+            **dict(opts,states=3),island=dict(electrons=1,adaptive_basis=True))
+    print_transition(1,.625,first_diamond)
     # The paper varies B and C1 to compensate P without publishing the
     # two waveforms. Tie their increments to follow the first transition.
     gate,measured,_ = yang_markers()
