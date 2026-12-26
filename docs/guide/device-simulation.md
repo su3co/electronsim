@@ -1044,7 +1044,7 @@ The wire gate steps from 0.40 to 0.42 V at 300 K and 10 mV drain. Each mesh evol
 
 The 85,852-point transient was 2.95 times faster on the card. Both backends performed 290 linear solves. The solve phase took 425.76 s on the CPU and 70.45 s on the card. Building the preconditioners took 19.21 and 53.41 s, respectively.
 
-Run `python examples/cryo_volume.py transient-cost --device cpu --solver gmres --spacing-nm 3 1.5 1 0.75 0.43` with `RAYON_NUM_THREADS=16`. Use the reserved adapter ID for the matching Vulkan run. `python examples/cryo_volume.py transient --device vulkan:0` checks the reference pulse and capacitance integral on an explicitly selected adapter.
+Run `python examples/cryo_volume.py transient-cost --device cpu --solver gmres --spacing-nm 3 1.5 1 0.75 0.43` with `RAYON_NUM_THREADS=16`. For the matching Vulkan run pass the adapter instead, for example `--device vulkan:0`. `python examples/cryo_volume.py transient --device vulkan:0` checks the reference pulse and capacitance integral on an explicitly selected adapter.
 
 #### Cost of volume AC and noise
 

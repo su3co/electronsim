@@ -1236,6 +1236,14 @@ def test_high_orbitals_in_a_coupled_box_have_small_full_residuals():
     np.testing.assert_allclose(weights @ weights.T,np.eye(len(levels)),atol=1e-10)
 
 
+def test_the_default_double_dot_keeps_its_outer_barrier_gates():
+    # The first row of `examples/cryo_dot.py barrier`. Without the outer barrier gates the
+    # coupling is 0.0851 meV.
+    bias = dict(left=.19, right=.19, lead_left=.16, lead_right=.16, barrier_left=.07, barrier_right=.07, barrier=.08)
+    r = device.quantum_dot(4.2, [bias], double=True)
+    np.testing.assert_allclose(1000*r.tunnel_couplings()[0], 0.13854981, rtol=1e-5)
+
+
 def test_dot_offset_uses_one_equilibrium_charge_transition():
     bias = dict(plunger=.22,barrier_left=.08,barrier_right=.08,lead_left=.23,lead_right=.23)
     opts = dict(states=2,spacing=6e-7,vertical_spacing=3e-7,reservoir="sheet")

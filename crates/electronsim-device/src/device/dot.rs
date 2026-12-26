@@ -201,9 +201,10 @@ impl QuantumDot {
         };
         let source=terminal("source",None);
         let drain=terminal("drain",None);
-        let barrier=self.gate_barrier+self.flatband_offset;
-        ensure!(barrier.is_finite() && self.fixed_interface_charge.is_finite(),"invalid dot flat-band offset or interface charge");
-        let metal=Some(barrier);
+        // Not named `barrier`: that is the position of the outer barrier gates, used below.
+        let offset=self.gate_barrier+self.flatband_offset;
+        ensure!(offset.is_finite() && self.fixed_interface_charge.is_finite(),"invalid dot flat-band offset or interface charge");
+        let metal=Some(offset);
         let default_gates=planes.is_empty().then(||{
             let left=terminal(if self.double {"left"} else {"plunger"},metal);
             let right=if self.double {terminal("right",metal)} else {left};
@@ -267,5 +268,27 @@ impl QuantumDot {
         }}}
         let width=z[nz-1]-z[0];
         Ok(Device {x,y,z,cells,donors,acceptors:vec![0.;nn],contacts,width,reference:[Some("source".into()),Some("source".into())]})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The default gates are placed by position along the channel. Each one must own metal
+    // nodes, and each outer barrier must span exactly its length.
+    #[test]
+    fn default_gates_own_their_nodes() {
+        for double in [false,true] {
+            let dot=QuantumDot {double,..Default::default()};
+            let device=dot.build().unwrap();
+            let nx=device.x.len();
+            for c in &device.contacts {assert!(!c.nodes.is_empty(),"contact {} has no nodes (double {double})",c.name);}
+            for name in ["barrier_left","barrier_right"] {
+                let c=device.contacts.iter().find(|c|c.name==name).unwrap();
+                let (lo,hi)=c.nodes.iter().map(|&n|device.x[n%nx].abs()).fold((f64::MAX,0f64),|(lo,hi),v|(lo.min(v),hi.max(v)));
+                assert!((hi-lo-dot.barrier_length).abs()<1e-9*dot.barrier_length,"{name} spans {lo} to {hi} cm (double {double})");
+            }
+        }
     }
 }
