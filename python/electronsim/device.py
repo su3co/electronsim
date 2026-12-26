@@ -315,8 +315,14 @@ class Result:
         charge is the Gauss charge change plus cumulative reservoir injection."""
         if self._transient is None:
             raise ValueError("request time evolution with controls.transient")
-        return {key: np.asarray([p[key] for p in self._transient])
-                for key in ("time", "bias", "charge", "current", "transferred", "injected")}
+        fields = ("time", "bias", "charge", "current", "transferred")
+        trace = {key: np.asarray([p[key] for p in self._transient]) for key in fields}
+        if self._transient and "injected" not in self._transient[0]:
+            # Older saved traces contain both terms needed to recover the reservoir charge.
+            trace["injected"] = trace["transferred"] - (trace["charge"] - trace["charge"][0])
+        else:
+            trace["injected"] = np.asarray([p["injected"] for p in self._transient])
+        return trace
 
     def _carrier_values(self, key: str, carrier: str) -> np.ndarray:
         if carrier not in ("electron", "hole"):

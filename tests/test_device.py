@@ -694,6 +694,14 @@ def test_the_extruded_transistor_has_the_planar_pulse_times_currents_and_transfe
         np.testing.assert_allclose(b[field],a[field],rtol=2.3e-11,atol=0.)
 
 
+def test_a_saved_transient_recovers_the_reservoir_charge_from_its_terminal_balance():
+    trace=[dict(time=0.,bias=[0.],charge=[3.],current=[0.],transferred=[0.]),
+           dict(time=1.,bias=[1.],charge=[5.],current=[7.],transferred=[9.])]
+    loaded=device.Result(dict(grid=[2],points=[],transient=trace)).transient()
+    np.testing.assert_array_equal(loaded["transferred"],[[0.],[9.]])
+    np.testing.assert_array_equal(loaded["injected"],[[0.],[7.]])
+
+
 def test_the_wire_gate_returns_its_charge_over_a_pulse_cycle():
     v=np.linspace(.40,.42,5)
     static=device.wire(300.,device.sweep("gate",v,drain=.01),spacing=3e-7,
