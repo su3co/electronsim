@@ -55,6 +55,12 @@ pub struct Band {
 
 fn positive_rate(r:f64) -> bool { r.is_finite() && r>=0. }
 
+fn add_log(total:&mut f64, term:f64) {
+    if term==f64::NEG_INFINITY {return;}
+    let high=total.max(term);
+    *total=high+(total.min(term)-high).exp().ln_1p();
+}
+
 fn bracket(axis:&[f64], x:f64) -> (usize,f64) {
     let i=axis.partition_point(|&v| v<x).saturating_sub(1).min(axis.len()-2);
     (i,(x-axis[i])/(axis[i+1]-axis[i]))
@@ -142,7 +148,7 @@ impl Region {
                     volume*=lengths[k][side];
                     node+=stride[k]*side;
                 }
-                pairs[node]+=self.rate*volume;
+                add_log(&mut pairs[node],self.rate.ln()+volume.ln());
             }
         }
         Ok(())
@@ -184,7 +190,7 @@ impl Illumination {
             };
             for start in 0..dev.cells.len() {
                 if start/cell_stride[d]%cells[d]!=0 {continue;}
-                let mut incident=flux*transmission;
+                let mut log_incident=flux.ln()+transmission.ln();
                 for depth in 0..cells[d] {
                     let cell=start+(if reverse {cells[d]-1-depth} else {depth})*cell_stride[d];
                     if dev.cells[cell]!=Cell::Silicon {continue;}
@@ -197,17 +203,17 @@ impl Illumination {
                         let half=(axis[pos+1]-axis[pos])*0.5;
                         if k==d {path=half;} else {cross*=half;}
                     }
-                    let transmitted=(-alpha*path).exp();
-                    let absorbed=incident*cross*(-(-alpha*path).exp_m1());
+                    let optical_depth=alpha*path;
+                    let log_absorbed=log_incident+cross.ln()+(-(-optical_depth).exp_m1()).ln();
                     for corner in 0..1<<axes.len() {
                         let mut node=near;
                         for (k,&s) in node_stride[..axes.len()].iter().enumerate() {
                             if corner&(1<<k)!=0 {node+=s;}
                         }
                         let first=(corner&(1<<d)==0)!=reverse;
-                        pairs[node]+=if first {absorbed} else {absorbed*transmitted};
+                        add_log(&mut pairs[node],if first {log_absorbed} else {log_absorbed-optical_depth});
                     }
-                    incident*=transmitted*transmitted;
+                    log_incident-=2.*optical_depth;
                 }
             }
         }
@@ -219,6 +225,7 @@ impl Generation {
     /// Log of the pair rate integrated over each silicon control volume,
     /// before the common device width. An empty vector selects the dark path.
     pub(crate) fn log_pairs(&self, dev:&Device, geometry:&Geometry, temperature:f64) -> Result<Vec<f64>> {
+        if matches!(self,Self::Uniform(r) if *r==0.) {return Ok(Vec::new());}
         let mut axes=vec![dev.x.as_slice(),dev.y.as_slice()];
         if !dev.z.is_empty() {axes.push(dev.z.as_slice());}
         let rate=match self {Self::Uniform(r)=>*r, Self::Spatial(p)=>p.rate};
@@ -227,14 +234,13 @@ impl Generation {
         if let Self::Spatial(p)=self {
             if let Some(profile)=&p.profile {profile.add(&axes,&mut pairs)?;}
         }
-        for (r,a) in pairs.iter_mut().zip(&geometry.area) {*r*=a;}
+        for (r,a) in pairs.iter_mut().zip(&geometry.area) {*r=r.ln()+a.ln();}
         if let Self::Spatial(p)=self {
             for region in &p.regions {region.deposit(dev,&axes,&mut pairs)?;}
         }
         if let Self::Spatial(p)=self && let Some(light)=&p.illumination {light.deposit(dev,&axes,temperature,&mut pairs)?;}
-        ensure!(pairs.iter().copied().all(positive_rate),"integrated generation exceeds floating-point range");
-        if pairs.iter().all(|&r|r==0.) {return Ok(Vec::new());}
-        pairs.iter_mut().for_each(|r|*r=r.ln());
+        ensure!(pairs.iter().all(|&r|r.is_finite() || r==f64::NEG_INFINITY),"integrated generation exceeds floating-point range");
+        if pairs.iter().all(|&r|r==f64::NEG_INFINITY) {return Ok(Vec::new());}
         Ok(pairs)
     }
 }
@@ -284,6 +290,20 @@ mod tests {
     use super::*;
     use crate::device::Wire;
     use crate::material::EPS0;
+
+    #[test]
+    fn a_thick_layer_keeps_its_absorbed_flux_after_a_thousand_optical_depths() {
+        use crate::device::Stack;
+        let slab:Stack=serde_json::from_str(r#"{"layers":[{"material":"si","thickness":0.1,"spacing":0.001,"max_spacing":0.001}]}"#).unwrap();
+        let dev=slab.build().unwrap();
+        let g=dev.geometry(11.7*EPS0);
+        let light=Illumination {face:"y-".into(),transmission:vec![],spectrum:vec![
+            Band {wavelength_nm:450.,photon_flux:Some(1.),irradiance:None}]};
+        let pairs=Generation::Spatial(Distribution {illumination:Some(light),..Default::default()}).log_pairs(&dev,&g,300.).unwrap();
+        let last=pairs[dev.nodes()-1];
+        assert!(last.is_finite() && last < -1000.);
+        assert!((pairs.iter().map(|v|v.exp()).sum::<f64>()-1.).abs()<1e-12);
+    }
 
     #[test]
     fn absorption_conserves_incident_photons_through_each_wire_face() {
