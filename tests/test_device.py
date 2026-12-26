@@ -1300,3 +1300,39 @@ def test_illuminated_junction_noise_and_modulated_current_use_the_pair_transfer(
     np.testing.assert_allclose(r.noise("top")[:,0].real,2*Q*abs(r.current("top")),rtol=.02)
     assert r.noise("top",source="generation")[0,0].real > 0
     assert abs(r.optical_response("top")[0,1]) < abs(derivative[0])/2
+
+
+@pytest.mark.parametrize("temperature,alpha", [
+    (300.,[28686.9716,2607.8858,62.11212]),
+    (77.,[12387.9821,1589.3037,7.978121]),
+])
+def test_absorbed_light_reproduces_the_three_region_collection_efficiency(temperature,alpha):
+    # Hovel's abrupt junction with infinite surface recombination velocity:
+    # the adjoint minority concentration is zero at each external contact.
+    # Independent absorption coefficients in cm^-1 from Franta's source tables.
+    nd,na = 1e18,1e16
+    junction,depth = 1e-4,50e-4
+    vt = 8.617333262e-5*temperature
+    gap = 1.17-4.73e-4*temperature**2/(636+temperature)
+    nc,nv = np.array([2.8e19,1.04e19])*(temperature/300)**1.5
+    built_in = gap+vt*np.log(na*nd/(nc*nv))
+    eps = (11.45+.25*temperature/300)*8.8541878128e-14
+    width = np.sqrt(2*eps*(built_in+.5)*(1/na+1/nd)/Q)
+    left,right = junction-width*na/(na+nd),junction+width*nd/(na+nd)
+    y = np.linspace(0.,depth,100001)
+    probability = np.ones_like(y)
+    lp,ln = np.sqrt(vt*1e-6*np.array([150.,400.]))
+    probability[y<left] = np.sinh(y[y<left]/lp)/np.sinh(left/lp)
+    probability[y>right] = np.sinh((depth-y[y>right])/ln)/np.sinh((depth-right)/ln)
+    layers = [dict(material="si",thickness=junction,donors=nd,spacing=1e-8,max_spacing=1e-6),
+              dict(material="si",thickness=depth-junction,acceptors=na,spacing=1e-8,max_spacing=5e-6)]
+    physics = dict(TEXTBOOK,nc=nc,nv=nv,recombination=True,electron_lifetime=1e-6,hole_lifetime=1e-6)
+    def current(g):
+        return device.stack(temperature,layers,[dict(top=.5)],physics=dict(physics,generation=g)).current("top")[0]
+    dark = current(0.)
+    for nm,a in zip((450.,650.,1000.),alpha):
+        band = dict(wavelength_nm=nm,irradiance=1e14*6.62607015e-34*299792458/(nm*1e-9))
+        measured = (current(dict(illumination=dict(face="y-",spectrum=[band])))-dark)/(1e14*Q)
+        integrand = probability*a*np.exp(-a*y)
+        expected = np.sum((integrand[1:]+integrand[:-1])*np.diff(y)/2)
+        np.testing.assert_allclose(measured,expected,rtol=.02)

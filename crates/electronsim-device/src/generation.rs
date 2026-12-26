@@ -278,3 +278,29 @@ impl Light {
         else {self.levels.get(plateau).copied().unwrap_or(self.dc)}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Wire;
+    use crate::material::EPS0;
+
+    #[test]
+    fn absorption_conserves_incident_photons_through_each_wire_face() {
+        let wire=Wire::default();
+        let dev=wire.build().unwrap();
+        let geometry=dev.geometry(11.7*EPS0);
+        let length=wire.gate_length+2.*wire.extension;
+        let alpha=silicon_absorption(650.,77.).unwrap();
+        for (axis,depth,area) in [("x",length,wire.width*wire.height),("y",wire.height,length*wire.width),("z",wire.width,length*wire.height)] {
+            for side in ["-","+"] {
+                let light=Illumination {face:format!("{axis}{side}"),transmission:vec![[600.,0.5],[700.,0.9]],
+                    spectrum:vec![Band {wavelength_nm:650.,photon_flux:Some(1e14),irradiance:None}]};
+                let log=Generation::Spatial(Distribution {illumination:Some(light),..Default::default()}).log_pairs(&dev,&geometry,77.).unwrap();
+                let integrated=log.iter().map(|v| v.exp()).sum::<f64>()*dev.width;
+                let expected=area*0.7e14*(-(-alpha*depth).exp_m1());
+                assert!((integrated/expected-1.).abs()<1e-12,"{axis}{side}: {integrated} vs {expected}");
+            }
+        }
+    }
+}
