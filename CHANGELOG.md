@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Classical volume transients use adaptive backward differentiation on CPU or Vulkan. Terminal output includes cumulative reservoir injection and displacement charge. Profiling reports accepted and rejected steps, linear work and the backend used.
+
 - MOS dots accept a signed fixed Si/oxide sheet charge and a common gate flat-band offset. A single equilibrium charge transition can set the offset.
 
 - A flat silicon–oxide interface can split each orbital’s normal valleys. Transport diamonds and stability maps use the computed orbital and localized-site gaps.

@@ -30,14 +30,17 @@ fn direct_volume_calls_reject_unsupported_physics_before_solving() {
 
     let classical = Material::silicon(300., &Physics::default()).unwrap();
     let mut sim = Simulation::new(wire, classical, Controls::default()).unwrap();
-    let step = TransientControls { duration:1e-9, tolerance:1e-6 };
+    let step = TransientControls { duration:1e-14, tolerance:1e-5 };
     assert!(sim.admittance(&[0.]).unwrap_err().to_string().contains("positive"));
-    assert!(sim.transient(&[vec![0.;3]], &step).unwrap_err().to_string().contains("classical isothermal"));
+    assert!(sim.transient(&[vec![0.;2]], &step).unwrap_err().to_string().contains("invalid transient bias"));
     sim.controls.device = "vulkan:999".into();
     assert!(sim.solve(&[0.;3]).unwrap_err().to_string().contains("constructed on cpu"));
     assert!(sim.capacitance().unwrap_err().to_string().contains("constructed on cpu"));
     sim.controls.device = "cpu".into();
-    sim.controls.transient = Some(step);
+    sim.controls.transient = Some(step.clone());
+    sim.solve(&[0.;3]).unwrap();
+    assert_eq!(sim.transient(&[vec![0.,0.,0.01]], &step).unwrap().last().unwrap().time,step.duration);
+    sim.controls.thermal=Some(serde_json::from_str(r#"{"contacts":{"source":0.0}}"#).unwrap());
     assert!(sim.solve(&[0.;3]).unwrap_err().to_string().contains("classical isothermal"));
 }
 

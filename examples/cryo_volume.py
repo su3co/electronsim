@@ -189,6 +189,55 @@ def wire_pulse(spacing,backend,solver,duration=5e-14):
     return r
 
 
+def compare_pulses(reference,candidate,tolerance):
+    """Entrywise relative errors, including the displacement current at the edge."""
+    assert reference.contacts==candidate.contacts
+    a,b=reference.transient(),candidate.transient()
+    np.testing.assert_array_equal(a["time"],b["time"])
+    np.testing.assert_array_equal(a["bias"],b["bias"])
+    errors={}
+    for k in ("current","transferred"):
+        x,y=a[k],b[k]
+        np.testing.assert_allclose(x,y,rtol=tolerance,atol=0.,equal_nan=False,err_msg=k)
+        errors[k]=float(np.max(np.divide(abs(x-y),abs(x),out=np.zeros_like(x),where=x!=0.)))
+    print("identical accepted times",len(a["time"])-1,"entrywise relative errors",errors,flush=True)
+
+
+def transient_parity():
+    """Compare a switching planar transistor with three active silicon planes."""
+    shape=dict(**SECTION,gate_length=40e-7,depth=25e-7,well_length=15e-7,spacer=3e-7,
+               overlap=2e-7,junction_depth=9e-7,well_doping=2e19,width=5e-6)
+    controls=dict(device="cpu",linear_solver="lu",tolerance=1e-10,
+                  transient=dict(duration=5e-13,tolerance=2e-5))
+    bias=[dict(gate=.5,drain=.05),dict(gate=.6)]
+    xy=device.mosfet(300.,bias,controls=controls,**shape)
+    xyz=device.extruded_mosfet(300.,bias,planes=3,controls=controls,**shape)
+    assert xyz.grid==(*xy.grid,3)
+    compare_pulses(xy,xyz,2.3e-11)
+
+
+def transient_wire_checks(backend):
+    # The early-time trace still has substantial current at every terminal.
+    direct=wire_pulse(3.,"cpu","lu")
+    iterative=wire_pulse(3.,backend,"gmres")
+    compare_pulses(direct,iterative,1e-8)
+    # Integrate an independently sampled, static gate capacitance over the step.
+    v=np.linspace(.40,.42,5)
+    static=device.wire(300.,device.sweep("gate",v,drain=.01),spacing=3e-7,
+                       controls=dict(device="cpu",linear_solver="lu",capacitance=True,tolerance=1e-10))
+    qcv=(v[-1]-v[0])/12*np.dot([1,4,2,4,1],static.capacitance("gate"))
+    settled=wire_pulse(3.,backend,"gmres",duration=2e-11)
+    t=settled.transient()
+    q=t["transferred"][-1,settled.contacts.index("gate")]
+    dc=np.diff(static.charge("gate")[[0,-1]])[0]
+    np.testing.assert_allclose(q,[qcv,dc],rtol=.01,atol=0.)
+    print("wire C-V integral, DC charge change, gate transfer (C)",qcv,dc,q,
+          "relative C-V error",abs(q/qcv-1),flush=True)
+    print("all-terminal sums (C): transfer",t["transferred"][-1].sum(),
+          "reservoir injection",t["injected"][-1].sum(),
+          "Gauss charge change",(t["charge"][-1]-t["charge"][0]).sum(),flush=True)
+
+
 def wire_storage_floor(h,side,basis,banded=True):
     """Necessary total bytes, basis binding and coupled LU bytes for this wire."""
     nx=1+2*int(12/h)+int(30/h)
@@ -304,7 +353,7 @@ def cost(target,solver,backend="cpu",patch_size=8,largest_gib=None):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("case",choices=("parity","width","wire","cost","spectrum","spectrum-cost","transient-cost"))
+    p.add_argument("case",choices=("parity","width","wire","cost","spectrum","spectrum-cost","transient","transient-cost"))
     p.add_argument("--saturation",action="store_true",
                    help="parity at 0.6 and 1.2 V drain with both mobility models instead of 50 mV")
     p.add_argument("--planes",type=int,default=9,help="transverse planes in the active silicon of the isolated device")
@@ -341,6 +390,9 @@ if __name__=="__main__":
         fine=wire_spectrum(.75,a.device)
         np.testing.assert_allclose(coarse,fine,rtol=.05,atol=0.,equal_nan=False)
         print("wire maximum relative white PSD change",float(np.max(abs(coarse/fine-1))))
+    elif a.case=="transient":
+        transient_parity()
+        transient_wire_checks(a.device)
     elif a.case=="transient-cost":
         for spacing in a.spacing_nm or [3.,1.5,1.,.75]:
             wire_pulse(spacing,a.device,a.solver)

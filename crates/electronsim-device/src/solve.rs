@@ -1960,6 +1960,20 @@ impl Simulation {
     // Gauss flux out of each metal box less the silicon and sheet charge
     // inside it. Compensated sums retain small faces beside large ones.
     fn gauss_charges(&self, tangent: Option<(&[f64], &[usize], usize)>) -> Vec<f64> {
+        let difference = |a: usize, b: usize| {
+            let (x, lift, drive) = tangent.unwrap();
+            let base = (lift[a] == drive) as i8 - (lift[b] == drive) as i8;
+            f64::from(base) + (x.get(a).unwrap_or(&0.0) - x.get(b).unwrap_or(&0.0))
+        };
+        self.integrate_gauss(|e| if tangent.is_some() { difference(self.columns[e.a][0], self.columns[e.b][0]) }
+            else { self.state.psi[e.a]-self.state.psi[e.b] }, |i| {
+            let charge=self.box_charge(i,self.state.psi[i]);
+            if tangent.is_some() { (1..3).map(|j| charge.d[j]*difference(self.columns[i][j],self.columns[i][0])).sum() }
+            else { charge.v }
+        })
+    }
+
+    fn integrate_gauss(&self,voltage:impl Fn(&Edge)->f64,box_charge:impl Fn(usize)->f64) -> Vec<f64> {
         let mut sum = vec![0.0; self.bias.len()];
         let mut err = sum.clone();
         let mut add = |k: usize, x: f64| {
@@ -1967,25 +1981,16 @@ impl Simulation {
             err[k] += if sum[k].abs() >= x.abs() { (sum[k] - next) + x } else { (x - next) + sum[k] };
             sum[k] = next;
         };
-        let difference = |a: usize, b: usize| {
-            let (x, lift, drive) = tangent.unwrap();
-            let base = (lift[a] == drive) as i8 - (lift[b] == drive) as i8;
-            f64::from(base) + (x.get(a).unwrap_or(&0.0) - x.get(b).unwrap_or(&0.0))
-        };
         for e in &self.geometry.edges {
-            let (a, b) = (self.contact_of[e.a], self.contact_of[e.b]);
-            if a == b { continue; }
-            let drop = if tangent.is_some() { difference(self.columns[e.a][0], self.columns[e.b][0]) }
-                else { self.state.psi[e.a] - self.state.psi[e.b] };
-            if a != NONE { add(a, e.c_eps * drop); }
-            if b != NONE { add(b, -e.c_eps * drop); }
+            let (a,b)=(self.contact_of[e.a],self.contact_of[e.b]);
+            if a==b {continue;}
+            let flux=e.c_eps*voltage(e);
+            if a!=NONE {add(a,flux);}
+            if b!=NONE {add(b,-flux);}
         }
-        for (k, contact) in self.device.contacts.iter().enumerate() {
+        for (k,contact) in self.device.contacts.iter().enumerate() {
             for &i in &contact.nodes {
-                if !self.geometry.semi[i] { continue; }
-                let charge = self.box_charge(i, self.state.psi[i]);
-                let rho = if tangent.is_some() { (1..3).map(|j| charge.d[j] * difference(self.columns[i][j], self.columns[i][0])).sum() } else { charge.v };
-                add(k, -Q * rho);
+                if self.geometry.semi[i] {add(k,-Q*box_charge(i));}
             }
         }
         sum.iter().zip(err).map(|(s, e)| (s + e) * self.device.width).collect()

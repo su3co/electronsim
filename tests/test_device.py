@@ -680,6 +680,47 @@ def test_three_dimensional_transport_reduces_to_the_planar_current_and_charge_de
         np.testing.assert_allclose(b,a,rtol=1e-6,atol=0.)
 
 
+def test_the_extruded_transistor_has_the_planar_pulse_times_currents_and_transfers():
+    args=dict(width=5e-6,gate_length=40e-7,depth=25e-7,well_length=15e-7,spacer=3e-7,
+              overlap=2e-7,junction_depth=9e-7,well_doping=2e19,growth=1.55,coarsest=.2,
+              oxide_lines=2,surface_spacing=1e-7,junction_spacing=3e-7,
+              controls=dict(device="cpu",linear_solver="lu",tolerance=1e-10,
+                            transient=dict(duration=5e-13,tolerance=2e-5)))
+    levels=[dict(drain=.05,gate=.5),dict(gate=.6)]
+    a=device.mosfet(300.,levels,**args).transient()
+    b=device.extruded_mosfet(300.,levels,planes=3,**args).transient()
+    np.testing.assert_array_equal(b["time"],a["time"])
+    for field in ("current","transferred"):
+        np.testing.assert_allclose(b[field],a[field],rtol=2.3e-11,atol=0.)
+
+
+def test_the_wire_gate_returns_its_charge_over_a_pulse_cycle():
+    v=np.linspace(.40,.42,5)
+    static=device.wire(300.,device.sweep("gate",v,drain=.01),spacing=3e-7,
+                       controls=dict(device="cpu",linear_solver="lu",capacitance=True))
+    cv=(v[-1]-v[0])/12*np.dot([1,4,2,4,1],static.capacitance("gate"))
+    backend=os.environ.get("ELECTRONSIM_TEST_DEVICE","auto")
+    hold=2e-11
+    r=device.wire(300.,[dict(gate=.4,drain=.01),dict(gate=.42),dict(gate=.4)],spacing=3e-7,
+                  controls=dict(device=backend,linear_solver="gmres",profile=True,tolerance=1e-10,
+                                transient=dict(duration=hold,tolerance=2e-5)))
+    t=r.transient()
+    p=r.run_profile()["transient"]
+    assert p["accepted_steps"]==len(t["time"])-1 and p["rejected_steps"]>0
+    assert p["linear"]["krylov_iterations"]>=p["linear"]["linear_solves"]>0
+    if backend.startswith("vulkan:"):
+        assert p["device"]==backend and p["linear"]["device_submissions"]>0
+    gate=r.contacts.index("gate")
+    peak=np.flatnonzero(t["time"]==hold).item()
+    assert t["transferred"][peak,gate]==pytest.approx(cv,rel=.01,abs=0.)
+    assert abs(t["transferred"][-1,gate])<1e-7*abs(cv)
+    np.testing.assert_array_equal(t["injected"][:,gate],0.)
+    np.testing.assert_allclose(t["transferred"]-t["injected"],t["charge"]-t["charge"][0],
+                               atol=1e-11*abs(cv),rtol=0.)
+    np.testing.assert_allclose(t["transferred"].sum(axis=1),0.,atol=1e-11*abs(cv))
+    assert abs(t["transferred"][-1].sum()-(t["charge"][-1]-t["charge"][0]).sum())<1e-7*abs(cv)
+
+
 def test_the_gated_wire_has_three_contacts_and_rejects_unsupported_quantum_physics():
     r=device.wire(300.,[dict(gate=.4,drain=.01)])
     assert len(r.grid)==3 and r.contacts==["source","drain","gate"]

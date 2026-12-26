@@ -40,16 +40,9 @@ pub fn cutoff(spectrum: &[Spectrum], gate: usize, drain: usize) -> Option<f64> {
 
 fn softplus(x: f64) -> f64 { x.max(0.0) + (-x.abs()).exp().ln_1p() }
 
-// exp(a)-exp(b), with both divided by exp(scale). This retains a tiny
-// density change even when the absolute density would underflow.
-fn difference(a: f64, b: f64, scale: f64) -> f64 {
-    if a == b { return 0.0; }
-    if a > b { -(a-scale).exp()*(b-a).exp_m1() }
-    else { (b-scale).exp()*(a-b).exp_m1() }
-}
-
 #[derive(Clone, Copy, Default)]
 struct Population {
+    occupation: f64,      // log occupation before the volume and density-of-states factors
     free: f64,            // log number of carriers in this box
     slope: f64,           // log dN/d(signed potential)
     dopant: f64,          // log number of incompletely ionized dopants
@@ -74,7 +67,11 @@ impl Population {
     }
 
     fn change(&self, previous: &Self, scale: f64) -> f64 {
-        let free = difference(self.free, previous.free, scale);
+        // Subtract the logarithms before adding the common box volume. Small
+        // changes must be independent of the units or the extrusion width.
+        let diff=self.occupation-previous.occupation;
+        let free=if diff>0. {-(self.free-scale).exp()*(-diff).exp_m1()}
+            else if diff<0. {(previous.free-scale).exp()*diff.exp_m1()} else {0.};
         if self.z == previous.z || self.dopant == f64::NEG_INFINITY { return free; }
         // logistic(b)-logistic(a) = logistic(b) logistic(-a) [1-exp(a-b)] for b >= a.
         let (hi,lo) = (self.z.max(previous.z),self.z.min(previous.z));
@@ -133,7 +130,7 @@ impl Simulation {
                 trap[0]=shared.v;
                 trap_slope[0]=shared.d[0].ln();
             }
-            Population { free, slope:free+(d/m.vt).ln(), z, dopant,
+            Population { occupation:l, free, slope:free+(d/m.vt).ln(), z, dopant,
                 dopant_slope:dopant-softplus(z)-softplus(-z)-m.vt.ln(), trap, trap_slope }
         })).collect()
     }
@@ -311,6 +308,7 @@ struct History {
     charge: Vec<f64>,
     // Integral of the ohmic current over the latest accepted step.
     injection: Vec<f64>,
+    displacement: Vec<f64>,
     injected: Vec<f64>,
     transferred: Vec<f64>,
     h: f64,
@@ -459,14 +457,22 @@ impl Simulation {
                 }
             }
         }
+        // Difference the potentials at each node before integrating the
+        // surface flux. Subtracting two full electrode charges loses small
+        // displacement currents late in a voltage plateau.
+        let dv=|i:usize| self.state.psi[i]-b.old.state.psi[i];
+        let displacement=self.integrate_gauss(|e|dv(e.a)-dv(e.b),|i| {
+            let change=|c:usize| pop[i][c].change(&b.old.pop[i][c],0.)+pop[i][c].trap_change(&b.old.pop[i][c]);
+            change(1)-change(0)
+        });
         let injected = b.old.injected.iter().zip(&injection).map(|(total,step)| total+step).collect();
         let mut transferred = b.old.transferred.clone();
         let current = (0..bias.len()).map(|k| {
-            let delta = charge[k]-b.old.charge[k]+injection[k];
+            let delta = displacement[k]+injection[k];
             transferred[k] += delta;
-            b.rate*(delta-b.memory*(b.old.charge[k]-b.older.charge[k]+b.old.injection[k]))
+            b.rate*(delta-b.memory*(b.old.displacement[k]+b.old.injection[k]))
         }).collect();
-        (History { state:self.state.clone(), pop, charge, injection, injected, transferred, h },current)
+        (History { state:self.state.clone(), pop, charge, displacement, injection, injected, transferred, h },current)
     }
 
     /// Ideal voltage steps following an initial DC operating point. Accepted
@@ -506,7 +512,7 @@ impl Simulation {
             profile:TransientProfile {device:self.selected_device.clone(),device_reason:self.device_reason.clone(),seconds:0.,
                 accepted_steps:0,rejected_steps:0,linear:LinearProfile::default()}};
         let zeros = vec![0.0; self.bias.len()];
-        let mut old = History { state:sim.state.clone(),pop:sim.populations(),charge:sim.contact_charges(),h:0.,injection:zeros.clone(),injected:zeros.clone(),transferred:zeros.clone() };
+        let mut old = History { state:sim.state.clone(),pop:sim.populations(),charge:sim.contact_charges(),h:0.,displacement:zeros.clone(),injection:zeros.clone(),injected:zeros.clone(),transferred:zeros.clone() };
         let mut time = 0.0;
         let mut trace = vec![TimePoint { time,bias:sim.bias.clone(),charge:old.charge.clone(),current:self.terminals().iter().map(|t|t.current).collect(),injected:zeros.clone(),transferred:zeros }];
         for bias in levels {
