@@ -1195,7 +1195,7 @@ def test_dot_offset_uses_one_equilibrium_charge_transition():
     np.testing.assert_allclose(r.potential(),shifted.potential(),atol=1e-12)
     positive = device.quantum_dot(4.2,[bias],flatband_offset=.04,fixed_interface_charge=1e11,**opts)
     assert positive.levels()[0,0] < r.levels()[0,0]
-    for n in [1,2]:
+    for n in [1,np.int64(2)]:
         f = device.calibrate_dot_offset(4.2,bias,transition=n,bracket=(-.2,.4),**opts)
         check = device.quantum_dot(4.2,[bias],flatband_offset=f,island=dict(electrons=1,adaptive_basis=True),**opts)
         assert abs(np.diff(check.island_total_energies()[0])[n-1]) <= 1e-5

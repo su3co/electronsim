@@ -480,7 +480,10 @@ def _bracketed_transition(residual, bracket, tolerance):
     lo, hi = bracket
     if not (np.isfinite([lo, hi, tolerance]).all() and lo < hi and tolerance > 0):
         raise ValueError("supply an increasing finite voltage bracket and a positive energy tolerance")
-    a, b = residual(lo), residual(hi)
+    a = residual(lo)
+    if abs(a) <= tolerance:
+        return lo
+    b = residual(hi)
     bisect = False
     for _ in range(64):
         if abs(a) <= tolerance:
@@ -512,15 +515,19 @@ def calibrate_dot_offset(temperature, bias, *, transition, bracket, tolerance=1e
     """
     if isinstance(transition,bool) or not isinstance(transition,(int,np.integer)) or transition < 1:
         raise ValueError("transition must be a positive electron number")
+    transition = int(transition)
     lead = bias.get("source",0.)
     if bias.get("drain",0.) != lead or structure.get("double"):
         raise ValueError("offset calibration requires a single dot and equal reservoir voltages")
-    island = dict(structure.pop("island", {}))
+    island = dict(structure.pop("island", None) or {})
     if "flatband_offset" in structure:
         raise ValueError("supply a bracket for the fitted flatband_offset")
     if transition > 1:
-        structure["island"] = {"adaptive_basis":True, **island, "electrons":transition-1}
-        structure.setdefault("states",max(4,(transition-1)//island.get("multiplicity",4)+1))
+        copies = island.get("multiplicity",4)
+        if isinstance(copies,bool) or not isinstance(copies,(int,np.integer)) or copies < 1:
+            raise ValueError("island multiplicity must be a positive integer")
+        structure["island"] = {"adaptive_basis":True, **island, "multiplicity":int(copies), "electrons":transition-1}
+        structure.setdefault("states",max(4,(transition-1)//int(copies)+1))
 
     def residual(offset):
         r = quantum_dot(temperature,[bias],flatband_offset=offset,**structure)
