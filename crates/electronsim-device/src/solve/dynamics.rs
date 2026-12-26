@@ -342,6 +342,48 @@ struct Bdf<'a> {
 }
 
 impl Simulation {
+    fn seed_light_step(&mut self, old:&History, h:f64) {
+        if !self.log_light.is_finite() {return;}
+        let residence=h.min(1e-12);
+        self.seed_generated_carriers(residence);
+        // In frozen silicon most of a new population can occupy dopants
+        // before it enters the mobile band. Limit the predictor by the
+        // total available pairs, including the change in bound occupation.
+        let m=&self.material;
+        for (i,&pairs) in self.log_pairs.iter().enumerate() {
+            if self.phi_index[i]==NONE {continue;}
+            for c in 0..2 {
+                let previous=old.pop[i][c];
+                let from=old.state.phi[c][i];
+                let guess=self.state.phi[c][i];
+                if guess==from || !previous.dopant.is_finite() {continue;}
+                let target=pairs+self.log_light+residence.ln();
+                let scale=previous.dopant.max(target).max(previous.free);
+                let required=(target-scale).exp();
+                let sign=if c==0 {1.} else {-1.};
+                let gap=if c==0 {0.} else {m.gap};
+                let kind=if c==0 {Carrier::Electron} else {Carrier::Hole};
+                let stored=|phi:f64| {
+                    let eta=(sign*(self.state.psi[i]-phi)-gap)/m.vt;
+                    let mut p=previous;
+                    p.occupation=m.all[c].eval(eta).0;
+                    p.free=p.occupation+m.ln_states[c]+self.geometry.area[i].ln();
+                    p.z=eta+self.level[c][i]+m.ln_degeneracy(kind);
+                    p.change(&previous,scale)
+                };
+                if stored(guess)>required {
+                    let (mut lo,mut hi)=(from,guess);
+                    for _ in 0..52 {
+                        let mid=lo+0.5*(hi-lo);
+                        if mid==lo || mid==hi {break;}
+                        if stored(mid)>required {hi=mid;} else {lo=mid;}
+                    }
+                    self.state.phi[c][i]=lo;
+                }
+            }
+        }
+    }
+
     fn time_step(&mut self, solver:&mut TimeSolver, old: &History, older: Option<&History>, h: f64, bias: &[f64]) -> Result<(History,Vec<f64>)> {
         let ratio = if older.is_some() { h/old.h } else { 0.0 };
         let rate = (1.0+2.0*ratio)/((1.0+ratio)*h);
@@ -350,7 +392,7 @@ impl Simulation {
         self.state.clone_from(&old.state);
         self.bias.clone_from_slice(bias);
         self.hold_contacts();
-        if !self.log_pairs.is_empty() {self.seed_generated_carriers(h.min(1e-12));}
+        if !self.log_pairs.is_empty() {self.seed_light_step(old,h);}
 
         let mut polished = false;
         for _ in 0..self.controls.max_iterations.min(80) {

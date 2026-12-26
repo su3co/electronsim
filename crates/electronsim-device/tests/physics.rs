@@ -865,3 +865,18 @@ fn an_illuminated_neutral_bar_stores_pairs_for_the_minority_lifetime() {
         assert!((excess/(rate*lifetime)-1.).abs()<0.002);
     }
 }
+
+#[test]
+fn a_cold_light_step_includes_pairs_captured_by_frozen_dopants() {
+    let spec=r#"{"temperature":4.2,"structure":{"stack":{"layers":[
+        {"material":"si","thickness":0.00002,"donors":1e17},{"material":"si","thickness":0.0004},
+        {"material":"si","thickness":0.00002,"acceptors":1e17}]}},
+        "physics":{"generation":1e20},"controls":{"light":{"dc":0,"levels":[1]},
+        "transient":{"duration":2e-11,"tolerance":5e-5},"profile":true},"bias":[{"top":0.1}]}"#;
+    let output:serde_json::Value=serde_json::from_str(&run_json(spec).unwrap()).unwrap();
+    let trace=output["transient"].as_array().unwrap();
+    let current=trace.last().unwrap()["current"].as_array().unwrap();
+    eprintln!("{} accepted and {} rejected steps, final currents {current:?}",trace.len()-1,output["run_profile"]["transient"]["rejected_steps"]);
+    assert!(trace.len()<300 && current[0].as_f64().unwrap()>0.);
+    assert!((current[0].as_f64().unwrap()+current[1].as_f64().unwrap()).abs()<1e-9);
+}
