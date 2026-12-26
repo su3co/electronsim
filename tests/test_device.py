@@ -1336,3 +1336,21 @@ def test_absorbed_light_reproduces_the_three_region_collection_efficiency(temper
         integrand = probability*a*np.exp(-a*y)
         expected = np.sum((integrand[1:]+integrand[:-1])*np.diff(y)/2)
         np.testing.assert_allclose(measured,expected,rtol=.02)
+
+
+def test_local_light_collects_charge_even_when_adjacent_cold_boxes_start_dark():
+    layers = [dict(material="si",thickness=d,donors=max(n,0),acceptors=max(-n,0))
+              for d,n in [(2e-5,1e17),(4e-4,0.),(2e-5,-1e17)]]
+    generation = dict(regions=[dict(y=[2e-4,3e-4],rate=1e20)])
+    r = device.stack(4.2,layers,[dict(top=.1)],physics=dict(generation=generation))
+    assert r.points[0]["effort"]["retries"] == 0
+    np.testing.assert_allclose(r.current("top"),Q*1e16,rtol=.002)
+
+
+def test_a_pulse_at_fixed_voltage_follows_the_requested_light_levels():
+    layers = [dict(material="si",thickness=2e-5,**{key:1e16}) for key in ("donors","acceptors")]
+    controls = dict(light=dict(dc=.1,levels=[1.,.1]),transient=dict(duration=5e-10,tolerance=1e-4))
+    r = device.stack(300,layers,[dict(top=.15)],physics=dict(TEXTBOOK,generation=1e20),controls=controls)
+    trace = r.transient()
+    np.testing.assert_array_equal(trace["light_scale"],np.where((trace["time"]>0)&(trace["time"]<=5e-10),1.,.1))
+    np.testing.assert_allclose(trace["current"][-1],trace["current"][0],rtol=.002)

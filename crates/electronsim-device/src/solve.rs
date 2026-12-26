@@ -1616,9 +1616,14 @@ impl Simulation {
     fn seed_generated_carriers(&mut self, residence:f64) {
         if !self.log_light.is_finite() {return;}
         let m=&self.material;
+        // Diffusion carries minority charge into initially dark neighboring
+        // cells too. Give those unknowns a representable starting tangent.
+        let peak=self.log_pairs.iter().zip(&self.geometry.area).filter(|(_,area)|**area>0.)
+            .map(|(pairs,area)|pairs-area.ln()).fold(f64::NEG_INFINITY,f64::max);
         for (i,&pairs) in self.log_pairs.iter().enumerate() {
-            if self.phi_index[i]==NONE || !pairs.is_finite() {continue;}
-            let log_density=pairs+self.log_light+residence.ln()-self.geometry.area[i].ln();
+            if self.phi_index[i]==NONE {continue;}
+            let rate=(pairs-self.geometry.area[i].ln()).max(peak-32.);
+            let log_density=rate+self.log_light+residence.ln();
             for c in 0..2 {
                 let sign=if c==0 {1.} else {-1.};
                 let edge=if c==0 {0.} else {m.gap};

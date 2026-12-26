@@ -329,6 +329,8 @@ class Result:
             raise ValueError("request time evolution with controls.transient")
         fields = ("time", "bias", "charge", "current", "transferred")
         trace = {key: np.asarray([p[key] for p in self._transient]) for key in fields}
+        if self._transient and "light_scale" in self._transient[0]:
+            trace["light_scale"] = np.array([p["light_scale"] for p in self._transient])
         if self._transient and "injected" not in self._transient[0]:
             # Older saved traces contain both terms needed to recover the reservoir charge.
             trace["injected"] = trace["transferred"] - (trace["charge"] - trace["charge"][0])

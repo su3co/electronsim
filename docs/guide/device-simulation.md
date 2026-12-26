@@ -277,7 +277,7 @@ Each bin supplies integrated incident photons/(cm² s) or W/cm². A face is `x-`
 
 | Control or result | Meaning |
 |---|---|
-| `controls.light` | Dimensionless multiplier of the generation profile. `dc` defaults to 1. A transient accepts `levels` (one per bias plateau after the first) or `sine` with offset, amplitude, frequency in Hz and optional phase in radians. |
+| `controls.light` | Dimensionless multiplier of the generation profile. `dc` defaults to 1. A transient accepts `levels` (one per bias plateau after the first) or `sine` with offset, amplitude, frequency in Hz and optional phase in radians. With one DC bias these waveforms run at fixed contact voltages. The transient records the scale at each accepted time. |
 | `result.optical_response(contact)` | Complex terminal current per unit change of the multiplier at each bias and frequency. Units are A or A/cm² for stacks. |
 | `result.noise(contact, source="generation")` | One-sided pair-creation shot noise. Each local Poisson source uses the difference between electron and hole adjoint weights, preserving their correlation. |
 

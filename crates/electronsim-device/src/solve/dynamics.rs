@@ -300,6 +300,8 @@ impl Simulation {
 #[derive(Clone, Debug, Serialize)]
 pub struct TimePoint {
     pub time: f64,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub light_scale: Option<f64>,
     pub bias: Vec<f64>,
     pub charge: Vec<f64>,
     pub current: Vec<f64>,
@@ -530,8 +532,13 @@ impl Simulation {
         let zeros = vec![0.0; self.bias.len()];
         let mut old = History { state:sim.state.clone(),pop:sim.populations(),charge:sim.contact_charges(),h:0.,displacement:zeros.clone(),injection:zeros.clone(),injected:zeros.clone(),transferred:zeros.clone() };
         let mut time = 0.0;
-        let mut trace = vec![TimePoint { time,bias:sim.bias.clone(),charge:old.charge.clone(),current:self.terminals().iter().map(|t|t.current).collect(),injected:zeros.clone(),transferred:zeros }];
         let light=self.controls.light.as_ref();
+        let mut trace = vec![TimePoint { time,light_scale:light.map(|l|l.dc),bias:sim.bias.clone(),charge:old.charge.clone(),current:self.terminals().iter().map(|t|t.current).collect(),injected:zeros.clone(),transferred:zeros }];
+        let fixed_bias;
+        let levels=if levels.is_empty() && light.is_some_and(|l|!l.levels.is_empty() || l.sine.is_some()) {
+            fixed_bias=vec![self.bias.clone();light.unwrap().levels.len().max(1)];
+            fixed_bias.as_slice()
+        } else {levels};
         ensure!(light.is_none_or(|l|l.levels.is_empty() || l.levels.len()==levels.len()),
             "transient light levels need one entry per bias after the initial DC point");
         for (plateau,bias) in levels.iter().enumerate() {
@@ -578,7 +585,7 @@ impl Simulation {
                     Ok(((next,current),error)) => {
                         retries = 0;
                         time += h;
-                        trace.push(TimePoint { time,bias:bias.clone(),charge:next.charge.clone(),current,injected:next.injected.clone(),transferred:next.transferred.clone() });
+                        trace.push(TimePoint { time,light_scale:light.map(|l|l.scale(plateau,time)),bias:bias.clone(),charge:next.charge.clone(),current,injected:next.injected.clone(),transferred:next.transferred.clone() });
                         older = Some(std::mem::replace(&mut old,next));
                         // Round the proposed growth so roundoff in equivalent meshes
                         // does not drift into different output times. Each trial still
