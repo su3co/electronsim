@@ -1354,3 +1354,54 @@ def test_a_pulse_at_fixed_voltage_follows_the_requested_light_levels():
     trace = r.transient()
     np.testing.assert_array_equal(trace["light_scale"],np.where((trace["time"]>0)&(trace["time"]<=5e-10),1.,.1))
     np.testing.assert_allclose(trace["current"][-1],trace["current"][0],rtol=.002)
+
+
+def test_the_long_diode_light_curve_is_the_dark_curve_shifted_by_collected_pairs():
+    vt = 8.617333262e-5*300
+    density,ni,lifetime,rate = 1e15,1e10,1e-4,1e15
+    dn,dp = np.array([400.,150.])*vt
+    ln,lp = np.sqrt(np.array([dn,dp])*lifetime)
+    width = np.sqrt(4*11.7*8.8541878128e-14*2*vt*np.log(density/ni)/(Q*density))
+    jl = Q*rate*(width+ln+lp)
+    j0 = Q*ni**2/density*(dn/ln+dp/lp)
+    voc = vt*np.log1p(jl/j0)
+    layers = [dict(material="si",thickness=12*length,spacing=1e-7,max_spacing=length/15,**{key:density})
+              for key,length in [("donors",lp),("acceptors",ln)]]
+    gap = 1.17-4.73e-4*300**2/936
+    dos = ni*np.exp(gap/(2*vt))
+    physics = dict(TEXTBOOK,recombination=True,electron_lifetime=lifetime,hole_lifetime=lifetime,nc=dos,nv=dos)
+    voltage = np.array([-.1,0,.05,voc/2,voc-.002,voc,voc+.002])
+    def curve(g):
+        return device.stack(300,layers,device.sweep("bottom",voltage),physics=dict(physics,generation=g),
+                            controls=dict(tolerance=1e-8)).current("top")
+    dark,lit = curve(0),curve(rate)
+    np.testing.assert_allclose(lit-dark,jl,rtol=.01)
+    assert abs(np.interp(0,-lit,voltage)-voc)<1e-3
+
+
+def test_the_optical_step_and_ac_bandwidth_resolve_the_pin_transit():
+    # Generate in a narrow slice near the p side. Electrons cross nearly
+    # the full intrinsic thickness under the applied plus built-in field.
+    width,cap,vt = 2e-3,2e-5,8.617333262e-5*300
+    transit = width**2/(400*(1+2*vt*np.log(1e17/1e10)))
+    layers = [dict(material="si",thickness=d,spacing=1e-7,max_spacing=d/n,donors=max(dop,0),acceptors=max(-dop,0))
+              for d,dop,n in [(cap,1e17,20),(width,0,180),(cap,-1e17,20)]]
+    source = dict(regions=[dict(y=[cap+.94*width,cap+.96*width],rate=1e19)])
+    dos = 1e10*np.exp((1.17-4.73e-4*300**2/936)/(2*vt))
+    f = np.geomspace(.02/transit,2/transit,32)
+    r = device.stack(300,layers,[dict(top=1.)],
+                     physics=dict(TEXTBOOK,generation=source,recombination=True,electron_lifetime=1e-4,hole_lifetime=1e-4,nc=dos,nv=dos),
+                     controls=dict(light=dict(dc=0.,levels=[.1]),frequencies=f.tolist(),
+                                   transient=dict(duration=3*transit,tolerance=5e-5)))
+    trace = r.transient()
+    t,i = trace["time"],trace["current"][:,0]
+    step = (i-i[0])/(i[-1]-i[0])
+    rise = np.diff(np.interp([.1,.9],step,t))[0]
+    assert abs(rise/transit-1)<.1
+    # Transform the slope on each accepted interval to recover the impulse response.
+    h = np.sum(np.diff(step)*np.sinc(f[:,None]*np.diff(t))*np.exp(-1j*np.pi*f[:,None]*(t[1:]+t[:-1])),axis=1)
+    def bandwidth(response):
+        gain = abs(response/response[0])
+        assert gain[0]>2**-.5>gain[-1]
+        return np.exp(np.interp(2**-.5,gain[::-1],np.log(f)[::-1]))
+    assert abs(bandwidth(h)/bandwidth(r.optical_response("top")[0])-1)<.02
