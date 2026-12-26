@@ -86,8 +86,9 @@ impl Simulation {
     fn dynamic_copy(&self) -> Result<Self> {
         ensure!(self.heat.is_none(), "dynamic transport requires an isothermal operating point");
         ensure!(!self.material.physics.quantum, "dynamic transport currently requires classical carrier statistics without quantum confinement");
-        // A single-reservoir device can acquire carrier unknowns for AC.
-        // The complex operator and its transpose use CPU sparse LU.
+        // A single-reservoir device can acquire new dynamic carrier unknowns.
+        // Complex AC uses CPU LU. A real transient attaches its selected
+        // backend to the completed dynamic topology.
         let mut controls=self.controls.clone();
         controls.device="cpu".into();
         let mut sim = Self::build(self.device.clone(), self.material.clone(), controls, true)?;

@@ -182,6 +182,8 @@ def wire_pulse(spacing,backend,solver,duration=5e-14):
     assert np.max(abs(trace["transferred"].sum(axis=1)))<1e-8*qscale
     print(json.dumps(dict(grid=r.grid,points=int(np.prod(r.grid)),spacing_nm=spacing,solver=solver,
                           duration_s=duration,gate_transfer_C=trace["transferred"][-1,gate],
+                          max_transfer_sum_C=float(np.max(abs(trace["transferred"].sum(axis=1)))),
+                          max_charge_balance_error_C=float(np.max(abs(balance))),
                           wall_seconds=perf_counter()-start,load_before=load,
                           load_after=os.getloadavg() if load else None,**profile)),flush=True)
     if backend.startswith("vulkan:"):
@@ -220,7 +222,7 @@ def transient_wire_checks(backend):
     # The early-time trace still has substantial current at every terminal.
     direct=wire_pulse(3.,"cpu","lu")
     iterative=wire_pulse(3.,backend,"gmres")
-    compare_pulses(direct,iterative,1e-8)
+    compare_pulses(direct,iterative,2e-11)
     # Integrate an independently sampled, static gate capacitance over the step.
     v=np.linspace(.40,.42,5)
     static=device.wire(300.,device.sweep("gate",v,drain=.01),spacing=3e-7,
