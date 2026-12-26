@@ -6,6 +6,8 @@ use serde::{Deserialize,Serialize};
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct QuantumDot {
+    /// Signed elementary charges per square cm and common metal offset in volts.
+    pub fixed_interface_charge:f64, pub flatband_offset:f64,
     pub interface_valleys:bool,
     pub reservoir:Reservoir,
     pub reservoir_gap:Option<[f64;2]>,
@@ -89,7 +91,7 @@ fn add_edges(mut breaks:Vec<f64>,extra:impl Iterator<Item=f64>,spacing:f64,refin
 
 impl Default for QuantumDot {
     fn default() -> Self {
-        Self {interface_valleys:false,reservoir:Reservoir::Bulk,reservoir_gap:None,screening_load:None,edge_refinement:None,island:None,gate_layers:vec![],double:false,common_top:false,states:4,region:None,plunger_length:20e-7,gate_width:22e-7,
+        Self {fixed_interface_charge:0.,flatband_offset:0.,interface_valleys:false,reservoir:Reservoir::Bulk,reservoir_gap:None,screening_load:None,edge_refinement:None,island:None,gate_layers:vec![],double:false,common_top:false,states:4,region:None,plunger_length:20e-7,gate_width:22e-7,
             barrier_length:10e-7,center_length:12e-7,gap:3e-7,lead_length:15e-7,margin:8e-7,
             oxide_thickness:5e-7,depth:16e-7,spacing:3e-7,vertical_spacing:2e-7,gate_barrier:0.1,contact_doping:1e19}
     }
@@ -199,7 +201,9 @@ impl QuantumDot {
         };
         let source=terminal("source",None);
         let drain=terminal("drain",None);
-        let metal=Some(self.gate_barrier);
+        let barrier=self.gate_barrier+self.flatband_offset;
+        ensure!(barrier.is_finite() && self.fixed_interface_charge.is_finite(),"invalid dot flat-band offset or interface charge");
+        let metal=Some(barrier);
         let default_gates=planes.is_empty().then(||{
             let left=terminal(if self.double {"left"} else {"plunger"},metal);
             let right=if self.double {terminal("right",metal)} else {left};

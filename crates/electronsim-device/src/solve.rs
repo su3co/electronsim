@@ -338,6 +338,7 @@ pub struct Simulation {
     empty_dot:Vec<bool>,
     sheet_reservoir:bool,
     fixed_electrons:Vec<f64>,
+    fixed_interface_charge:f64,
     pub heat: Option<thermal::Heat>,
     pub controls: Controls,
     /// The carriers solved (electrons, holes).
@@ -496,7 +497,7 @@ impl Simulation {
             device,
             geometry,
             material,
-            local:vec![], empty_dot:vec![], sheet_reservoir:false, fixed_electrons:vec![], heat:None,
+            local:vec![], empty_dot:vec![], sheet_reservoir:false, fixed_electrons:vec![], fixed_interface_charge:0., heat:None,
             controls,
             solved,
             contact_of,
@@ -884,6 +885,7 @@ impl Simulation {
             let states=crate::quantum::subband_dos(0)*self.geometry.interface_length[i];
             charge=charge-energy.chain(density,occupation(-eta).0)*states;
         }
+        charge=charge+self.fixed_interface_charge*self.geometry.interface_length[i];
         if let Some(count)=self.fixed_electrons.get(i) {charge=charge-*count/self.device.width;}
         if let Some(traps) = self.material.physics.interface_traps {
             let m = self.local.get(i).unwrap_or(&self.material);

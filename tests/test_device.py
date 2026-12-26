@@ -1185,3 +1185,21 @@ def test_high_orbitals_in_a_coupled_box_have_small_full_residuals():
     assert np.max(np.linalg.norm(residual,axis=1)) < 3e-8
     weights = interior.reshape(len(levels),-1)
     np.testing.assert_allclose(weights @ weights.T,np.eye(len(levels)),atol=1e-10)
+
+
+def test_dot_offset_uses_one_equilibrium_charge_transition():
+    bias = dict(plunger=.22,barrier_left=.08,barrier_right=.08,lead_left=.23,lead_right=.23)
+    opts = dict(states=2,spacing=6e-7,vertical_spacing=3e-7,reservoir="sheet")
+    r = device.quantum_dot(4.2,[bias],flatband_offset=.04,**opts)
+    shifted = device.quantum_dot(4.2,[{g:v-.04 for g,v in bias.items()}],**opts)
+    np.testing.assert_allclose(r.potential(),shifted.potential(),atol=1e-12)
+    positive = device.quantum_dot(4.2,[bias],flatband_offset=.04,fixed_interface_charge=1e11,**opts)
+    assert positive.levels()[0,0] < r.levels()[0,0]
+    for n in [1,2]:
+        f = device.calibrate_dot_offset(4.2,bias,transition=n,bracket=(-.2,.4),**opts)
+        check = device.quantum_dot(4.2,[bias],flatband_offset=f,island=dict(electrons=1,adaptive_basis=True),**opts)
+        assert abs(np.diff(check.island_total_energies()[0])[n-1]) <= 1e-5
+    with pytest.raises(ValueError,match="straddle"):
+        device.calibrate_dot_offset(4.2,bias,transition=1,bracket=(-.2,-.1),**opts)
+    with pytest.raises(ValueError,match="reservoir"):
+        device.calibrate_dot_offset(4.2,dict(bias,drain=.01),transition=1,bracket=(-.2,.4),**opts)

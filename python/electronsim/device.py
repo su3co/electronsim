@@ -30,7 +30,7 @@ import numpy as np
 from . import _core
 from ._dot_transport import diamonds, exchange_energy, sequential_tunnelling, stability_diagram
 
-__all__ = ["diamonds", "exchange_energy", "sequential_tunnelling", "stability_diagram", "quantum_dot", "confined_states", "run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "grid_spectrum", "Result"]
+__all__ = ["diamonds", "exchange_energy", "sequential_tunnelling", "stability_diagram", "quantum_dot", "calibrate_dot_offset", "confined_states", "run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "grid_spectrum", "Result"]
 
 
 class Result:
@@ -469,8 +469,61 @@ def extruded_mosfet(temperature: float, bias, *, planes=3, trench_width=0., tren
 def quantum_dot(temperature, bias, *, double=False, physics=None, controls=None, **structure):
     """Gate-defined silicon MOS dot. Set double=True for left and right plungers
     and a central barrier. All dimensions and quantum-region bounds are in cm.
+    fixed_interface_charge counts signed elementary charges/cm². A positive
+    flatband_offset (V) lowers every gate potential at fixed applied voltage.
     """
     return run(_spec(temperature, {"quantum_dot": dict(structure, double=double)}, bias, physics, controls))
+
+
+def _bracketed_transition(residual, bracket, tolerance):
+    """Solve in volts, stopping on the chemical potential residual in eV."""
+    lo, hi = bracket
+    if not (np.isfinite([lo, hi, tolerance]).all() and lo < hi and tolerance > 0):
+        raise ValueError("supply an increasing finite voltage bracket and a positive energy tolerance")
+    a, b = residual(lo), residual(hi)
+    for _ in range(64):
+        if abs(a) <= tolerance:
+            return lo
+        if abs(b) <= tolerance:
+            return hi
+        if not np.isfinite([a,b]).all() or (a < 0) == (b < 0):
+            raise ValueError("the voltage bracket must straddle the charge transition")
+        x = lo - a * (hi - lo) / (b - a)
+        # Bisect if a secant makes little progress at a saturated endpoint.
+        if min(x-lo,hi-x) < .005*(hi-lo):
+            x = (lo+hi)/2
+        y = residual(x)
+        if (y < 0) == (a < 0):
+            lo,a = x,y
+        else:
+            hi,b = x,y
+    raise RuntimeError("charge transition did not reach the requested energy tolerance")
+
+
+def calibrate_dot_offset(temperature, bias, *, transition, bracket, tolerance=1e-5, **structure):
+    """Common flat-band offset (V) that places electron `transition` at a reservoir.
+
+    Supply one dictionary of applied voltages with source and drain at equilibrium.
+    Electron 1 uses the lowest orbital. Later additions use the relaxed N−1 to N
+    energy difference. Island options can select the basis and spin multiplicity.
+    """
+    if isinstance(transition,bool) or not isinstance(transition,(int,np.integer)) or transition < 1:
+        raise ValueError("transition must be a positive electron number")
+    lead = bias.get("source",0.)
+    if bias.get("drain",0.) != lead or structure.get("double"):
+        raise ValueError("offset calibration requires a single dot and equal reservoir voltages")
+    island = dict(structure.pop("island", {}))
+    if "flatband_offset" in structure:
+        raise ValueError("supply a bracket for the fitted flatband_offset")
+    if transition > 1:
+        structure["island"] = {"adaptive_basis":True, **island, "electrons":transition-1}
+        structure.setdefault("states",max(4,(transition-1)//island.get("multiplicity",4)+1))
+
+    def residual(offset):
+        r = quantum_dot(temperature,[bias],flatband_offset=offset,**structure)
+        mu = r.levels()[0,0] if transition == 1 else np.diff(r.island_total_energies()[0])[-1]
+        return mu+lead
+    return _bracketed_transition(residual,bracket,tolerance)
 
 
 def wire(temperature: float, bias, *, physics: dict | None = None, controls: dict | None = None, **structure) -> Result:

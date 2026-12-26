@@ -57,6 +57,7 @@ impl Simulation {
     pub(crate) fn set_empty_dot(&mut self,dot:&QuantumDot) -> Result<()> {
         let mut bounds=dot.bounds(&self.device);
         if let Some(gap)=dot.reservoir_gap {bounds[0]=gap;}
+        self.fixed_interface_charge=dot.fixed_interface_charge;
         self.sheet_reservoir=dot.reservoir==crate::device::Reservoir::Sheet;
         let axes=[&self.device.x,&self.device.y,&self.device.z];
         for (axis,[lo,hi]) in axes.iter().zip(bounds) {
@@ -195,6 +196,29 @@ mod tests {
                 let donors=sim.device.donors[i]*sim.geometry.area[i];
                 assert!(charge.abs()<1e-8*donors,"uncompensated contact charge {charge} for {donors} donors");
             }
+        }
+    }
+
+    #[test]
+    fn fixed_sheet_charge_shifts_the_flat_band_of_a_planar_capacitor() {
+        let nm=1e-7;
+        let y=vec![-5.*nm,-2.*nm,0.,3.*nm,9.*nm];
+        let cells=(0..16).map(|i|if (i/2)%4<2 {Cell::Insulator(3.9)} else {Cell::Silicon}).collect();
+        let contact=|j,name:&str| Contact {name:name.into(),nodes:(0..45).filter(|i|(i/3)%5==j).collect(),barrier:Some(0.)};
+        let device=Device {x:vec![0.,nm,4.*nm],y,z:vec![0.,2.*nm,7.*nm],width:7.*nm,cells,
+            donors:vec![0.;45],acceptors:vec![0.;45],contacts:vec![contact(0,"gate"),contact(4,"body")],reference:[None,None]};
+        let mut sim=Simulation::new(device,Material::silicon(4.2,&Physics::default()).unwrap(),
+            Controls {carriers:Some("none".into()),device:"cpu".into(),..Default::default()}).unwrap();
+        sim.empty_dot=vec![true;45];
+        for density in [-4.5e11,0.,4.5e11] {
+            sim.fixed_interface_charge=density;
+            let shift=-Q*density*5.*nm/(3.9*crate::material::EPS0);
+            sim.bias[0]=shift;
+            sim.hold_contacts();
+            sim.solve_poisson().unwrap();
+            let error=(0..45).filter(|i|(i/3)%5>=2).map(|i|sim.state.psi[i].abs()).fold(0.,f64::max);
+            eprintln!("sheet {density:e} cm^-2, predicted flat-band shift {shift:.10} V, maximum Si potential {error:e} V");
+            assert!(error<1e-12);
         }
     }
 

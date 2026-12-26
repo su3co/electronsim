@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- MOS dots accept a signed fixed Si/oxide sheet charge and a common gate flat-band offset. A single equilibrium charge transition can set the offset.
+
 - A flat silicon–oxide interface can split each orbital’s normal valleys. Transport diamonds and stability maps use the computed orbital and localized-site gaps.
 
 - Fixed-number islands can enrich the orbital basis against the self-consistent Hartree potential and report a variational energy gap for each electron count.
