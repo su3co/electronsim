@@ -2219,6 +2219,23 @@ mod selection_tests {
     use crate::device::Wire;
 
     #[test]
+    fn a_transient_that_fits_the_live_card_budget_keeps_its_adapter() {
+        let Ok(name)=std::env::var("ELECTRONSIM_TEST_DEVICE") else {return};
+        let wire=Wire {spacing:3e-7,..Default::default()}.build().unwrap();
+        let mut sim=Simulation::new(wire,Material::silicon(300.,&Default::default()).unwrap(),
+            Controls {device:"cpu".into(),linear_solver:LinearSolver::Gmres,..Default::default()}).unwrap();
+        sim.attach_volume(&name,true,VolumeDevice::automatic_budget).unwrap();
+        sim.solve(&[0.,0.001,0.]).unwrap();
+        let buffers=sim.device_buffers();
+        let (_,profile)=sim.profiled_transient(&[vec![0.,0.001,0.01]],
+            &dynamics::TransientControls {duration:1e-14,tolerance:2e-5}).unwrap();
+        assert_eq!(profile.device,name);
+        assert!(profile.device_reason.is_none() && profile.linear.device_submissions>0);
+        assert!(!buffers.is_empty() && sim.device_buffers()==buffers);
+        assert_eq!(sim.controls.device,name);
+    }
+
+    #[test]
     fn a_transient_that_exceeds_the_live_card_budget_finishes_on_the_cpu() {
         let Ok(name)=std::env::var("ELECTRONSIM_TEST_DEVICE") else {return};
         let wire=Wire {spacing:3e-7,..Default::default()}.build().unwrap();
