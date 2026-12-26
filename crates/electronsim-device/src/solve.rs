@@ -2223,15 +2223,30 @@ mod selection_tests {
         let Ok(name)=std::env::var("ELECTRONSIM_TEST_DEVICE") else {return};
         let wire=Wire {spacing:3e-7,..Default::default()}.build().unwrap();
         let material=Material::silicon(300.,&Default::default()).unwrap();
-        let mut sim=Simulation::new(wire,material,Controls {device:"cpu".into(),
+        let cpu=||Simulation::new(wire.clone(),material.clone(),Controls {device:"cpu".into(),
             linear_solver:LinearSolver::Gmres,..Default::default()}).unwrap();
+        let bytes={
+            let mut plan=cpu();
+            plan.attach_volume(&name,false,VolumeDevice::automatic_budget).unwrap();
+            plan.planned_device_bytes().unwrap()
+        };
+        let mut sim=cpu();
+        sim.attach_volume(&name,true,|_|VolumeBudget::new(bytes,u64::MAX)).unwrap();
         sim.solve(&[0.,0.001,0.]).unwrap();
+        assert_eq!(sim.controls.device,name);
+        assert!(!sim.device_buffers().is_empty());
+
+        // Start both traces from the very same card DC solution. Only
+        // the additional live transient allocation crosses this budget.
+        let mut baseline=cpu();
+        baseline.state=sim.state.clone();
+        baseline.bias=sim.bias.clone();
         let levels=[vec![0.,0.001,0.01]];
         let pulse=dynamics::TransientControls {duration:1e-14,tolerance:2e-5};
-        let expected=sim.transient(&levels,&pulse).unwrap();
-        sim.attach_volume(&name,true,|_|VolumeBudget::new(1024,u64::MAX)).unwrap();
+        let expected=baseline.transient(&levels,&pulse).unwrap();
         let (trace,profile)=sim.profiled_transient(&levels,&pulse).unwrap();
         assert_eq!(sim.controls.device,"cpu");
+        assert!(sim.device_buffers().is_empty());
         assert_eq!(profile.device,"cpu");
         assert!(profile.device_reason.unwrap().contains("memory budget"));
         assert!(profile.linear.krylov_iterations>0);
