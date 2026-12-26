@@ -1030,6 +1030,22 @@ integrated thermal cross-spectrum. Local source contributions retain their phase
 Under bias the terminal admittance sums branch currents across each contact
 region, where internal currents cancel by Kirchhoff’s law.
 
+#### Cost of a volume transient
+
+The wire gate steps from 0.40 to 0.42 V at 300 K and 10 mV drain. Each mesh evolves through the first 50 fs with a 20 µV local potential error limit. The CPU and card runs use the same 16 host CPUs and restarted GMRES. Transient time includes dynamic state preparation and all full and half steps, including rejected trials. The separate DC operating points are outside this interval. The load columns give the one-minute host load average before and after each run.
+
+| Points | Accepted / rejected, CPU | Accepted / rejected, card | Krylov iterations, CPU / card | Transient seconds, CPU / card | CPU load | Card load |
+|---:|---:|---:|---:|---:|---:|---:|
+| 720 | 17 / 3 | 17 / 3 | 4,183 / 4,183 | 0.42 / 3.99 | 63 → 63 | 63 → 63 |
+| 3,078 | 17 / 2 | 17 / 2 | 8,307 / 8,303 | 2.39 / 48.76 | 51 → 49 | 63 → 51 |
+| 6,897 | 17 / 1 | 17 / 1 | 10,647 / 10,634 | 7.22 / 61.43 | 50 → 50 | 49 → 50 |
+| 18,688 | 18 / 0 | 18 / 0 | 11,093 / 11,100 | 60.85 / 58.04 | 44 → 59 | 50 → 44 |
+| 85,852 | 20 / 0 | 20 / 0 | 14,110 / 14,108 | 485.92 / 164.53 | 50 → 66 | 57 → 50 |
+
+The 85,852-point transient was 2.95 times faster on the card. Both backends performed 290 linear solves. The solve phase took 425.76 s on the CPU and 70.45 s on the card. Building the preconditioners took 19.21 and 53.41 s, respectively.
+
+Run `python examples/cryo_volume.py transient-cost --device cpu --solver gmres --spacing-nm 3 1.5 1 0.75 0.43` with `RAYON_NUM_THREADS=16`. Use the reserved adapter ID for the matching Vulkan run. `python examples/cryo_volume.py transient --device vulkan:0` checks the reference pulse and capacitance integral on an explicitly selected adapter.
+
 #### Cost of volume AC and noise
 
 One 300 K wire at 0.65 V gate and 10 mV drain, three terminal excitations,
@@ -1316,6 +1332,8 @@ The `stability` example locates triple points from adjacent integer charge regio
 The `transport` example checks absolute conductance against Eqs. (6.3)–(6.8) of Beenakker. The resolved-level peak and both peaks of the spin doublet agree within 1.6×10⁻⁹ in relative conductance. The doublet extrema occur at opposite shifts of 0.348 kT on a 0.004 kT grid, against ln(2)/2 = 0.34657. For a dense ladder the computed conductance approaches the classical x/sinh(x) shape and its phase-space peak height. At ΔE/kT = 0.05 the worst relative difference is 0.838%. [Beenakker, Phys. Rev. B 44, 1646 (1991)](https://doi.org/10.1103/PhysRevB.44.1646)
 
 `python examples/cryo_volume.py transient --device cpu` compares a 40 nm MOSFET with its three-plane extrusion during a 100 mV gate step at 50 mV drain. All 47 accepted times agree exactly. Maximum entrywise differences are 4.01×10⁻¹² in current and 6.01×10⁻¹³ in transferred charge. A separate 20 mV step on a gate-all-around wire transfers 2.41887×10⁻¹⁹ C by 20 ps, within 0.0017% of the integral of its independently sampled static gate capacitance. The test suite checks the return edge, each terminal’s displacement and reservoir injection, and automatic fallback after a transient allocation exceeds the live budget. On a uniform 77 K silicon bar, the individual dielectric and ohmic transfers agree with CΔV and GΔVt to 4.33×10⁻¹² relative for a 20 mV edge. A 20 ps pulse on the 250 nm MOSFET has identical accepted times but reaches 1.49×10⁻⁸ relative error in its late body current.
+
+On five wire meshes from 720 to 85,852 points, CPU and hardware Vulkan GMRES produced identical accepted times. Across all terminals and times of the 50 fs traces, the largest relative differences were 9.003×10⁻¹³ in current and 9.001×10⁻¹⁴ in transferred charge, within the 2×10⁻¹¹ Krylov tolerance. On the 720-point wire the card's 20 ps gate transfer also agreed with the static C-V integral within 0.0017%. [Transient costs and host load](#cost-of-a-volume-transient)
 
 `python examples/cryo_volume.py spectrum --device cpu` compares 0.6 µm extrusions against width-scaled 1 µm planar nMOS and pMOS sections. It checks every terminal pair at 1 Hz and 1 MHz, at equilibrium and 50 mV drain magnitude, at 300, 77 and 4.2 K. The entrywise relative limit is 2.3e−11, including charge response, diffusion, oxide and total current noise. At equilibrium each terminal also satisfies the independent SI Nyquist check at that tolerance. The volume bar test uses the analytic conductance qμnA/L on a nonuniform cross-section. The gate-all-around example halves the nominal spacing from 1.5 to 0.75 nm at 0.65 V gate and 10 mV drain. The white drain PSD changes by 0.536% at both frequencies against a 5% mesh criterion.
 
