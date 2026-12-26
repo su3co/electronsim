@@ -134,6 +134,7 @@ took.
 | `quantum` | solve normal inversion subbands self-consistently with Poisson and transport | false |
 | `saturation_velocity_scale` | positive multiplier on both carrier saturation velocities at the local temperature | 1 |
 | `velocity_saturation` | the drift velocity saturates with the field along the current | on |
+| `generation` | Uniform pair rate (cm⁻³ s⁻¹), spatial distribution or Beer absorption as described below. Enables both continuity equations. | 0 |
 | `recombination` | Shockley-Read-Hall recombination when both carriers are solved | on |
 | `band_gap`, `nc`, `nv`, `permittivity` | overrides of the silicon values at the temperature of the run | |
 
@@ -258,6 +259,27 @@ BDF2 with backward Euler at each voltage jump and a step-doubling estimate of lo
 Both dynamic analyses restore the transport unknowns of a one-reservoir capacitor by
 default. Explicit carrier selections still apply. Dynamic analyses currently use
 classical isothermal transport.
+
+## Carrier generation
+
+A nonnegative `physics.generation` number creates that many pairs per cm³ per second in silicon. An object sums a uniform `rate`, a list of `regions`, a `profile` and `illumination`. A region accepts `rate` and optional `x`, `y`, `z` bounds in cm. Set `y` to the two faces of a layer to illuminate that layer. The calculation integrates partial silicon boxes at region boundaries. A profile contains flat `values` in electrical node order (x fastest, then y, then z). Optional increasing `axes` in x, y, z order specify a user mesh covering the device. The solver uses multilinear interpolation there.
+
+```python
+light = {"illumination": {"face": "y-", "spectrum": [
+    {"wavelength_nm": 650, "photon_flux": 1e14},
+    {"wavelength_nm": 850, "irradiance": .001}],
+    "transmission": [[600, .85], [900, .91]]}}
+r = device.stack(300, layers, [{"top": .2}], physics={"generation": light},
+                 controls={"frequencies": [1e3, 1e8], "noise": {}})
+```
+
+Each bin supplies integrated incident photons/(cm² s) or W/cm². A face is `x-`, `x+`, `y-`, `y+`, or either z face of a volume. The default transmission is one. A wavelength table specifies the fraction entering silicon. Each ray traverses silicon by Beer's law, integrating absorption over each half-cell. The built-in float-zone silicon table covers 300–1100 nm and 10–300 K. It interpolates log absorption in wavelength and temperature from the extinction coefficient. Supply a generation profile when the optical calculation uses a different material or range. [Franta et al., 2017](https://doi.org/10.1016/j.apsusc.2017.02.021) · [Optical constants](https://refractiveindex.info/?book=Si&page=Franta-10K&shelf=main)
+
+| Control or result | Meaning |
+|---|---|
+| `controls.light` | Dimensionless multiplier of the generation profile. `dc` defaults to 1. A transient accepts `levels` (one per bias plateau after the first) or `sine` with offset, amplitude, frequency in Hz and optional phase in radians. |
+| `result.optical_response(contact)` | Complex terminal current per unit change of the multiplier at each bias and frequency. Units are A or A/cm² for stacks. |
+| `result.noise(contact, source="generation")` | One-sided pair-creation shot noise. Each local Poisson source uses the difference between electron and hole adjoint weights, preserving their correlation. |
 
 ## Terminal noise
 
@@ -1279,6 +1301,8 @@ For the Hubbard exchange, the (1,1) triplet defines zero energy. The singlet bas
 
 ## What was checked
 
+An illuminated uniform bar holds the low-injection excess density Gτ. Reverse-biased p-i-n stacks collect pairs at 300, 77 and 4.2 K. The low-frequency optical response agrees with a DC intensity difference, and the illuminated junction current gives the full shot-noise limit.
+
 In `examples/cryo_dot.py threshold` the Angus 30→31 transition at 1.20 V fixes the common offset at +0.54724 V. At that bias the addition energy is 5.852 meV, the plunger response is 0.491 and the contact total rises from 26.42 to 27.38 aF against about 40 aF measured. Lim's first transition near 1.193 V fixes +0.86391 V. At the measured second transition near 1.349 V the calculated μ₂ is −33.44 meV. The uncalibrated addition energies at Lim’s two gates were 20.04 and 14.88 meV.
 
 The table compares the calibrated geometry with the measured diamonds. Model peak spacings come from independent transitions in plunger voltage. Experimental lever arms and total capacitances use both diamond tips. The biased lead is the source. The remaining contacts contribute the difference between the total, plunger and biased lead. [Angus et al.](https://doi.org/10.1021/nl070949k) · [Lim et al.](https://doi.org/10.1088/0957-4484/22/33/335704)
@@ -1435,6 +1459,8 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 - The lattice heat balance passes at bath temperatures of 1, 4.2 and 300 K. In an 11 nm SOI film on 145 nm of buried oxide with source, drain and back held at 4.2 K, the calculated mean channel rise is 38.4 K at 0.100 mW/µm and 83.4 K at 0.501 mW/µm. The corresponding experimental rises are about 44 and 169 K. For the 10 µm-wide device, assigning each 45 nm-long source/drain contact 35,556 K/W, the back 488 K/W, and each internal Si/oxide interface 2e-4 K cm²/W gives rises of 41.1, 116.4 and 215.6 K at 0.1, 0.5 and 1 mW/µm. The measurements are 44, 169 and 255 K. The middle point misses the 25% target. The source/drain value uses an independently published UTBB contact resistivity. Its extrapolation to 4.2 K and the contact footprint are process assumptions. [Costa et al.](https://doi.org/10.29292/jics.v15i2.194) · [Triantopoulos et al., Fig. 5(a)](https://doi.org/10.1109/TED.2019.2919924)
 
 ## What it does not do yet
+
+The face illumination model assumes straight rays, transparent insulators and one pair per absorbed photon. Interference, multiple reflections and parasitic optical loss require an external generation map.
 
 The complex volume forward and adjoint solves use CPU sparse LU. The Vulkan volume GMRES and its preconditioner accept real coefficients and lack complex transposed solves. An explicit Vulkan adapter can solve the real DC, quasi-static and transient systems. Volume electrothermal transport remains open. An occupancy datum fixes one common offset for a specified interface charge and gate geometry. It cannot independently determine the interface charge and metal work functions. The ideal sheet neglects finite subband depth, higher subbands and reservoir exchange. The occupied island uses linear reservoir screening and omits correlation and orbital-specific exchange. The valley calculation treats a single flat interface with a common phase. It omits atomic steps, interface disorder and interorbital valley mixing. The Yang threshold example uses a reduced electrode footprint. The experimental compensation waveforms on B and C1 are unavailable. The example moves those gates together to hold the first transition at the reservoir. Separate reservoir gates are tied and the SET sensor is represented by a biased metal. The fixed-number island still uses an orbital multiplicity, without resolving individual spin and valley occupations. Spin-orbit coupling, orbital magnetic effects, spin dynamics, microscopic exchange integrals and cotunnelling remain open. Charge stability uses the localized ground orbital on each site and neglects coherent many-body mixing. Sequential transport omits lifetime broadening and excited-state relaxation dynamics.
 

@@ -21,6 +21,8 @@ pub struct TransientControls {
 pub struct Spectrum {
     pub frequency: f64,
     #[serde(skip_serializing_if="Option::is_none")]
+    pub optical_response:Option<Vec<Complex>>,
+    #[serde(skip_serializing_if="Option::is_none")]
     pub noise: Option<noise::Noise>,
     pub y: Vec<Vec<Complex>>,
     /// Gauss-law electrode charge divided by the applied small-signal voltage.
@@ -222,7 +224,7 @@ impl Simulation {
         // Newton roundoff in those levels would stamp spurious drift sources.
         let mut reservoirs=self.device.contacts.iter().zip(&self.bias)
             .filter(|(c,_)|c.barrier.is_none()).map(|(_,v)|*v);
-        let equilibrium=reservoirs.next().filter(|v|reservoirs.all(|w|w==*v) &&
+        let equilibrium=reservoirs.next().filter(|v|(self.log_pairs.is_empty() || !self.log_light.is_finite()) && reservoirs.all(|w|w==*v) &&
             (0..2).all(|c|self.solved[c] || self.bias[self.reference[c]]==*v));
         if let Some(v)=equilibrium {for phi in &mut self.state.phi {phi.fill(v);}}
         self.refresh_mobility();
@@ -246,7 +248,7 @@ impl Simulation {
             let net=self.ac_network(&pop,iw,traps);
             let mut units=vec![0.;n+count];
             let fields=net.solve(&lift,&units,false,&mut symbolic)?;
-            let mut result=Spectrum {frequency,y:net.admittance(&fields),noise:None,
+            let mut result=Spectrum {frequency,optical_response:None,y:net.admittance(&fields),noise:None,
                 charge_response:vec![vec![Complex::default();count];count]};
             for drive in 0..count {
                 let (x,lift)=fields.voltage(drive);
@@ -259,7 +261,7 @@ impl Simulation {
                 }
             }
             drop(fields);
-            if let Some(cfg)=&self.controls.noise {
+            if self.controls.noise.is_some() || !self.log_pairs.is_empty() {
                 let start=std::time::Instant::now();
                 // Solve for charge-conjugate Poisson weights and current-
                 // conjugate carrier weights. Under bias the physical Poisson
@@ -274,7 +276,19 @@ impl Simulation {
                     }
                 }
                 let weight=net.solve(&lift,&units,true,&mut symbolic)?;
-                result.noise=Some(self.terminal_noise(cfg,&result,&weight,&pop,equilibrium.is_some() && !controlled)?);
+                if !self.log_pairs.is_empty() {
+                    let mut response=vec![Complex::default();count];
+                    for (i,&pairs) in self.log_pairs.iter().enumerate() {
+                        if self.phi_index[i]==NONE {continue;}
+                        let cols=self.columns[i];
+                        let current=(pairs+(Q*self.device.width).ln()).exp();
+                        for (k,h) in response.iter_mut().enumerate() {*h+=current*weight.drop(k,cols[1],cols[2]);}
+                    }
+                    result.optical_response=Some(response);
+                }
+                if let Some(cfg)=&self.controls.noise {
+                    result.noise=Some(self.terminal_noise(cfg,&result,&weight,&pop,equilibrium.is_some() && !controlled)?);
+                }
                 noise_seconds+=start.elapsed().as_secs_f64();
             }
             Ok(result)
@@ -334,6 +348,7 @@ impl Simulation {
         self.state.clone_from(&old.state);
         self.bias.clone_from_slice(bias);
         self.hold_contacts();
+        if !self.log_pairs.is_empty() {self.seed_generated_carriers(h.min(1e-12));}
 
         let mut polished = false;
         for _ in 0..self.controls.max_iterations.min(80) {
@@ -516,7 +531,10 @@ impl Simulation {
         let mut old = History { state:sim.state.clone(),pop:sim.populations(),charge:sim.contact_charges(),h:0.,displacement:zeros.clone(),injection:zeros.clone(),injected:zeros.clone(),transferred:zeros.clone() };
         let mut time = 0.0;
         let mut trace = vec![TimePoint { time,bias:sim.bias.clone(),charge:old.charge.clone(),current:self.terminals().iter().map(|t|t.current).collect(),injected:zeros.clone(),transferred:zeros }];
-        for bias in levels {
+        let light=self.controls.light.as_ref();
+        ensure!(light.is_none_or(|l|l.levels.is_empty() || l.levels.len()==levels.len()),
+            "transient light levels need one entry per bias after the initial DC point");
+        for (plateau,bias) in levels.iter().enumerate() {
             ensure!(bias.len()==self.bias.len() && bias.iter().all(|v| v.is_finite()),"invalid transient bias");
             let end = time+controls.duration;
             ensure!(end.is_finite() && end>time,"transient end time is outside floating-point resolution");
@@ -539,11 +557,15 @@ impl Simulation {
             h = h.max(time.next_up()-time);
             let mut retries = 0;
             while time < end {
+                if let Some(s)=light.and_then(|l|l.sine.as_ref()) {h=h.min(1./(32.*s.frequency));}
                 h = h.min(end-time);
                 ensure!(time+h>time,"transient step is below floating-point resolution at {time} s");
                 let attempt = (|| -> Result<_> {
+                    if let Some(l)=light {sim.log_light=l.scale(plateau,time+h).ln();}
                     let full = sim.time_step(&mut solver,&old,older.as_ref(),h,bias)?;
+                    if let Some(l)=light {sim.log_light=l.scale(plateau,time+h/2.).ln();}
                     let (half,_) = sim.time_step(&mut solver,&old,older.as_ref(),h/2.,bias)?;
+                    if let Some(l)=light {sim.log_light=l.scale(plateau,time+h).ln();}
                     let (fine,_) = sim.time_step(&mut solver,&half,Some(&old),h/2.,bias)?;
                     let a = &full.0.state;
                     let b = &fine.state;

@@ -101,6 +101,7 @@ impl Simulation {
             nodes:if cfg.spatial { vec![matrix.clone();self.device.nodes()] } else { vec![] },
             sources:["electron_diffusion","hole_diffusion","bulk_recombination","interface_traps","band_edge_traps","oxide_traps"]
                 .map(|k|(k,matrix.clone())).into() };
+        if !self.log_pairs.is_empty() {noise.sources.insert("generation",matrix);}
         for e in self.geometry.edges.iter().filter(|e| e.c_semi>0.) {
             for c in 0..2 {
                 if !self.solved[c] { continue; }
@@ -125,6 +126,14 @@ impl Simulation {
         }
         let times = self.trap_times();
         for (i,p) in pop.iter().enumerate().filter(|(i,_)| self.phi_index[*i]!=NONE) {
+            if let Some(&pairs)=self.log_pairs.get(i) {
+                // One event creates both carriers. Transfer their difference
+                // through the adjoint before taking the squared magnitude.
+                let log_amp=Q.ln()+0.5*((2.*width).ln()+pairs+self.log_light);
+                let cols=self.columns[i];
+                let h:Vec<_>=(0..contacts).map(|k|scaled(fields.drop(k,cols[1],cols[2]),log_amp)).collect();
+                noise.add("generation",&[i],&h);
+            }
             if self.recombines() {
                 let (a,split) = self.recombination_terms(i);
                 let log_amp = 0.5*((2.*width).ln()+a.v+softplus(-split.v));

@@ -158,3 +158,9 @@ if __name__ == "__main__":
                                            "contacts": {"source": contact, "drain": contact, "back": 0}}})
     heat = hot.heat()[0]
     print(f"SOI channel {heat['channel_temperature']:.2f} K at {1e6*heat['joule_power']:.2f} µW")
+
+    junction = [dict(material="si", thickness=2e-5, donors=1e17),
+                dict(material="si", thickness=4e-4),
+                dict(material="si", thickness=2e-5, acceptors=1e17)]
+    photo = device.stack(77., junction, [{"top": .1}], physics={"generation": 1e20})
+    print("77 K illuminated junction current (A/cm²)", photo.current("top")[0])

@@ -304,6 +304,18 @@ class Result:
         self.frequencies()
         return np.asarray([[s["noise"]["gate_referred"] for s in p["spectrum"]] for p in self.points], dtype=float)
 
+    def optical_response(self, contact=None):
+        """Complex terminal current per unit modulation of the generation profile.
+        Axes are bias, frequency and (unless selected) contact. Current is A
+        for a transistor or wire and A/cm² for a stack.
+        """
+        self.frequencies()
+        if any("optical_response" not in s for p in self.points for s in p["spectrum"]):
+            raise ValueError("optical response needs a nonzero generation profile")
+        parts = np.asarray([[s["optical_response"] for s in p["spectrum"]] for p in self.points])
+        response = parts[..., 0] + 1j*parts[..., 1]
+        return response if contact is None else response[..., self.contacts.index(contact)]
+
     def cutoff_frequency(self) -> np.ndarray:
         """Short-circuit current-gain unity crossing, Hz. NaN outside the sampled band."""
         self.frequencies()

@@ -25,6 +25,7 @@ pub mod calibrate;
 pub mod device;
 pub mod dual;
 pub mod extract;
+pub mod generation;
 pub mod material;
 pub mod mobility;
 pub mod solve;

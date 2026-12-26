@@ -844,3 +844,24 @@ fn a_volume_bar_has_the_nyquist_noise_of_its_physical_cross_section() {
         }
     }
 }
+
+#[test]
+fn an_illuminated_neutral_bar_stores_pairs_for_the_minority_lifetime() {
+    use electronsim_device::generation::Generation;
+    let rate=1e18;
+    let lifetime=1e-8;
+    let slab=stack(vec![layer("si",1e-2,0.,1e16)],"top","bottom");
+    let mut densities=Vec::new();
+    for generation in [None,Some(Generation::Uniform(rate))] {
+        let physics=Physics {generation,recombination:true,electron_lifetime:lifetime,hole_lifetime:lifetime,..textbook()};
+        let mut sim=Simulation::new(slab.build().unwrap(),Material::silicon(300.,&physics).unwrap(),Controls::default()).unwrap();
+        sim.solve(&[0.,0.]).unwrap();
+        let mid=sim.device.ny()/2*2;
+        densities.push(sim.ln_densities().map(|v|v[mid].exp()));
+    }
+    for c in 0..2 {
+        let excess=densities[1][c]-densities[0][c];
+        eprintln!("carrier {c}: center excess {excess:.8e} cm^-3, G tau {:.8e}",rate*lifetime);
+        assert!((excess/(rate*lifetime)-1.).abs()<0.002);
+    }
+}

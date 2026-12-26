@@ -137,7 +137,7 @@ pub fn planned_device_bytes(spec:&Spec) -> Result<u64> {
     if let Structure::Wire(w)=&spec.structure {
         // The warm, single-carrier DC matrix couples a node to itself and
         // its six neighbors. Cold mobility derivatives add further columns.
-        if spec.temperature>=10. && controls.carriers.as_deref().is_none_or(|c|c=="n" || c=="p")
+        if spec.physics.generation.is_none() && spec.temperature>=10. && controls.carriers.as_deref().is_none_or(|c|c=="n" || c=="p")
             && !controls.capacitance && (1..=16).contains(&controls.patch_size) && controls.device.starts_with("vulkan:") {
             controls.check_volume(spec.physics.quantum)?;
             Material::silicon(spec.temperature,&spec.physics)?;

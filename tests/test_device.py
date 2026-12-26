@@ -1262,3 +1262,41 @@ def test_dot_offset_uses_one_equilibrium_charge_transition():
         device.calibrate_dot_offset(4.2,bias,transition=1,bracket=(-.2,-.1),**opts)
     with pytest.raises(ValueError,match="reservoir"):
         device.calibrate_dot_offset(4.2,dict(bias,drain=.01),transition=1,bracket=(-.2,.4),**opts)
+
+
+def test_light_enters_both_carrier_equations_at_cryogenic_temperatures():
+    layers = [dict(material="si", thickness=d, donors=max(n,0), acceptors=max(-n,0))
+              for d,n in [(2e-5,1e17),(4e-4,0.),(2e-5,-1e17)]]
+    for t in (300.,77.,4.2):
+        result = device.stack(t, layers, [dict(top=.1)], physics=dict(TEXTBOOK, generation=1e20, recombination=True))
+        assert result.points[0]["effort"]["retries"] == 0
+        np.testing.assert_allclose(result.current("top"), Q*1e20*4.2e-4, rtol=.01)
+        np.testing.assert_allclose(result.current("bottom"), -result.current("top"), rtol=1e-6)
+
+
+def test_light_profiles_share_the_same_conserved_pair_rate():
+    layers = [dict(material="si",thickness=1e-4,**{dop:1e16}) for dop in ("donors","acceptors")]
+    def run(g):
+        return device.stack(300,layers,[dict(top=.2)],physics=dict(TEXTBOOK,generation=g))
+    uniform = run(1e20)
+    count = math.prod(uniform.grid)
+    for source in [dict(regions=[dict(rate=1e20,y=[0,2e-4])]),
+                   dict(profile=dict(values=[1e20]*count)),
+                   dict(profile=dict(axes=[[0,1],[0,2e-4]],values=[1e20]*4))]:
+        np.testing.assert_allclose(run(source).current("top"),uniform.current("top"),rtol=2e-8)
+    with pytest.raises(RuntimeError,match="axes must increase and cover"):
+        run(dict(profile=dict(axes=[[0,.5],[0,2e-4]],values=[1]*4)))
+
+
+def test_illuminated_junction_noise_and_modulated_current_use_the_pair_transfer():
+    layers = [dict(material="si", thickness=d, donors=max(n,0), acceptors=max(-n,0))
+              for d,n in [(2e-5,1e17),(4e-4,0.),(2e-5,-1e17)]]
+    bias = [dict(top=.15)]
+    def point(scale, controls):
+        return device.stack(300,layers,bias,physics=dict(TEXTBOOK,generation=scale*1e20,recombination=True),controls=controls)
+    r = point(1., dict(noise={},frequencies=[100.,1e10]))
+    derivative = (point(1.01,{}).current("top")-point(.99,{}).current("top"))/.02
+    np.testing.assert_allclose(r.optical_response("top")[:,0],derivative,rtol=2e-5)
+    np.testing.assert_allclose(r.noise("top")[:,0].real,2*Q*abs(r.current("top")),rtol=.02)
+    assert r.noise("top",source="generation")[0,0].real > 0
+    assert abs(r.optical_response("top")[0,1]) < abs(derivative[0])/2

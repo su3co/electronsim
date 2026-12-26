@@ -78,6 +78,7 @@ pub struct Controls {
     pub device:String,
     pub patch_size:usize,
     pub profile:bool,
+    pub light:Option<crate::generation::Light>,
     /// Report quasi-static differential contact charges at each requested bias.
     pub capacitance: bool,
     pub frequencies: Vec<f64>,
@@ -106,7 +107,7 @@ impl Controls {
 
 impl Default for Controls {
     fn default() -> Controls {
-        Controls { device:"auto".into(),patch_size:8,linear_solver:LinearSolver::Auto,profile:false,carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
+        Controls { device:"auto".into(),patch_size:8,linear_solver:LinearSolver::Auto,profile:false,light:None,carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
     }
 }
 
@@ -353,6 +354,9 @@ pub struct Simulation {
     sheet_reservoir:bool,
     fixed_electrons:Vec<f64>,
     fixed_interface_charge:f64,
+    log_pairs:Vec<f64>,
+    log_light:f64,
+    seed_light:bool,
     pub heat: Option<thermal::Heat>,
     pub controls: Controls,
     /// The carriers solved (electrons, holes).
@@ -411,6 +415,12 @@ impl Simulation {
             bail!("this build has no Vulkan volume support, build with --features vulkan");
         }
         let geometry = device.geometry(material.eps);
+        let log_pairs=if let Some(g)=&material.physics.generation {g.log_pairs(&device,&geometry,material.t)?} else {Vec::new()};
+        if let Some(light)=&controls.light {
+            light.check()?;
+            anyhow::ensure!(material.physics.generation.is_some(),"light controls require a generation profile");
+        }
+        let log_light=controls.light.as_ref().map_or(0.,|light|light.dc.ln());
         let nn = device.nodes();
         let mut contact_of = vec![NONE; nn];
         for (k, c) in device.contacts.iter().enumerate() {
@@ -445,6 +455,10 @@ impl Simulation {
             && device.contacts.iter().any(|c| c.barrier.is_none() && Some(&c.name) == device.reference[0].as_ref());
         let solved = if single_reservoir && !dynamic { [false; 2] }
             else if single_reservoir && controls.carriers.is_none() { [true; 2] } else { solved };
+        let solved=if log_pairs.is_empty() {solved} else {
+            anyhow::ensure!(controls.carriers.as_deref().is_none_or(|s|s=="np" || s=="pn"),"pair generation requires both carriers");
+            [true;2]
+        };
         let level = [
             (0..nn).map(|i| material.level(Carrier::Electron, device.donors[i]).unwrap_or(f64::NAN)).collect::<Vec<_>>(),
             (0..nn).map(|i| material.level(Carrier::Hole, device.acceptors[i]).unwrap_or(f64::NAN)).collect::<Vec<_>>(),
@@ -497,6 +511,7 @@ impl Simulation {
             }
         }
         let mut sim = Simulation {
+            seed_light:!log_pairs.is_empty(),log_pairs,log_light,
             selected_device:controls.device.clone(),device_reason,interpolated:false,trace_steps:std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some(),
             step_profiles:vec![],neutral_seconds:0.,mobility_table_seconds:0.,
             state: State { psi: vec![0.0; nn], phi: [vec![0.0; nn], vec![0.0; nn]] },
@@ -1192,6 +1207,7 @@ impl Simulation {
                             }
                         }
                     }
+                    for (scale,&pairs) in top.iter_mut().zip(&self.log_pairs) {*scale=scale.max(pairs+self.log_light);}
                     top
                 }
             };
@@ -1242,6 +1258,10 @@ impl Simulation {
                         for j in 0..3 { stamp!(at + k, self.columns[i][j], d(j)); }
                     }
                 }
+            }
+            for (i,&pairs) in self.log_pairs.iter().enumerate() {
+                let row=self.phi_index[i];
+                if row!=NONE {r[at+row]-=(pairs+self.log_light-top[i]).exp();}
             }
             tops[carrier] = top;
         }
@@ -1489,6 +1509,7 @@ impl Simulation {
                 }
             }
         }
+        for (scale,&pairs) in top.iter_mut().zip(&self.log_pairs) {*scale=scale.max(pairs+self.log_light);}
         let stamps = &mut self.continuity[carrier];
         stamps.begin();
         let mut r = vec![0.0; stamps.pattern.n];
@@ -1516,6 +1537,10 @@ impl Simulation {
                     r[k] += (lost[i].1 - top[i]).exp();
                 }
             }
+        }
+        for (i,&pairs) in self.log_pairs.iter().enumerate() {
+            let row=self.phi_index[i];
+            if row!=NONE {r[row]+=(pairs+self.log_light-top[i]).exp();}
         }
         stamps.record_assembly(start,true);
         stamps.solve(&mut r)?;
@@ -1585,8 +1610,30 @@ impl Simulation {
         bail!("the normal subbands did not settle with the electrostatic potential")
     }
 
+    // In cold dark silicon a minority population can be thousands of log
+    // units below the illuminated solution. Seed the first nonlinear iterate
+    // in log density. The residual and the accepted state have no floor.
+    fn seed_generated_carriers(&mut self, residence:f64) {
+        if !self.log_light.is_finite() {return;}
+        let m=&self.material;
+        for (i,&pairs) in self.log_pairs.iter().enumerate() {
+            if self.phi_index[i]==NONE || !pairs.is_finite() {continue;}
+            let log_density=pairs+self.log_light+residence.ln()-self.geometry.area[i].ln();
+            for c in 0..2 {
+                let sign=if c==0 {1.} else {-1.};
+                let edge=if c==0 {0.} else {m.gap};
+                let eta=(sign*(self.state.psi[i]-self.state.phi[c][i])-edge-self.shift[i][c])/m.vt;
+                let target=log_density-m.ln_states[c];
+                if m.mobile[c].eval(eta).0<target-8. {
+                    self.state.phi[c][i]=self.state.psi[i]-sign*(m.mobile[c].inverse(target,eta)*m.vt+edge+self.shift[i][c]);
+                }
+            }
+        }
+    }
+
     fn settle_transport(&mut self) -> Result<usize> {
         self.solve_poisson()?;
+        if std::mem::take(&mut self.seed_light) {self.seed_generated_carriers(1e-12);}
         if !(self.solved[0] || self.solved[1]) {
             return Ok(1);
         }
@@ -1612,6 +1659,7 @@ impl Simulation {
     // Keep the previous guess at a turn or a long jump. Limit Fermi
     // voltages to the contact range to preserve the passive boundaries.
     fn predict(&mut self, target: &[f64]) -> bool {
+        if !self.log_pairs.is_empty() {return false;} // illuminated Fermi levels can exceed the contact voltages
         let Some((older, state)) = &self.previous else { return false };
         let mut ratio = None;
         for ((v, u), to) in self.bias.iter().zip(older).zip(target) {
@@ -1937,6 +1985,11 @@ impl Simulation {
                             let (ln, m) = self.flux(c, e);
                             terms.push((ln.v, if inside[c][e.a] { charge * m.v } else { -charge * m.v }));
                         }
+                    }
+                }
+                for (i,&pairs) in self.log_pairs.iter().enumerate() {
+                    if pairs.is_finite() && self.log_light.is_finite() && self.phi_index[i]!=NONE && inside[0][i]!=inside[1][i] {
+                        terms.push((pairs+self.log_light,if inside[0][i] {1.} else {-1.}));
                     }
                 }
                 if both {
