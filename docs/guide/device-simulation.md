@@ -1263,7 +1263,20 @@ For the Hubbard exchange, the (1,1) triplet defines zero energy. The singlet bas
 
 ## What was checked
 
-In `examples/cryo_dot.py threshold` the Angus 30→31 transition at 1.20 V fixes the common offset near +0.54724 V. The solved addition energy is 5.852 meV and the plunger response is 0.491. The contact total rises from 26.42 to 27.38 aF against about 40 aF measured. Near 1.24 V the predicted peak period is 11.67 mV against 14.26 mV measured. Following that same N=34 pair under a ±50 mV offset perturbation gives 11.48–11.94 mV while its position moves. At the fixed 1.24 V experimental gate, the period is 11.62 mV for N=41 at −50 mV and 12.31 mV for N=27 at +50 mV. Assuming 25 or 35 electrons at calibration gives 11.97 or 11.57 mV near 1.24 V. Lim's first transition at approximately 1.193 V fixes +0.86391 V. At the measured second transition near 1.349 V the calculated μ₂ is still −33.44 meV. The predicted first two peak spacings are 52.1 and 39.6 mV against 155.8 and 83.7 mV in Fig. 1c. Using the common offset improves the addition energies at the two reported gates from 20.04 and 14.88 to 16.44 and 13.19 meV. The diamond tips give 8.41–10.80 and 4.69–5.40 meV. [Angus et al.](https://doi.org/10.1021/nl070949k) · [Lim et al.](https://doi.org/10.1088/0957-4484/22/33/335704)
+In `examples/cryo_dot.py threshold` the Angus 30→31 transition at 1.20 V fixes the common offset at +0.54724 V. At that bias the addition energy is 5.852 meV, the plunger response is 0.491 and the contact total rises from 26.42 to 27.38 aF against about 40 aF measured. Lim's first transition near 1.193 V fixes +0.86391 V. At the measured second transition near 1.349 V the calculated μ₂ is −33.44 meV. The uncalibrated addition energies at Lim’s two gates were 20.04 and 14.88 meV.
+
+The table compares the calibrated geometry with the measured diamonds. Model peak spacings come from independent transitions in plunger voltage. Experimental lever arms and total capacitances use both diamond tips. The biased lead is the source. The remaining contacts contribute the difference between the total, plunger and biased lead. [Angus et al.](https://doi.org/10.1021/nl070949k) · [Lim et al.](https://doi.org/10.1088/0957-4484/22/33/335704)
+
+| Diamond | Addition (meV) | Plunger lever arm | Plunger (aF) | Biased lead (aF) | Total (aF) | Period (mV) |
+|---|---:|---:|---:|---:|---:|---:|
+| Angus near 1.24 V, model | 5.69 | 0.488 | 13.73 | 2.52 | 28.15 | 11.67 |
+| Angus near 1.24 V, measured | 3.37–3.50 | 0.237–0.245 | 11.24 | 6.55–6.78 | 45.82–47.48 | 14.26 |
+| Lim first, model | 16.441 | 0.312 | 3.045 | 1.569 | 9.745 | 52.11 |
+| Lim first, measured | 8.41–10.80 | 0.054–0.069 | 1.03 | 4.27–4.87 | 14.84–19.06 | 155.81 |
+| Lim second, model | 13.195 | 0.317 | 3.882 | 1.987 | 12.235 | 39.59 |
+| Lim second, measured | 4.69–5.40 | 0.056–0.064 | 1.91 | 9.49–9.89 | 29.68–34.16 | 83.72 |
+
+At the fixed 1.24 V experimental gate, changing the Angus offset by −50 or +50 mV gives 11.62 mV for N=41 and 12.31 mV for N=27. Following the original N=34 pair as it moves gives 11.48 and 11.94 mV. Assuming 25 or 35 electrons at calibration gives 11.97 or 11.57 mV near 1.24 V.
 
 `python examples/cryo_dot.py yang-threshold` sets all six metal voltages to 0.625 V for the first-electron threshold. A common correction of +0.52047 V gives a residual of −0.0052 meV. With the other metals held at threshold the first addition costs 11.55 meV, the plunger response is 0.1725 and the first period is 61.50 mV. Yang report a plunger response near 0.16 and roughly 20 meV for the first addition at a different barrier setting. For spectroscopy, compensating B and C1 together gives a calculated silicon field of 25.37–45.87 MV/m and an orbital valley gap of 2.042–3.807 meV over the measured plunger sweep. The calculated slope is 2.721 meV/V against 0.653 from the measured markers. The unknown experimental gate trajectories and the flat-interface approximation both affect this comparison. [Yang et al., Fig. 1, Fig. 4 and Supplementary Notes 1 and 4](https://arxiv.org/abs/1302.0983)
 
