@@ -14,7 +14,8 @@ cryo_joint_lengths.py with the process kit and calibrated warm sections.
 For confined electron orbitals run cryo_dot.py harmonic. Its maps command draws
 the double-dot charge configurations and single-dot transport diamonds. Run
 cryo_dot.py measured for gate stacks and contact capacitances, and cryo_dot.py island for charge relaxation.
-Use device.calibrate_dot_offset for a common gate work-function correction from one charge transition.
+Run cryo_dot.py threshold --dot lim for peak spacings after fitting one charge transition.
+Run cryo_dot.py yang-threshold for spectroscopy with a calculated silicon field.
 Use cryo_dot.py capacitance to isolate reservoir, boundary and gate geometry changes.
 Its valley case compares interface-derived splittings with Yang et al.’s gate sweep.
 Its rotated and refinement cases check the orbital and barrier meshes. The spin

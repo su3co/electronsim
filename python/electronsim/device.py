@@ -481,6 +481,7 @@ def _bracketed_transition(residual, bracket, tolerance):
     if not (np.isfinite([lo, hi, tolerance]).all() and lo < hi and tolerance > 0):
         raise ValueError("supply an increasing finite voltage bracket and a positive energy tolerance")
     a, b = residual(lo), residual(hi)
+    bisect = False
     for _ in range(64):
         if abs(a) <= tolerance:
             return lo
@@ -489,10 +490,12 @@ def _bracketed_transition(residual, bracket, tolerance):
         if not np.isfinite([a,b]).all() or (a < 0) == (b < 0):
             raise ValueError("the voltage bracket must straddle the charge transition")
         x = lo - a * (hi - lo) / (b - a)
-        # Bisect if a secant makes little progress at a saturated endpoint.
-        if min(x-lo,hi-x) < .005*(hi-lo):
+        # A root close to one end can be a good secant. Bisect only after
+        # poor residual improvement or if roundoff reproduces an endpoint.
+        if bisect or not lo < x < hi:
             x = (lo+hi)/2
         y = residual(x)
+        bisect = abs(y) >= .8*min(abs(a),abs(b))
         if (y < 0) == (a < 0):
             lo,a = x,y
         else:

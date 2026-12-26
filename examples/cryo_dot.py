@@ -370,7 +370,7 @@ def spin_spectrum():
         assert abs(peak-predicted)<.05*kt
 
 
-def valley_sweep():
+def yang_markers():
     # Yang et al., Nat. Commun. 4, 2069 (2013), Fig. 4c. Coordinates
     # are the centres of the markers in the 1600-pixel-high arXiv page.
     px = np.array([489,518,544,568,595,619,631,643,657,674,695,720,743,766])
@@ -378,6 +378,11 @@ def valley_sweep():
     field = 27.+(px-520)*3/(775-520)      # MV/m, authors' TCAD axis
     measured = .4+(552-py)*.4/(552-335)   # meV, measured left axis
     gate = 1.4+(px-487)*.6/(744-487)
+    return gate,measured,field
+
+
+def valley_sweep():
+    gate,measured,field = yang_markers()
     # Flat triangular inversion layer with the reported ~8 meV lateral
     # shell spacing. For a uniform vertical field lateral shape factors out.
     lateral = np.linspace(-30.,30.,11)*1e-7
@@ -394,6 +399,115 @@ def valley_sweep():
         print(f"Slopes ({unit}): calculated {np.polyfit(axis,calculated,1)[0]:.5f}, "
               f"measured markers {np.polyfit(axis,measured,1)[0]:.5f}")
     print("Published measured gate slope 0.640 meV/V. No fitted offset.")
+
+
+def threshold_predictions(name, occupancy, offset_delta=0., offset=None):
+    """Fit a single transition, then re-solve both sides of each diamond."""
+    angus = name == "angus"
+    opts = angus_structure() if angus else lim_structure()
+    opts.pop("island",None)
+    opts["states"] = max(3,occupancy//4+1) if angus else 3
+    # Lim Fig. 1c. x=54 is 1 V, with 430 pixels per volt.
+    first,second = (1+(x-54)/430 for x in [137,204])
+    gate = 1.2 if angus else first
+    fixed = dict(barrier_left=.43,barrier_right=.37) if angus else dict(
+        barrier_left=.78,barrier_right=.74,lead_left=2.45,lead_right=2.45)
+    if offset is None:
+        offset = device.calibrate_dot_offset(.1,dict(fixed,plunger=gate),
+            transition=occupancy+1 if angus else 1,
+            bracket=(.40,.75) if angus else (.75,.92),**opts)
+    print(f"{name} common offset {offset:.8f} V, perturbation {offset_delta:+.3f} V",flush=True)
+
+    def point(n,v):
+        return device.quantum_dot(.1,[dict(fixed,plunger=v)],flatband_offset=offset+offset_delta,
+            **dict(opts,states=max(3,n//4+1)),island=dict(electrons=n,adaptive_basis=True))
+
+    cases = [(occupancy,gate),(occupancy+4,1.24)] if angus else [(1,first),(2,second)]
+    for n,v in cases:
+        r = point(n,v)
+        mus = np.diff(r.island_total_energies()[0])
+        if not angus and n==2:
+            mus[1] += .00010  # independent measured third-electron valley offset
+        alpha = r.island_lever_arms("plunger")[0]
+        print(f"N={n} at {v:.6f} V: μ in meV {1000*mus}, addition {1000*np.diff(mus)[0]:.6f} meV, "
+              f"projected plunger response {alpha:.6f}",flush=True)
+        print_capacitances(r,island=True)
+        peaks = []
+        for i,mu in enumerate(mus):
+            # Use the tangent only as an initial guess. The peak itself is
+            # determined by independently solved energies at its own voltage.
+            trial,error,lever = v,mu,alpha
+            for _ in range(12):
+                if abs(error)<8e-6:
+                    break
+                previous,old_error = trial,error
+                trial += error/lever
+                now = point(n,trial)
+                error = np.diff(now.island_total_energies()[0])[i]
+                if not angus and n==2 and i==1:
+                    error += .00010
+                lever = (old_error-error)/(trial-previous)
+            else:
+                raise RuntimeError("Coulomb peak did not converge")
+            peaks.append(trial)
+        print(f"Peaks {peaks[0]:.6f} and {peaks[1]:.6f} V, spacing {1000*(peaks[1]-peaks[0]):.4f} mV",flush=True)
+
+
+def yang_structure(dy):
+    # Fig. 1a,c and Supplementary Fig. S2. The reduced footprint models B,
+    # P and C2 in sequence; the C1 arms confine the two ends of P.
+    nm = 1e-7
+    pads = [gate_patch("plunger",[-12.5,12.5],30),
+            gate_patch("b",[-39,-14]),gate_patch("c2",[14,39]),
+            gate_patch("reservoir",[-57,-41]),gate_patch("sensor",[41,57])]
+    for z1,z2 in [(-26,-16),(16,26)]:
+        pads.append(dict(name="c1",x=[-13*nm,13*nm],z=[z1*nm,z2*nm]))
+    return dict(gate_layers=[dict(material="sio2",thickness=8*nm,gates=pads)],
+                plunger_length=25*nm,barrier_length=27.5*nm,lead_length=17*nm,
+                gap=0.,gate_width=30*nm,margin=11*nm,depth=16*nm,
+                spacing=4*nm,vertical_spacing=dy*nm,states=1,reservoir="sheet",
+                interface_valleys=True)
+
+
+def yang_threshold_sweep(dy=1., offset_delta=0.):
+    opts = yang_structure(dy)
+    tied = dict.fromkeys(["plunger","b","c1","c2","reservoir","sensor"],.625)
+    offset = device.calibrate_dot_offset(.1,tied,transition=1,bracket=(.25,.75),**opts)
+    def solve(bias,delta=0.):
+        return device.quantum_dot(.1,[bias],flatband_offset=offset+delta,**opts)
+    print(f"Yang all gates .625 V: offset {offset:.8f} V, μ1 {1000*solve(tied).levels()[0,0]:.6f} meV",flush=True)
+    # The paper varies B and C1 to compensate P without publishing the
+    # two waveforms. Tie their increments to follow the first transition.
+    gate,measured,_ = yang_markers()
+    gaps = []
+    fields = []
+    comp = .2
+    for v,obs in zip(gate,measured):
+        for _ in range(24):
+            b = dict(plunger=v,b=comp,c1=comp,c2=.2,reservoir=2.4,sensor=1.3)
+            r = solve(b,offset_delta)
+            mu = r.levels()[0,0]
+            if abs(mu)<.00001:
+                break
+            lever = sum(r.lever_arms(g)[0,0] for g in ("b","c1"))
+            comp += np.clip(mu/lever,-.6,.6)
+        else:
+            raise RuntimeError(f"Yang compensation failed at {v} V, residual {mu} eV")
+        x,y,z = r.axes
+        j = np.flatnonzero(y==0.)[0]
+        psi = r.potential()[0]
+        field = (psi[:,j,:]-psi[:,j+1,:])/(y[j+1]-y[j])*1e-4
+        # Marginal probability in x,z supplies the averaging area, including
+        # the nonuniform control volumes in the hard-wall orbital solver.
+        orbital = r.points[0]["orbitals"]
+        prob = np.zeros_like(psi)
+        prob.ravel()[orbital["nodes"]] = np.square(orbital["amplitudes"][0])*orbital["volumes"]
+        fields.append(np.sum(field*prob.sum(axis=1)))
+        gaps.append(1000*r.valley_splittings()[0,0])
+        print(f"Vp {v:.5f} V, B/C1 {comp:.5f} V, μ1 {mu*1000:.5f} meV, "
+              f"field {fields[-1]:.5f} MV/m, splitting {gaps[-1]:.5f} vs {obs:.5f} meV",flush=True)
+    print(f"Calculated / digitized slopes {np.polyfit(gate,gaps,1)[0]:.6f} / "
+          f"{np.polyfit(gate,measured,1)[0]:.6f} meV/V")
 
 
 def exchange_sweep():
@@ -451,12 +565,16 @@ def plot_maps(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=["harmonic","rotated","splitting","cost","barrier","refinement","measured","capacitance","island","stability","transport","diamonds","spin","valley","exchange","maps"])
+    parser.add_argument("case", choices=["harmonic","rotated","splitting","cost","barrier","refinement","measured","capacitance","island","stability","transport","diamonds","spin","valley","threshold","yang-threshold","exchange","maps"])
     parser.add_argument("--mesh", type=int, nargs="+")
     parser.add_argument("--angus-states", type=int, help="initial Angus basis (8 for measured, 64 for capacitance controls)")
     parser.add_argument("--control", choices=["bulk","sheet","loaded","bulk-loaded","wall","reach","near","profile",
                         "metal","coat","matched-grid","corrected"], default="corrected", help="contact capacitance control")
     parser.add_argument("--output", default="cryo_dot.png", help="figure path for maps (requires matplotlib)")
+    parser.add_argument("--dot", choices=["angus","lim"], default="angus", help="device for threshold predictions")
+    parser.add_argument("--occupancy", type=int, choices=[25,30,35], default=30, help="Angus occupancy at 1.20 V")
+    parser.add_argument("--flatband-offset", type=float, help="use a previously calibrated offset for threshold predictions (V)")
+    parser.add_argument("--offset-delta", type=float, default=0., help="perturb the calibrated offset by this many volts")
     args = parser.parse_args()
     if args.case in ("harmonic","rotated"):
         coupled = args.case == "rotated"
@@ -474,6 +592,10 @@ def main():
         plot_maps(args.output)
     elif args.case == "spin":
         spin_spectrum()
+    elif args.case == "threshold":
+        threshold_predictions(args.dot,args.occupancy,args.offset_delta,args.flatband_offset)
+    elif args.case == "yang-threshold":
+        yang_threshold_sweep(offset_delta=args.offset_delta)
     elif args.case == "valley":
         valley_sweep()
     elif args.case == "exchange":
