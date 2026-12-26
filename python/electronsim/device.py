@@ -311,11 +311,12 @@ class Result:
 
     def transient(self) -> dict:
         """Accepted time steps and terminal arrays in contact order. Time in s, current in
-        A and charge and cumulative transferred charge in C (per cm² for a stack)."""
+        A and charge in C (per cm² for a stack). At each terminal transferred
+        charge is the Gauss charge change plus cumulative reservoir injection."""
         if self._transient is None:
             raise ValueError("request time evolution with controls.transient")
         return {key: np.asarray([p[key] for p in self._transient])
-                for key in ("time", "bias", "charge", "current", "transferred")}
+                for key in ("time", "bias", "charge", "current", "transferred", "injected")}
 
     def _carrier_values(self, key: str, carrier: str) -> np.ndarray:
         if carrier not in ("electron", "hole"):

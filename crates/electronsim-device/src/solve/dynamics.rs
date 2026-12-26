@@ -292,7 +292,18 @@ pub struct TimePoint {
     pub charge: Vec<f64>,
     pub current: Vec<f64>,
     pub transferred: Vec<f64>,
+    /// Integrated charge entering through conducting reservoirs, in contact order.
+    pub injected: Vec<f64>,
 }
+
+#[derive(Clone,Debug,Serialize)]
+pub struct TransientProfile {
+    pub device:String,
+    #[serde(skip_serializing_if="Option::is_none")] pub device_reason:Option<String>,
+    pub seconds:f64, pub accepted_steps:usize, pub rejected_steps:usize, pub linear:LinearProfile,
+}
+
+struct TimeSolver {jacobian:SmallSignal, profile:TransientProfile}
 
 struct History {
     state: State,
@@ -300,6 +311,7 @@ struct History {
     charge: Vec<f64>,
     // Integral of the ohmic current over the latest accepted step.
     injection: Vec<f64>,
+    injected: Vec<f64>,
     transferred: Vec<f64>,
     h: f64,
 }
@@ -315,7 +327,7 @@ struct Bdf<'a> {
 }
 
 impl Simulation {
-    fn time_step(&mut self, old: &History, older: Option<&History>, h: f64, bias: &[f64]) -> Result<(History,Vec<f64>)> {
+    fn time_step(&mut self, solver:&mut TimeSolver, old: &History, older: Option<&History>, h: f64, bias: &[f64]) -> Result<(History,Vec<f64>)> {
         let ratio = if older.is_some() { h/old.h } else { 0.0 };
         let rate = (1.0+2.0*ratio)/((1.0+ratio)*h);
         let memory = ratio*ratio/(1.0+2.0*ratio);
@@ -331,11 +343,25 @@ impl Simulation {
             self.time_scales(&mut scales,&pop,rate);
             self.time_scales(&mut scales,&old.pop,rate);
             self.time_scales(&mut scales,&bdf.older.pop,rate);
-            let mut ac = self.small_signal();
-            let (mut residual,_) = self.assemble(true,Some(&scales),Some(&mut ac));
-            self.store_charge(bdf,&scales,&mut pop,&mut ac,&mut residual);
+            let ac=&mut solver.jacobian;
+            ac.matrix.begin();
+            let (mut residual,_) = self.assemble(true,Some(&scales),Some(ac));
+            let start=std::time::Instant::now();
+            self.store_charge(bdf,&scales,&mut pop,ac,&mut residual);
+            ac.matrix.record_assembly(start,true);
+            ac.matrix.profile.newton_iterations+=1;
             residual.iter_mut().for_each(|v| *v = -*v);
-            if !residual.is_empty() { ac.matrix.solve(&mut residual)?; }
+            if !residual.is_empty() && let Err(error)=ac.matrix.solve(&mut residual) {
+                #[cfg(feature="vulkan")]
+                if ac.matrix.budget.is_some() {
+                    solver.profile.device_reason=Some(format!("{}: {error:#}",solver.profile.device));
+                    solver.profile.device="cpu".into();
+                    ac.matrix.reset_to_cpu();
+                    // No Newton update has been applied. Restamp exactly this iterate.
+                    continue;
+                }
+                return Err(error);
+            }
             let max = residual.iter().fold(0.0f64, |a,v| a.max(v.abs()));
             // The terminal flux at a conducting reservoir can be more sensitive
             // to roundoff than the internal potentials. Resolve its last update.
@@ -433,28 +459,56 @@ impl Simulation {
                 }
             }
         }
+        let injected = b.old.injected.iter().zip(&injection).map(|(total,step)| total+step).collect();
         let mut transferred = b.old.transferred.clone();
         let current = (0..bias.len()).map(|k| {
             let delta = charge[k]-b.old.charge[k]+injection[k];
             transferred[k] += delta;
             b.rate*(delta-b.memory*(b.old.charge[k]-b.older.charge[k]+b.old.injection[k]))
         }).collect();
-        (History { state:self.state.clone(), pop, charge, injection, transferred, h },current)
+        (History { state:self.state.clone(), pop, charge, injection, injected, transferred, h },current)
     }
 
     /// Ideal voltage steps following an initial DC operating point. Accepted
     /// steps include the displacement impulse of an abrupt voltage change.
     pub fn transient(&self, levels:&[Vec<f64>], controls:&TransientControls) -> Result<Vec<TimePoint>> {
+        Ok(self.transient_analysis(levels,controls)?.0)
+    }
+
+    pub(crate) fn profiled_transient(&mut self,levels:&[Vec<f64>],controls:&TransientControls) -> Result<(Vec<TimePoint>,TransientProfile)> {
+        let result=self.transient_analysis(levels,controls)?;
+        #[cfg(feature="vulkan")]
+        if self.controls.device!=result.1.device {
+            self.continue_on_cpu(result.1.device_reason.clone().expect("automatic transient fallback"));
+        }
+        Ok(result)
+    }
+
+    fn transient_analysis(&self,levels:&[Vec<f64>],controls:&TransientControls) -> Result<(Vec<TimePoint>,TransientProfile)> {
         self.check_selected_device()?;
-        ensure!(self.device.z.is_empty(), VOLUME_ANALYSES);
+        ensure!(self.empty_dot.is_empty(),"a fixed-occupancy dot has no transient transport equations");
+        let start=std::time::Instant::now();
         ensure!(controls.duration.is_finite() && controls.duration>0.0 && controls.tolerance.is_finite() && controls.tolerance>0.0,
             "transient duration and voltage error tolerance must be positive and finite");
         let mut sim = self.dynamic_copy()?;
         sim.refresh_mobility();
+        // The copy supplies the dynamic carrier unknowns. Share the selected
+        // adapter and its live allocation budget with the original DC system.
+        let mut matrix=Stamps::new(sim.coupled.pattern.n,!self.device.z.is_empty());
+        matrix.groups=sim.coupled.groups.take();
+        #[cfg(feature="vulkan")]
+        {
+            matrix.adapter=self.coupled.adapter.clone();
+            matrix.budget=self.coupled.budget.clone();
+            if matrix.pattern.n==self.coupled.pattern.n {matrix.grid_coordinates=self.coupled.grid_coordinates.clone();}
+        }
+        let mut solver=TimeSolver {jacobian:SmallSignal {lift:vec![],rhs:vec![],matrix},
+            profile:TransientProfile {device:self.selected_device.clone(),device_reason:self.device_reason.clone(),seconds:0.,
+                accepted_steps:0,rejected_steps:0,linear:LinearProfile::default()}};
         let zeros = vec![0.0; self.bias.len()];
-        let mut old = History { state:sim.state.clone(),pop:sim.populations(),charge:sim.contact_charges(),h:0.,injection:zeros.clone(),transferred:zeros.clone() };
+        let mut old = History { state:sim.state.clone(),pop:sim.populations(),charge:sim.contact_charges(),h:0.,injection:zeros.clone(),injected:zeros.clone(),transferred:zeros.clone() };
         let mut time = 0.0;
-        let mut trace = vec![TimePoint { time,bias:sim.bias.clone(),charge:old.charge.clone(),current:self.terminals().iter().map(|t|t.current).collect(),transferred:zeros }];
+        let mut trace = vec![TimePoint { time,bias:sim.bias.clone(),charge:old.charge.clone(),current:self.terminals().iter().map(|t|t.current).collect(),injected:zeros.clone(),transferred:zeros }];
         for bias in levels {
             ensure!(bias.len()==self.bias.len() && bias.iter().all(|v| v.is_finite()),"invalid transient bias");
             let end = time+controls.duration;
@@ -481,9 +535,9 @@ impl Simulation {
                 h = h.min(end-time);
                 ensure!(time+h>time,"transient step is below floating-point resolution at {time} s");
                 let attempt = (|| -> Result<_> {
-                    let full = sim.time_step(&old,older.as_ref(),h,bias)?;
-                    let (half,_) = sim.time_step(&old,older.as_ref(),h/2.,bias)?;
-                    let (fine,_) = sim.time_step(&half,Some(&old),h/2.,bias)?;
+                    let full = sim.time_step(&mut solver,&old,older.as_ref(),h,bias)?;
+                    let (half,_) = sim.time_step(&mut solver,&old,older.as_ref(),h/2.,bias)?;
+                    let (fine,_) = sim.time_step(&mut solver,&half,Some(&old),h/2.,bias)?;
                     let a = &full.0.state;
                     let b = &fine.state;
                     let error = a.psi.iter().zip(&b.psi).chain(a.phi.iter().flatten().zip(b.phi.iter().flatten()))
@@ -495,18 +549,34 @@ impl Simulation {
                     Ok(((next,current),error)) => {
                         retries = 0;
                         time += h;
-                        trace.push(TimePoint { time,bias:bias.clone(),charge:next.charge.clone(),current,transferred:next.transferred.clone() });
+                        trace.push(TimePoint { time,bias:bias.clone(),charge:next.charge.clone(),current,injected:next.injected.clone(),transferred:next.transferred.clone() });
                         older = Some(std::mem::replace(&mut old,next));
-                        h *= (0.9*(controls.tolerance/error).cbrt()).clamp(0.6,2.0);
+                        // Round the proposed growth so roundoff in equivalent meshes
+                        // does not drift into different output times. Each trial still
+                        // passes the original unrounded voltage-error test.
+                        let growth=(0.9*(controls.tolerance/error).cbrt()).clamp(0.6,2.0);
+                        h *= (growth*1024.).round()/1024.;
                     }
                     Err(e) => {
                         h *= 0.5;
+                        solver.profile.rejected_steps+=1;
                         retries += 1;
                         if retries>60 || time+h==time { return Err(e.context(format!("transient at {time} s"))); }
                     }
                 }
             }
         }
-        Ok(trace)
+        solver.profile.accepted_steps=trace.len()-1;
+        solver.profile.linear=solver.jacobian.matrix.profile;
+        #[cfg(feature="vulkan")]
+        if let Some(gpu)=&solver.jacobian.matrix.gpu {
+            let count=gpu.take_fenced_submissions();
+            solver.profile.linear.device_submissions+=count;
+            solver.profile.linear.device_host_waits+=count;
+        }
+        drop(solver.jacobian);
+        drop(sim);
+        solver.profile.seconds=start.elapsed().as_secs_f64();
+        Ok((trace,solver.profile))
     }
 }

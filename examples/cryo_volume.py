@@ -166,6 +166,29 @@ def compare_curves(reference,candidate):
         print(t,"K compared",len(delta),"maximum relative current error",delta.max(),"retries",0)
 
 
+def wire_pulse(spacing,backend,solver,duration=5e-14):
+    """Switch the wire gate from 0.40 to 0.42 V at 10 mV drain."""
+    start=perf_counter()
+    load=os.getloadavg() if hasattr(os,"getloadavg") else None
+    r=device.wire(300.,[dict(gate=.40,drain=.01),dict(gate=.42)],spacing=spacing*1e-7,
+                  controls=dict(device=backend,linear_solver=solver,profile=True,tolerance=1e-10,
+                                transient=dict(duration=duration,tolerance=2e-5)))
+    profile=r.run_profile()["transient"]
+    trace=r.transient()
+    gate=r.contacts.index("gate")
+    balance=trace["transferred"]-trace["injected"]-(trace["charge"]-trace["charge"][0])
+    qscale=abs(trace["transferred"]).max()
+    assert np.max(abs(balance))<1e-11*qscale
+    assert np.max(abs(trace["transferred"].sum(axis=1)))<1e-8*qscale
+    print(json.dumps(dict(grid=r.grid,points=int(np.prod(r.grid)),spacing_nm=spacing,solver=solver,
+                          duration_s=duration,gate_transfer_C=trace["transferred"][-1,gate],
+                          wall_seconds=perf_counter()-start,load_before=load,
+                          load_after=os.getloadavg() if load else None,**profile)),flush=True)
+    if backend.startswith("vulkan:"):
+        assert profile["device"]==backend and profile["linear"]["device_submissions"]>0
+    return r
+
+
 def wire_storage_floor(h,side,basis,banded=True):
     """Necessary total bytes, basis binding and coupled LU bytes for this wire."""
     nx=1+2*int(12/h)+int(30/h)
@@ -281,7 +304,7 @@ def cost(target,solver,backend="cpu",patch_size=8,largest_gib=None):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("case",choices=("parity","width","wire","cost","spectrum","spectrum-cost"))
+    p.add_argument("case",choices=("parity","width","wire","cost","spectrum","spectrum-cost","transient-cost"))
     p.add_argument("--saturation",action="store_true",
                    help="parity at 0.6 and 1.2 V drain with both mobility models instead of 50 mV")
     p.add_argument("--planes",type=int,default=9,help="transverse planes in the active silicon of the isolated device")
@@ -292,7 +315,7 @@ if __name__=="__main__":
     p.add_argument("--kernel-timing",choices=("timestamp","isolated"),
                    help="record volume dispatch times, operand bytes and waits on the selected adapter")
     p.add_argument("--target",type=int,default=10000)
-    p.add_argument("--spacing-nm",type=float,nargs="+",help="wire spacings for the CPU spectrum-cost rows")
+    p.add_argument("--spacing-nm",type=float,nargs="+",help="wire spacings in nm for the cost sweeps")
     p.add_argument("--largest-gib",type=float,help="size the cost wire to the device solver buffer budget")
     p.add_argument("--patch-size",type=int,default=8,help="spatial nodes per axis in a GMRES patch")
     p.add_argument("--solver",choices=("auto","lu","gmres"),default="auto")
@@ -318,6 +341,9 @@ if __name__=="__main__":
         fine=wire_spectrum(.75,a.device)
         np.testing.assert_allclose(coarse,fine,rtol=.05,atol=0.,equal_nan=False)
         print("wire maximum relative white PSD change",float(np.max(abs(coarse/fine-1))))
+    elif a.case=="transient-cost":
+        for spacing in a.spacing_nm or [3.,1.5,1.,.75]:
+            wire_pulse(spacing,a.device,a.solver)
     elif a.case=="spectrum-cost":
         for spacing in a.spacing_nm or [3.,1.5,.75,.5]:
             wire_spectrum(spacing,a.device)

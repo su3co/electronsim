@@ -75,6 +75,7 @@ pub struct RunProfile {
     pub device_reason:Option<String>,
     pub device_buffers:BTreeMap<String,u64>,
     pub grid_seconds:f64, pub initialization_seconds:f64, pub neutral_seconds:f64, pub mobility_table_seconds:f64, pub equilibrium_seconds:f64,
+    #[serde(skip_serializing_if="Option::is_none")] pub transient:Option<crate::solve::dynamics::TransientProfile>,
     pub equilibrium:crate::solve::LinearProfile, pub bias_steps:Vec<Vec<crate::solve::StepProfile>>,
     pub bias_seconds:f64, pub observables_seconds:f64, pub ac_seconds:f64, pub noise_seconds:f64, pub release_seconds:f64,
 }
@@ -117,7 +118,7 @@ fn initialize(spec:&Spec) -> Result<(Simulation,f64,f64)> {
     let start=Instant::now();
     let mut controls=spec.controls.clone();
     if let Structure::QuantumDot(_) = &spec.structure {
-        anyhow::ensure!(matches!(controls.device.as_str(),"auto"|"cpu") && !controls.capacitance && controls.frequencies.is_empty() &&
+        anyhow::ensure!(matches!(controls.device.as_str(),"auto"|"cpu") && controls.transient.is_none() && !controls.capacitance && controls.frequencies.is_empty() &&
             controls.carriers.as_deref().is_none_or(|c|c=="none"),"quantum dots use CPU electrostatics with fixed reservoir Fermi levels");
         controls.device="cpu".into();
         controls.carriers=Some("none".into());
@@ -161,7 +162,7 @@ fn prepare(spec:&Spec) -> Result<(Simulation,Option<RunProfile>)> {
     let zeros = vec![0.0; sim.bias.len()];
     sim.solve(&zeros).context("the device at equilibrium")?;
     let equilibrium_seconds=start.elapsed().as_secs_f64();
-    let profile=spec.controls.profile.then(|| RunProfile {device:sim.controls.device.clone(),device_reason:sim.device_reason.clone(),device_buffers:BTreeMap::new(),grid_seconds,initialization_seconds:initialization_seconds-sim.neutral_seconds-sim.mobility_table_seconds,
+    let profile=spec.controls.profile.then(|| RunProfile {transient:None,device:sim.controls.device.clone(),device_reason:sim.device_reason.clone(),device_buffers:BTreeMap::new(),grid_seconds,initialization_seconds:initialization_seconds-sim.neutral_seconds-sim.mobility_table_seconds,
         neutral_seconds:sim.neutral_seconds,mobility_table_seconds:sim.mobility_table_seconds,equilibrium_seconds,
         equilibrium:sim.take_linear_profile(),bias_steps:vec![],bias_seconds:0.,observables_seconds:0.,ac_seconds:0.,noise_seconds:0.,release_seconds:0.});
     sim.step_profiles.clear();
@@ -201,7 +202,9 @@ pub fn run(spec: &Spec) -> Result<Output> {
                 for (name,v) in point { target[sim.device.contact(name)?] = *v; }
                 levels.push(target.clone());
             }
-            trace = Some(sim.transient(&levels,control)?);
+            let (times,effort)=sim.profiled_transient(&levels,control)?;
+            if let Some(p)=&mut profile {p.transient=Some(effort);}
+            trace=Some(times);
         }
         let dot=if let Structure::QuantumDot(dot)=&spec.structure {Some(sim.dot_observables(dot)?)} else {None};
         points.push(Point { dot,bias: names.iter().cloned().zip(to).collect(), terminals: sim.terminals(), charges: sim.contact_charges(),

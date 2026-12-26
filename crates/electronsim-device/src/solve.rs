@@ -95,11 +95,11 @@ pub struct Controls {
     pub newton_iterations: usize,
 }
 
-const VOLUME_ANALYSES:&str = "the 3-D box solver supports classical isothermal DC, quasi-static capacitance, AC and noise";
+const VOLUME_ANALYSES:&str = "the 3-D box solver supports classical isothermal DC, quasi-static capacitance, transient, AC and noise";
 
 impl Controls {
     pub(crate) fn check_volume(&self, quantum:bool) -> Result<()> {
-        anyhow::ensure!(!quantum && self.transient.is_none() && self.thermal.is_none(), VOLUME_ANALYSES);
+        anyhow::ensure!(!quantum && self.thermal.is_none(), VOLUME_ANALYSES);
         Ok(())
     }
 }
@@ -173,6 +173,19 @@ impl Stamps {
         let elapsed=start.elapsed().as_secs_f64();
         self.profile.assembly_seconds+=elapsed;
         if matrix && self.recording() {self.profile.first_assembly_seconds+=elapsed;}
+    }
+
+    #[cfg(feature="vulkan")]
+    fn reset_to_cpu(&mut self) {
+        let mut cpu=Stamps::new(self.pattern.n,true);
+        cpu.groups=self.groups.take();
+        cpu.profile=self.profile;
+        if let Some(gpu)=&self.gpu {
+            let count=gpu.take_fenced_submissions();
+            cpu.profile.device_submissions+=count;
+            cpu.profile.device_host_waits+=count;
+        }
+        *self=cpu;
     }
 
     #[cfg(feature="vulkan")]
@@ -260,6 +273,7 @@ impl SmallSignal {
         // Solve for departures from the nearby contact voltage. As each
         // complete row annihilates a uniform shift, only differences of
         // the imposed shifts enter the RHS, even deep inside an ohmic well.
+        if self.rhs.is_empty() {return;} // Transient Newton needs only the free columns.
         let (a, b) = (self.lift[r], self.lift[c]);
         if a != b { self.rhs[a][r] += value; self.rhs[b][r] -= value; }
     }
@@ -1752,24 +1766,19 @@ impl Simulation {
 
     // Return to the last accepted bias on the CPU. Discard the GPU stamp
     // plans as a failed allocation may have interrupted their first use.
+    #[cfg(feature="vulkan")]
+    fn continue_on_cpu(&mut self,reason:String) {
+        self.device_reason=Some(reason);
+        self.selected_device="cpu".into();
+        self.controls.device="cpu".into();
+        self.capacitance_stamps=None;
+        for m in [&mut self.poisson,&mut self.coupled].into_iter().chain(self.continuity.iter_mut()) {m.reset_to_cpu();}
+    }
+
     fn fallback(&mut self,error:&anyhow::Error) -> bool {
         #[cfg(feature="vulkan")]
         if self.poisson.budget.is_some() {
-            self.device_reason=Some(format!("{}: {error:#}",self.selected_device));
-            self.selected_device="cpu".into();
-            self.controls.device="cpu".into();
-            self.capacitance_stamps=None;
-            for m in [&mut self.poisson,&mut self.coupled].into_iter().chain(self.continuity.iter_mut()) {
-                let mut cpu=Stamps::new(m.pattern.n,true);
-                cpu.groups=m.groups.take();
-                cpu.profile=m.profile;
-                if let Some(gpu)=&m.gpu {
-                    let count=gpu.take_fenced_submissions();
-                    cpu.profile.device_submissions+=count;
-                    cpu.profile.device_host_waits+=count;
-                }
-                *m=cpu;
-            }
+            self.continue_on_cpu(format!("{}: {error:#}",self.selected_device));
             return true;
         }
         let _=error;
@@ -2203,6 +2212,31 @@ impl Simulation {
 mod selection_tests {
     use super::*;
     use crate::device::Wire;
+
+    #[test]
+    fn a_transient_that_exceeds_the_live_card_budget_finishes_on_the_cpu() {
+        let Ok(name)=std::env::var("ELECTRONSIM_TEST_DEVICE") else {return};
+        let wire=Wire {spacing:3e-7,..Default::default()}.build().unwrap();
+        let material=Material::silicon(300.,&Default::default()).unwrap();
+        let mut sim=Simulation::new(wire,material,Controls {device:"cpu".into(),
+            linear_solver:LinearSolver::Gmres,..Default::default()}).unwrap();
+        sim.solve(&[0.,0.001,0.]).unwrap();
+        let levels=[vec![0.,0.001,0.01]];
+        let pulse=dynamics::TransientControls {duration:1e-14,tolerance:2e-5};
+        let expected=sim.transient(&levels,&pulse).unwrap();
+        sim.attach_volume(&name,true,|_|VolumeBudget::new(1024,u64::MAX)).unwrap();
+        let (trace,profile)=sim.profiled_transient(&levels,&pulse).unwrap();
+        assert_eq!(sim.controls.device,"cpu");
+        assert_eq!(profile.device,"cpu");
+        assert!(profile.device_reason.unwrap().contains("memory budget"));
+        assert!(profile.linear.krylov_iterations>0);
+        assert_eq!(trace.len(),expected.len());
+        for (a,b) in trace.iter().zip(expected) {
+            assert_eq!(a.time,b.time);
+            assert_eq!(a.transferred,b.transferred);
+        }
+        sim.solve(&levels[0]).unwrap();
+    }
 
     #[test]
     fn automatic_resource_failures_resume_the_wire_on_the_cpu() {
