@@ -401,9 +401,9 @@ def valley_sweep():
     print("Published measured gate slope 0.640 meV/V. No fitted offset.")
 
 
-def print_transition(n,v,point,upper_shift=0.):
+def print_transition(n,v,point,upper_shift=0.,*,initial=None):
     """Addition, capacitance split and two independent plunger roots."""
-    r = point(v)
+    r = point(v) if initial is None else initial
     mus = np.diff(r.island_total_energies()[0])
     mus[1] += upper_shift
     alpha = r.island_lever_arms("plunger")[0]
@@ -431,6 +431,23 @@ def print_transition(n,v,point,upper_shift=0.):
     print(f"Peaks {peaks[0]:.6f} and {peaks[1]:.6f} V, spacing {1000*(peaks[1]-peaks[0]):.4f} mV",flush=True)
 
 
+def occupied_diamond(n,initial,point):
+    """Find the sector whose two relaxed chemical potentials enclose zero."""
+    r=initial
+    visited=set()
+    while n not in visited:
+        lo,hi=np.diff(r.island_total_energies()[0])
+        if lo<=0.<=hi:
+            return n,r
+        if hi<=lo or n==1 and lo>0.:
+            break
+        visited.add(n)
+        n=max(1,n+int(np.floor(-lo/(hi-lo))))
+        if n not in visited:
+            r=point(n)
+    raise ValueError("no occupied Coulomb diamond found at this gate voltage")
+
+
 def threshold_predictions(name, occupancy, offset_delta=0., offset=None):
     """Fit a single transition, then re-solve both sides of each diamond."""
     angus = name == "angus"
@@ -455,7 +472,15 @@ def threshold_predictions(name, occupancy, offset_delta=0., offset=None):
     cases = [(occupancy,gate),(occupancy+4,1.24)] if angus else [(1,first),(2,second)]
     for n,v in cases:
         # Only the third electron in Lim enters the measured upper valley.
-        print_transition(n,v,lambda gate:point(n,gate),.0001 if not angus and n==2 else 0.)
+        initial=point(n,v)
+        print_transition(n,v,lambda gate:point(n,gate),.0001 if not angus and n==2 else 0.,initial=initial)
+        if angus and v==1.24 and offset_delta:
+            # A work-function shift moves a labelled peak past several others.
+            # Also compare the period at the fixed experimental gate.
+            occupied,state=occupied_diamond(n,initial,lambda count:point(count,v))
+            if occupied!=n:
+                print(f"Diamond containing the experimental gate at {v} V",flush=True)
+                print_transition(occupied,v,lambda gate:point(occupied,gate),initial=state)
 
 
 def yang_structure(dy):
