@@ -75,6 +75,8 @@ struct Subckt {
     /// default parameters, in order (name, raw value)
     params: Vec<(String, String)>,
     lines: Vec<Line>,
+    /// where the `.subckt` line is: (file, line number)
+    at: (u32, u32),
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +84,8 @@ struct RawModel {
     card: Option<std::sync::Arc<Card>>,
     kind: String,
     params: Vec<(String, String)>,
+    /// where the `.model` line is: (file, line number)
+    at: (u32, u32),
 }
 
 /// The definitions of one block: the netlist itself, or the body of one
@@ -125,6 +129,8 @@ struct Ctx {
     files: Vec<String>,
     /// the line being read: (file, line number)
     here: (u32, u32),
+    /// the elements and subcircuit instances read so far, by their full name, with their line
+    names: HashMap<String, (u32, u32)>,
     /// how many times the block being read stands in parallel: the product
     /// of the `m` of the subcircuit instances around it
     mult: f64,
@@ -165,6 +171,22 @@ impl Ctx {
         let w = format!("{}: {message}", self.place());
         if !self.circuit.warnings.contains(&w) {
             self.circuit.warnings.push(w);
+        }
+    }
+    /// Keep the subcircuit `name` in the block `block`. Of two definitions
+    /// of one name in a block the first stands, as in ngspice, and a warning says so.
+    fn add_subckt(&mut self, block: usize, name: String, sub: Subckt) {
+        match self.blocks[block].subckts.get(&name) {
+            Some(first) => {
+                let (first, second) = (place(&self.files, first.at.0, first.at.1), place(&self.files, sub.at.0, sub.at.1));
+                let w = format!("{second}: the subcircuit {name} is defined a second time; this definition is not used, the first one is ({first}), as in ngspice");
+                if !self.circuit.warnings.contains(&w) {
+                    self.circuit.warnings.push(w);
+                }
+            }
+            None => {
+                self.blocks[block].subckts.insert(name, std::rc::Rc::new(sub));
+            }
         }
     }
     /// The remarks of the expression evaluator (a number that another
@@ -853,7 +875,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         l.text = lower_outside_quotes(&l.text);
         full_directive(&mut l.text);
     }
-    let mut ctx = Ctx { circuit: Circuit::new(&title), blocks: vec![Block::default()], block: 0, globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0), mult: 1.0, multiplied: vec![] };
+    let mut ctx = Ctx { circuit: Circuit::new(&title), blocks: vec![Block::default()], block: 0, globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0), names: HashMap::new(), mult: 1.0, multiplied: vec![] };
     for lib in &opts.osdi {
         ctx.load_osdi(&lib.to_string_lossy())?;
     }
@@ -864,7 +886,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         let l = &lines[i];
         if l.starts_with(".subckt") {
             let (name, sub, next) = read_subckt(&lines, i)?;
-            ctx.blocks[0].subckts.insert(name, std::rc::Rc::new(sub));
+            ctx.add_subckt(0, name, sub);
             i = next;
         } else if l.starts_with(".control") {
             // of a control block, only the loading of OSDI libraries is done
@@ -1009,7 +1031,7 @@ fn read_subckt(lines: &[Line], start: usize) -> Result<(String, Subckt, usize)> 
         } else if lines[i].starts_with(".ends") {
             depth -= 1;
             if depth == 0 {
-                return Ok((name, Subckt { ports, params: pairs, lines: body }, i + 1));
+                return Ok((name, Subckt { ports, params: pairs, lines: body, at: (lines[start].file, lines[start].no) }, i + 1));
             }
         }
         body.push(lines[i].clone());
@@ -1122,7 +1144,13 @@ fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
         }
         Some(std::sync::Arc::new(card))
     } else { None };
-    ctx.blocks[ctx.block].models.insert(pos[1].clone(), RawModel { kind: pos[2].clone(), params, card });
+    // of two cards of one name in a block the first stands, as in ngspice
+    if let Some(first) = ctx.blocks[ctx.block].models.get(&pos[1]) {
+        let first = place(&ctx.files, first.at.0, first.at.1);
+        ctx.warn(format!("the model {} is defined a second time; this card is not used, the first one is ({first}), as in ngspice", pos[1]));
+        return Ok(());
+    }
+    ctx.blocks[ctx.block].models.insert(pos[1].clone(), RawModel { kind: pos[2].clone(), params, card, at: ctx.here });
     Ok(())
 }
 
@@ -1365,6 +1393,9 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
         }
         let (pos, pairs) = split_pairs(&toks);
         let name = format!("{prefix}{head}");
+        if let Some((file, no)) = ctx.names.insert(name.clone(), ctx.here) {
+            bail!("{line}: the name {name} is used a second time; the first element of that name is at {} (the names of elements are their identity: give one of them another name)", place(&ctx.files, file, no));
+        }
         // the block stands `mult` times in parallel: every element of it does
         let mult = ctx.mult;
         let pair = |k: &str| pairs.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
@@ -1853,7 +1884,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 while i < sub.lines.len() {
                     if sub.lines[i].starts_with(".subckt") {
                         let (n, s, next) = read_subckt(&sub.lines, i)?;
-                        ctx.blocks[block].subckts.insert(n, std::rc::Rc::new(s));
+                        ctx.add_subckt(block, n, s);
                         i = next;
                     } else {
                         body.push(sub.lines[i].clone());
@@ -2736,6 +2767,29 @@ S10 d2 0 ctl 0 swx
         }
         // the integer division and the rounding of ngspice in a formula: 7 \ 2 = 3, nint(3.5) = 4
         assert!((op_value("t\nVa a 0 7\nB1 n 0 V=v(a)\\2 + nint(v(a)/2)\nR1 n 0 1k\n", "v(n)") - 7.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_name_defined_twice() {
+        // two elements of one name: an error, as in ngspice 45.2 ("Error on line 4", no run)
+        let e = parse("t\nV1 a 0 1\nR1 a 0 1k\nR1 a 0 2k\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 4: r1 a 0 2k: the name r1 is used a second time") && e.contains("at line 3"), "{e}");
+        let e = parse("t\n.subckt s p q\nR1 p q 1k\nR1 p q 1k\n.ends\nV1 a 0 1\nX1 a 0 s\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 4: r1 p q 1k: the name x1.r1 is used a second time"), "{e}");
+        let e = parse("t\n.subckt s p q\nR1 p q 1k\n.ends\nV1 a 0 1\nX1 a 0 s\nX1 a 0 s\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 7: x1 a 0 s: the name x1 is used a second time"), "{e}");
+        // the same name in two instances is two elements
+        assert!(parse("t\n.subckt s p q\nR1 p q 1k\n.ends\nV1 a 0 1\nX1 a 0 s\nX2 a 0 s\nR1 a 0 1k\n").is_ok());
+        // two model cards of one name: the first is used, as in ngspice 45.2 (v(b) = 0.62944 V there, which
+        // is the diode with is = 1e-14), and a warning names both lines
+        let c = parse("t\nV1 a 0 1\nR1 a b 1k\nD1 b 0 dm\n.model dm d is=1e-14\n.model dm d is=1e-12\n").unwrap();
+        let Kind::Diode { model, .. } = &c.devices[c.find_device("d1").unwrap()].kind else { panic!() };
+        assert_eq!(model.is, 1e-14);
+        assert_eq!(c.warnings, ["line 6: the model dm is defined a second time; this card is not used, the first one is (line 5), as in ngspice"]);
+        // two subcircuits of one name: the first is used (ngspice 45.2: "redefinition of .subckt s, ignored")
+        let c = parse("t\n.subckt s p q\nR1 p q 1k\n.ends\n.subckt s p q\nR1 p q 2k\n.ends\nV1 a 0 1\nX1 a 0 s\n").unwrap();
+        assert_eq!(resistance(&c, "x1.r1"), 1e3);
+        assert_eq!(c.warnings, ["line 5: the subcircuit s is defined a second time; this definition is not used, the first one is (line 2), as in ngspice"]);
     }
 
     #[test]

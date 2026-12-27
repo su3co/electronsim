@@ -161,6 +161,11 @@ The expressions of a model card are evaluated where the card is written: a
 model of the netlist keeps its values when it is used in a subcircuit that
 has a parameter of the same name as one in the card.
 
+A name is defined once. Two elements of one name are an error (the name
+of an element is its identity in the results). Of two `.model` cards or two
+`.subckt` definitions of one name in the same place, the first is used, as
+in ngspice, and a warning names the lines of both.
+
 `m=` on an instance line is that many instances in parallel: every element
 of the subcircuit is taken `m` times (times its own `m`), and the `m` of
 nested instances multiply. This holds for resistors, capacitors, inductors,

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Two elements of one name are an error that names both lines; before, both were put in the circuit without a message. Of two `.model` cards or two `.subckt` definitions of one name, the first is now used, as in ngspice, with a warning that names both lines; before, the last one was used without a message.
+
 - Expressions are evaluated as ngspice evaluates them in three places where they were not. A chain of powers goes from the left: `2**3**2` is 64 in values, parameters and formulas (it was 512). `pwr(x, y)` is `|x| ** y` in a value or a parameter as it was in a formula (it was `x ** y` there). `x ** y` with a negative `x` and a `y` that is not a whole number is `|x| ** y` in a value (it had no value). `db(x)` now carries the sign of `x`, as HSPICE defines it; for a positive `x` nothing changes.
 
 - New in expressions: the integer division `\`, `<>`, `nint`, `asinh`, `acosh`, `atanh`, `sign(x, y)`, `def(name)`, `ternary_fcn`, `limit(nominal, variation)`, an exponent written with `d` (`1d3`, `2.5D-1`), and the micro sign (`1µ`).
