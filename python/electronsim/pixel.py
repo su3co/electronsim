@@ -302,3 +302,40 @@ def transfer_charge(result):
         ledger["storage_remaining"] = counts["storage"][:, 0]
         ledger["sense_imbalance"] = ledger["storage_loss"] - ledger["sense_gain"]
     return ledger
+
+
+def device_card(refine=2, *, temperature=300., transmission=None, flux=1e12):
+    """Extract the nominal column input for a flat-field exposure.
+
+    Full well is the charge actually delivered after stationary 650 nm
+    illumination at the given flux, a 3.3 V, 100 ns transfer and 100 ns
+    settling. QE includes the clear aperture divided by the pixel area.
+    The neighbouring column's share contributes under uniform illumination.
+    """
+    from ._pixel_readout import PixelCard
+
+    bias = [.4, .8, 1.2, 1.6, 2., 2.3, 2.5, 2.8, 3.]
+    wave = np.arange(400., 1001., 100.)
+    if transmission is None:
+        transmission = [[400., .74], [550., .90], [800., .88], [1000., .82]]
+    capacitance = diffusion_capacitance(bias, temperature=temperature, refine=refine)
+    response = spectrum(wave, transmission, temperature=temperature, refine=refine, pair=True)
+    illumination = dict(face="y-", aperture=[[.30*UM, 2.80*UM]],
+                        spectrum=[dict(wavelength_nm=650., photon_flux=flux)])
+    run = transfer(3.3, 1e-7, temperature=temperature, refine=refine,
+                   generation=dict(illumination=illumination))
+    full = transfer_charge(run)["sense_gain"][-1]
+    temps = sorted(set([250., 270., 290., 300., 310., 330., temperature-10, temperature, temperature+10]))
+    dark = [dark_accumulation(t, refine=refine) for t in temps]
+    return PixelCard(bias, capacitance.tolist(), (wave*1e-9).tolist(),
+                     (response.sum(axis=1)*(WIDTH/PITCH)**2).tolist(), PITCH*.01,
+                     float(full), temps, dark, temperature)
+
+
+def reference_card():
+    """Load the saved 97 × 75 extraction from device_card()."""
+    import json
+    from importlib.resources import files
+    from ._pixel_readout import PixelCard
+
+    return PixelCard(**json.loads(files(__package__).joinpath("pinned_pixel.json").read_text()))
