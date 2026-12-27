@@ -40,6 +40,36 @@ pub(super) fn open_circuit<T>(initial:&[f64],free:&[usize],vt:f64,tol:f64,
     anyhow::bail!("floating terminal current did not reach zero within the voltage tolerance")
 }
 
+/// A single released electrode has a scalar charge constraint. Two solved
+/// voltages give its local slope; probe again if a secant stops reducing the
+/// residual. Every trial uses the same finite-volume charge history.
+pub(super) fn open_scalar<T>(initial:&[f64],k:usize,vt:f64,tol:f64,
+    mut evaluate:impl FnMut(&[f64])->Result<(Vec<f64>,T)>) -> Result<T> {
+    let mut bias=initial.to_vec();
+    let probe=(vt*1e-3).max(1e-8);
+    let (mut residual,mut value)=evaluate(&bias)?;
+    let mut slope=None;
+    for _ in 0..100 {
+        let f=residual[k];
+        if f==0. {return Ok(value);}
+        let g=if let Some(g)=slope.take() {g} else {
+            let mut shifted=bias.clone();
+            shifted[k]+=probe;
+            (evaluate(&shifted)?.0[k]-f)/probe
+        };
+        ensure!(g.is_finite() && g!=0.,"floating terminal has no resolved charge response to voltage");
+        let delta=(-f/g).clamp(-0.1,0.1);
+        bias[k]+=delta;
+        (residual,value)=evaluate(&bias)?;
+        if delta.abs()<=tol {return Ok(value);}
+        if residual[k].abs()<0.8*f.abs() {
+            let secant=(residual[k]-f)/delta;
+            if secant.is_finite() && secant*g>0. {slope=Some(secant);}
+        }
+    }
+    anyhow::bail!("floating terminal charge did not converge within the voltage tolerance")
+}
+
 impl Simulation {
     pub(crate) fn floating_at(&self,point:usize) -> Result<Vec<usize>> {
         let Some(names)=self.controls.floating.get(point) else {return Ok(vec![]);};

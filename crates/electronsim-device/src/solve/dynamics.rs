@@ -403,7 +403,9 @@ impl Simulation {
         let mut start=bias.to_vec();
         for &k in free {start[k]=old.bias[k];}
         let mut warm=false;
-        let (_,solved)=super::floating::open_circuit(&start,free,self.material.vt,self.material.vt*self.controls.tolerance,|v| {
+        let vt=self.material.vt;
+        let tolerance=vt*self.controls.tolerance;
+        let evaluate=|v:&[f64]| {
             // Perturbed terminal voltages refer to the same time step and
             // history. Reuse the previous nonlinear solution as a guess.
             let step=match self.time_step(solver,old,older,h,v,warm) {
@@ -415,8 +417,9 @@ impl Simulation {
             // tolerance cannot accumulate charge over a floating plateau.
             let residual=step.0.transferred.iter().zip(released).map(|(q,target)|q-target).collect();
             Ok((residual,step))
-        })?;
-        Ok(solved)
+        };
+        if let [k]=free {return super::floating::open_scalar(&start,*k,vt,tolerance,evaluate);}
+        Ok(super::floating::open_circuit(&start,free,vt,tolerance,evaluate)?.1)
     }
 
     fn time_step(&mut self, solver:&mut TimeSolver, old: &History, older: Option<&History>, h: f64, bias: &[f64], warm:bool) -> Result<(History,Vec<f64>)> {
@@ -693,6 +696,7 @@ impl Simulation {
                 match attempt {
                     Ok(((next,current),error)) => {
                         retries = 0;
+                        if sim.trace_steps {eprintln!("accepted transient step at {:.8e} s, h={h:.4e} s, error {error:.4e} V",time+h);}
                         time += h;
                         let mut voltage=if ramp && time<end {next.bias.iter().map(|v|v+gauge).collect()} else {driven.clone()};
                         for &k in &free {voltage[k]=next.bias[k]+gauge;}
@@ -705,6 +709,7 @@ impl Simulation {
                         h *= (growth*1024.).round()/1024.;
                     }
                     Err(e) => {
+                        if sim.trace_steps {eprintln!("rejected transient step at {time:.8e} s, h={h:.4e} s: {e}");}
                         h *= 0.5;
                         solver.profile.rejected_steps+=1;
                         retries += 1;
