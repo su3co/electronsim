@@ -133,28 +133,33 @@ fn osdi_modules(path: &str) -> PyResult<String> {
 }
 
 /// Read a Touchstone file: the frequencies (Hz), the matrices as a flat
-/// complex array of shape (frequencies, n, n), the number of ports and the
-/// reference resistance.
+/// complex array of shape (frequencies, n, n), the number of ports, the
+/// reference resistance and the noise parameters, a tuple `(frequency,
+/// minimum noise figure in dB, real and imaginary part of the best source,
+/// noise resistance)` per point.
 #[pyfunction]
 #[allow(clippy::type_complexity)]
-fn read_touchstone<'py>(py: Python<'py>, path: &str) -> PyResult<(Bound<'py, numpy::PyArray1<f64>>, Bound<'py, numpy::PyArray3<num_complex::Complex64>>, usize, f64)> {
+fn read_touchstone<'py>(py: Python<'py>, path: &str) -> PyResult<(Bound<'py, numpy::PyArray1<f64>>, Bound<'py, numpy::PyArray3<num_complex::Complex64>>, usize, f64, Vec<[f64; 5]>)> {
     let net = electronsim_core::touchstone::Network::read(std::path::Path::new(path)).map_err(err)?;
     let (nf, n) = (net.freqs.len(), net.n);
     let flat: Vec<num_complex::Complex64> = net.s.into_iter().flatten().collect();
-    Ok((net.freqs.into_pyarray(py), flat.into_pyarray(py).reshape([nf, n, n])?, n, net.z0))
+    let noise = net.noise.iter().map(|p| [p.f, p.nfmin, p.sopt.re, p.sopt.im, p.rn]).collect();
+    Ok((net.freqs.into_pyarray(py), flat.into_pyarray(py).reshape([nf, n, n])?, n, net.z0, noise))
 }
 
-/// The text of a Touchstone file for the matrices `s[frequency, i, j]`.
+/// The text of a Touchstone file for the matrices `s[frequency, i, j]`,
+/// with noise parameters as `read_touchstone` gives them.
 #[pyfunction]
-#[pyo3(signature = (freqs, s, z0=50.0, comment=""))]
-fn touchstone_text(freqs: Vec<f64>, s: numpy::PyReadonlyArray3<num_complex::Complex64>, z0: f64, comment: &str) -> PyResult<String> {
+#[pyo3(signature = (freqs, s, z0=50.0, comment="", noise=vec![]))]
+fn touchstone_text(freqs: Vec<f64>, s: numpy::PyReadonlyArray3<num_complex::Complex64>, z0: f64, comment: &str, noise: Vec<[f64; 5]>) -> PyResult<String> {
     let a = s.as_array();
     let (nf, n, n2) = a.dim();
     if n != n2 || nf != freqs.len() {
         return Err(PyValueError::new_err(format!("the S-parameters have the shape ({nf}, {n}, {n2}); they need one square matrix per frequency ({} frequencies)", freqs.len())));
     }
+    let noise = noise.into_iter().map(|[f, nfmin, re, im, rn]| electronsim_core::touchstone::NoisePoint { f, nfmin, sopt: num_complex::Complex64::new(re, im), rn }).collect();
     let mats = (0..nf).map(|k| (0..n * n).map(|e| a[[k, e / n, e % n]]).collect()).collect();
-    Ok(electronsim_core::touchstone::Network { n, z0, freqs, s: mats }.to_text(comment))
+    Ok(electronsim_core::touchstone::Network { n, z0, freqs, s: mats, noise }.to_text(comment))
 }
 
 /// The `electronsim` command with these arguments; returns its exit status.

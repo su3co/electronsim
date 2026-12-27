@@ -5,9 +5,11 @@
 //! A file is read into [`Network`]: frequencies in hertz and one complex
 //! `n x n` matrix per frequency, `s[f][i * n + j]` = the wave leaving port
 //! `i` for a unit wave entering port `j`, with one real reference
-//! resistance. Files that hold Y or Z parameters are converted. The writer
-//! produces real/imaginary pairs in hertz.
+//! resistance. Files that hold Y or Z parameters are converted. The noise
+//! parameters that a file of a two-port may give after its network data are
+//! read too. The writer produces real/imaginary pairs in hertz.
 
+use crate::circuit::BOLTZMANN;
 use anyhow::{Context, Result, anyhow, bail};
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
@@ -26,6 +28,39 @@ pub struct Network {
     pub freqs: Vec<f64>,
     /// One row-major `n x n` matrix per frequency.
     pub s: Vec<Vec<C>>,
+    /// Noise parameters of a two-port, by increasing frequency (none: the
+    /// file does not give them).
+    #[serde(default)]
+    pub noise: Vec<NoisePoint>,
+}
+
+/// The noise parameters of a two-port at one frequency, port 1 its input,
+/// for a source at 290 K.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NoisePoint {
+    /// Frequency (Hz).
+    pub f: f64,
+    /// Minimum noise figure (dB).
+    pub nfmin: f64,
+    /// Reflection coefficient of the source that gives it.
+    pub sopt: C,
+    /// Equivalent noise resistance (ohm).
+    pub rn: f64,
+}
+
+impl NoisePoint {
+    /// The temperature noise figures refer to (K).
+    pub const T0: f64 = 290.0;
+
+    /// The noise as that of a voltage `e` in series with the input and a
+    /// current `i` beside it: `<|e|^2>` (V^2/Hz), `<|i|^2>` (A^2/Hz) and
+    /// `<e i*>` (W/Hz). `z0` is the resistance `sopt` refers to.
+    fn input_sources(&self, z0: f64) -> [C; 3] {
+        let kt4 = 4.0 * BOLTZMANN * NoisePoint::T0;
+        let y = (1.0 - self.sopt) / ((1.0 + self.sopt) * z0);
+        let excess = 10f64.powf(self.nfmin / 10.0) - 1.0;
+        [C::from(kt4 * self.rn), C::from(kt4 * self.rn * y.norm_sqr()), kt4 * (0.5 * excess - self.rn * y.conj())]
+    }
 }
 
 /// Solve the dense complex system `a x = b` (row-major `n x n`, `m`
@@ -179,7 +214,7 @@ impl Network {
                 _ => C::from_polar(a, b.to_radians()),
             }
         };
-        let mut net = Network { n, z0, freqs: vec![], s: vec![] };
+        let mut net = Network { n, z0, freqs: vec![], s: vec![], noise: vec![] };
         for r in 0..rows {
             let row = &nums[r * per..(r + 1) * per];
             let mut m = vec![C::new(0.0, 0.0); n * n];
@@ -199,6 +234,21 @@ impl Network {
         }
         if net.freqs.windows(2).any(|w| w[1] <= w[0]) {
             bail!("the frequencies of the file do not increase");
+        }
+        // noise: frequency, minimum noise figure in dB, best source as magnitude and angle, resistance over z0
+        let rest = &nums[(rows * per).min(nums.len())..];
+        if !rest.len().is_multiple_of(5) {
+            bail!("{} numbers after the network data do not make whole points of noise parameters (5 numbers each)", rest.len());
+        }
+        for p in rest.chunks(5) {
+            let p = NoisePoint { f: p[0] * unit, nfmin: p[1], sopt: C::from_polar(p[2], p[3].to_radians()), rn: p[4] * z0 };
+            if p.rn < 0.0 || p.input_sources(z0).iter().any(|v| !v.is_finite()) {
+                bail!("the noise parameters at {} Hz are not those of a two-port", p.f);
+            }
+            net.noise.push(p);
+        }
+        if net.noise.windows(2).any(|w| w[1].f <= w[0].f) {
+            bail!("the frequencies of the noise parameters do not increase");
         }
         Ok(net)
     }
@@ -232,7 +282,45 @@ impl Network {
             }
             out.push('\n');
         }
+        for p in &self.noise {
+            out.push_str(&format!("{:e} {:e} {:e} {:e} {:e}\n", p.f, p.nfmin, p.sopt.norm(), p.sopt.arg().to_degrees(), p.rn / self.z0));
+        }
         out
+    }
+
+    /// The correlation matrix of the noise that a two-port with noise
+    /// parameters adds to its equations `(v - z0 i)_k = sum_j S_kj (v + z0
+    /// i)_j + w_k` at `f` hertz (row-major `<w_k w_l*>`, V^2/Hz), for the
+    /// scattering matrix `s` at that frequency. The powers and the
+    /// correlation of the two sources at its input are interpolated
+    /// linearly, and stay those of the first or last point outside.
+    pub fn noise_waves(&self, f: f64, s: &[C]) -> Option<[C; 4]> {
+        let k = self.noise.partition_point(|p| p.f <= f);
+        let at = |k: usize| self.noise[k].input_sources(self.z0);
+        let [ee, ii, ei] = match (k, self.noise.len()) {
+            (_, 0) => return None,
+            (0, _) => at(0),
+            (k, n) if k == n => at(n - 1),
+            _ => {
+                let t = (f - self.noise[k - 1].f) / (self.noise[k].f - self.noise[k - 1].f);
+                let (a, b) = (at(k - 1), at(k));
+                [0, 1, 2].map(|j| a[j] + (b[j] - a[j]) * t)
+            }
+        };
+        // w1 = (1 - s11) e - z0 (1 + s11) i, w2 = -s21 (e + z0 i)
+        let m = [[1.0 - s[0], -self.z0 * (1.0 + s[0])], [-s[2], -self.z0 * s[2]]];
+        Some([(0, 0), (0, 1), (1, 0), (1, 1)].map(|(k, l)| m[k][0] * m[l][0].conj() * ee + m[k][1] * m[l][1].conj() * ii + m[k][0] * m[l][1].conj() * ei + m[k][1] * m[l][0].conj() * ei.conj()))
+    }
+
+    /// The first noise point that no two-port can have: its minimum noise
+    /// factor is above `1 + 4 Rn Gopt`, so that the two sources at its input
+    /// would be correlated by more than one (beyond the last digits a file
+    /// prints).
+    pub fn unphysical_noise(&self) -> Option<&NoisePoint> {
+        self.noise.iter().find(|p| {
+            let [ee, ii, ei] = p.input_sources(self.z0);
+            ei.norm_sqr() > ee.re * ii.re * 1.02 + (1e-4 * BOLTZMANN * NoisePoint::T0).powi(2)
+        })
     }
 
     /// The matrix at `f` hertz: linear interpolation between the points of
@@ -328,10 +416,29 @@ mod tests {
 
     #[test]
     fn passivity() {
-        let lossless = Network { n: 2, z0: 50.0, freqs: vec![1.0], s: vec![vec![C::new(0.0, 0.0), C::new(0.0, 1.0), C::new(0.0, 1.0), C::new(0.0, 0.0)]] };
+        let lossless = Network { noise: vec![], n: 2, z0: 50.0, freqs: vec![1.0], s: vec![vec![C::new(0.0, 0.0), C::new(0.0, 1.0), C::new(0.0, 1.0), C::new(0.0, 0.0)]] };
         assert!(lossless.passivity_excess().abs() < 1e-12);
-        let gain = Network { n: 2, z0: 50.0, freqs: vec![1.0], s: vec![vec![C::new(0.0, 0.0), C::new(0.1, 0.0), C::new(3.0, 0.0), C::new(0.0, 0.0)]] };
+        let gain = Network { noise: vec![], n: 2, z0: 50.0, freqs: vec![1.0], s: vec![vec![C::new(0.0, 0.0), C::new(0.1, 0.0), C::new(3.0, 0.0), C::new(0.0, 0.0)]] };
         assert!((gain.passivity_excess() - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn noise_parameters_follow_the_network_data() {
+        let s = "1 0.5 0 0.8 -90 0.1 90 0.2 180\n2 0.4 10 0.7 -100 0.1 80 0.3 170\n";
+        // two points of five numbers: more than one row of nine, less than two
+        let net = Network::parse(&format!("# GHz S MA R 50\n{s}0.5 0.6 0.4 30 0.3\n1.5 0.9 0.2 -90 0.25 ! noise\n"), 2).unwrap();
+        assert_eq!((net.freqs.len(), net.noise.len()), (2, 2));
+        let p = net.noise[1];
+        assert!((p.f - 1.5e9).abs() < 1.0 && p.nfmin == 0.9 && (p.sopt - C::new(0.0, -0.2)).norm() < 1e-15 && p.rn == 12.5, "{p:?}");
+        assert!(net.unphysical_noise().is_none());
+        // written and read again
+        let again = Network::parse(&net.to_text(""), 2).unwrap();
+        assert_eq!(again.noise.len(), 2);
+        assert!(net.noise.iter().zip(&again.noise).all(|(a, b)| (a.sopt - b.sopt).norm() < 1e-14 && (a.rn - b.rn).abs() < 1e-12 && a.f == b.f && a.nfmin == b.nfmin));
+        // a point cut short, frequencies out of order; a minimum noise factor that the noise resistance does not allow
+        assert!(Network::parse(&format!("# GHz S MA R 50\n{s}0.5 0.6 0.4 30\n"), 2).unwrap_err().to_string().contains("noise parameters"));
+        assert!(Network::parse(&format!("# GHz S MA R 50\n{s}0.5 0.6 0.4 30 0.3\n0.5 0.6 0.4 30 0.3\n"), 2).unwrap_err().to_string().contains("do not increase"));
+        assert!(Network::parse(&format!("# GHz S MA R 50\n{s}0.5 3 0.4 30 0.05\n"), 2).unwrap().unphysical_noise().is_some());
     }
 
     #[test]

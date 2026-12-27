@@ -10,7 +10,12 @@
 //! Compact models compiled from Verilog-A: `.osdi FILE` (or `pre_osdi FILE`
 //! in a `.control` block, as ngspice takes it) loads an OSDI library, a
 //! `.model` names one of its modules as its type, and an `N` element is a
-//! device of such a model.
+//! device of such a model. A `.model` card of a transistor type and of a
+//! level that is not built in (`nmos level=54`) on an `M` or `Q` element
+//! is a model of the loaded module that the table of levels names for it
+//! (`.osdi_level` adds rows); a model given in bins (`name.1`, `name.2`,
+//! ... with `lmin lmax wmin wmax`) is taken by the length and width of
+//! the device.
 //!
 //! Sources given by a formula: `B` elements (`V = ...`, `I = ...`, and
 //! `Q = ...` for a nonlinear charge), `E` and `G` sources with
@@ -125,6 +130,10 @@ struct Ctx {
     base: PathBuf,
     /// modules of the loaded OSDI libraries, by lower-case name
     osdi: HashMap<String, osdi::Module>,
+    /// the compiled modules that stand for model cards of levels that are not built in
+    levels: Vec<osdi::Level>,
+    /// `.options wnflag=1`: the bin of a model is chosen by the width of one finger, `w / nf`
+    wnflag: bool,
     /// the files of the netlist, for messages (the first is the netlist itself)
     files: Vec<String>,
     /// the line being read: (file, line number)
@@ -910,7 +919,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         l.text = lower_outside_quotes(&l.text);
         full_directive(&mut l.text);
     }
-    let mut ctx = Ctx { circuit: Circuit::new(&title), blocks: vec![Block::default()], block: 0, globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0), names: HashMap::new(), scale: 1.0, unused: vec![], mult: 1.0, multiplied: vec![] };
+    let mut ctx = Ctx { circuit: Circuit::new(&title), blocks: vec![Block::default()], block: 0, globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), levels: osdi::levels(), wnflag: false, files, here: (0, 0), names: HashMap::new(), scale: 1.0, unused: vec![], mult: 1.0, multiplied: vec![] };
     for lib in &opts.osdi {
         ctx.load_osdi(&lib.to_string_lossy())?;
     }
@@ -977,6 +986,11 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     for l in &top {
         if let Some(file) = l.strip_prefix(".osdi ") {
             ctx.load_osdi(file)?;
+        } else if l.starts_with(".osdi_level") {
+            read_level(l, &mut scope, &mut ctx)?;
+        } else if l.starts_with(".option") && let Some((_, v)) = split_pairs(&tokens(l)).1.iter().find(|(k, _)| k == "wnflag") {
+            // (the transistors that need it are read before the other options are)
+            ctx.wnflag = value(v, &mut scope).with_context(|| l.to_string())? == 1.0;
         }
     }
     for l in &top {
@@ -1082,6 +1096,14 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     for (_, _, warning, more) in &ctx.unused {
         if *more > 0 {
             ctx.circuit.warnings[*warning].push_str(&format!(" (the same on {more} more line{})", if *more == 1 { "" } else { "s" }));
+        }
+    }
+    // (as ngspice: the flag of `.sp` gives a circuit of one port, or of three, its S-parameters alone)
+    let ports = ctx.circuit.ports.len();
+    for a in &mut ctx.circuit.analyses {
+        if let Analysis::Sp { noise, .. } = a && *noise && ports != 2 {
+            *noise = false;
+            ctx.circuit.warnings.push(format!(".sp: noise parameters are those of a two-port, and this circuit has {ports} port{}: the S-parameters come without them", if ports == 1 { "" } else { "s" }));
         }
     }
     Ok(ctx.circuit)
@@ -1318,7 +1340,8 @@ fn binned_model(ctx: &mut Ctx, name: &str, l: f64, w: f64, scope: &mut Scope) ->
                 std::mem::swap(&mut scope.params, own);
             }
             limits.sort_by_key(|(card, _)| number(card));
-            return match limits.iter().find(|(_, x)| x[0] <= l && l < x[1] && x[2] <= w && w < x[3]) {
+            let hit = [(false, false), (true, false), (false, true), (true, true)].into_iter().find_map(|loose| limits.iter().find(|(_, x)| in_bin(l, x[0], x[1], loose.0) && in_bin(w, x[2], x[3], loose.1)));
+            return match hit {
                 Some((card, _)) => Ok(model(ctx, card, scope).map(|m| (card.clone(), m))),
                 None => bail!("model {name} is given in {} bins ({} to {}), each for a range of lengths and widths (lmin, lmax, wmin, wmax): none of them holds l = {l:e} and w = {w:e}", limits.len(), limits[0].0, limits[limits.len() - 1].0),
             };
@@ -1326,6 +1349,198 @@ fn binned_model(ctx: &mut Ctx, name: &str, l: f64, w: f64, scope: &mut Scope) ->
         at = ctx.blocks[b].outer;
     }
     Ok(None)
+}
+
+/// `.osdi_level TYPE LEVEL MODULE [parameter=value ...]`: a row of the
+/// table of levels ([`osdi::Level`]), before the rows that are there.
+fn read_level(line: &str, scope: &mut Scope, ctx: &mut Ctx) -> Result<()> {
+    let toks = tokens(&whole_values(line));
+    let (pos, pairs) = split_pairs(&toks);
+    let form = "the form is .osdi_level TYPE LEVEL MODULE [parameter=value ...], as in `.osdi_level nmos 54 bsim4va type=1`";
+    if pos.len() != 4 {
+        bail!("{line}: {form}");
+    }
+    if !osdi::LEVEL_KINDS.contains(&pos[1].as_str()) {
+        bail!("{line}: the type {:?} is not one of {}; {form}", pos[1], osdi::LEVEL_KINDS.join(", "));
+    }
+    let level = value(&pos[2], scope).with_context(|| format!("{line}: the level"))?;
+    if level.fract() != 0.0 {
+        bail!("{line}: the level is a whole number; {form}");
+    }
+    if level == 1.0 || matches!(pos[1].as_str(), "nmos" | "pmos") && (level == 2.0 || level == 3.0) {
+        bail!("{line}: level {level} of {} is a built-in model, which a compiled module does not replace (a module can be used under its own name, as an N device); {form}", pos[1]);
+    }
+    let mut params = vec![];
+    for (k, v) in pairs {
+        let x = value(&v, scope).with_context(|| format!("{line}: parameter {k}"))?;
+        params.push((k, x));
+    }
+    ctx.levels.insert(0, osdi::Level { kind: pos[1].clone(), level: level as i64, module: pos[3].clone(), params });
+    Ok(())
+}
+
+/// Two numbers that are the same but for rounding: at most three
+/// representable numbers apart (a width of 0.42 in units of 1e-6 m is one
+/// step below 4.2e-7).
+fn same_but_for_rounding(a: f64, b: f64) -> bool {
+    a == b || (a.is_finite() && b.is_finite() && (a < 0.0) == (b < 0.0) && (a.to_bits() as i64 - b.to_bits() as i64).abs() <= 3)
+}
+
+/// Whether a length or width is in the range of a bin, by the rule of
+/// HSPICE and ngspice: min <= value < max. `loose` also takes a value up
+/// to 1 nm outside, the margin ngspice 45.2 gives the limits.
+fn in_bin(value: f64, min: f64, max: f64, loose: bool) -> bool {
+    if loose {
+        return min - 1e-9 < value && value < max + 1e-9;
+    }
+    !same_but_for_rounding(value, max) && (same_but_for_rounding(value, min) || (min < value && value < max))
+}
+
+/// What a device line asks of a compiled module beyond its model card.
+struct DeviceLine<'a> {
+    /// the line, for messages
+    text: &'a str,
+    /// Parameters set before those of the card (the row of the table of
+    /// levels) ...
+    first: &'a [(String, f64)],
+    /// ... and parameters of the card that the reader itself has used and
+    /// that the module need not have.
+    used: &'a [&'a str],
+    /// `name=value` of the line
+    pairs: &'a [(String, String)],
+    nodes: Vec<Node>,
+    /// The unit of the lengths on the line (`.options scale`): these
+    /// parameters are multiplied by it, ...
+    lengths: &'a [&'a str],
+    /// ... and these by its square.
+    areas: &'a [&'a str],
+    unit: f64,
+    /// devices in parallel beyond `m` of the line (an area factor, the
+    /// multiplier of the subcircuit around the device)
+    parallel: f64,
+    /// The line was written for the module (an `N` element): a parameter
+    /// the module does not have, or has for its model only, is an error. A
+    /// line written for a built-in model of another simulator (`M`, `Q`)
+    /// may hold parameters that this module of the same model lacks, as its
+    /// card may: those are named in a warning and left out. One that the
+    /// module has for its model only (`geomod` of BSIM4) is given to the
+    /// model of this device alone, over the value of the card.
+    strict: bool,
+}
+
+/// A device of a compiled module: the parameters of its model card and of
+/// its line go to the module by name.
+fn compiled_device(ctx: &mut Ctx, scope: &mut Scope, module: osdi::Module, model_name: &str, m: &RawModel, line: DeviceLine) -> Result<Kind> {
+    if line.nodes.len() > module.terminals() {
+        bail!("{}: {} has {} terminals, {} nodes are given", line.text, module.name(), module.terminals(), line.nodes.len());
+    }
+    // a parameter value: a text for a text parameter, else an expression
+    let read = |p: &osdi::Param, raw: &str, scope: &mut Scope| -> Result<osdi::Value> {
+        Ok(match p.ty {
+            osdi::Type::Text => osdi::Value::Text(raw.trim_matches(|c| c == '"' || c == '\'').to_string()),
+            _ => osdi::Value::Real(value(raw, scope).with_context(|| format!("parameter {}", p.names[0]))?),
+        })
+    };
+    let absent = |k: &str, ctx: &mut Ctx| {
+        let w = format!(".model {model_name}: {} has no parameter {k}; it is ignored", module.name());
+        if !ctx.circuit.warnings.contains(&w) {
+            ctx.circuit.warnings.push(w);
+        }
+    };
+    let mut model_params = vec![];
+    for (k, x) in line.first.iter().filter(|(k, _)| !m.params.iter().any(|(own, _)| own == k)) {
+        match module.param(k) {
+            Some(p) => model_params.push((p.id, osdi::Value::Real(*x))),
+            None => absent(k, ctx),
+        }
+    }
+    for (k, v) in &m.params {
+        match module.param(k) {
+            Some(p) => model_params.push((p.id, read(&p, v, scope).with_context(|| format!(".model {model_name}"))?)),
+            None if line.used.contains(&k.as_str()) => {}
+            None => absent(k, ctx),
+        }
+    }
+    let mut inst_params = vec![];
+    for (k, v) in line.pairs {
+        // `m` is the number of devices in parallel, whatever the module calls its own parameters
+        let Some(p) = (if k == "m" { module.multiplier() } else { module.param(k) }) else {
+            if line.strict {
+                bail!("{}: {} has no parameter {k}", line.text, module.name());
+            }
+            let w = format!(".model {model_name}: {} has no parameter {k}, which the lines of its devices give; it is ignored", module.name());
+            if !ctx.circuit.warnings.contains(&w) {
+                ctx.circuit.warnings.push(w);
+            }
+            continue;
+        };
+        if k == "m" && let Some(own) = module.param(k).filter(|own| own.id != p.id) {
+            let w = format!("{}: m on a device line is the number of devices in parallel; the module's own parameter {} is not set by it (it is a parameter of the .model line)", module.name(), own.names[0]);
+            if !ctx.circuit.warnings.contains(&w) {
+                ctx.circuit.warnings.push(w);
+            }
+        }
+        if !p.instance && line.strict {
+            bail!("{}: {k} is a parameter of the model {model_name}, not of its instances: give it on the .model line", line.text);
+        }
+        let mut x = read(&p, v, scope).with_context(|| line.text.to_string())?;
+        if let osdi::Value::Real(x) = &mut x {
+            if line.lengths.contains(&k.as_str()) {
+                *x *= line.unit;
+            } else if line.areas.contains(&k.as_str()) {
+                *x *= line.unit * line.unit;
+            }
+        }
+        // (every device has the memory of its model to itself)
+        if p.instance { &mut inst_params } else { &mut model_params }.push((p.id, x));
+    }
+    if line.parallel != 1.0 {
+        // the compiler's own multiplier, also where a parameter `m` of the module has taken the name on the line
+        let p = module.param("$mfactor").or_else(|| module.multiplier()).ok_or_else(|| anyhow!("{}: {} has no multiplier ($mfactor) for {} devices in parallel", line.text, module.name(), line.parallel))?;
+        match inst_params.iter_mut().find(|(id, _)| *id == p.id) {
+            Some((_, osdi::Value::Real(x))) => *x *= line.parallel,
+            Some(_) => bail!("{}: the multiplier of {} is not a number", line.text, module.name()),
+            None => inst_params.push((p.id, osdi::Value::Real(line.parallel))),
+        }
+    }
+    Ok(Kind::Osdi(osdi::Device { module, nodes: line.nodes, model_params, inst_params }))
+}
+
+/// The row of the table of levels for a model card of this type and level
+/// and a device line of `nodes` nodes: the first whose module is loaded
+/// and has that many terminals.
+fn level_row(ctx: &Ctx, kind: &str, level: f64, nodes: usize) -> Option<(osdi::Level, osdi::Module)> {
+    ctx.levels.iter().filter(|r| r.kind == kind && r.level as f64 == level).find_map(|r| {
+        let module = ctx.osdi.get(&r.module.to_ascii_lowercase())?;
+        (module.terminals() >= nodes).then(|| (r.clone(), module.clone()))
+    })
+}
+
+/// What would let a model card of a level that is not built in be
+/// simulated: the end of the message that refuses it.
+fn level_hint(ctx: &Ctx, kind: &str, level: f64, nodes: usize) -> String {
+    let mut modules: Vec<String> = vec![];
+    for r in ctx.levels.iter().filter(|r| r.kind == kind && r.level as f64 == level) {
+        if !modules.contains(&r.module) {
+            modules.push(r.module.clone());
+        }
+    }
+    let ty = if matches!(kind, "pmos" | "pnp") { -1 } else { 1 };
+    let row = format!("`.osdi_level {kind} {level} MODULE type={ty}`");
+    if modules.is_empty() {
+        return format!(" A model that is published as Verilog-A can be compiled to an OSDI library: .osdi FILE loads it, and {row} names its module as the one that stands for cards of this level");
+    }
+    let mut loaded: Vec<&str> = ctx.osdi.keys().map(|k| k.as_str()).collect();
+    loaded.sort_unstable();
+    let short: Vec<String> = modules.iter().filter(|m| ctx.osdi.get(&m.to_ascii_lowercase()).is_some_and(|md| md.terminals() < nodes)).map(|m| format!("{m} has fewer than the {nodes} terminals of this line")).collect();
+    let state = if !short.is_empty() {
+        format!("; of those loaded, {}", short.join(" and "))
+    } else if loaded.is_empty() {
+        ", which is not loaded (no library is loaded)".to_string()
+    } else {
+        format!(", which is not loaded (loaded: {})", loaded.join(", "))
+    };
+    format!(" A compiled model stands for a card of this level: the module {} of an OSDI library{state}. Compile the model's Verilog-A source and load the library with .osdi FILE; {row} names another module for this level", modules.join(" or "))
 }
 
 fn cryo_instance(model:&RawModel, base:&Card, pairs:&[(String,String)], scope:&mut Scope, nodes:[Node;4]) -> Result<Kind> {
@@ -2055,6 +2270,9 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 if excess > 1e-3 {
                     ctx.circuit.warnings.push(format!("{name}: the S-parameters of {} are not passive (largest singular value {:.4}): a transient analysis may be unstable", path.display(), 1.0 + excess));
                 }
+                if let Some(p) = net.unphysical_noise() {
+                    ctx.circuit.warnings.push(format!("{name}: no two-port has the noise parameters of {} at {:e} Hz (a minimum noise factor above 1 + 4 Rn Gopt): the noise of the block may come out too small", path.display(), p.f));
+                }
                 ctx.circuit.add(&name, Kind::Nport { ports, net, model });
             }
             'e' | 'g' => {
@@ -2218,6 +2436,29 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     Some((_, v)) => value(v, scope).unwrap_or(1.0),
                     None => 1.0,
                 };
+                if level != 1.0 {
+                    // a compiled module stands for the card: the nodes in the order of the line, the substrate at ground when the line has none
+                    if let Some((row, module)) = level_row(ctx, &m.kind, level, model_at - 1) {
+                        asked.borrow_mut().fill(true);
+                        let mut nodes: Vec<Node> = pos[1..model_at].iter().map(|t| node(ctx, t, prefix, map)).collect();
+                        if nodes.len() == 3 && module.terminals() > 3 {
+                            nodes.push(0);
+                        }
+                        // the area factor is a number of devices in parallel (a module with a parameter `area` takes it itself)
+                        let area = match pos.get(model_at + 1).filter(|x| x.as_str() != "off").cloned().or_else(|| pair("area")) {
+                            Some(x) => value(&x, scope)?,
+                            None => 1.0,
+                        };
+                        let own = module.param("area").is_some_and(|p| p.instance);
+                        let mut pairs: Vec<(String, String)> = pairs.iter().filter(|(k, _)| k != "area").cloned().collect();
+                        if own && area != 1.0 {
+                            pairs.push(("area".into(), format!("{area:e}")));
+                        }
+                        let kind = compiled_device(ctx, scope, module, &pos[model_at], &m, DeviceLine { text: line, first: &row.params, used: &["level"], pairs: &pairs, nodes, lengths: &[], areas: &[], unit: 1.0, parallel: mult * if own { 1.0 } else { area }, strict: false })?;
+                        ctx.circuit.add(&name, kind);
+                        break 'element;
+                    }
+                }
                 if level != 1.0 || model_at > 5 {
                     let which = match level as i64 {
                         4 | 9 => " (VBIC)",
@@ -2225,7 +2466,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                         6 => " (MEXTRAM)",
                         _ => "",
                     };
-                    bail!("{line}: model {} is a bipolar transistor model of level {level}{which}, which is not built in: the built-in transistor is the Gummel-Poon model (level 1). A model that is published as Verilog-A can be compiled to OSDI and used as an N device", pos[model_at]);
+                    bail!("{line}: model {} is a bipolar transistor model of level {level}{which}, which is not built in: the built-in transistor is the Gummel-Poon model (level 1).{}", pos[model_at], level_hint(ctx, &m.kind, level, model_at - 1));
                 }
                 let (c, b, e) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map), node(ctx, &pos[3], prefix, map));
                 let s = if has_sub { node(ctx, &pos[4], prefix, map) } else { 0 };
@@ -2288,7 +2529,10 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                                 None => Ok(1e-4),
                             }
                         };
-                        let (l, w) = (size("l")?, size("w")?);
+                        let (l, mut w) = (size("l")?, size("w")?);
+                        if ctx.wnflag && let Some((_, nf)) = pairs.iter().find(|(k, _)| k == "nf") {
+                            w /= value(nf, scope).with_context(|| line.to_string())?;
+                        }
                         binned_model(ctx, &pos[5], l, w, scope).with_context(|| line.to_string())?.ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?
                     }
                 };
@@ -2324,8 +2568,15 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                         72 => " (BSIM-CMG)",
                         _ => "",
                     };
+                    // a compiled module stands for the card: the lengths of the line are in the unit of `.options scale`
+                    if let Some((row, module)) = level_row(ctx, &m.kind, level, 4) {
+                        asked.borrow_mut().fill(true);
+                        let kind = compiled_device(ctx, scope, module, &card_name, &m, DeviceLine { text: line, first: &row.params, used: &["level", "lmin", "lmax", "wmin", "wmax"], pairs: &pairs, nodes: n, lengths: &["l", "w", "pd", "ps", "sa", "sb", "sd", "sc"], areas: &["ad", "as"], unit: ctx.scale, parallel: mult, strict: false })?;
+                        ctx.circuit.add(&name, kind);
+                        break 'element;
+                    }
                     let card = if card_name == pos[5] { format!("model {card_name}") } else { format!("model {card_name}, the bin of {} for this length and width,", pos[5]) };
-                    bail!("{line}: MOSFET level {level}{family} is not implemented (levels 1, 2 and 3 are): {card} cannot be used. A model that is published as Verilog-A can be compiled to OSDI and used as an N device");
+                    bail!("{line}: MOSFET level {level}{family} is not implemented (levels 1, 2 and 3 are): {card} cannot be used.{}", level_hint(ctx, &m.kind, level, 4));
                 }
                 let (keys, unmodelled): (Vec<&str>, _) = match level as i64 {
                     1 => (MOS_KEYS.to_vec(), MOS_UNMODELLED),
@@ -2495,44 +2746,8 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     bail!("{line}: {} has {} terminals, {} nodes are given", module.name(), module.terminals(), terminals.len());
                 }
                 let nodes: Vec<Node> = terminals.iter().map(|t| node(ctx, t, prefix, map)).collect();
-                // a parameter value: a text for a text parameter, else an expression
-                let read = |p: &osdi::Param, raw: &str, scope: &mut Scope| -> Result<osdi::Value> {
-                    Ok(match p.ty {
-                        osdi::Type::Text => osdi::Value::Text(raw.trim_matches(|c| c == '"' || c == '\'').to_string()),
-                        _ => osdi::Value::Real(value(raw, scope).with_context(|| format!("parameter {}", p.names[0]))?),
-                    })
-                };
-                let mut model_params = vec![];
-                for (k, v) in &m.params {
-                    match module.param(k) {
-                        Some(p) => model_params.push((p.id, read(&p, v, scope).with_context(|| format!(".model {model_name}"))?)),
-                        None => {
-                            let w = format!(".model {model_name}: {} has no parameter {k}; it is ignored", module.name());
-                            if !ctx.circuit.warnings.contains(&w) {
-                                ctx.circuit.warnings.push(w);
-                            }
-                        }
-                    }
-                }
-                let mut inst_params = vec![];
-                for (k, v) in &pairs {
-                    // `m` is the multiplier of every device
-                    let p = module.param(k).or_else(|| if k == "m" { module.param("$mfactor") } else { None }).ok_or_else(|| anyhow!("{line}: {} has no parameter {k}", module.name()))?;
-                    if !p.instance {
-                        bail!("{line}: {k} is a parameter of the model {model_name}, not of its instances: give it on the .model line");
-                    }
-                    inst_params.push((p.id, read(&p, v, scope).with_context(|| line.to_string())?));
-                }
-                if mult != 1.0 {
-                    // the block stands `mult` times in parallel: the multiplier of the device
-                    let p = module.param("$mfactor").ok_or_else(|| anyhow!("{line}: {} has no multiplier ($mfactor), and the subcircuit instance around it has m = {mult}", module.name()))?;
-                    match inst_params.iter_mut().find(|(id, _)| *id == p.id) {
-                        Some((_, osdi::Value::Real(x))) => *x *= mult,
-                        Some(_) => bail!("{line}: the multiplier of {} is not a number", module.name()),
-                        None => inst_params.push((p.id, osdi::Value::Real(mult))),
-                    }
-                }
-                ctx.circuit.add(&name, Kind::Osdi(osdi::Device { module, nodes, model_params, inst_params }));
+                let kind = compiled_device(ctx, scope, module, &model_name, &m, DeviceLine { text: line, first: &[], used: &[], pairs: &pairs, nodes, lengths: &[], areas: &[], unit: 1.0, parallel: mult, strict: true })?;
+                ctx.circuit.add(&name, kind);
             }
             other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q J Z M S W X, and N for a model of an OSDI library)"),
         }
@@ -2563,7 +2778,7 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
     let head = toks[0].as_str();
     let num = |i: usize, scope: &mut Scope| -> Result<f64> { value(toks.get(i).ok_or_else(|| anyhow!("{line}: a value is missing"))?, scope).with_context(|| line.to_string()) };
     match head {
-        ".param" | ".model" | ".func" | ".global" | ".title" | ".end" | ".endc" | ".osdi" => {}
+        ".param" | ".model" | ".func" | ".global" | ".title" | ".end" | ".endc" | ".osdi" | ".osdi_level" => {}
         ".phasenoise" => {
             let opts = ctx.circuit.analyses.iter().rev().find_map(|a| match a {Analysis::Pss(o) => Some(o.clone()), _ => None})
                 .ok_or_else(|| anyhow!(".phasenoise needs a preceding oscillator .pss"))?;
@@ -2700,10 +2915,14 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             ctx.circuit.analyses.push(Analysis::Tran { tstep: nums[0], tstop: nums[1], tstart: nums.get(2).copied().unwrap_or(0.0), tmax: nums.get(3).copied(), uic });
         }
         ".sp" => {
-            if toks.len() < 5 {
-                bail!("{line}: .sp takes dec|oct|lin points fstart fstop");
-            }
-            ctx.circuit.analyses.push(Analysis::Sp { kind: sweep_kind(&toks[1])?, points: num(2, scope)? as usize, fstart: num(3, scope)?, fstop: num(4, scope)? });
+            let noise = match toks.get(5) {
+                None => Some(0.0),
+                Some(_) => num(5, scope).ok(),
+            };
+            let (5 | 6, Some(noise)) = (toks.len(), noise.filter(|x| *x == 0.0 || *x == 1.0)) else {
+                bail!("{line}: .sp takes dec|oct|lin points fstart fstop, and 1 after them for the noise parameters");
+            };
+            ctx.circuit.analyses.push(Analysis::Sp { kind: sweep_kind(&toks[1])?, points: num(2, scope)? as usize, fstart: num(3, scope)?, fstop: num(4, scope)?, noise: noise == 1.0 });
         }
         ".noise" => {
             let refs = voltage_refs(line);
@@ -2716,13 +2935,51 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             let (out, reference) = (ctx.circuit.find_node(&o).ok_or_else(|| anyhow!("{line}: node {o:?} does not exist"))?, ctx.circuit.find_node(&r).ok_or_else(|| anyhow!("{line}: node {r:?} does not exist"))?);
             ctx.circuit.analyses.push(Analysis::Noise { out, reference, input: t[0].clone(), kind: sweep_kind(&t[1])?, points: value(&t[2], scope)? as usize, fstart: value(&t[3], scope)?, fstop: value(&t[4], scope)? });
         }
+        ".tf" if line[3..].trim_start().starts_with("i(") => {
+            // the current of an element: `.tf i(vsense) source`
+            let body = line[3..].trim_start();
+            let end = body.find(')').ok_or_else(|| anyhow!("{line}: unbalanced parenthesis"))?;
+            let branch = body[2..end].trim().to_string();
+            if ctx.circuit.find_device(&branch).is_none() {
+                bail!("{line}: element {branch:?} does not exist");
+            }
+            let input = tokens(&body[end + 1..]).first().cloned().ok_or_else(|| anyhow!("{line}: the input source is missing"))?;
+            ctx.circuit.analyses.push(Analysis::TfCurrent { branch, input });
+        }
         ".tf" => {
             let refs = voltage_refs(line);
-            let (o, r) = refs.first().cloned().ok_or_else(|| anyhow!("{line}: .tf takes v(out[,ref]) source"))?;
+            let (o, r) = refs.first().cloned().ok_or_else(|| anyhow!("{line}: .tf takes v(out[,ref]) or i(element), and a source"))?;
             let after = &line[line.find(')').unwrap() + 1..];
             let t = tokens(after);
             let (out, reference) = (ctx.circuit.find_node(&o).ok_or_else(|| anyhow!("{line}: node {o:?} does not exist"))?, ctx.circuit.find_node(&r).ok_or_else(|| anyhow!("{line}: node {r:?} does not exist"))?);
             ctx.circuit.analyses.push(Analysis::Tf { out, reference, input: t.first().cloned().ok_or_else(|| anyhow!("{line}: the input source is missing"))? });
+        }
+        // the form of Xyce, `.sens objfunc={...} param=...`, belongs to the analyses beside it
+        ".sens" if split_pairs(toks).1.iter().any(|(k, _)| k == "objfunc" || k == "param") => {
+            ctx.circuit.warnings.push(format!(".sens with objfunc= and param= is not supported and was skipped (.sens v(out) gives the sensitivities at the operating point): {line}"));
+        }
+        ".sens" => {
+            // `.sens v(out[,ref]) | i(element) [dc | ac dec|oct|lin points fstart fstop]`
+            let usage = ".sens takes v(out[,ref]) or i(element), and for the small-signal response ac dec|oct|lin points fstart fstop";
+            let body = line[5..].trim_start();
+            let end = body.find(')').ok_or_else(|| anyhow!("{line}: {usage}"))?;
+            let output = if let Some(branch) = body[..end].strip_prefix("i(") {
+                if ctx.circuit.find_device(branch.trim()).is_none() {
+                    bail!("{line}: element {:?} does not exist", branch.trim());
+                }
+                vec![(format!("i({})", branch.trim()), 1.0)]
+            } else {
+                let (o, r) = voltage_refs(&body[..=end]).first().cloned().ok_or_else(|| anyhow!("{line}: {usage}"))?;
+                let node = |n: &str| ctx.circuit.find_node(n).ok_or_else(|| anyhow!("{line}: node {n:?} does not exist"));
+                crate::run::voltage(&ctx.circuit, node(&o)?, node(&r)?)
+            };
+            let t = tokens(&body[end + 1..]);
+            let ac = match t.first().map(String::as_str) {
+                None | Some("dc") if t.len() < 2 => None,
+                Some("ac") if t.len() == 5 => Some((sweep_kind(&t[1])?, value(&t[2], scope)? as usize, value(&t[3], scope)?, value(&t[4], scope)?)),
+                _ => bail!("{line}: {usage}"),
+            };
+            ctx.circuit.analyses.push(Analysis::Sens { output, ac });
         }
         ".pz" => {
             let refs = voltage_refs(line);
@@ -2776,6 +3033,8 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                             _ => bail!("{line}: solver is auto, program, general or supernodal"),
                         }
                     }
+                    // read before the elements
+                    "wnflag" => {}
                     _ => ctx.warn(format!("option {k} is not used")),
                 }
             }
@@ -3644,8 +3903,8 @@ S10 d2 0 ctl 0 swx
         let net = format!("t\nVg g 0 1.5\nV1 d1 0 1.5\nV2 d2 0 1.5\nM1 d1 g 0 0 nch l=1u w=10u\nM2 d2 g 0 0 nch l=2u w=10u\n{bins}");
         assert!((op_value(&net, "i(v1)") + 0.5e-3).abs() < 1e-9 && (op_value(&net, "i(v2)") + 0.75e-3).abs() < 1e-9);
         let msg = |net: &str| parse(net).unwrap_err().to_string();
-        let e = msg(&format!("t\nVd d 0 1\nM1 d d 0 0 nch l=3u w=10u\n{bins}"));
-        assert!(e.contains("model nch is given in 2 bins (nch.1 to nch.2)") && e.contains("none of them holds l = 3e-6"), "{e}");
+        let e = msg(&format!("t\nVd d 0 1\nM1 d d 0 0 nch l=4u w=10u\n{bins}"));
+        assert!(e.contains("model nch is given in 2 bins (nch.1 to nch.2)") && e.contains("none of them holds l = 4e-6"), "{e}");
         // the level is said before anything about the other parameters of the card
         let e = msg("t\nVd d 0 1\nM1 d d 0 0 n1 w=1u l=1u\n.model n1 nmos level=8 version=3.3.0\n");
         assert!(e.contains("MOSFET level 8 (BSIM3) is not implemented") && e.contains("OSDI"), "{e}");

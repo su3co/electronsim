@@ -82,6 +82,63 @@ steps and leaves out the point at `fstop` when it is not one of them.
 `.tf v(out[,ref]) source`, `ckt.tf(output, source)`: the DC small-signal
 gain, the resistance seen by the source and the resistance at the output.
 
+The output can be a current, `.tf i(vsense) source`, `ckt.tf("i(vsense)",
+source)`: that through a voltage source (one of 0 V in series with a branch
+measures its current), an inductor or a controlled voltage source. The gain
+is then a transconductance or a current gain, and the output resistance is
+the one in series with that element, seen from it. (ngspice prints 1e20 for
+the output resistance here unless the output is the input source itself.)
+
+## Sensitivity
+
+`.sens v(out[,ref])`, `ckt.sens(output)`: the derivative of the output at the
+operating point with respect to every parameter of the elements, in units of
+the output per unit of the parameter. `.sens v(out) ac dec|oct|lin points
+fstart fstop`, `ckt.sens(output, sweep, points, fstart, fstop)`: the same for
+the small-signal response, a complex number per frequency. The output can be a
+current, `i(name)`, as for `.tf`.
+
+```python
+import electronsim as es
+
+ckt = es.Circuit("""
+V1 in 0 5
+R1 in out 1k
+R2 out 0 2k
+RL out 0 10k
+""")
+s = ckt.sens("out")
+for name in s.names:
+    print(f"{name}: {s[name]:.6e} per unit, {s[name] * s.meta['values'][name] / 100:+.6f} V for 1 %")
+```
+
+```text
+v1: 6.250000e-01 per unit, +0.031250 V for 1 %
+r1: -1.171875e-03 per unit, -0.011719 V for 1 %
+r2: 4.882813e-04 per unit, +0.009766 V for 1 %
+rl: 1.953125e-05 per unit, +0.001953 V for 1 %
+```
+
+The names are those of ngspice: `r1` for the value of an element, `m1_w` for a
+parameter of the device line, `q1:bf` for one of the model, `v1_acmag` and
+`v1_acphase` for a source in the small-signal analysis. As there, a parameter
+that is zero is left out, and a model parameter is that of the one device: the
+sensitivity to a card that several devices share is the sum over them. An area
+includes the multiplier `m` of the line. For a compiled model the list has the
+real parameters that its card and its line give. A switch keeps the state it
+has at the operating point, so its thresholds move nothing. A MOSFET parameter
+that the card leaves to the process (`vto` from `tox`, `nsub`, ...) is not in
+the list; the process parameters are. Formula sources, S-parameter
+blocks and the cryogenic cards have none; for the parameters of a netlist
+(`.param`), run the analysis with `ckt.with_params` on both sides.
+
+One solution of the transposed equations gives all derivatives, so the work
+does not grow with the solutions of the circuit but with the evaluations of
+its elements. The small-signal sensitivities include the shift of the
+operating point: the resistor that sets the current of a stage changes its
+gain. (The AC sensitivities of ngspice 45.2 do not: it linearises the devices
+at zero bias for them. Those of a linear circuit agree.)
+
 ## Poles and zeros
 
 `.pz v(out[,ref]) source`, `ckt.pz(output, source)`: the poles and zeros of
@@ -115,14 +172,41 @@ zero in the right half-plane at `gm2 / Cc`. `pz.at(frequencies)` is the
 transfer function from the poles, the zeros and the gain; it agrees with the
 AC analysis of the same circuit to eight digits.
 
-The linearised circuit is `(G + s C) x = b u`. The poles are the finite
-eigenvalues of that matrix pencil and the zeros those of the pencil with the
-input and the output added; each candidate is then polished on the circuit's
-own sparse matrix and kept only if the circuit has a root there, which
-removes the eigenvalues at infinity that rounding makes finite. The
-eigenvalue step works on dense matrices, so the analysis is for circuits of
-up to a few thousand unknowns, and of lumped elements: a transmission line
-or an S-parameter block has no finite set of poles.
+A repeated root is listed as many times as it is repeated: a high-pass
+ladder of order five has five zeros at the origin. With a zero at the origin
+the gain at zero frequency is 0 and says nothing of the size of the
+response, so the result also has `leading`: at low frequency the transfer
+function tends to `leading * s**m`, with `m` zeros at the origin (without
+one, `leading` is the gain). `pz.at` uses it, and the whole transfer function
+is `leading * s**m * prod(1 - s/z) / prod(1 - s/p)` over the other zeros `z`
+and the poles `p`. A natural frequency of the network that this output does
+not see, or this input does not move, is neither a pole nor a zero of the
+transfer function and is not listed.
+
+The linearised circuit is `(G + s C) x = b u`, `y = c^T x`. Candidates for
+the natural frequencies are the finite eigenvalues of that matrix pencil,
+candidates for the zeros those of the pencil with the input and the output
+added: both from the QZ algorithm on the balanced pencils and from the
+eigenvalues of the shifted and inverted matrices at shifts spread over the
+range found. Each candidate is polished on the circuit's own sparse matrix
+by inverse iteration and dropped when no root is where it was, which removes
+the eigenvalues at infinity that rounding makes finite. What a root is in
+this transfer function is then read from the transfer function itself: the
+number of turns of its phase around a small circle about the root is the
+number of zeros less the number of poles inside (the argument principle),
+which gives a repeated root its multiplicity and drops what cancels. The
+zeros at the origin are counted the same way on a circle inside the smallest
+pole. Sizes are relative throughout (a pole at 1 rad/s is found beside
+conductances of 1e6 S), and the result is checked before it is returned: the
+product over the poles and zeros has to agree with the response of the
+circuit at points between the roots, and the analysis stops with a message
+when it does not. A pole and a zero closer to each other than 1e-9 of their
+size cannot be told apart in double precision and count as cancelled. A root
+is as good as the matrix entries it comes from: 1 fF beside 1 uF at one node
+is known to seven digits, and so is a pole that it makes. The eigenvalue steps work on dense matrices, so the
+analysis is for circuits of up to a few thousand unknowns, and of lumped
+elements: a transmission line or an S-parameter block has no finite set of
+poles.
 
 ## S-parameters
 
@@ -168,6 +252,49 @@ V2 out 0 dc 0 portnum 2
 from Python. The table of the analysis has the signals `s11`, `s21`, ...;
 with `--out` the command line also writes a Touchstone file when the ports
 share one reference resistance.
+
+### Noise parameters of a two-port
+
+`.sp dec|oct|lin points fstart fstop 1` (the flag of ngspice), or
+`ckt.sparameters(..., noise=True)`, also gives the noise parameters of a
+two-port, port 1 its input: `nf`, the noise figure from a source of the
+resistance `z0` (dB); `nfmin`, the one from the best source (dB); `sopt`, the
+reflection coefficient of that source by the `z0` of port 1; and `rn`, the
+equivalent noise resistance (ohm). A netlist with another number of ports gets its
+S-parameters alone and a warning.
+
+```python
+import electronsim as es
+
+# a 6 dB pad ahead of a transistor stage: the noise figure rises by 6 dB
+stage = """
+Vb b0 0 0.78
+Rb b0 b 2k
+Q1 c b 0 0 qn
+Vc c0 0 3
+Lc c0 c 5n
+.model qn npn is=1e-16 bf=120 rb=20 cje=0.3p cjc=0.1p tf=5p
+"""
+pad = "R1 in m 16.61\nR2 m x 16.61\nR3 m 0 66.93\n"
+alone = es.Circuit(stage + "C1 x b 100p\n").sparameters(["x", "c"], "lin", 1, 2e9, 2e9, noise=True)
+padded = es.Circuit(stage + pad + "C1 x b 100p\n").sparameters(["in", "c"], "lin", 1, 2e9, 2e9, noise=True)
+print(f"{alone['nf'][0]:.2f} dB (best source {alone['nfmin'][0]:.2f} dB), {padded['nf'][0]:.2f} dB")
+```
+
+```text
+2.94 dB (best source 1.96 dB), 8.94 dB
+```
+
+Every noise source of the circuit counts, flicker noise included (ngspice
+45.2 leaves flicker noise out of its `.sp`), except the reference resistances
+of the ports. The source that the figures are relative to is at the
+temperature of the circuit, as in ngspice; the standard noise figure is for a
+source at 290 K, `.temp 16.85`. For another temperature of the circuit,
+`F290 = 1 + (F - 1) T/290` with `T` the temperature of the circuit in kelvin
+(`sp.noise["temperature"]`), and `Rn` scales by the same `T/290`; `sopt` does
+not change. The Touchstone file written from the analysis has the noise
+parameters after the S-parameters, for a source at 290 K as the format
+defines them, and `YLIN` puts the stage with its noise into another circuit.
 
 `sp.write("filter.s2p")` writes the file, `es.SParameters.read(path)` reads
 one, and `sp.block(name, nodes, path)` writes it and returns the `YLIN` line

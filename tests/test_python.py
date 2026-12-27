@@ -29,10 +29,59 @@ def test_op_dc_ac_tran():
     assert tr["v(out)"][-1] == pytest.approx(1 - np.exp(-3e-6 / 0.5e-6), abs=2e-3)
     tf = ckt.tf("v(out)", "v1")
     assert (tf["gain"], tf["output_resistance"]) == (pytest.approx(0.5), pytest.approx(500.0))
+    # a current for the output: 1 V across 1k with the output held at 0 V
+    sense = es.Circuit("V1 a 0 1\nR1 a b 1k\nVout b 0 0\n").tf("I(Vout)", "v1")
+    assert (sense["gain"], sense["output_resistance"]) == (pytest.approx(1e-3, rel=1e-9, abs=0.0), pytest.approx(1e3, rel=1e-9, abs=0.0))
+    with pytest.raises(RuntimeError, match="no reference node"):
+        ckt.tf("i(v1)", "v1", reference="out")
     with pytest.raises(KeyError, match="no signal"):
         ckt.op()["v(nope)"]
     with pytest.raises(RuntimeError, match="not defined"):
         es.Circuit("D1 a 0 missing\nR1 a 0 1k\n")
+
+
+def test_sensitivities():
+    # v = 5 g1 / (g1 + g2 + gl)
+    s = es.Circuit("V1 in 0 5\nR1 in out 1k\nR2 out 0 2k\nRL out 0 10k\nC1 out 0 1n\n")
+    dc = s.sens("out")
+    assert dc["r1"] == pytest.approx(-(5 - 3.125) / 1.6e-3 / 1e6, rel=1e-9, abs=0.0) and dc["v1"] == pytest.approx(0.625, rel=1e-9, abs=0.0)
+    assert dc.meta["values"]["r1"] == 1e3 and dc.meta["output"] == [pytest.approx(3.125)]
+    ac = es.Circuit("V1 in 0 0 ac 1\nR1 in out 1k\nC1 out 0 1n\n").sens("v(out)", "dec", 1, 1e4, 1e6)
+    s = 2j * np.pi * ac.frequency
+    assert np.allclose(ac["c1"], -1e3 * s / (1 + 1e-6 * s) ** 2, rtol=1e-8, atol=0.0)
+    # the line of a netlist runs, and is not an operating point
+    [run] = es.Circuit("V1 in 0 5\nR1 in out 1k\nR2 out 0 2k\n.sens v(out)\n").run()
+    assert run.kind == "sens" and run["r2"] == pytest.approx(5 / 3e3 - 5 * 2e3 / 3e3**2, rel=1e-9, abs=0.0)
+
+
+def test_noise_parameters_of_a_two_port():
+    # a series resistor R: its noise voltage alone, F = 1 + R / z0, best source an open circuit
+    pad = es.Circuit("R1 a b 25\n")
+    sp = pad.sparameters(["a", "b"], "lin", 2, 1e6, 1e9, noise=True)
+    assert sp["nf"] == pytest.approx([10 * np.log10(1.5)] * 2, rel=1e-9, abs=0.0) and sp["rn"] == pytest.approx([25.0] * 2, rel=1e-9, abs=0.0)
+    assert np.allclose(sp["sopt"], 1.0, atol=1e-6) and np.allclose(sp["nfmin"], 0.0, atol=1e-6)
+    assert np.allclose(sp["s21"], 0.8) and sp.noise["temperature"] == pytest.approx(300.15)
+    with pytest.raises(KeyError, match="noise=True"):
+        pad.sparameters(["a", "b"], "lin", 1, 1e6, 1e6)["nf"]
+    with pytest.raises(RuntimeError, match="two-port"):
+        pad.sparameters(["a"], "lin", 1, 1e6, 1e6, noise=True)
+    # the flag of a netlist
+    [run] = es.Circuit("V1 a 0 portnum 1\nV2 b 0 portnum 2\nR1 a b 25\n.sp lin 1 1meg 1meg 1\n").run()
+    assert run["nf"][0].real == pytest.approx(10 * np.log10(1.5))
+
+
+def test_noise_parameters_in_a_touchstone_file(tmp_path):
+    # a pad at 27 C, written and read back: its noise figure for a source at 290 K is 1 + 0.5 * 300.15 / 290
+    sp = es.Circuit("R1 a b 25\nC1 b 0 1p\n").sparameters(["a", "b"], "lin", 5, 1e8, 1e9, noise=True)
+    path = sp.write(tmp_path / "pad.s2p")
+    back = es.SParameters.read(path)
+    assert back.noise["temperature"] == 290 and np.allclose(back["rn"], 25 * 300.15 / 290, rtol=1e-9, atol=0.0) and np.allclose(back["sopt"], sp["sopt"], rtol=1e-9, atol=0.0)
+    assert np.allclose(back.noise["frequency"], sp.frequency, rtol=1e-9, atol=0.0)
+    line = back.block("1", ["a", "0", "b", "0"], tmp_path / "again.s2p")
+    amp = es.Circuit(f"V1 s 0 0 ac 1\nRs s a 50\n{line}\nRl b 0 50\n")
+    nz = amp.noise("v(b)", "v1", "lin", 2, 1e8, 1e9)
+    # the resistor of 25 ohm at 27 C in series with the source
+    assert np.allclose(nz["onoise(ylin1:noise)"] / nz["onoise(rs:thermal)"], 0.5, rtol=1e-9, atol=0.0)
 
 
 def test_parameters_and_monte_carlo():
@@ -257,7 +306,7 @@ def osdi_library():
 def test_compact_models_from_an_osdi_library():
     lib = osdi_library()
     info = es.osdi_modules(lib)
-    assert [m["name"] for m in info["modules"]] == ["es_diode", "es_mos"]
+    assert [m["name"] for m in info["modules"]] == ["es_diode", "es_mos", "es_rc", "es_rc_m"]
     diode = info["modules"][0]
     assert diode["terminals"] == ["A", "C"] and diode["internal_nodes"] == ["CI"]
     assert {p["name"]: p["of"] for p in diode["parameters"]}["rs"] == "model"
@@ -299,6 +348,30 @@ Cc a out 2p
     assert abs(abs(pz.poles[0]) / estimate - 1) < 0.05
     with pytest.raises(RuntimeError, match="lumped"):
         es.Circuit("V1 in 0 ac 1\nT1 in 0 out 0 z0=50 td=1n\nR1 out 0 50\n").pz("v(out)", "v1")
+
+
+def test_zeros_at_the_origin_and_the_response_built_from_them():
+    # a series L and C into a resistor: H = s R C / (1 + s R C + s^2 L C)
+    r, l, c = 100.0, 1e-3, 1e-9
+    ckt = es.Circuit(f"V1 in 0 dc 0 ac 1\nL1 in a {l}\nC1 a out {c}\nR1 out 0 {r}\n")
+    pz = ckt.pz("v(out)", "v1")
+    np.testing.assert_array_equal(pz.zeros, [0.0])
+    assert pz.gain == 0.0
+    np.testing.assert_allclose(pz.leading, r * c, rtol=1e-9)
+    expected = np.roots([l * c, r * c, 1.0])
+    np.testing.assert_allclose(np.sort_complex(pz.poles), np.sort_complex(expected), rtol=1e-9)
+    f = np.logspace(3, 7, 41)
+    s = 2j * np.pi * f
+    np.testing.assert_allclose(pz.at(f), s * r * c / (1 + s * r * c + s**2 * l * c), rtol=1e-9)
+    # two capacitor-resistor sections one after the other: two zeros at the origin,
+    # H = s^2 R1 C1 R2 C2 / (1 + s (R1 C1 + R2 C2 + R1 C2) + s^2 R1 C1 R2 C2)
+    r1, c1, r2, c2 = 1e3, 1e-9, 1e5, 1e-11
+    ckt = es.Circuit(f"V1 in 0 dc 0 ac 1\nC1 in a {c1}\nR1 a 0 {r1}\nC2 a out {c2}\nR2 out 0 {r2}\n")
+    pz = ckt.pz("v(out)", "v1")
+    np.testing.assert_array_equal(pz.zeros, [0.0, 0.0])
+    np.testing.assert_allclose(pz.leading, r1 * c1 * r2 * c2, rtol=1e-9)
+    k = r1 * c1 * r2 * c2
+    np.testing.assert_allclose(pz.at(f), s**2 * k / (1 + s * (r1 * c1 + r2 * c2 + r1 * c2) + s**2 * k), rtol=1e-9)
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGPIPE"), reason="no SIGPIPE on this platform")

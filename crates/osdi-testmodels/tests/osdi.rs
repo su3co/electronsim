@@ -1,6 +1,9 @@
-//! electronsim's OSDI loader, on the two hand-written models of this crate.
-//! Each model keeps to equations that a built-in device also has, so every
-//! circuit is run twice: with the OSDI device and with the built-in one.
+//! electronsim's OSDI loader, on the hand-written models of this crate.
+//! The diode and the MOSFET keep to equations that a built-in device also
+//! has, so every circuit of theirs is run twice: with the OSDI device and
+//! with the built-in one. The resistor with a capacitor (`es_rc`) has what
+//! published models and their compilers do at the edges of the interface;
+//! its circuits have closed forms.
 
 use electronsim_core::parse::ParseOptions;
 use electronsim_core::run::{Table, simulate};
@@ -29,6 +32,16 @@ fn run(netlist: &str) -> Vec<Table> {
 fn try_run(netlist: &str) -> anyhow::Result<Vec<Table>> {
     let opts = ParseOptions { osdi: vec![library()], ..Default::default() };
     Ok(simulate(netlist, &[], &opts)?.0)
+}
+
+/// The library as OSDI 0.3 and as OSDI 0.4.
+fn libraries() -> [PathBuf; 2] {
+    [library(), built("osdi_testmodels_v04")]
+}
+
+/// The tables and the warnings of a netlist with one of the libraries.
+fn run_with(lib: &std::path::Path, netlist: &str) -> (Vec<Table>, Vec<String>) {
+    simulate(netlist, &[], &ParseOptions { osdi: vec![lib.to_path_buf()], ..Default::default() }).unwrap_or_else(|e| panic!("{e:#}\n{netlist}"))
 }
 
 fn signal<'a>(t: &'a Table, name: &str) -> &'a [f64] {
@@ -61,7 +74,7 @@ fn the_library_describes_its_modules() {
     let lib = electronsim_core::osdi::load(&library()).unwrap();
     assert_eq!(lib.version, (0, 3));
     let names: Vec<String> = lib.modules().iter().map(|m| m.name()).collect();
-    assert_eq!(names, ["es_diode", "es_mos"]);
+    assert_eq!(names, ["es_diode", "es_mos", "es_rc", "es_rc_m"]);
     let d = lib.module("ES_DIODE").unwrap();
     assert_eq!((d.terminals(), d.node_names()), (2, vec!["A".to_string(), "C".into(), "CI".into()]));
     let p = d.param("RS").unwrap();
@@ -83,7 +96,7 @@ fn a_library_of_version_0_4_is_read_through_the_size_it_exports() {
     assert_eq!(lib.version, (0, 4));
     // the second module is found past the fields that version added
     let names: Vec<String> = lib.modules().iter().map(|m| m.name()).collect();
-    assert_eq!(names, ["es_diode", "es_mos"]);
+    assert_eq!(names, ["es_diode", "es_mos", "es_rc", "es_rc_m"]);
     let net = format!("x\nV1 a 0 1\nR1 a b 1k\nN1 b 0 dx\nR2 a c 1k\nD1 c 0 dr\n.model dx es_diode is=2e-14 rs=3\n.model dr d (is=2e-14 rs=3)\n.options reltol=1e-7\n.dc V1 0 2 0.1\n");
     let t = simulate(&net, &[], &ParseOptions { osdi: vec![built("osdi_testmodels_v04")], ..Default::default() }).unwrap().0;
     same(&t[0], "v(b)", "v(c)", 1e-6);
@@ -310,4 +323,237 @@ fn libraries_named_in_the_netlist_and_conditional_blocks() {
     assert!((top(1) - 1.0 / 3.0).abs() < 1e-12 && (top(0) - 0.5).abs() < 1e-12);
     let e = format!("{:#}", try_run("x\n.if (1)\nV1 a 0 1\nR1 a 0 1\n.op\n").unwrap_err());
     assert!(e.contains(".if without .endif"), "{e}");
+}
+
+/// The imaginary part of a signal of a small-signal table.
+fn imag(t: &Table, name: &str) -> Vec<f64> {
+    let k = t.names.iter().position(|n| n == name).unwrap_or_else(|| panic!("no {name} in {:?}", t.names));
+    t.imag.as_ref().expect("a complex table")[k].clone()
+}
+
+#[test]
+fn m_on_a_device_line_is_the_number_of_devices_in_parallel() {
+    // `es_rc` has a parameter of its own named `M` (the parallel parts of its capacitor) beside the
+    // `$mfactor` of every module. In a netlist `m=2`, in either case, is two devices in parallel:
+    // 1 V across two resistors of 1 kOhm draws 2 mA, and the capacitance is that of two devices of 1 nF.
+    let w = 2.0 * std::f64::consts::PI * 1e3;
+    let run = |lib: &std::path::Path, model: &str, inst: &str| {
+        let (t, warnings) = run_with(lib, &format!("m\nV1 a 0 dc 1 ac 1\nN1 a 0 rc {inst}\n.model rc {model} r=1k c0=1n\n.op\n.ac lin 1 1k 1k\n"));
+        // the current that the source delivers at DC, and the capacitance seen at 1 kHz
+        (-signal(&t[0], "i(v1)")[0], -imag(&t[1], "i(v1)")[0] / w, warnings)
+    };
+    let near = |x: f64, y: f64| (x - y).abs() <= 1e-12 * y.abs();
+    for lib in libraries() {
+        let (i, c, warnings) = run(&lib, "es_rc", "");
+        assert!(near(i, 1e-3) && near(c, 1e-9) && warnings.is_empty(), "{i} {c} {warnings:?}");
+        for m in ["m=2", "M=2"] {
+            let (i, c, warnings) = run(&lib, "es_rc", m);
+            assert!(near(i, 2e-3) && near(c, 2e-9), "{m}: {i} A, {c} F");
+            // the module's parameter of nearly the same name is not what was set: that is said
+            assert!(warnings.iter().any(|w| w.contains("es_rc") && w.contains("number of devices in parallel")), "{warnings:?}");
+        }
+        // two devices written out give the same
+        let (t, _) = run_with(&lib, "m\nV1 a 0 dc 1\nN1 a 0 rc\nN2 a 0 rc\n.model rc es_rc r=1k\n.op\n");
+        assert!(near(-signal(&t[0], "i(v1)")[0], 2e-3));
+        // the module's own `M` is a parameter of the model line: three parts of the capacitor, one resistor
+        let (i, c, _) = run(&lib, "es_rc M=3", "");
+        assert!(near(i, 1e-3) && near(c, 3e-9), "{i} {c}");
+        let (i, c, _) = run(&lib, "es_rc M=3", "m=2");
+        assert!(near(i, 2e-3) && near(c, 6e-9), "{i} {c}");
+        // a module that declares `m` itself has taken the name (ngspice gives it the netlist's `m` too)
+        let (i, c, warnings) = run(&lib, "es_rc_m", "m=2");
+        assert!(near(i, 1e-3) && near(c, 2e-9) && warnings.is_empty(), "{i} {c} {warnings:?}");
+    }
+}
+
+#[test]
+fn a_noise_density_with_a_sign_counts_by_its_magnitude() {
+    // 1 mA through 1 kOhm, either way round. The model gives its flicker noise the sign of the current,
+    // as the CMC resistor models do. A noise power is not negative: the thermal noise 4kT/R and the
+    // flicker noise kf I^2 / f add (ngspice takes the magnitude of each density a model returns).
+    let kt4 = 4.0 * 1.380649e-23 * 300.15;
+    for lib in libraries() {
+        for src in ["I1 0 a dc 1m", "I1 a 0 dc 1m"] {
+            let (t, _) = run_with(&lib, &format!("n\n{src}\nN1 a 0 rc\n.model rc es_rc r=1k kf=1e-12 af=2\n.noise v(a) I1 dec 1 1 100\n"));
+            let (total, flicker) = (signal(&t[0], "onoise"), signal(&t[0], "onoise(n1:flicker)"));
+            assert_eq!(t[0].sweep.len(), 3);
+            for (k, f) in t[0].sweep.iter().enumerate() {
+                let (thermal, one_over_f) = (kt4 / 1e3 * 1e6, 1e-12 * 1e-6 / f * 1e6);
+                assert!((flicker[k] - one_over_f).abs() < 1e-9 * one_over_f, "{src} at {f} Hz: flicker {} against {one_over_f}", flicker[k]);
+                assert!((total[k] - thermal - one_over_f).abs() < 1e-9 * one_over_f, "{src} at {f} Hz: {} against {}", total[k], thermal + one_over_f);
+            }
+        }
+    }
+}
+
+#[test]
+fn sensitivities_to_the_parameters_of_a_compiled_model() {
+    // the twin with the built-in diode has the same equations; its sensitivities are checked against closed forms
+    let t = run(&format!("{DIODES}V1 a 0 1.2 ac 1\nR1 a x 100\nN1 x 0 dmod area=2\nR2 a y 100\nD1 y 0 dref 2\n.sens v(x)\n.sens v(y)\n.sens v(x) ac lin 1 30meg 30meg\n.sens v(y) ac lin 1 30meg 30meg\n.options reltol=1e-10 vntol=1e-13\n"));
+    for (x, y) in [(&t[0], &t[1]), (&t[2], &t[3])] {
+        let get = |t: &Table, name: &str| (signal(t, name)[0], t.imag.as_ref().map_or(0.0, |_| imag(t, name)[0]));
+        for (ours, built_in) in [("n1:is", "d1:is"), ("n1:n", "d1:n"), ("n1:rs", "d1:rs"), ("n1:cj0", "d1:cjo"), ("n1:tt", "d1:tt"), ("n1_area", "d1_area"), ("r1", "r2")] {
+            let (a, b) = (get(x, ours), get(y, built_in));
+            let size = b.0.hypot(b.1);
+            assert!((a.0 - b.0).hypot(a.1 - b.1) <= 1e-6 * size, "{} {ours}: {a:?} {b:?}", x.sweep_name);
+        }
+    }
+    // a parameter of the other branch changes nothing
+    assert_eq!(signal(&t[0], "d1:is")[0], 0.0);
+}
+
+#[test]
+fn an_instance_parameter_on_the_model_line_is_the_default_of_its_devices() {
+    // `r` is a parameter of the instance. Given on the model line it holds for every device that does
+    // not give its own: 1 V across 500 Ohm draws 2 mA. With the library of version 0.3 the set-up of an
+    // instance does not copy the model's value into the instance (as OpenVAF 23.5 compiles it): the
+    // simulator has to give it to the instance, as ngspice does.
+    for lib in libraries() {
+        let current = |model: &str, inst: &str| -signal(&run_with(&lib, &format!("p\nV1 a 0 1\nN1 a 0 rc {inst}\n.model rc es_rc {model}\n.op\n")).0[0], "i(v1)")[0];
+        let near = |x: f64, y: f64| (x - y).abs() <= 1e-12 * y.abs();
+        assert!(near(current("", ""), 1e-3), "{}", current("", ""));
+        assert!(near(current("r=500", ""), 2e-3), "{}", current("r=500", ""));
+        assert!(near(current("", "r=500"), 2e-3), "{}", current("", "r=500"));
+        // the device's own value stands over the model's
+        assert!(near(current("r=500", "r=250"), 4e-3), "{}", current("r=500", "r=250"));
+        // a value outside the range is refused wherever it is given
+        let opts = ParseOptions { osdi: vec![lib.clone()], ..Default::default() };
+        let e = format!("{:#}", simulate("p\nV1 a 0 1\nN1 a 0 rc\n.model rc es_rc r=-1\n.op\n", &[], &opts).unwrap_err());
+        assert!(e.contains("parameter r is outside its range"), "{e}");
+    }
+}
+
+#[test]
+fn a_transient_from_initial_conditions_starts_with_the_charges_at_those_voltages() {
+    // The model's capacitor of 1 fF, which also holds 1 fC at zero voltage, between a source of 1.5 V
+    // and a floating node with 1 fF to ground. With `uic` every node starts at 0 V and the source jumps.
+    // The charge on the floating node is conserved, so it goes to 1.5 V * 1f / (1f + 1f) = 0.75 V
+    // whatever the charge at zero voltage; so does the same circuit from the operating point with the
+    // source ramped in a picosecond. (The 1e15 Ohm beside the capacitor leak 4e-10 of that in 1 ns.)
+    for lib in libraries() {
+        for (source, uic) in [("1.5", " uic"), ("pwl(0 0 1p 1.5)", "")] {
+            let (t, _) = run_with(&lib, &format!("u\nV1 s 0 {source}\nN1 s g cap\nC1 g 0 1f\nR1 g 0 1e15\n.model cap es_rc r=1e15 c0=1f q0=1f\n.tran 1p 1n{uic}\n"));
+            let vg = *signal(&t[0], "v(g)").last().unwrap();
+            assert!((vg - 0.75).abs() < 1e-6, "{source}{uic}: v(g) = {vg} after 1 ns");
+        }
+    }
+}
+
+/// Drain current of the square-law transistor in saturation, the level 1
+/// equation of SPICE without body effect: kp/2 W/L (vgs - vto)^2 (1 + lambda vds).
+fn square_law(kp: f64, w_over_l: f64, vov: f64, lambda: f64, vds: f64) -> f64 {
+    0.5 * kp * w_over_l * vov * vov * (1.0 + lambda * vds)
+}
+
+#[test]
+fn a_card_of_a_level_that_is_not_built_in_is_a_model_of_the_module_named_for_it() {
+    // kits give transistors as M elements with `.model ... nmos level=N` for a model their simulator has built
+    // in. A row of the table of levels names the compiled module that stands for such a card; here the
+    // square-law module stands for a level nobody has built in.
+    let rows = ".osdi_level nmos 77 es_mos type=1\n.osdi_level pmos 77 es_mos type=-1\n";
+    let cards = ".model nch nmos level=77 vto=0.7 kp=110u lambda=0.04 tox=2n\n.model pch pmos (level=77 vto=-0.9 kp=45u lambda=0.05)\n";
+    let devices = "Vg g 0 1.5\nVd d 0 2\nM1 d g 0 0 nch w=10u l=1u\nVs s 0 3\nVgp gp 0 1.2\nVdp dp 0 0.5\nM2 dp gp s s pch w=20u l=2u m=3\n";
+    // (the module also passes the simulator's gmin, 1e-12 S, across its channel)
+    let near = |x: f64, y: f64| (x - y).abs() <= 1e-6 * y.abs();
+    for lib in libraries() {
+        let (t, warnings) = run_with(&lib, &format!("x\n{rows}{cards}{devices}.op\n"));
+        // n channel: vgs = 1.5 V, vds = 2 V. p channel, three in parallel: vsg = 1.8 V, vsd = 2.5 V
+        let (i_n, i_p) = (-signal(&t[0], "i(vd)")[0], signal(&t[0], "i(vdp)")[0]);
+        assert!(near(i_n, square_law(110e-6, 10.0, 1.5 - 0.7, 0.04, 2.0)), "{i_n}");
+        assert!(near(i_p, 3.0 * square_law(45e-6, 10.0, 1.8 - 0.9, 0.05, 2.5)), "{i_p}");
+        // the level chose the module and is not asked of it; what else the module does not have is named
+        assert!(warnings.iter().any(|w| w.contains(".model nch") && w.contains("es_mos has no parameter tox")), "{warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains("level")), "{warnings:?}");
+        // a parameter of the row is the default of the card: a card that gives it stands over the row
+        let (t, _) = run_with(&lib, &format!("x\n.osdi_level nmos 77 es_mos type=1 kp=1\n{cards}Vg g 0 1.5\nVd d 0 2\nM1 d g 0 0 nch w=10u l=1u\nM2 d g 0 0 bare w=10u l=1u\n.model bare nmos level=77 vto=0.7\n.op\n"));
+        let both = square_law(110e-6, 10.0, 0.8, 0.04, 2.0) + square_law(1.0, 10.0, 0.8, 0.0, 2.0);
+        assert!(near(-signal(&t[0], "i(vd)")[0], both), "{}", signal(&t[0], "i(vd)")[0]);
+        // a built-in model takes some parameters of its card on the device line too (BSIM4: geomod, rbodymod, ...): one that
+        // the module has for its model only is that of this device alone; one that the module lacks is named and left out
+        let line = "Vg g 0 1.5\nVd d 0 2\nVe e 0 2\nM1 d g 0 0 nch w=10u l=1u vto=0.5 geomod=1\nM2 e g 0 0 nch w=10u l=1u\n";
+        let (t, warnings) = run_with(&lib, &format!("x\n{rows}.model nch nmos level=77 vto=0.7 kp=110u lambda=0.04\n{line}.op\n"));
+        assert!(near(-signal(&t[0], "i(vd)")[0], square_law(110e-6, 10.0, 1.0, 0.04, 2.0)) && near(-signal(&t[0], "i(ve)")[0], i_n), "{:?}", t[0].data);
+        assert!(warnings.len() == 1 && warnings[0].contains("es_mos has no parameter geomod, which the lines of its devices give"), "{warnings:?}");
+    }
+    // without a row for the level, and with a row whose module is not loaded, the message says what is missing
+    let err = |net: &str| format!("{:#}", try_run(net).unwrap_err());
+    let e = err(&format!("x\n{cards}{devices}.op\n"));
+    assert!(e.contains("MOSFET level 77 is not implemented") && e.contains(".osdi_level nmos 77 MODULE type=1"), "{e}");
+    let e = err("x\nVd d 0 1\nM1 d d 0 0 n1 w=1u l=1u\n.model n1 pmos level=54 capmod=2\n.op\n");
+    assert!(e.contains("MOSFET level 54") && e.contains("is not implemented") && e.contains("the module bsim4va of an OSDI library, which is not loaded (loaded: es_diode, es_mos, es_rc, es_rc_m)") && e.contains(".osdi_level pmos 54 MODULE type=-1"), "{e}");
+    let e = err("x\n.osdi_level nmos 54 es_diode\nVd d 0 1\nM1 d d 0 0 n1 w=1u l=1u\n.model n1 nmos level=54\n.op\n");
+    assert!(e.contains("es_diode has fewer than the 4 terminals of this line"), "{e}");
+    for (line, what) in [(".osdi_level nmos 54", "the form is .osdi_level TYPE LEVEL MODULE"), (".osdi_level d 3 es_diode", "is not one of nmos, pmos, npn, pnp"), (".osdi_level nmos 1 es_mos", "level 1 of nmos is a built-in model"), (".osdi_level pmos 3 es_mos", "level 3 of pmos is a built-in model"), (".osdi_level nmos 5.5 es_mos", "a whole number")] {
+        let e = err(&format!("x\n{line}\nV1 a 0 1\nR1 a 0 1\n.op\n"));
+        assert!(e.contains(what), "{e}");
+    }
+}
+
+#[test]
+fn a_model_given_in_bins_is_taken_by_the_length_and_width_of_the_device() {
+    // `name.1`, `name.2`, ... each with lmin, lmax, wmin, wmax: min <= value < max, the rule of ngspice.
+    // The same cards as level 1 (the built-in transistor) and as a level that a compiled module stands for.
+    let bins = |level: &str| format!(".model nb.1 nmos level={level} vto=0.5 kp=100u lmin=0.1u lmax=2u wmin=0.1u wmax=20u\n.model nb.2 nmos level={level} vto=0.9 kp=100u lmin=2u lmax=10u wmin=0.1u wmax=20u\n.model nb.3 nmos level={level} vto=1.2 kp=100u lmin=0.1u lmax=10u wmin=20u wmax=100u\n");
+    let devices = "Vg g 0 1.5\nV1 d1 0 1.5\nV2 d2 0 1.5\nV3 d3 0 1.5\nM1 d1 g 0 0 nb l=1u w=10u\nM2 d2 g 0 0 nb l=2u w=10u\nM3 d3 g 0 0 nb l=2u w=20u\n";
+    // (the drain junction of the built-in transistor leaks its saturation current, 1e-14 A)
+    let near = |x: f64, y: f64| (x - y).abs() <= 1e-9 * y.abs() + 2e-14;
+    for level in ["1", "77"] {
+        let (t, warnings) = run_with(&library(), &format!("x\n.osdi_level nmos 77 es_mos type=1\n{}{devices}.options gmin=1e-18\n.op\n", bins(level)));
+        for (source, w_over_l, vto) in [("i(v1)", 10.0, 0.5), ("i(v2)", 5.0, 0.9), ("i(v3)", 10.0, 1.2)] {
+            let i = -signal(&t[0], source)[0];
+            assert!(near(i, square_law(100e-6, w_over_l, 1.5 - vto, 0.0, 1.5)), "level {level}, {source}: {i}");
+        }
+        // (the limits of the bins are the reader's: the compiled module is not asked for them)
+        assert!(level == "1" || warnings.is_empty(), "{warnings:?}");
+        let e = format!("{:#}", try_run(&format!("x\n.osdi_level nmos 77 es_mos type=1\n{}Vd d 0 1\nM1 d d 0 0 nb l=20u w=10u\n.op\n", bins(level))).unwrap_err());
+        assert!(e.contains("model nb is given in 3 bins (nb.1 to nb.3)") && e.contains("none of them holds l = "), "{e}");
+    }
+    // a limit is met but for rounding: a width of 0.42 times 1e-6, one step below 4.2e-7, is in the bin that starts at
+    // 0.42u. A device at the upper limit of the last bin, or up to 1 nm beyond it, takes that bin. (ngspice 45.2 does
+    // both; w = 100.0011u with these bins, 1.1 nm beyond, is "could not find a valid modelname".)
+    let edges = ".model ne.1 nmos level=1 vto=0.5 kp=100u lmin=0.1u lmax=10u wmin=0.1u wmax=0.42u\n.model ne.2 nmos level=1 vto=0.9 kp=100u lmin=0.1u lmax=10u wmin=0.42u wmax=100u\n";
+    let (t, _) = run_with(&library(), &format!("x\n{edges}Vg g 0 1.5\nV1 d1 0 1.5\nV2 d2 0 1.5\nV3 d3 0 1.5\nM1 d1 g 0 0 ne l=1u w={{0.42*1e-6}}\nM2 d2 g 0 0 ne l=1u w=100u\nM3 d3 g 0 0 ne l=10.0005u w=0.1u\n.options gmin=1e-18\n.op\n"));
+    for (source, w_over_l, vto) in [("i(v1)", 0.42, 0.9), ("i(v2)", 100.0, 0.9), ("i(v3)", 0.1 / 10.0005, 0.5)] {
+        let i = -signal(&t[0], source)[0];
+        assert!(near(i, square_law(100e-6, w_over_l, 1.5 - vto, 0.0, 1.5)), "{source}: {i}");
+    }
+    let e = format!("{:#}", try_run(&format!("x\n{edges}Vd d 0 1\nM1 d d 0 0 ne l=1u w=100.0011u\n.op\n")).unwrap_err());
+    assert!(e.contains("none of them holds"), "{e}");
+    // the width of a device with fingers is its total width; `.options wnflag=1` takes the width of one, as HSPICE and
+    // ngspice in its HSPICE mode do (ngspice 45.2 with BSIM4 cards in these bins, w=2u nf=2: vth0 of the second bin by
+    // default and with wnflag=0, of the first with wnflag=1; without nf the option changes nothing)
+    let fingers = ".osdi_level nmos 77 es_mos type=1\n.model nw.1 nmos level=77 vto=0.5 kp=100u lmin=0.1u lmax=10u wmin=0.1u wmax=1.5u\n.model nw.2 nmos level=77 vto=0.9 kp=100u lmin=0.1u lmax=10u wmin=1.5u wmax=100u\nVg g 0 1.5\nV1 d1 0 1.5\nV2 d2 0 1.5\nM1 d1 g 0 0 nw l=1u w=2u nf=2\nM2 d2 g 0 0 nw l=1u w=2u\n.options gmin=1e-18\n";
+    for (option, vto) in [("", 0.9), (".options wnflag=0\n", 0.9), (".options wnflag=1\n", 0.5)] {
+        let (t, _) = run_with(&library(), &format!("x\n{fingers}{option}.op\n"));
+        for (source, vto) in [("i(v1)", vto), ("i(v2)", 0.9)] {
+            let i = -signal(&t[0], source)[0];
+            assert!(near(i, square_law(100e-6, 2.0, 1.5 - vto, 0.0, 1.5)), "{option}{source}: {i}");
+        }
+    }
+    // a name with no card at all is still "not defined"
+    let e = format!("{:#}", try_run("x\nVd d 0 1\nM1 d d 0 0 nx l=1u w=1u\n.op\n").unwrap_err());
+    assert!(e.contains("model \"nx\" is not defined"), "{e}");
+}
+
+#[test]
+fn a_bipolar_card_of_a_level_that_is_not_built_in() {
+    // the nodes of a Q line go to the module in their order, a missing substrate is ground, and the area factor
+    // is a number of devices in parallel. (What the module computes does not matter for that: the square-law
+    // module stands in, collector, base and emitter on its drain, gate and source.)
+    // (the module also passes the simulator's gmin, 1e-12 S, across its channel)
+    let near = |x: f64, y: f64| (x - y).abs() <= 1e-6 * y.abs();
+    let one = square_law(110e-6, 1.0, 1.5 - 0.7, 0.0, 2.0);
+    for (line, parallel) in [("Q1 c b 0 qm", 1.0), ("Q1 c b 0 qm 2", 2.0), ("Q1 c b 0 0 qm area=3", 3.0), ("Q1 c b 0 qm 2 m=4", 8.0)] {
+        let (t, warnings) = run_with(&library(), &format!("x\n.osdi_level npn 9 es_mos type=1\nVb b 0 1.5\nVc c 0 2\n{line}\n.model qm npn level=9 vto=0.7 kp=110u\n.op\n"));
+        assert!(near(-signal(&t[0], "i(vc)")[0], parallel * one), "{line}: {}", signal(&t[0], "i(vc)")[0]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+    let err = |net: &str| format!("{:#}", try_run(net).unwrap_err());
+    let e = err("x\nVc c 0 1\nQ1 c c 0 qm\n.model qm npn level=9\n.op\n");
+    assert!(e.contains("level 9 (VBIC), which is not built in") && e.contains("the module vbic13 or vbic13_4t or vbic13_5t of an OSDI library, which is not loaded"), "{e}");
+    let e = err("x\nVc c 0 1\nQ1 c c 0 qm\n.model qm pnp level=8\n.op\n");
+    assert!(e.contains("level 8 (HICUM), which is not built in") && e.contains(".osdi_level pnp 8 MODULE type=-1"), "{e}");
+    // a line with more nodes than the module has terminals
+    let e = err("x\n.osdi_level npn 9 es_mos type=1\nVc c 0 1\nQ1 c c 0 0 t qm\n.model qm npn level=9\n.op\n");
+    assert!(e.contains("es_mos has fewer than the 5 terminals of this line"), "{e}");
 }

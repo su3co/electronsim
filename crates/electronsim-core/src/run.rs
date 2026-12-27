@@ -2,7 +2,7 @@
 //! tables of named signals, and Monte Carlo batches of a netlist with
 //! statistical parameters.
 
-use crate::analysis::{Outcome, SpResult, TranResult, sparams};
+use crate::analysis::{Outcome, SpResult, TranResult, sparams, sparams_with_noise};
 use crate::circuit::{Analysis, DcSweep, SweepKind};
 use crate::engine::Engine;
 use crate::parse::{ParseOptions, parse_with};
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 /// The result of one analysis: signals over a sweep variable.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Table {
-    /// `op`, `dc`, `ac`, `tran`, `noise` or `tf`.
+    /// `op`, `dc`, `ac`, `tran`, `noise`, `tf`, `sens`, ...
     pub kind: String,
     /// Name of the sweep variable (`time`, `frequency`, a source).
     pub sweep_name: String,
@@ -54,11 +54,16 @@ pub enum Request {
     Tran { tstep: f64, tstop: f64, #[serde(default)] tstart: f64, #[serde(default)] tmax: Option<f64>, #[serde(default)] uic: bool },
     Noise { output: String, #[serde(default)] reference: Option<String>, input: String, sweep: String, points: usize, fstart: f64, fstop: f64 },
     Tf { output: String, #[serde(default)] reference: Option<String>, input: String },
+    /// Sensitivities of `output` (a node, or `i(name)`) to the parameters
+    /// of the elements: at the operating point, or with `sweep` over
+    /// frequency.
+    Sens { output: String, #[serde(default)] reference: Option<String>, #[serde(default)] sweep: Option<String>, #[serde(default)] points: usize, #[serde(default)] fstart: f64, #[serde(default)] fstop: f64 },
     /// Poles and zeros of the transfer function from `input` to `output`.
     Pz { output: String, #[serde(default)] reference: Option<String>, input: String },
     /// S-parameters seen from `ports` (pairs of node names, the second one
-    /// often `0`), every port with the reference resistance `z0`.
-    Sp { ports: Vec<(String, String)>, #[serde(default = "fifty")] z0: f64, sweep: String, points: usize, fstart: f64, fstop: f64 },
+    /// often `0`), every port with the reference resistance `z0`; with
+    /// `noise` also the noise parameters of a two-port.
+    Sp { ports: Vec<(String, String)>, #[serde(default = "fifty")] z0: f64, sweep: String, points: usize, fstart: f64, fstop: f64, #[serde(default)] noise: bool },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -83,7 +88,8 @@ fn fifty() -> f64 {
 }
 
 /// The table of an S-parameter analysis: signals `s11`, `s21`, ...
-/// (`s(i,j)` beyond nine ports), and the Touchstone text under `meta`.
+/// (`s(i,j)` beyond nine ports), with a noise analysis `nf`, `nfmin` (dB),
+/// `rn` (ohm) and `sopt`, and the Touchstone text under `meta`.
 pub fn sp_table(r: &SpResult) -> Table {
     let n = r.n;
     let name = |i: usize, j: usize| if n <= 9 { format!("s{}{}", i + 1, j + 1) } else { format!("s({},{})", i + 1, j + 1) };
@@ -95,10 +101,22 @@ pub fn sp_table(r: &SpResult) -> Table {
             im.push(r.s.iter().map(|m| m[i * n + j].im).collect());
         }
     }
+    if let Some(noise) = &r.noise {
+        for (name, of) in [("nf", (|p| p.nf.into()) as fn(&crate::analysis::NoiseParameters) -> num_complex::Complex64), ("nfmin", |p| p.nfmin.into()), ("rn", |p| p.rn.into()), ("sopt", |p| p.sopt)] {
+            names.push(name.into());
+            re.push(noise.iter().map(|p| of(p).re).collect());
+            im.push(noise.iter().map(|p| of(p).im).collect());
+        }
+    }
     // a Touchstone file has one reference resistance: written when the ports share theirs
     let same = r.z0s.iter().all(|z| *z == r.z0);
-    let touchstone = same.then(|| crate::touchstone::Network { n, z0: r.z0, freqs: r.freqs.clone(), s: r.s.clone() }.to_text("written by electronsim"));
-    Table { kind: "sp".into(), sweep_name: "frequency".into(), sweep: r.freqs.clone(), names, data: re, imag: Some(im), meta: json!({"ports": n, "z0": r.z0, "z0s": r.z0s, "touchstone": touchstone}) }
+    // (its noise parameters are for a source at 290 K, those of the analysis for one at the temperature of the circuit)
+    let noise = r.noise.iter().flatten().zip(&r.freqs).map(|(p, f)| {
+        let k = r.kelvin / crate::touchstone::NoisePoint::T0;
+        crate::touchstone::NoisePoint { f: *f, nfmin: 10.0 * (1.0 + (10f64.powf(p.nfmin / 10.0) - 1.0) * k).log10(), sopt: p.sopt, rn: p.rn * k }
+    }).collect();
+    let touchstone = same.then(|| crate::touchstone::Network { n, z0: r.z0, freqs: r.freqs.clone(), s: r.s.clone(), noise }.to_text("written by electronsim"));
+    Table { kind: "sp".into(), sweep_name: "frequency".into(), sweep: r.freqs.clone(), names, data: re, imag: Some(im), meta: json!({"ports": n, "z0": r.z0, "z0s": r.z0s, "touchstone": touchstone, "noise_temperature": r.noise.as_ref().map(|_| r.kelvin)}) }
 }
 
 fn kind_of(s: &str) -> Result<SweepKind> {
@@ -113,6 +131,11 @@ fn kind_of(s: &str) -> Result<SweepKind> {
 fn node_of(e: &Engine, name: &str) -> Result<usize> {
     let n = name.trim().trim_start_matches("v(").trim_end_matches(')');
     e.ckt.find_node(n).ok_or_else(|| anyhow!("node {n:?} does not exist"))
+}
+
+/// The voltage between two nodes as a sum of unknowns.
+pub(crate) fn voltage(ckt: &crate::circuit::Circuit, out: usize, reference: usize) -> Vec<(String, f64)> {
+    [(out, 1.0), (reference, -1.0)].into_iter().filter(|(n, _)| *n > 0).map(|(n, k)| (format!("v({})", ckt.nodes[n]), k)).collect()
 }
 
 impl Request {
@@ -147,10 +170,30 @@ impl Request {
                 Some(r) => node_of(e, r)?,
                 None => 0,
             }, input: input.to_ascii_lowercase(), kind: kind_of(sweep)?, points: *points, fstart: *fstart, fstop: *fstop },
+            // the output of a transfer function is a voltage, or the current of an element: `i(name)`
+            Request::Tf { output, reference, input } if output.trim().to_ascii_lowercase().starts_with("i(") => {
+                if reference.is_some() {
+                    bail!("tf: the output {output:?} is a current, which has no reference node");
+                }
+                Analysis::TfCurrent { branch: output.trim()[2..].trim_end_matches(')').trim().to_ascii_lowercase(), input: input.to_ascii_lowercase() }
+            }
             Request::Tf { output, reference, input } => Analysis::Tf { out: node_of(e, output)?, reference: match reference {
                 Some(r) => node_of(e, r)?,
                 None => 0,
             }, input: input.to_ascii_lowercase() },
+            Request::Sens { output, reference, sweep, points, fstart, fstop } => {
+                let ac = sweep.as_deref().map(|s| Ok::<_, anyhow::Error>((kind_of(s)?, *points, *fstart, *fstop))).transpose()?;
+                let name = output.trim().to_ascii_lowercase();
+                let output = if name.starts_with("i(") {
+                    if reference.is_some() {
+                        bail!("sens: the output {output:?} is a current, which has no reference node");
+                    }
+                    vec![(name, 1.0)]
+                } else {
+                    voltage(&e.ckt, node_of(e, &name)?, reference.as_ref().map_or(Ok(0), |r| node_of(e, r))?)
+                };
+                Analysis::Sens { output, ac }
+            }
             Request::Pz { output, reference, input } => Analysis::Pz { out: node_of(e, output)?, reference: match reference {
                 Some(r) => node_of(e, r)?,
                 None => 0,
@@ -230,7 +273,22 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
                 names: all.iter().map(|(n, _)| n.clone()).collect(),
                 data: all.iter().map(|(_, s)| vec![s.re]).collect(),
                 imag: Some(all.iter().map(|(_, s)| vec![s.im]).collect()),
-                meta: json!({"poles": r.poles.len(), "zeros": r.zeros.len(), "gain": if r.gain.is_finite() { json!(r.gain) } else { Value::Null }, "unit": "rad/s"}),
+                meta: json!({"poles": r.poles.len(), "zeros": r.zeros.len(), "gain": if r.gain.is_finite() { json!(r.gain) } else { Value::Null }, "leading": if r.leading.is_finite() { json!(r.leading) } else { Value::Null }, "unit": "rad/s"}),
+            }
+        }
+        // one signal per parameter; the output and the values of the parameters under `meta`
+        Outcome::Sens(r) => {
+            let part = |of: fn(&num_complex::Complex64) -> f64| r.parameters.iter().map(|(_, _, d)| d.iter().map(of).collect()).collect::<Vec<Vec<f64>>>();
+            let ac = !r.freqs.is_empty();
+            let values: Value = r.parameters.iter().map(|(name, p, _)| (name.clone(), json!(p))).collect::<serde_json::Map<_, _>>().into();
+            Table {
+                kind: "sens".into(),
+                sweep_name: if ac { "frequency".into() } else { String::new() },
+                sweep: if ac { r.freqs.clone() } else { vec![0.0] },
+                names: r.parameters.iter().map(|(name, ..)| name.clone()).collect(),
+                data: part(|d| d.re),
+                imag: ac.then(|| part(|d| d.im)),
+                meta: json!({"values": values, "output": r.output.iter().map(|y| y.re).collect::<Vec<_>>(), "output_imag": r.output.iter().map(|y| y.im).collect::<Vec<_>>()}),
             }
         }
         Outcome::Tf(r) => Table { kind: "tf".into(), sweep_name: String::new(), sweep: vec![0.0], names: vec!["gain".into(), "input_resistance".into(), "output_resistance".into()], data: vec![vec![r.gain], vec![r.input_resistance], vec![r.output_resistance]], imag: None, meta: json!({}) },
@@ -251,18 +309,20 @@ pub fn simulate_on(netlist: &str, requests: &[Request], opts: &ParseOptions, dev
     if requests.iter().any(|r| matches!(r, Request::Sp { .. })) {
         let mut tables = vec![];
         for r in requests {
-            let Request::Sp { ports, z0, sweep, points, fstart, fstop } = r else {
+            let Request::Sp { ports, z0, sweep, points, fstart, fstop, noise } = r else {
                 bail!("an S-parameter analysis cannot be combined with other analyses in one call");
             };
             if ports.is_empty() {
                 // the RF ports of the netlist (voltage sources with `portnum`), each with its own reference
                 let mut e = Engine::new(ckt.clone())?;
-                tables.push(sp_table(&e.sp(kind_of(sweep)?, *points, *fstart, *fstop)?));
+                let sp = if *noise { Engine::sp_with_noise } else { Engine::sp };
+                tables.push(sp_table(&sp(&mut e, kind_of(sweep)?, *points, *fstart, *fstop)?));
                 continue;
             }
             let node = |name: &String| ckt.find_node(name.trim()).ok_or_else(|| anyhow!("node {name:?} does not exist"));
             let pn = ports.iter().map(|(p, n)| Ok((node(p)?, node(n)?))).collect::<Result<Vec<_>>>()?;
-            tables.push(sp_table(&sparams(&ckt, &pn, *z0, kind_of(sweep)?, *points, *fstart, *fstop)?));
+            let sp = if *noise { sparams_with_noise } else { sparams };
+            tables.push(sp_table(&sp(&ckt, &pn, *z0, kind_of(sweep)?, *points, *fstart, *fstop)?));
         }
         return Ok((tables, warnings));
     }
@@ -598,11 +658,72 @@ mod tests {
     /// A lumped filter, its S-parameters written to a Touchstone file, and
     /// the file used as a block in place of the filter: the same small-signal
     /// response, operating point and step response.
+    /// A netlist's tables and warnings, with `file.s2p` written beside it.
+    fn with_block(tag: &str, file: &str, netlist: &str) -> (Vec<Table>, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("electronsim-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file.s2p"), file).unwrap();
+        let r = simulate(netlist, &[], &ParseOptions { base_dir: Some(dir.clone()), ..Default::default() });
+        std::fs::remove_dir_all(&dir).unwrap();
+        r.unwrap()
+    }
+
+    #[test]
+    fn a_block_has_the_noise_its_touchstone_file_gives() {
+        // an amplifier: 1, 2, 3, 4 GHz, and noise parameters at 1 and 3 GHz
+        let rows = |g: f64| format!("{g} 0.3 {} {} {} 0.05 60 0.4 {}\n", 170.0 - 15.0 * g, 6.0 / g, 110.0 - 20.0 * g, -20.0 - 10.0 * g);
+        let file = format!("# GHz S MA R 50\n{}{}{}{}1 0.95 0.35 160 0.12\n3 1.4 0.45 -170 0.1\n", rows(1.0), rows(2.0), rows(3.0), rows(4.0));
+        let net = |rs: f64, load: &str| format!("noise of a block\nV1 s 0 dc 0 ac 1\nRs s a {rs}\nYLIN1 a 0 b 0 file=\"file.s2p\"\n{load}\n.noise v(b) v1 lin 1 1g 1g\n.noise v(b) v1 lin 1 3g 3g\n");
+        let k = 1.380649e-23;
+        // the noise factor from any source: F = Fmin + 4 rn |Gs - Gopt|^2 / ((1 - |Gs|^2) |1 + Gopt|^2) at 290 K,
+        // whatever the load
+        for (rs, load) in [(50.0, "Rl b 0 50"), (200.0, "Rl b 0 50"), (12.0, "Rl b 0 1k\nCl b 0 1p")] {
+            let (t, _) = with_block(&format!("block{rs}"), &file, &net(rs, load));
+            for (t, (fmin, mag, angle, rn)) in t.iter().zip([(0.95, 0.35, 160f64, 0.12), (1.4, 0.45, -170.0, 0.1)]) {
+                let (gs, gopt) = ((rs - 50.0) / (rs + 50.0), num_complex::Complex64::from_polar(mag, angle.to_radians()));
+                let f = 10f64.powf(fmin / 10.0) + 4.0 * rn * (gs - gopt).norm_sqr() / ((1.0 - gs * gs) * (1.0 + gopt).norm_sqr());
+                let added = t.signal("onoise(ylin1:noise)").unwrap()[0] / (4.0 * k * 290.0 * rs * t.signal("gain2").unwrap()[0]);
+                assert!((added / (f - 1.0) - 1.0).abs() < 1e-9, "{rs}: {added} {}", f - 1.0);
+                let sum: f64 = t.names.iter().zip(&t.data).filter(|(n, _)| n.starts_with("onoise(")).map(|(_, d)| d[0]).sum();
+                assert!((sum / t.signal("onoise").unwrap()[0] - 1.0).abs() < 1e-12);
+            }
+        }
+        // the analysis between ports gives the parameters of the file back
+        let (t, warnings) = with_block("blocksp", &file, "sp\nV1 a 0 portnum 1\nV2 b 0 portnum 2\nYLIN1 a 0 b 0 file=\"file.s2p\"\n.temp 16.85\n.sp lin 2 1g 3g 1\n");
+        let i = t[0].names.iter().position(|n| n == "sopt").unwrap();
+        let sopt = num_complex::Complex64::new(t[0].data[i][1], t[0].imag.as_ref().unwrap()[i][1]);
+        assert!((t[0].signal("nfmin").unwrap()[1] - 1.4).abs() < 1e-9 && (t[0].signal("rn").unwrap()[1] - 5.0).abs() < 1e-9);
+        assert!((sopt - num_complex::Complex64::from_polar(0.45, -170f64.to_radians())).norm() < 1e-9, "{sopt}");
+        assert!(!warnings.iter().any(|w| w.contains("noise")), "{warnings:?}");
+        // a file without them adds nothing; one with impossible ones is named
+        let plain: String = file.lines().take(5).map(|l| format!("{l}\n")).collect();
+        assert!(with_block("blockplain", &plain, &net(50.0, "Rl b 0 50")).0[0].signal("onoise(ylin1:noise)").is_none());
+        let (_, warnings) = with_block("blockbad", &format!("{plain}1 6 0.35 160 0.02\n"), &net(50.0, "Rl b 0 50"));
+        assert!(warnings.iter().any(|w| w.contains("noise parameters")), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_stage_and_its_touchstone_file_have_the_same_noise() {
+        // a stage at 85 C, written with its noise parameters; the block in its place, at the same temperature
+        let stage = "Vb b0 0 0.7\nRb b0 b 2k\nC1 a b 100p\nQ1 c b 0 0 qn\nVc c0 0 3\nLc c0 c 5n\nRc c0 c 400\nC2 c b2 2p\nR2 b2 0 1k\n.model qn npn is=1e-16 bf=120 rb=20 re=1 cje=0.3p cjc=0.1p tf=5p\n.temp 85\n";
+        let (t, _) = simulate(&format!("stage\nV1 a 0 dc 0 portnum 1\nV2 b2 0 dc 0 portnum 2\n{stage}.sp lin 4 1g 4g 1\n"), &[], &ParseOptions::default()).unwrap();
+        let file = t[0].meta["touchstone"].as_str().unwrap();
+        let around = "V1 s 0 dc 0 ac 1\nRs s x 30\nLs x a 2n\nRl b2 0 200\nCl b2 0 1p\n.noise v(b2) v1 lin 4 1g 4g\n";
+        let (whole, _) = simulate(&format!("whole\n{stage}{around}"), &[], &ParseOptions::default()).unwrap();
+        let (block, _) = with_block("stage", file, &format!("block\nYLIN1 a 0 b2 0 file=\"file.s2p\"\n.temp 85\n{around}"));
+        for k in 0..4 {
+            for name in ["onoise", "gain2", "onoise(rs:thermal)"] {
+                let (a, b) = (whole[0].signal(name).unwrap()[k], block[0].signal(name).unwrap()[k]);
+                assert!((a / b - 1.0).abs() < 1e-8, "{name} {k}: {a} {b}");
+            }
+        }
+    }
+
     #[test]
     fn s_parameters_round_trip_through_a_touchstone_file() {
         // third-order Butterworth low-pass, 1 GHz, 50 ohm
         let filter = "C1 a 0 3.1831p\nL1 a b 15.9155n\nC2 b 0 3.1831p\n";
-        let sp = Request::Sp { ports: vec![("a".into(), "0".into()), ("b".into(), "0".into())], z0: 50.0, sweep: "lin".into(), points: 400, fstart: 10e6, fstop: 6e9 };
+        let sp = Request::Sp { ports: vec![("a".into(), "0".into()), ("b".into(), "0".into())], z0: 50.0, sweep: "lin".into(), points: 400, fstart: 10e6, fstop: 6e9, noise: false };
         let (t, _) = simulate(&format!("filter\n{filter}"), &[sp], &ParseOptions::default()).unwrap();
         let t = &t[0];
         assert_eq!(t.names, vec!["s11", "s12", "s21", "s22"]);

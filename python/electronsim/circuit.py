@@ -30,6 +30,8 @@ class Result:
         self.data = data
         self.meta = json.loads(table["meta"]) if isinstance(table["meta"], str) else table["meta"]
         self._rows = None
+        # one value per name, not a signal over a sweep
+        self._single = self.kind in ("op", "tf") or (self.kind == "sens" and not self.sweep_name)
 
     def _row(self, name):
         if self._rows is None:
@@ -44,14 +46,14 @@ class Result:
 
     def __getitem__(self, name):
         v = self.data[self._row(name)]
-        return v[0] if self.kind in ("op", "tf") else v
+        return v[0] if self._single else v
 
     def signals(self, names):
         """Several signals as one array with a row per name: the voltages of
         the nodes of a mesh, say, as `res.signals(names).reshape(n, n, -1)`.
         After `op` the array has one value per name."""
         v = self.data[[self._row(n) for n in names]]
-        return v[:, 0] if self.kind in ("op", "tf") else v
+        return v[:, 0] if self._single else v
 
     def __contains__(self, name):
         if self._rows is None:
@@ -155,9 +157,15 @@ class SParameters:
     over frequency. They come from
     `Circuit.sparameters`, from a Touchstone file (`SParameters.read`), or
     from a field solver's arrays (`SParameters(frequency, s)`).
+
+    `noise` holds the noise parameters of a two-port, or None: a dictionary
+    of arrays over `noise["frequency"]`, `nfmin` (dB), `rn` (ohm) and `sopt`
+    (the reflection coefficient of the best source), from an analysis also
+    `nf` (the noise figure from a source of the resistance `z0`, dB), all for
+    a source at `noise["temperature"]` kelvin. `sp["nf"]` is one of them.
     """
 
-    def __init__(self, frequency, s, z0=50.0):
+    def __init__(self, frequency, s, z0=50.0, noise=None):
         self.frequency = np.asarray(frequency, dtype=float)
         self.s = np.asarray(s, dtype=complex)
         if self.s.ndim == 1:
@@ -168,6 +176,7 @@ class SParameters:
         self.z0 = float(z0) if np.ndim(z0) == 0 else np.asarray(z0, dtype=float)
         if np.ndim(self.z0) and len(self.z0) != self.s.shape[1]:
             raise ValueError(f"{len(self.z0)} reference resistances for {self.s.shape[1]} ports")
+        self.noise = noise
 
     @property
     def ports(self):
@@ -175,6 +184,10 @@ class SParameters:
 
     def __getitem__(self, name):
         n = name.lower()
+        if n in ("nf", "nfmin", "rn", "sopt"):
+            if self.noise is None or n not in self.noise:
+                raise KeyError(f"{name!r}: these S-parameters came without it (sparameters(..., noise=True) of a two-port has it)")
+            return self.noise[n]
         if n.startswith("s(") and n.endswith(")"):
             i, j = (int(x) for x in n[2:-1].split(","))
         elif len(n) == 3 and n[0] == "s" and n[1:].isdigit():
@@ -189,15 +202,29 @@ class SParameters:
 
     @classmethod
     def read(cls, path):
-        """Read a Touchstone file (`.s1p`, `.s2p`, ...; version 1)."""
-        f, s, _, z0 = _core.read_touchstone(str(path))
-        return cls(f, s, z0)
+        """Read a Touchstone file (`.s1p`, `.s2p`, ...; version 1), with the
+        noise parameters that a file of a two-port may give (for a source at
+        290 K)."""
+        f, s, _, z0, points = _core.read_touchstone(str(path))
+        noise = None
+        if points:
+            f_noise, nfmin, re, im, rn = np.array(points).T
+            noise = {"temperature": 290.0, "frequency": f_noise, "nfmin": nfmin, "sopt": re + 1j * im, "rn": rn}
+        return cls(f, s, z0, noise)
 
     def to_touchstone(self, comment=""):
-        """The text of a Touchstone file (hertz, real and imaginary parts)."""
+        """The text of a Touchstone file (hertz, real and imaginary parts),
+        with the noise parameters when there are any, as the format has them:
+        for a source at 290 K."""
         if np.ndim(self.z0):
             raise ValueError("a Touchstone file has one reference resistance; these ports have different ones")
-        return _core.touchstone_text([float(x) for x in self.frequency], np.ascontiguousarray(self.s), self.z0, comment)
+        points = []
+        if self.noise is not None:
+            k = self.noise["temperature"] / 290.0
+            nfmin = 10 * np.log10(1 + (10 ** (np.asarray(self.noise["nfmin"]) / 10) - 1) * k)
+            sopt = np.asarray(self.noise["sopt"], dtype=complex)
+            points = np.column_stack([self.noise["frequency"], nfmin, sopt.real, sopt.imag, np.asarray(self.noise["rn"]) * k]).tolist()
+        return _core.touchstone_text([float(x) for x in self.frequency], np.ascontiguousarray(self.s), self.z0, comment, points)
 
     def write(self, path, comment=""):
         """Write a Touchstone file; its extension must name the ports (`.s2p`)."""
@@ -221,14 +248,17 @@ class SParameters:
 
 
 class PoleZero:
-    """Poles and zeros of a transfer function (complex, in rad/s), and its
-    gain at zero frequency (infinite with a pole at the origin, zero with a
-    zero there)."""
+    """Poles and zeros of a transfer function (complex, in rad/s, each as
+    many times as it is repeated), its gain at zero frequency (zero with a
+    zero at the origin) and `leading`: at low frequency the transfer function
+    tends to `leading * s**m`, `m` the number of zeros at the origin (without
+    one, `leading` is the gain)."""
 
-    def __init__(self, poles, zeros, gain):
+    def __init__(self, poles, zeros, gain, leading=None):
         self.poles = np.asarray(poles, dtype=complex)
         self.zeros = np.asarray(zeros, dtype=complex)
         self.gain = float(gain)
+        self.leading = self.gain if leading is None else float(leading)
 
     @property
     def poles_hz(self):
@@ -240,16 +270,18 @@ class PoleZero:
 
     def at(self, frequency):
         """The transfer function at frequencies (Hz), from the poles, the
-        zeros and the gain at zero frequency (which must be finite and not
-        zero: no pole or zero at the origin)."""
-        if not np.isfinite(self.gain) or self.gain == 0.0:
-            raise ValueError("the response from poles and zeros needs a finite, non-zero gain at zero frequency")
+        zeros and `leading`: `leading * s**m * prod(1 - s/z) / prod(1 - s/p)`
+        over the zeros `z` away from the origin and the poles `p`, with `m`
+        zeros at the origin."""
+        at_origin = self.zeros == 0
+        if not np.isfinite(self.leading) or np.any(self.poles == 0) or (self.leading == 0.0 and at_origin.any()):
+            raise ValueError("the response from poles and zeros needs a finite gain at zero frequency, or with zeros at the origin the value of `leading`")
         s = 2j * np.pi * np.asarray(frequency, dtype=float)
-        h = np.full(s.shape, self.gain, dtype=complex)
-        for z in self.zeros:
-            h *= (s - z) / (-z)
+        h = self.leading * s ** int(at_origin.sum())
+        for z in self.zeros[~at_origin]:
+            h = h * (1 - s / z)
         for p in self.poles:
-            h *= (-p) / (s - p)
+            h = h / (1 - s / p)
         return h
 
     def __repr__(self):
@@ -403,7 +435,7 @@ class Circuit:
         per noise source."""
         return self._run({"type": "noise", "output": output, "reference": reference, "input": source, "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop})
 
-    def sparameters(self, ports, sweep, points, fstart, fstop, z0=50.0):
+    def sparameters(self, ports, sweep, points, fstart, fstop, z0=50.0, noise=False):
         """S-parameters seen from `ports` at the operating point: each port
         is a node name (against ground) or a pair of node names, and all have
         the reference resistance `z0`. The other analyses' sources play no
@@ -415,29 +447,62 @@ class Circuit:
         With `ports=None` the ports are the RF ports of the netlist (voltage
         sources written with `portnum N [z0 R]`), each referred to its own
         `z0`, as the `.sp` analysis of a netlist takes them.
+
+        With `noise=True` a two-port (the first port is its input) comes
+        with its noise parameters: `sp["nf"]`, `sp["nfmin"]` (dB),
+        `sp["rn"]` (ohm) and `sp["sopt"]`, for a source at the temperature
+        of the circuit.
         """
         pairs = [] if ports is None else [(p, "0") if isinstance(p, str) else (str(p[0]), str(p[1])) for p in ports]
-        res = self._run({"type": "sp", "ports": pairs, "z0": float(z0), "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop})
+        res = self._run({"type": "sp", "ports": pairs, "z0": float(z0), "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop, "noise": bool(noise)})
         n = int(res.meta["ports"])
         z0s = res.meta.get("z0s") or [z0] * n
         same = all(z == z0s[0] for z in z0s)
-        return SParameters(res.sweep, res.data.reshape(n, n, -1).transpose(2, 0, 1), z0s[0] if same else z0s)
+        found = None
+        if noise:
+            found = {"temperature": res.meta["noise_temperature"], "frequency": res.sweep, "sopt": res["sopt"], **{k: res[k].real for k in ("nf", "nfmin", "rn")}}
+        return SParameters(res.sweep, res.data[:n * n].reshape(n, n, -1).transpose(2, 0, 1), z0s[0] if same else z0s, found)
 
     def tf(self, output, source, reference=None):
-        """DC small-signal gain, input resistance and output resistance."""
+        """DC small-signal gain, input resistance and output resistance.
+        `output` is a node (`"out"` or `"v(out)"`) or a current,
+        `"i(vsense)"`: that through a voltage source, an inductor or a
+        controlled voltage source."""
         return self._run({"type": "tf", "output": output, "reference": reference, "input": source})
+
+    def sens(self, output, sweep=None, points=1, fstart=None, fstop=None, reference=None):
+        """Sensitivities of an output to the parameters of the elements, in
+        units of the output per unit of the parameter: of its value at the
+        operating point, or with a sweep ("dec", "oct" or "lin") of the
+        small-signal response over frequency (complex). `output` is a node
+        or a current, as for `tf`.
+
+            s = ckt.sens("out")
+            s["r1"], s["q1:bf"], s["m1_w"]          # element, model, device line
+            s["r1"] * s.meta["values"]["r1"]        # the change for a change of 100 %
+
+        `meta["values"]` has the values of the parameters, `meta["output"]`
+        (and `meta["output_imag"]`) the output. The names are those of
+        ngspice's `.sens`; parameters that are zero are left out."""
+        request = {"type": "sens", "output": output, "reference": reference}
+        if sweep is not None:
+            request |= {"sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop if fstop is not None else fstart}
+        return self._run(request)
 
     def pz(self, output, source, reference=None):
         """Poles and zeros of the small-signal transfer function from an
         independent source to an output voltage, at the operating point.
-        Returns `PoleZero`: `poles` and `zeros` (complex, rad/s), `gain` (at
-        zero frequency) and the response `at(frequencies)`. For circuits of
-        lumped elements (no transmission line or S-parameter block)."""
+        Returns `PoleZero`: `poles` and `zeros` (complex, rad/s, a repeated
+        root as many times as it is repeated), `gain` (at zero frequency),
+        `leading` (what stands before the lowest power of `s`: the gain, or
+        with zeros at the origin the constant that the gain cannot give) and
+        the response `at(frequencies)`. For circuits of lumped elements (no
+        transmission line or S-parameter block)."""
         res = self._run({"type": "pz", "output": output, "reference": reference, "input": source})
         s = np.asarray(res.data[:, 0], dtype=complex)
         n = int(res.meta["poles"])
         gain = res.meta["gain"]
-        return PoleZero(s[:n], s[n:], float("inf") if gain is None else gain)
+        return PoleZero(s[:n], s[n:], float("inf") if gain is None else gain, res.meta.get("leading"))
 
     def monte_carlo(self, runs, analysis="op", signals=(), seed=1, device=None, **kwargs):
         """One analysis for `runs` samples of the statistical parameters of

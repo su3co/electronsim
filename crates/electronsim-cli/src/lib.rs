@@ -149,9 +149,18 @@ fn run(args: &[String]) -> Result<()> {
             "noise" => println!("noise: {} points, integrated output {:.4e} V^2, input-referred {:.4e}", t.sweep.len(), t.meta["total_output"].as_f64().unwrap_or(0.0), t.meta["total_input"].as_f64().unwrap_or(0.0)),
             "pz" => {
                 println!("poles and zeros (gain at zero frequency: {}):", t.meta["gain"].as_f64().map(|g| format!("{g:.6e}")).unwrap_or_else(|| "infinite".into()));
+                if let (Some(k), true) = (t.meta["leading"].as_f64(), t.meta["gain"].as_f64() == Some(0.0)) {
+                    println!("  the response at low frequency is {k:.6e} times s to the number of zeros at the origin");
+                }
                 for (i, n) in t.names.iter().enumerate() {
                     let (re, im) = (t.data[i][0], t.imag.as_ref().map(|m| m[i][0]).unwrap_or(0.0));
                     println!("  {n:<8} {re:>14.6e} {im:>+14.6e}j rad/s   ({:.6e} Hz)", (re * re + im * im).sqrt() / (2.0 * std::f64::consts::PI));
+                }
+            }
+            "sens" if t.imag.is_none() => {
+                println!("sensitivities of the output, {:.6e}: per unit of the parameter, and for a change of it by 1 %:", t.meta["output"][0].as_f64().unwrap_or(f64::NAN));
+                for (n, d) in t.names.iter().zip(&t.data) {
+                    println!("  {n:<24} {:>14.6e} {:>14.6e}", d[0], 0.01 * d[0] * t.meta["values"][n].as_f64().unwrap_or(f64::NAN));
                 }
             }
             k => println!("{k}: {} points of {} signals", t.sweep.len(), t.names.len()),

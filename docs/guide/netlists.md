@@ -191,14 +191,26 @@ longer than the delay turns the line into a wire.
 
 `YLIN` puts a network given by a Touchstone file (`.s1p`, `.s2p`, ...) in a
 circuit: for example the S-parameters of a connector, a filter or a
-photonic or MEMS device from a field solver. The AC, noise-free
-small-signal and S-parameter analyses use the file itself, with linear
-interpolation between its frequencies. The operating point and the transient
+photonic or MEMS device from a field solver. The small-signal analyses (AC,
+noise, S-parameters) use the file itself, with linear interpolation between
+its frequencies. The operating point and the transient
 analysis use a rational function fitted to the file (vector fitting, stable
 poles); `tol=` (default 1e-3) is the deviation the fit aims for and
 `order=` (default 40) the largest number of states per port. A warning says
-when the fit is worse than `tol`, and when the file is not passive. A block
-adds no noise of its own.
+when the fit is worse than `tol`, and when the file is not passive.
+
+A file of a two-port may give noise parameters after its S-parameters, as the
+measured files of transistors do: rows of the frequency, the minimum noise
+figure (dB), the magnitude and angle of the best source reflection
+coefficient, and the noise resistance over the reference resistance. `.noise`
+and the noise parameters of `.sp` then have the noise of the block, as the
+contribution `onoise(ylin1:noise)`: the correlated voltage and current source
+at its input that give those noise figures for a source at 290 K, whatever
+the temperature of the circuit. Between the frequencies their powers and
+correlation are interpolated linearly; outside, the first or last point
+holds. A block without noise parameters adds no noise, not even the thermal
+noise of a lossy network, and transient noise has none of a block in either
+case.
 
 ## Models and subcircuits
 
@@ -272,7 +284,7 @@ not UTF-8 are read as Latin-1.
 | `.global node ...` | nodes shared by all subcircuits |
 | `.temp celsius`, `.options key=value ...` (also `.option`, `.opt`, `.opts`) | temperature; `gmin reltol abstol vntol trtol itl1 itl4 tnom`, `solver`, and `scale` |
 | `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient; first guess of the operating point |
-| `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf`, `.pz`, `.sp` | [analyses](analyses.md) |
+| `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf`, `.sens`, `.pz`, `.sp` | [analyses](analyses.md) |
 | `.print`, `.plot`, `.save`, `.probe` | accepted; every signal is kept |
 | `.end` | end of the netlist |
 

@@ -59,9 +59,10 @@ interface-trap charge, quasi-static gate C-V and inversion subbands ([device sim
   the four controlled sources.
 - **Analyses:** `.op` (with gmin and source stepping), `.dc` (one or two
   sources), `.ac`, `.tran` (trapezoidal, adaptive step, breakpoints), `.noise`
-  (per-device contributions), `.tf`, `.pz` (poles and zeros of a transfer
-  function), and `.sp`: the S-parameters between the RF ports of a circuit,
-  written as a Touchstone file.
+  (per-device contributions), `.tf`, `.sens` (sensitivity to every element and
+  model parameter), `.pz` (poles and zeros of a transfer function), and `.sp`:
+  the S-parameters between the RF ports of a circuit, with the noise
+  parameters of a two-port, written as a Touchstone file.
 - **Device simulation:** `electronsim.device` (the crate
   `electronsim-device`): planar MOSFETs and layer stacks on a grid, every
   density kept as its logarithm so that 4 K and 0.1 K run without extended

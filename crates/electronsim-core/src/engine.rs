@@ -232,19 +232,29 @@ impl OsdiElem {
             }
         }
         let mut flags = CALC_RESIST_RESIDUAL | CALC_RESIST_JACOBIAN | CALC_RESIST_LIM_RHS | ENABLE_LIM;
-        if ld.init {
+        // The load that starts a transient from initial conditions (`uic`): no operating point is solved,
+        // and the charges at the given voltages are the history of the first step.
+        let from_ic = ld.dc && ld.uic && ld.init;
+        if from_ic {
+            // the limiting functions start from their initial values, as before the first iteration of an
+            // operating point; the model is then evaluated at the voltages themselves (ngspice does the
+            // same in two loads: one that initialises the junctions, and the first of the transient, which
+            // takes the charges at the initial voltages as those of the time point before)
+            st.inst.eval(flags | INIT_LIM | ANALYSIS_TRAN, ld.time, ld.gmin, ld.src_scale);
+        } else if ld.init {
             flags |= INIT_LIM;
         }
+        // the operating point a transient starts from, and a start from initial conditions, also give the charges
+        let with_charges = ld.tran_op || from_ic;
         if ld.dc {
-            // the operating point a transient starts from also gives the charges
-            flags |= if ld.tran_op { ANALYSIS_TRAN | ANALYSIS_IC | ANALYSIS_STATIC | CALC_REACT_RESIDUAL } else { ANALYSIS_DC | ANALYSIS_STATIC };
+            flags |= if with_charges { ANALYSIS_TRAN | ANALYSIS_IC | ANALYSIS_STATIC | CALC_REACT_RESIDUAL } else { ANALYSIS_DC | ANALYSIS_STATIC };
         } else {
             flags |= ANALYSIS_TRAN | CALC_REACT_RESIDUAL | CALC_REACT_JACOBIAN | CALC_REACT_LIM_RHS;
         }
         st.ret = st.inst.eval(flags, ld.time, ld.gmin, ld.src_scale);
         if ld.dc {
             st.inst.load_dc();
-            if ld.tran_op {
+            if with_charges {
                 st.inst.charges();
             }
         } else {
@@ -1396,6 +1406,17 @@ impl Engine {
                 self.add(s, ld.gshunt);
             }
         }
+    }
+
+    /// The circuit with every switch starting in the state that the last solution left it in.
+    pub(crate) fn circuit_as_it_stands(&self) -> Circuit {
+        let mut ckt = self.ckt.clone();
+        for (e, d) in self.elems.iter().zip(ckt.devices.iter_mut().filter(|d| !matches!(d.kind, Kind::Mutual { .. }))) {
+            if let (Elem::Switch { now, .. }, Kind::Switch { initially_on, .. } | Kind::CSwitch { initially_on, .. }) = (e, &mut d.kind) {
+                *initially_on = *now;
+            }
+        }
+        ckt
     }
 
     // Trial Newton iterates and rejected steps cannot change switch memory.

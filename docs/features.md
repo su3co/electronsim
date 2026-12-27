@@ -16,7 +16,7 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | `.ic`, `.nodeset`, `uic` | yes |
 | Behavioural sources (`B`), `value = {...}` on `E` and `G`, `POLY`, `TABLE`, `.func` | yes, with exact derivatives; no `ddt`/`idt` inside a formula (a charge is written `Q = ...`) |
 | Ideal transmission line (`T`) | yes |
-| S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted rational model in the operating point and transient analyses; no noise of the block |
+| S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted rational model in the operating point and transient analyses; the noise parameters of a two-port file in noise analyses, not in transient noise |
 | Lossy and coupled lines (`O`, `U`, `P`, W-element) | no |
 | `.measure`, `.four`, `.step`, `.control` scripts | no (the Python API takes their place) |
 | HSPICE forms | partly: those the [netlist guide](guide/netlists.md) names (numbers such as `1.5x` and `1d3`, `$` comments, functions in `.param`, `.options scale`, `vcvs` and `vccs` with `min` and `max`, the waveforms `pu` and `pl`) |
@@ -27,14 +27,14 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | Capability | electronsim |
 |---|---|
 | Diode with charge storage and breakdown | yes, with the level-1 equations of ngspice: the breakdown placed by its current (`bv`, `ibv`, `nbv`), high injection (`ik`, `ikr`), recombination (`isr`, `nr`), a side wall with its own current and capacitance (`jsw`, `ns`, `cjp`, `php`, `mjsw`, the perimeter `pj`) |
-| Bipolar transistor, VBIC, HICUM, MEXTRAM built in | no (a model card of such a level is refused, not read as Gummel-Poon) |
+| Bipolar transistor, VBIC, HICUM, MEXTRAM built in | no. A VBIC card (level 4 or 9) is simulated with VBIC compiled from Verilog-A when that library is loaded ([how](guide/compact-models.md#kits-written-for-built-in-models)); a card of another level is refused, not read as Gummel-Poon |
 | Resistor whose value is a formula of voltages; capacitor from its geometry and a model (`cj`, `cjsw`) | yes |
 | Bipolar transistor, Gummel-Poon | yes, without base-resistance modulation and excess phase |
 | JFET (`J`, level 1) and MESFET (`Z`, level 1 of Statz et al.) | yes, with the equations of ngspice; other levels are refused by their level |
 | MOSFET level 1 | Meyer capacitances by default, conserved terminal charges with `capmod=1` |
 | Cryogenic four-terminal MOSFET | `CRYOEKV` with JSON cards, charge-conserving transient, AC, and selectable grid or measurement-transferred channel and flicker noise for all committed library lengths and corners. Independent uniform and local meshes agree within 4.87% on the 4.2 K noise spectra at all 40 biases. [Cold circuits](guide/device-simulation.md#circuits-with-an-extracted-card) · [Mesh comparison](guide/device-simulation.md#42-k-spatial-convergence) |
 | MOSFET levels 2 and 3 | yes, with the equations of ngspice (short and narrow channels, field-dependent mobility, velocity saturation, weak inversion) and exact derivatives; Meyer capacitances |
-| BSIM3, BSIM4 built in | no (a model card of such a level is refused by its number) |
+| BSIM3, BSIM4 built in | no. A BSIM4 card (level 14 or 54, also in bins of length and width) is simulated with BSIM4 compiled from Verilog-A when that library is loaded: the transistors of the sky130 and gf180mcu kits run from the kits' files, within 5e-4 of ngspice's built-in BSIM4 in the drain currents ([how, and what differs](guide/compact-models.md#kits-written-for-built-in-models)) |
 | Three-dimensional silicon device simulation | Classical isothermal Poisson and drift–diffusion on tensor grids with CPU and double-precision Vulkan linear solvers, including interface traps, band tails, surface mobility and quasi-static contact capacitances. Extruding a planar MOSFET reproduces every signed capacitance entry within 2.30e−11 relative over the tested transfer curves. [Volume devices](guide/device-simulation.md#three-dimensional-devices) |
 | Trench-isolated MOSFET and gate-all-around wire | Reducing active width from 1 µm to 150 nm lowers the simulated threshold by 25.1 mV at 300 K and 53.1 mV at 4.2 K. The gated wire with a 3.5 meV band tail gives 8.416 mV/dec at 0.1 K over a transfer with zero retried steps. [Device checks](guide/device-simulation.md#what-was-checked) |
 | Compact models compiled from Verilog-A (OSDI 0.3 and 0.4: PSP, BSIM-BULK, BSIM-CMG, BSIM-SOI, HiSIM, HICUM, ...) | yes; checked against ngspice on the IHP SG13G2 open kit, whose transistors, resistors and varactors are PSP 103, r3_cmc and MOSVAR models compiled by OpenVAF (within 0.03 % in DC, small-signal, transient and noise analyses, [validation](validation.md)), and on a hand-written library; other model families go through the same interface and have not been run |
@@ -58,9 +58,10 @@ except its bipolar transistors, which are VBIC models.
 | Gear integration | yes, variable-step BDF2 |
 | Noise with per-device contributions | yes |
 | Transfer function | yes |
-| S-parameters of a circuit (`.sp` between RF ports, or between named nodes from Python), written as a Touchstone file | yes: each port with its own reference resistance |
+| S-parameters of a circuit (`.sp` between RF ports, or between named nodes from Python), written as a Touchstone file | yes: each port with its own reference resistance; noise figure, minimum noise figure, noise resistance and best source of a two-port |
 | Pole-zero | yes, for circuits of lumped elements up to a few thousand unknowns |
-| Sensitivity, distortion | no |
+| Sensitivity to every element and model parameter, at DC and over frequency (`.sens`) | yes, not to formula sources, S-parameter blocks and cryogenic cards |
+| Distortion | no |
 | Periodic steady state | Shooting for driven and autonomous charge-based lumped circuits |
 | Periodic AC and transfer | driven-orbit sideband gains |
 | Periodic noise | time-domain adjoint and Fourier folding with per-source spectra. The time-domain solver resolves induced gate noise in the switched PSP mixer and uses a matrix-free boundary solve above 200 circuit unknowns. [Driven periodic noise](guide/analyses.md#periodic-ac-transfer-and-noise) |
@@ -209,8 +210,7 @@ In the order planned:
    on it. The measurement below sets the bar: a GPU thread per system only
    matches some tens of CPU threads.
 3. `.measure`, lossy and coupled lines.
-4. Sensitivity.
-5. Co-simulation with atomsim: a MEMS device as a circuit element with its
+4. Co-simulation with atomsim: a MEMS device as a circuit element with its
    mechanics solved alongside.
 
 The ngspice manual describes experimental time-domain shooting for autonomous

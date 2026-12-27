@@ -1,4 +1,4 @@
-// The two models; `MINOR` (the version of the interface the library says it has) is defined by the file that includes this one.
+// The models; `MINOR` (the version of the interface the library says it has) is defined by the file that includes this one.
 
 use core::ffi::{c_char, c_void};
 use core::mem::{offset_of, size_of};
@@ -156,7 +156,7 @@ pub static OSDI_VERSION_MAJOR: u32 = 0;
 #[unsafe(no_mangle)]
 pub static OSDI_VERSION_MINOR: u32 = MINOR;
 #[unsafe(no_mangle)]
-pub static OSDI_NUM_DESCRIPTORS: u32 = 2;
+pub static OSDI_NUM_DESCRIPTORS: u32 = 4;
 /// A descriptor as the library lays it out. Version 0.4 of the interface
 /// has more fields after those of 0.3 and says how large a descriptor is
 /// (the library of that version exports `OSDI_DESCRIPTOR_SIZE`; one of
@@ -169,7 +169,12 @@ pub struct Slot<const TAIL: usize> {
 }
 const ADDED: usize = if MINOR >= 4 { 15 } else { 0 };
 #[unsafe(no_mangle)]
-pub static OSDI_DESCRIPTORS: Shared<[Slot<ADDED>; 2]> = Shared([Slot { descriptor: DIODE, added: [0; ADDED] }, Slot { descriptor: MOS, added: [0; ADDED] }]);
+pub static OSDI_DESCRIPTORS: Shared<[Slot<ADDED>; 4]> = Shared([
+    Slot { descriptor: DIODE, added: [0; ADDED] },
+    Slot { descriptor: MOS, added: [0; ADDED] },
+    Slot { descriptor: rc_descriptor(c"es_rc", &RC_PARAMS), added: [0; ADDED] },
+    Slot { descriptor: rc_descriptor(c"es_rc_m", &RC_M_PARAMS), added: [0; ADDED] },
+]);
 /// The simulator's logging function; the simulator sets it.
 #[unsafe(no_mangle)]
 pub static mut osdi_log: Option<unsafe extern "C" fn(*mut c_void, *const c_char, u32)> = None;
@@ -870,3 +875,255 @@ const MOS: OsdiDescriptor = OsdiDescriptor {
     load_jacobian_react: mos::jacobian_react,
     load_jacobian_tran: mos::jacobian_tran,
 };
+
+// ===== es_rc, es_rc_m =======================================================
+//
+// Nodes: A, C. A resistor beside a capacitor that holds a charge at zero
+// voltage, with what published Verilog-A models and their compilers do at
+// the edges of the interface:
+//
+// * a parameter of its own for a number of parallel parts, which scales the
+//   capacitor only (`M` in `es_rc`, `m` in `es_rc_m`), beside the `$mfactor`
+//   of every module, which scales the whole device;
+// * flicker noise whose density carries the sign of the current, as the CMC
+//   resistor models write it (`if (I < 0) fn = -fn;`);
+// * instance parameters that the model line may give too. As a library of
+//   version 0.3 the set-up of an instance behaves as the code that OpenVAF
+//   23.5 writes: a value given on the model only is used by the set-up, and
+//   the instance's own copy, which the evaluation reads, is written only
+//   with the default. As a library of version 0.4 the copy gets the value,
+//   as OpenVAF-Reloaded writes it;
+// * a charge `M (c0 V + q0)` that is not zero at zero voltage.
+//
+//     I(A, C) <+ V(A, C) / r + ddt(M * (c0 * V(A, C) + q0));
+//     I(A, C) <+ white_noise(4 k T / r, "thermal") + flicker_noise(sign(I) * kf * pow(abs(I), af), 1, "flicker");
+
+#[repr(C)]
+struct RcModel {
+    // the model's values of the instance parameters, then the model parameters
+    mfactor: f64,
+    r: f64,
+    parts: f64,
+    c0: f64,
+    q0: f64,
+    kf: f64,
+    af: f64,
+    given: u32,
+}
+
+#[repr(C)]
+struct RcInst {
+    mfactor: f64,
+    r: f64,
+    parts: f64,
+    given: u32,
+    temperature: f64,
+    node_mapping: [u32; 2],
+    jacobian_ptr_resist: [*mut f64; 4],
+    jacobian_ptr_react: [*mut f64; 4],
+    // the last evaluation
+    cur: f64,
+    resist_residual: [f64; 2],
+    react_residual: [f64; 2],
+    lim_rhs_resist: [f64; 2],
+    lim_rhs_react: [f64; 2],
+    jr: [f64; 4],
+    jq: [f64; 4],
+}
+
+const RC_ENTRIES: [(usize, usize); 4] = [(0, 0), (0, 1), (1, 0), (1, 1)];
+
+const fn rcnode(name: &'static core::ffi::CStr, i: usize) -> OsdiNode {
+    OsdiNode {
+        name: name.as_ptr(),
+        units: c"V".as_ptr(),
+        residual_units: c"A".as_ptr(),
+        resist_residual_off: (offset_of!(RcInst, resist_residual) + 8 * i) as u32,
+        react_residual_off: (offset_of!(RcInst, react_residual) + 8 * i) as u32,
+        resist_limit_rhs_off: NONE,
+        react_limit_rhs_off: NONE,
+        is_flow: false,
+    }
+}
+static RC_NODES: Shared<[OsdiNode; 2]> = Shared([rcnode(c"A", 0), rcnode(c"C", 1)]);
+
+const fn rcentry(k: usize) -> OsdiJacobianEntry {
+    OsdiJacobianEntry {
+        nodes: OsdiNodePair { node_1: RC_ENTRIES[k].0 as u32, node_2: RC_ENTRIES[k].1 as u32 },
+        react_ptr_off: (offset_of!(RcInst, jacobian_ptr_react) + 8 * k) as u32,
+        flags: JACOBIAN_ENTRY_RESIST | JACOBIAN_ENTRY_REACT,
+    }
+}
+static RC_JACOBIAN: Shared<[OsdiJacobianEntry; 4]> = Shared([rcentry(0), rcentry(1), rcentry(2), rcentry(3)]);
+static RC_NOISE: Shared<[OsdiNoiseSource; 2]> =
+    Shared([OsdiNoiseSource { name: c"thermal".as_ptr(), nodes: OsdiNodePair { node_1: 0, node_2: 1 } }, OsdiNoiseSource { name: c"flicker".as_ptr(), nodes: OsdiNodePair { node_1: 0, node_2: 1 } }]);
+
+names!(N_R = c"r", N_PARTS_UPPER = c"M", N_PARTS_LOWER = c"m", N_C0 = c"c0", N_Q0 = c"q0");
+const fn rc_params(parts: &'static Shared<[*const c_char; 1]>) -> [OsdiParamOpvar; 7] {
+    [
+        real(&N_MFACTOR, PARA_KIND_INST, c"number of devices in parallel", c""),
+        real(&N_R, PARA_KIND_INST, c"resistance", c"Ohm"),
+        real(parts, PARA_KIND_INST, c"number of parallel parts of the capacitor", c""),
+        real(&N_C0, PARA_KIND_MODEL, c"capacitance of one part", c"F"),
+        real(&N_Q0, PARA_KIND_MODEL, c"charge of one part at zero voltage", c"C"),
+        real(&N_KF, PARA_KIND_MODEL, c"flicker noise coefficient", c""),
+        real(&N_AF, PARA_KIND_MODEL, c"flicker noise exponent", c""),
+    ]
+}
+static RC_PARAMS: Shared<[OsdiParamOpvar; 7]> = Shared(rc_params(&N_PARTS_UPPER));
+static RC_M_PARAMS: Shared<[OsdiParamOpvar; 7]> = Shared(rc_params(&N_PARTS_LOWER));
+
+unsafe extern "C" fn rc_access(inst: *mut c_void, model: *mut c_void, id: u32, flags: u32) -> *mut c_void {
+    unsafe {
+        let set = flags & ACCESS_FLAG_SET != 0;
+        if flags & ACCESS_FLAG_INSTANCE != 0 {
+            let i = &mut *(inst as *mut RcInst);
+            if set && id < 3 {
+                i.given |= 1 << id;
+            }
+            return (match id {
+                0 => &raw mut i.mfactor,
+                1 => &raw mut i.r,
+                2 => &raw mut i.parts,
+                _ => return core::ptr::null_mut(),
+            }) as *mut c_void;
+        }
+        let m = &mut *(model as *mut RcModel);
+        if set && id < 7 {
+            m.given |= 1 << id;
+        }
+        (match id {
+            0 => &raw mut m.mfactor,
+            1 => &raw mut m.r,
+            2 => &raw mut m.parts,
+            3 => &raw mut m.c0,
+            4 => &raw mut m.q0,
+            5 => &raw mut m.kf,
+            6 => &raw mut m.af,
+            _ => return core::ptr::null_mut(),
+        }) as *mut c_void
+    }
+}
+
+unsafe extern "C" fn rc_setup_model(_handle: *mut c_void, model: *mut c_void, _sim: *mut OsdiSimParas, res: *mut OsdiInitInfo) {
+    unsafe {
+        let m = &mut *(model as *mut RcModel);
+        // (the model's values of the instance parameters are left as they were given)
+        for (id, f, d) in [(3u32, &raw mut m.c0, 0.0), (4, &raw mut m.q0, 0.0), (5, &raw mut m.kf, 0.0), (6, &raw mut m.af, 2.0)] {
+            if m.given & (1 << id) == 0 {
+                *f = d;
+            }
+        }
+        let mut bad = [0u32; 2];
+        let mut n = 0;
+        for (id, ok) in [(3u32, m.c0 >= 0.0), (5, m.kf >= 0.0)] {
+            if !ok {
+                bad[n] = id;
+                n += 1;
+            }
+        }
+        out_of_bounds(res, &bad[..n]);
+    }
+}
+
+unsafe extern "C" fn rc_setup_instance(_handle: *mut c_void, inst: *mut c_void, model: *mut c_void, temperature: f64, _terminals: u32, _sim: *mut OsdiSimParas, res: *mut OsdiInitInfo) {
+    unsafe {
+        let (i, m) = (&mut *(inst as *mut RcInst), &*(model as *const RcModel));
+        // the value the set-up works with: the instance's, else the model's, else the default
+        let mut bad = [0u32; 3];
+        let mut n = 0;
+        for (id, own, of_model, default) in [(0u32, &raw mut i.mfactor, m.mfactor, 1.0), (1, &raw mut i.r, m.r, 1e3), (2, &raw mut i.parts, m.parts, 1.0)] {
+            let bit = 1 << id;
+            let value = if i.given & bit != 0 {
+                *own
+            } else if m.given & bit != 0 {
+                // version 0.3, as OpenVAF 23.5 compiles it: only `$mfactor` and the defaults are stored
+                if MINOR >= 4 || id == 0 {
+                    *own = of_model;
+                }
+                of_model
+            } else {
+                *own = default;
+                default
+            };
+            if value.is_nan() || value <= 0.0 {
+                bad[n] = id;
+                n += 1;
+            }
+        }
+        i.temperature = temperature;
+        out_of_bounds(res, &bad[..n]);
+    }
+}
+
+unsafe extern "C" fn rc_eval(_handle: *mut c_void, inst: *mut c_void, model: *mut c_void, info: *mut OsdiSimInfo) -> u32 {
+    unsafe {
+        let (i, m, info) = (&mut *(inst as *mut RcInst), &*(model as *const RcModel), &*info);
+        let x = |node: usize| *info.prev_solve.add(i.node_mapping[node] as usize);
+        let v = x(0) - x(1);
+        // the instance's own values, as compiled models read them
+        let g = i.mfactor / i.r;
+        let scale = i.mfactor * i.parts;
+        let (cur, q, cap) = (g * v, scale * (m.c0 * v + m.q0), scale * m.c0);
+        i.cur = cur;
+        i.resist_residual = [cur, -cur];
+        i.react_residual = [q, -q];
+        i.jr = [g, -g, -g, g];
+        i.jq = [cap, -cap, -cap, cap];
+        0
+    }
+}
+
+unsafe extern "C" fn rc_load_noise(inst: *mut c_void, model: *mut c_void, freq: f64, dens: *mut f64) {
+    unsafe {
+        let (i, m) = (&*(inst as *const RcInst), &*(model as *const RcModel));
+        *dens = 4.0 * BOLTZMANN * i.temperature * i.mfactor / i.r;
+        // of each of the devices in parallel, with the sign of the current
+        let one = (i.cur / i.mfactor).abs();
+        let flicker = if m.kf > 0.0 { i.mfactor * m.kf * one.powf(m.af) / freq } else { 0.0 };
+        *dens.add(1) = if i.cur < 0.0 { -flicker } else { flicker };
+    }
+}
+
+loads!(RcInst, RC_ENTRIES, 2, 0, rc);
+
+const fn rc_descriptor(name: &'static core::ffi::CStr, params: &'static Shared<[OsdiParamOpvar; 7]>) -> OsdiDescriptor {
+    OsdiDescriptor {
+        name: name.as_ptr(),
+        num_nodes: 2,
+        num_terminals: 2,
+        nodes: &RC_NODES.0 as *const [OsdiNode; 2] as *const OsdiNode,
+        num_jacobian_entries: 4,
+        jacobian_entries: &RC_JACOBIAN.0 as *const [OsdiJacobianEntry; 4] as *const OsdiJacobianEntry,
+        num_collapsible: 0,
+        collapsible: core::ptr::null(),
+        collapsed_offset: 0,
+        noise_sources: &RC_NOISE.0 as *const [OsdiNoiseSource; 2] as *const OsdiNoiseSource,
+        num_noise_src: 2,
+        num_params: 7,
+        num_instance_params: 3,
+        num_opvars: 0,
+        param_opvar: &params.0 as *const [OsdiParamOpvar; 7] as *const OsdiParamOpvar,
+        node_mapping_offset: offset_of!(RcInst, node_mapping) as u32,
+        jacobian_ptr_resist_offset: offset_of!(RcInst, jacobian_ptr_resist) as u32,
+        num_states: 0,
+        state_idx_off: NONE,
+        bound_step_offset: NONE,
+        instance_size: size_of::<RcInst>() as u32,
+        model_size: size_of::<RcModel>() as u32,
+        access: rc_access,
+        setup_model: rc_setup_model,
+        setup_instance: rc_setup_instance,
+        eval: rc_eval,
+        load_noise: rc_load_noise,
+        load_residual_resist: rc::residual_resist,
+        load_residual_react: rc::residual_react,
+        load_limit_rhs_resist: rc::limit_rhs_resist,
+        load_limit_rhs_react: rc::limit_rhs_react,
+        load_spice_rhs_dc: rc::spice_rhs_dc,
+        load_spice_rhs_tran: rc::spice_rhs_tran,
+        load_jacobian_resist: rc::jacobian_resist,
+        load_jacobian_react: rc::jacobian_react,
+        load_jacobian_tran: rc::jacobian_tran,
+    }
+}

@@ -1,6 +1,6 @@
 [package]
 name = "osdi-testmodels"
-description = "Two compact models written by hand against the OSDI interface (a diode and a MOSFET), for the tests of electronsim's OSDI loader"
+description = "Compact models written by hand against the OSDI interface (a diode, a MOSFET and a resistor with a capacitor), for the tests of electronsim's OSDI loader"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

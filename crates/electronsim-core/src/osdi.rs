@@ -307,6 +307,8 @@ pub struct Library {
     descs: Vec<*const abi::Descriptor>,
     /// Parameter names of each module, lower case, to identifier and flags.
     params: Vec<HashMap<String, (u32, u32)>>,
+    /// Of each module, the parameter that `m` on a device line sets.
+    multipliers: Vec<Option<u32>>,
     _lib: libloading::Library,
 }
 
@@ -371,19 +373,31 @@ impl Library {
                     };
                 }
             }
-            let mut params = vec![];
+            let (mut params, mut multipliers) = (vec![], vec![]);
             for d in &descs {
                 let d = &**d;
                 let mut map = HashMap::new();
+                // a parameter spelled `m`, the `$mfactor` of the compiler, a parameter that is `m` but for its case
+                let (mut spelled_m, mut mfactor, mut other_case) = (None, None, None);
                 for id in 0..(d.num_params + d.num_opvars) {
                     let p = &*d.param_opvar.add(id as usize);
                     for a in 0..=p.num_alias as usize {
-                        map.entry(text(*p.name.add(a)).to_ascii_lowercase()).or_insert((id, p.flags));
+                        let name = text(*p.name.add(a));
+                        if id < d.num_params {
+                            match name.as_str() {
+                                "m" => spelled_m = spelled_m.or(Some(id)),
+                                "$mfactor" => mfactor = mfactor.or(Some(id)),
+                                n if n.eq_ignore_ascii_case("m") => other_case = other_case.or(Some(id)),
+                                _ => {}
+                            }
+                        }
+                        map.entry(name.to_ascii_lowercase()).or_insert((id, p.flags));
                     }
                 }
                 params.push(map);
+                multipliers.push(spelled_m.or(mfactor).or(other_case));
             }
-            Ok(Library { path: path.to_path_buf(), version, descs, params, _lib: lib })
+            Ok(Library { path: path.to_path_buf(), version, descs, params, multipliers, _lib: lib })
         }
     }
 
@@ -485,6 +499,70 @@ impl Module {
         let (id, flags) = *self.lib.params[self.index].get(&name.to_ascii_lowercase())?;
         (flags & abi::PARA_KIND_MASK != abi::PARA_KIND_OPVAR).then(|| self.describe(id))
     }
+    /// The parameter that `m` on a device line sets: the number of devices
+    /// in parallel, which a compiled module has as `$mfactor` (it scales
+    /// every current, charge and noise power of the device). A module that
+    /// declares a parameter spelled `m` has taken the name for it, as in
+    /// ngspice, whose rule this is. A parameter of the module that is `m`
+    /// but for its case (`M`) has not: a netlist does not tell the two
+    /// apart, and there `m` is the multiplier.
+    pub fn multiplier(&self) -> Option<Param> {
+        self.lib.multipliers[self.index].map(|id| self.describe(id))
+    }
+}
+
+/// A row of the table of levels: the compiled module that stands for a
+/// `.model` card of a SPICE type (`nmos`, `pmos`, `npn`, `pnp`) and of a
+/// level that has no built-in model.
+///
+/// Kits written for the models a SPICE has built in give a transistor as
+/// `.model NAME nmos level=54 ...` on an `M` element. With a row for
+/// (`nmos`, 54) such a card is a model of the row's module once a library
+/// that holds the module is loaded: the parameters of the card go to the
+/// module by name, after those of the row (the type word of the card
+/// becomes a parameter there: `type=1` for `nmos`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Level {
+    /// The type of the card: `nmos`, `pmos`, `npn` or `pnp`.
+    pub kind: String,
+    pub level: i64,
+    /// Name of the module (case does not matter).
+    pub module: String,
+    /// Parameters of the module the row sets; the card's own stand over them.
+    pub params: Vec<(String, f64)>,
+}
+
+/// The types of model card a row of the table of levels can be for.
+pub const LEVEL_KINDS: [&str; 4] = ["nmos", "pmos", "npn", "pnp"];
+
+/// The rows every netlist starts with, for the public Verilog-A sources of
+/// models that ngspice has built in under these levels (the netlist adds
+/// rows with `.osdi_level`):
+///
+/// * BSIM4, MOSFET levels 14 and 54: the module `bsim4va` (BSIM4 4.8.0 in
+///   Verilog-A). That source takes 1 for the selectors `gidlmod` and
+///   `cvchargemod` when a card does not give them; BSIM4 itself (the
+///   manual of 4.8.0, and the C code that ngspice has) takes 0, so the
+///   rows set both to 0.
+/// * VBIC, bipolar levels 4 and 9: the modules `vbic13` (three terminals),
+///   `vbic13_4t` (with the substrate) and `vbic13_5t` (with the thermal
+///   node) of VBIC 1.3; of those loaded, the first with as many terminals
+///   as the device line has nodes is taken.
+pub fn levels() -> Vec<Level> {
+    let mut rows = vec![];
+    for (kind, ty) in [("nmos", 1.0), ("pmos", -1.0)] {
+        for level in [14, 54] {
+            rows.push(Level { kind: kind.into(), level, module: "bsim4va".into(), params: vec![("type".into(), ty), ("gidlmod".into(), 0.0), ("cvchargemod".into(), 0.0)] });
+        }
+    }
+    for (kind, ty) in [("npn", 1.0), ("pnp", -1.0)] {
+        for level in [4, 9] {
+            for module in ["vbic13", "vbic13_4t", "vbic13_5t"] {
+                rows.push(Level { kind: kind.into(), level, module: module.into(), params: vec![("type".into(), ty)] });
+            }
+        }
+    }
+    rows
 }
 
 /// What a library holds, as JSON: per module its name, terminals, nodes,
@@ -691,6 +769,16 @@ impl Instance {
             me.set(*id, v, false)?;
         }
         me.setup_model()?;
+        // A parameter of the instance that the model line gives is the default of the model's devices:
+        // it is given to the instance, before what the device line gives itself. (The model's memory has
+        // a place for it too, but a library need not copy it from there into the instance, where the
+        // evaluation reads it: OpenVAF 23.5, which writes OSDI 0.3, does not. ngspice sets such values on
+        // every instance as well.)
+        for (id, v) in &dev.model_params {
+            if me.module.describe(*id).instance {
+                me.set(*id, v, true)?;
+            }
+        }
         for (id, v) in &dev.inst_params {
             me.set(*id, v, true)?;
         }
@@ -960,11 +1048,15 @@ impl Instance {
 
     /// After an evaluation with `CALC_NOISE`: the density of each noise
     /// source at a frequency (A^2/Hz), in the order of [`Instance::noise`].
+    /// A density is a power and counts by its magnitude, as in ngspice:
+    /// some models return it with the sign of a current (the CMC resistors
+    /// write `if (I < 0) fn = -fn;` before their `flicker_noise`).
     pub fn noise_density(&mut self, freq: f64) -> Vec<f64> {
         let mut out = vec![0.0; self.noise.len()];
         if !out.is_empty() {
             let (inst, model) = (self.inst_ptr(), self.model_ptr());
             unsafe { (self.d().load_noise)(inst, model, freq, out.as_mut_ptr()) };
+            out.iter_mut().for_each(|d| *d = d.abs());
         }
         out
     }

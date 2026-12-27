@@ -207,6 +207,7 @@ and electronsim's of 7.8465e-9 S.
 | Batches on a GPU (`cargo test -p electronsim-wgpu`, on a GPU with double precision) | a sweep of 201 frequencies and a batch of 37 samples by 53 frequencies equal the CPU to 1e-9 (6e-14 on an RTX PRO 6000, 3e-11 on a Radeon 8065S); the sample with a vanished pivot is reported, not answered |
 | Device physics | every derivative of the diode, bipolar and MOSFET equations against finite differences, in every region; the symmetry of the MOSFET under exchange of drain and source |
 | Divider, controlled sources | exact voltages and currents; gain and resistances of `.tf` |
+| Sensitivities | a divider against its closed form and ngspice's `.sens`; a biased diode against the derivatives of its equation, at DC and over frequency with the shift of the operating point; an amplifier with every kind of element (level-1 MOSFET, bipolar transistor, diode, coupled inductors, transmission line, controlled sources) against difference quotients of ngspice's operating point and AC analysis, within 1e-5 |
 | Inverter | switching threshold where both transistors saturate, within 20 mV |
 | Common-emitter amplifier | mid-band gain `gm (rc || ro)` within 3 % |
 | RC and RLC transients | the exponential and the damped oscillation, within 0.5 % of full scale |
@@ -216,6 +217,8 @@ and electronsim's of 7.8465e-9 S.
 | Ring oscillator | five stages oscillate rail to rail |
 | Formulas | the derivative of every function and operator against central differences; the coefficient order of `POLY`; a nonlinear conductance against the root of its quadratic; a formula inside a subcircuit; a charge `Q = C v` against the RC exponential |
 | Transmission line | the bounce diagram of a step into a mismatched line (reflections -1/3 and +1/3) at three times, within 2e-3; a quarter-wave transformer turns 100 ohm into 50 ohm to 1e-6; steps a thousand times longer than the delay stay stable |
-| Touchstone files | the order of the entries of a two-port and of larger networks; magnitude-angle, decibel and real-imaginary forms; Y and Z parameters; the largest singular value |
+| Touchstone files | the order of the entries of a two-port and of larger networks; magnitude-angle, decibel and real-imaginary forms; Y and Z parameters; the largest singular value; noise parameters read and written |
+| Noise of a Touchstone block | the noise a file's noise parameters give from sources of 12, 50 and 200 ohm and with two loads, against `F = Fmin + 4 rn \|Gs - Gopt\|^2 / ((1 - \|Gs\|^2) \|1 + Gopt\|^2)`, to 1e-9; a transistor stage replaced by its own file gives the same output noise in another circuit, to 1e-8 |
 | Rational models | a rational function with one real pole and one complex pair is recovered to 1e-9, poles included; a delay is fitted with stable poles |
+| Noise parameters of a two-port | a resistor in series, one across the line and a matched attenuator against their closed forms; a bipolar stage between a 50 and a 75 ohm port against `.sp` of ngspice, noise figures within 5e-5 dB, and with flicker noise against its `.noise` |
 | S-parameters | a Butterworth low-pass: -3 dB at the cut-off and no loss, to 2e-4; its Touchstone file used as a block gives the lumped circuit's frequency response (2e-4), operating point (1e-3) and step response (5e-3) |
