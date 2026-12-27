@@ -103,7 +103,7 @@ Pelamatti et al. measured the saturation output at two incident fluxes while swe
 | 0 V | 8,920 | 66 | 10,060 | 310 |
 | +0.5 V | 4,680 | <0.01 | 5,780 | <0.01 |
 
-Flux is in photons/(cm²·s), capacity in electrons. The model reproduces the increase in capacity with flux, but its gate opens too early. At 0 V it loses 99.3% and 96.9% of the respective measured capacities. This points to the assumed gate work function and lateral channel implants, which determine electron escape.
+Flux is in photons/(cm²·s), capacity in electrons. The model reproduces the increase in capacity with flux, but its gate opens too early. At 0 V it loses 99.3% and 96.9% of the respective measured capacities. A separate readout at 0 V and the lower flux delivers 65.615 of the 65.616 stored electrons. The shortfall is already present before transfer. This points to the assumed gate work function and lateral channel implants, which determine electron escape.
 
 A second comparison uses the 2015 array's 7 µm pitch, 2.5 µm square storage area and 0.7 µm long, 2.5 µm wide gate. Its storage slab is 280 nm thick with 3.4 × 10¹⁶ donors/cm³ and 10¹⁸ acceptors/cm³ above it. Those concentrations and thickness are the authors' parameters fitted to equilibrium full well. Their separate pinning-voltage fit used 2.4 × 10¹⁶ donors/cm³. Here every condition uses the same 3.4 × 10¹⁶ value. A control keeps the original 0.42 µm gate. All other process, optical and electrical assumptions carry over. [2015 geometry, Fig. 1b and §II, pp. 1200–1201; pinning and equilibrium fits, Figs. 4 and 6, pp. 1202–1203](https://hal.science/hal-01275212/document)
 
@@ -117,7 +117,7 @@ The following pairs are **measured / simulated** well capacities in thousands of
 | 323 K | 22.0 / 11.7 | 23.3 / 12.9 | 25.4 / 14.7 |
 | 353 K | 22.5 / 13.3 | 22.9 / 13.4 | 23.3 / 13.9 |
 
-At 343 K and the lower flux, using the disclosed 0.7 µm gate raises the 0 V result from 3.51 to 7.76 ke⁻. It still falls 73.7% below the measured 29.47 ke⁻. At +0.5 V the discrepancies exceed 98% in all three conditions. The model's stronger gate leakage and lower equilibrium capacity contribute separately. The measured implants, surface potentials and three-dimensional storage boundaries would help distinguish the causes. [Gate sweeps under illumination, Fig. 11, p. 1204](https://hal.science/hal-01275212/document)
+At 343 K and the lower flux, using the disclosed 0.7 µm gate raises the 0 V result from 3.51 to 7.76 ke⁻. It still falls 73.7% below the measured 29.47 ke⁻. A 100 ns readout of the 0 V, lower-flux state delivers 7.193 ke⁻, leaves 0.572 ke⁻ in storage and settles the diffusion at 1.894 V. Comparing the delivered packet directly with the measured 29.47 ke⁻ gives a 75.6% deficit. At +0.5 V the stationary discrepancies exceed 98% in all three conditions. The model's stronger gate leakage and lower equilibrium capacity contribute separately. The measured implants, surface potentials and three-dimensional storage boundaries would help distinguish the causes. [Gate sweeps under illumination, Fig. 11, p. 1204](https://hal.science/hal-01275212/document)
 
 | Temperature and flux in photons/(cm²·s) | −0.5 V | 0 V | +0.5 V |
 |---|---:|---:|---:|
@@ -151,7 +151,7 @@ python examples/pixel.py photon-transfer
 python examples/pixel.py record --photosite cmv4000-green
 ```
 
-`record` reads the bundled device extraction and solves the column. To regenerate the capacitance, dark exposures, spectrum and pulse from silicon, use `python examples/pixel.py extract --photosite cmv4000-green --refine 2 > green.json`, then `python examples/pixel.py record --card green.json`. A fresh extraction includes several transport transients. [Runnable example](../../examples/pixel.py)
+`record` reads the bundled device extraction and solves the column. To regenerate the capacitance, dark exposures, spectrum and pulse from silicon, use `python examples/pixel.py extract --photosite cmv4000-green --refine 2 > green.json`, then `python examples/pixel.py record --card green.json`. A fresh extraction includes several transport transients. The `optics` case reports the lit and neighbouring diffusion currents per photon arriving at the clear opening. The `record` case reports flat-field external QE with the selected photosite’s fill factor or microlens and filter. [Runnable example](../../examples/pixel.py)
 
 | Camera field | Meaning |
 |---|---|
