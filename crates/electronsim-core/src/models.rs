@@ -6,6 +6,7 @@
 //! matrix), written so that the same expressions run in the GPU kernels.
 
 pub mod cryo_ekv;
+pub mod mos_levels;
 
 use crate::dual::Dual;
 use crate::circuit::{BjtModel, CHARGE, DiodeModel, EPS_OX, FetModel, K_OVER_Q, MosModel, silicon_gap};
@@ -763,7 +764,7 @@ impl FetOp {
     }
 }
 
-/// A MOSFET prepared for a geometry and a temperature (level 1).
+/// A MOSFET prepared for a geometry and a temperature (levels 1, 2 and 3).
 #[derive(Clone, Debug)]
 pub struct MosOp {
     pub nlev:u8,
@@ -804,6 +805,8 @@ pub struct MosOp {
     pub gdsnoi: f64,
     /// The card names its noise selector.
     pub nlev_given: bool,
+    /// The channel of level 2 or 3 (`None`: level 1).
+    pub levels: Option<Box<mos_levels::Levels>>,
 }
 
 /// Drain current of the channel (normalised frame, drain to source) and its
@@ -817,6 +820,9 @@ pub struct MosEval {
     /// Threshold and saturation voltage of the mode in use.
     pub von: f64,
     pub vdsat: f64,
+    /// Its gate overdrive and its bulk voltage (against the conducting source).
+    pub vgst: f64,
+    pub vbs: f64,
     /// True when source and drain are exchanged (`vds < 0`).
     pub reversed: bool,
 }
@@ -828,8 +834,12 @@ impl MosOp {
         let vt = thermal_voltage(temp);
         let (tk, tnk) = (temp + 273.15, tn + 273.15);
         let ratio = tk / tnk;
+        // (what the masks add and the width that is lost are parameters of level 3)
+        let width = w - 2.0 * m.short.wd;
+        let (w, l) = (width + m.short.xw, l + m.short.xl);
         let leff = (l - 2.0 * m.ld).max(1e-12);
         let (vto, kp, gamma, phi) = m.electrical(tn);
+        let vto = vto + m.short.delvto;
         let kp = kp / (ratio * ratio.sqrt());
         let coxa = if m.tox > 0.0 { EPS_OX / m.tox } else { 0.0 };
         // SPICE level 1 over temperature (ngspice, `mos1temp.c`): the surface potential follows the
@@ -845,7 +855,7 @@ impl MosOp {
         let cfacsw = junction_at(m.pb, m.mjsw, tk, tnk).1;
         MosOp {
             polarity: m.polarity,
-            beta: kp * w / leff * mult, nlev:m.nlev, width:w, mult,
+            beta: kp * w / leff * mult, nlev:m.nlev, width, mult,
             vto: (vbi + gamma * tphi.sqrt()) * m.polarity,
             gamma,
             phi: tphi,
@@ -875,6 +885,7 @@ impl MosOp {
             coxa,
             gdsnoi: m.gdsnoi,
             nlev_given: m.nlev_given,
+            levels: (m.level != 1.0).then(|| Box::new(mos_levels::Levels::new(m, w, leff, vt, ratio, pb))),
         }
     }
 
@@ -889,11 +900,25 @@ impl MosOp {
     /// gm` less the channel-length modulation. A card without a selector
     /// gets that expression with the `beta (1 + lambda |vds|)` of the drain
     /// current: `gds` at zero drain voltage and `(2/3) gm` in saturation.
+    ///
+    /// Levels 2 and 3 have the same selectors (ngspice, `mos2noi.c`,
+    /// `mos3noi.c`: the overdrive `vgs - von` in the place of `vov`). Without
+    /// one, the noise is `(2/3) (gm + g (1 + 2 a) / (1 + a))` with `a = g /
+    /// (gm + g)`, where `g` is the channel conductance `gds` less the part
+    /// `|vds| / vdsat` of its value at `vdsat`, and none in saturation: the
+    /// same two limits, and between them the long-channel law of level 1.
     pub fn channel_noise(&self, ev:&MosEval, vd:f64) -> (f64,f64,f64) {
-        let thermal=if self.nlev<3 {2./3.*ev.gm.abs()} else if ev.vdsat>0. {
+        let thermal=if self.nlev<3 {2./3.*ev.gm.abs()} else if self.levels.is_some() && !self.nlev_given {
+            let gm=ev.gm.abs();
+            let gds=if ev.reversed {ev.gds+ev.gm+ev.gmbs} else {ev.gds};
+            let end=self.forward(ev.vgst+ev.von,ev.vdsat,ev.vbs).2;
+            let g=if vd.abs()<ev.vdsat {(gds-end*vd.abs()/ev.vdsat).max(0.)} else {0.};
+            let a=if gm+g>0. {g/(gm+g)} else {0.};
+            2./3.*(gm+g*(1.+2.*a)/(1.+a))
+        } else if ev.vgst>0. && ev.vdsat>0. {
             let alpha=(1.-vd.abs()/ev.vdsat).max(0.);
             let beta=if self.nlev_given {self.beta} else {self.beta*(1.+self.lambda*vd.abs())};
-            (2./3.)*beta*ev.vdsat*(1.+alpha+alpha*alpha)/(1.+alpha)*self.gdsnoi
+            (2./3.)*beta*ev.vgst*(1.+alpha+alpha*alpha)/(1.+alpha)*self.gdsnoi
         } else {0.};
         let cox=if self.coxa>0. {self.coxa} else {EPS_OX/1e-7};
         let (flicker,exponent)=if self.nlev<2 {
@@ -908,6 +933,10 @@ impl MosOp {
     /// Channel current in the normalised frame for `vds >= 0`.
     #[inline]
     fn forward(&self, vgs: f64, vds: f64, vbs: f64) -> (f64, f64, f64, f64, f64, f64) {
+        if let Some(levels) = &self.levels {
+            let c = levels.channel(self.beta, self.vbi, self.gamma, self.phi, vgs, vds, vbs);
+            return (c.id.v, c.id.d[0], c.id.d[1], c.id.d[2], c.von, c.vdsat);
+        }
         // sqrt(phi - vbs), continued linearly for a forward-biased bulk
         let (sarg, dsarg) = if vbs <= 0.0 {
             let s = (self.phi - vbs).sqrt();
@@ -942,11 +971,11 @@ impl MosOp {
     pub fn eval(&self, vgs: f64, vds: f64, vbs: f64) -> MosEval {
         if vds >= 0.0 {
             let (ids, gm, gds, gmbs, von, vdsat) = self.forward(vgs, vds, vbs);
-            MosEval { ids, gm, gds, gmbs, von, vdsat, reversed: false }
+            MosEval { ids, gm, gds, gmbs, von, vdsat, vgst: vgs - von, vbs, reversed: false }
         } else {
             // source and drain exchanged: i(d->s) = -f(vgd, -vds, vbd)
             let (i, gm, gds, gmbs, von, vdsat) = self.forward(vgs - vds, -vds, vbs - vds);
-            MosEval { ids: -i, gm: -gm, gds: gm + gds + gmbs, gmbs: -gmbs, von, vdsat, reversed: true }
+            MosEval { ids: -i, gm: -gm, gds: gm + gds + gmbs, gmbs: -gmbs, von, vdsat, vgst: vgs - vds - von, vbs: vbs - vds, reversed: true }
         }
     }
 

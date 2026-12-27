@@ -1414,16 +1414,27 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 if m.kind != "nmos" && m.kind != "pmos" {
                     bail!("{line}: model {:?} is not a MOSFET model", pos[5]);
                 }
-                let p = model_params(&m, scope, MOS_KEYS, MOS_UNMODELLED, &pos[5], &mut ctx.circuit.warnings)?;
+                // (the level decides which parameters the card may have)
+                let level = match m.params.iter().find(|(k, _)| k == "level") {
+                    Some((_, v)) => value(v, scope).with_context(|| format!("{line}: the level of model {}", pos[5]))?,
+                    None => 1.0,
+                };
+                if level != 1.0 && level != 2.0 && level != 3.0 {
+                    bail!("{line}: MOSFET level {level} is not implemented (levels 1, 2 and 3 are; see the roadmap for BSIM)");
+                }
+                let (keys, unmodelled): (Vec<&str>, _) = match level as i64 {
+                    1 => (MOS_KEYS.to_vec(), MOS_UNMODELLED),
+                    2 => ([MOS_KEYS, MOS2_KEYS].concat(), MOS2_UNMODELLED),
+                    _ => (MOS_KEYS.iter().filter(|k| **k != "lambda").chain(MOS3_KEYS).copied().collect(), MOS3_UNMODELLED),
+                };
+                let p = model_params(&m, scope, &keys, unmodelled, &pos[5], &mut ctx.circuit.warnings)?;
                 unused_pairs(&name, &pairs, &["w", "l", "ad", "as", "pd", "ps", "nrd", "nrs", "m"], &mut ctx.circuit.warnings);
                 // (as SPICE: a substrate lighter than intrinsic silicon has no surface potential)
-                anyhow::ensure!(p.get("nsub").is_none_or(|n| n * 1e6 > 1.45e16) || !p.contains_key("tox"), "{line}: model {}: nsub is below the intrinsic concentration of silicon (1.45e10 /cm^3)", pos[5]);
+                anyhow::ensure!(p.get("nsub").is_none_or(|n| n * 1e6 > 1.45e16) || level == 1.0 && !p.contains_key("tox"), "{line}: model {}: nsub is below the intrinsic concentration of silicon (1.45e10 /cm^3)", pos[5]);
                 anyhow::ensure!(matches!(p.get("capmod").copied().unwrap_or(0.),0. | 1.),"{line}: level 1 capmod must be 0 (Meyer) or 1 (terminal charges)");
+                anyhow::ensure!(level == 1.0 || p.get("capmod").copied().unwrap_or(0.) == 0., "{line}: model {}: the terminal charges of capmod=1 are those of level 1 (level {level} has Meyer's capacitances)", pos[5]);
+                anyhow::ensure!(level == 1.0 || p.get("tox").is_none_or(|t| *t > 0.0), "{line}: model {}: tox must be positive", pos[5]);
                 anyhow::ensure!(matches!(p.get("nlev").copied().unwrap_or(3.),0.|1.|2.|3.),"{line}: MOS nlev must be 0, 1, 2 or 3");
-                let level = p.get("level").copied().unwrap_or(1.0);
-                if level != 1.0 {
-                    bail!("{line}: MOSFET level {level} is not implemented (level 1 is; see the roadmap for BSIM)");
-                }
                 let mut geom = |k: &str, d: f64| -> Result<f64> {
                     match pair(k) {
                         Some(x) => value(&x, scope),

@@ -501,6 +501,41 @@ pub struct MosModel {
     /// modulation of the drain current in it).
     #[serde(default)]
     pub nlev_given: bool,
+    /// What the levels 2 and 3 have beyond level 1.
+    #[serde(default)]
+    pub short: MosShort,
+}
+
+/// The parameters of the MOSFET levels 2 and 3 that level 1 does not have
+/// (level 2 has no `theta`, `eta`, `kappa`, `wd`, `xw`, `xl` and `delvto`,
+/// level 3 no `neff`, `ucrit` and `uexp`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MosShort {
+    /// Depth of the source and drain junctions (m).
+    pub xj: f64,
+    /// Narrow-channel effect on the threshold.
+    pub delta: f64,
+    /// Density of fast surface states (1/cm^2): weak inversion (0: none).
+    pub nfs: f64,
+    /// Saturation velocity of the carriers (m/s; 0: none).
+    pub vmax: f64,
+    /// Level 2: coefficient of the fixed and mobile charge in the drain depletion layer.
+    pub neff: f64,
+    /// Level 2: critical field (V/cm) and exponent of the mobility.
+    pub ucrit: f64,
+    pub uexp: f64,
+    /// Level 3: the mobility falls with the gate voltage (1/V).
+    pub theta: f64,
+    /// Level 3: the threshold falls with the drain voltage.
+    pub eta: f64,
+    /// Level 3: field factor of the channel-length modulation.
+    pub kappa: f64,
+    /// Level 3: width lost at each side, and what the masks add to width and length (m).
+    pub wd: f64,
+    pub xw: f64,
+    pub xl: f64,
+    /// Level 3: shift of the threshold (V).
+    pub delvto: f64,
 }
 
 fn default_nlev() -> u8 {3}
@@ -520,13 +555,21 @@ pub const MOS_KEYS: &[&str] = &["level", "vto", "vt0", "kp", "gamma", "phi", "la
 /// Parameters of the other levels: a level-1 card that sets them is told
 /// that they do nothing.
 pub const MOS_UNMODELLED: &[&str] = &["xj", "delta", "nfs", "vmax", "neff", "ucrit", "uexp", "utra", "theta", "eta", "kappa", "xd"];
+/// What the cards of level 2 and of level 3 have beyond [`MOS_KEYS`] (`lambda`
+/// is none of level 3's), and what of the other levels they are told does nothing.
+pub const MOS2_KEYS: &[&str] = &["xj", "delta", "nfs", "vmax", "neff", "ucrit", "uexp"];
+pub const MOS2_UNMODELLED: &[&str] = &["utra", "theta", "eta", "kappa", "xd"];
+pub const MOS3_KEYS: &[&str] = &["xj", "delta", "nfs", "vmax", "theta", "eta", "kappa", "wd", "xw", "xl", "delvto", "delvt0"];
+pub const MOS3_UNMODELLED: &[&str] = &["lambda", "neff", "ucrit", "uexp", "utra", "xd", "alpha"];
 
 impl MosModel {
     pub fn from_params(p: &HashMap<String, f64>, nmos: bool) -> MosModel {
+        let level = get(p, "level", 1.0);
+        let higher = level == 2.0 || level == 3.0;
         let mut m = MosModel {
             nlev: get(p,"nlev",3.) as u8,
             polarity: if nmos { 1.0 } else { -1.0 },
-            level: get(p, "level", 1.0),
+            level,
             vto: get(p, "vto", get(p, "vt0", 0.0)),
             kp: get(p, "kp", 2e-5),
             gamma: get(p, "gamma", 0.0),
@@ -544,9 +587,9 @@ impl MosModel {
             cj: get(p, "cj", 0.0),
             mj: get(p, "mj", 0.5),
             cjsw: get(p, "cjsw", 0.0),
-            mjsw: get(p, "mjsw", 0.5),
+            mjsw: get(p, "mjsw", if higher { 0.33 } else { 0.5 }),
             js: get(p, "js", 0.0),
-            tox: get(p, "tox", 0.0),
+            tox: get(p, "tox", if higher { 1e-7 } else { 0.0 }),
             conserved_charge: get(p, "capmod", 0.) == 1.,
             ld: get(p, "ld", 0.0),
             fc: get(p, "fc", 0.5),
@@ -560,6 +603,22 @@ impl MosModel {
             given: [p.contains_key("vto") || p.contains_key("vt0"), p.contains_key("kp"), p.contains_key("gamma"), p.contains_key("phi")],
             gdsnoi: get(p, "gdsnoi", 1.0),
             nlev_given: p.contains_key("nlev"),
+            short: MosShort {
+                xj: get(p, "xj", 0.0),
+                delta: get(p, "delta", 0.0),
+                nfs: get(p, "nfs", 0.0),
+                vmax: get(p, "vmax", 0.0),
+                neff: get(p, "neff", 1.0),
+                ucrit: get(p, "ucrit", 1e4),
+                uexp: get(p, "uexp", 0.0),
+                theta: get(p, "theta", 0.0),
+                eta: get(p, "eta", 0.0),
+                kappa: get(p, "kappa", 0.2),
+                wd: get(p, "wd", 0.0),
+                xw: get(p, "xw", 0.0),
+                xl: get(p, "xl", 0.0),
+                delvto: get(p, "delvto", get(p, "delvt0", 0.0)),
+            },
         };
         // a sheet resistance stands in for a series resistance the card does not give (one square;
         // a device with `nrd`, `nrs` scales it)
@@ -581,7 +640,8 @@ impl MosModel {
     /// sqrt(2 eps_si q nsub) / cox` and `vto = vfb + gamma sqrt(phi) + phi`
     /// (signed with the channel type), where the flat-band voltage `vfb`
     /// is the work-function difference of gate and substrate less `q nss /
-    /// cox`. Without `tox` nothing is derived.
+    /// cox`. Without `tox` nothing is derived (levels 2 and 3 have a default,
+    /// 100 nm). Level 3 takes the intrinsic concentration `ni` at `tnom`.
     pub fn electrical(&self, tnom: f64) -> (f64, f64, f64, f64) {
         let (mut vto, mut kp, mut gamma, mut phi) = (self.vto, self.kp, self.gamma, self.phi);
         let [has_vto, has_kp, has_gamma, has_phi] = self.given;
@@ -598,7 +658,7 @@ impl MosModel {
         let tk = tnom + 273.15;
         let n = self.nsub * 1e6;
         if !has_phi {
-            phi = (2.0 * K_OVER_Q * tk * (n / 1.45e16).ln()).max(0.1);
+            phi = (2.0 * K_OVER_Q * tk * (n / self.intrinsic(tnom)).ln()).max(0.1);
         }
         if !has_gamma {
             gamma = (2.0 * EPS_SI * CHARGE * n).sqrt() / cox;
@@ -611,6 +671,14 @@ impl MosModel {
             vto = vfb + self.polarity * (gamma * phi.sqrt() + phi);
         }
         (vto, kp, gamma, phi)
+    }
+
+    /// The intrinsic concentration of silicon (1/m^3) that the model has at
+    /// the nominal temperature `tnom` (Celsius): SPICE's 1.45e10 /cm^3, in
+    /// level 3 moved from 300 K to `tnom`.
+    pub fn intrinsic(&self, tnom: f64) -> f64 {
+        let t = tnom + 273.15;
+        1.45e16 * if self.level == 3.0 { (t / 300.0).powf(1.5) * (0.5 * silicon_gap(t) * (1.0 / 300.0 - 1.0 / t) / K_OVER_Q).exp() } else { 1.0 }
     }
 }
 

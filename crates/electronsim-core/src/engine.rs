@@ -2323,6 +2323,103 @@ mod tests {
         assert!(close(part(&r, "m1", "channel")[0], kt4 * 2.0 / 3.0 * beta * vov * 1.08, 1e-9));
     }
 
+    /// The drain-current noise of the MOSFET levels 2 and 3 for each noise selector against ngspice
+    /// 45.2 (`noise v(out) vg dec 1 1 100 1`; `print onoise_m1_id[0]^2 onoise_m1_1overf[0]^2 onoise_m1_1overf[2]^2`):
+    ///
+    /// ```text
+    /// Vd d 0 dc <vds>
+    /// Vg g 0 dc 2 ac 1
+    /// Vb b 0 -0.5
+    /// M1 d g 0 b nch w=10u l=1u m=2
+    /// H1 out 0 Vd 1
+    /// R9 out 0 1k
+    /// .model nch nmos (level=2 vto=0.7 kp=50u gamma=0.5 phi=0.65 tox=20n nsub=1e16 uo=600 ucrit=1e4 uexp=0.1 xj=0.3u delta=0.5 nfs=1e11 lambda=0.02 kf=1e-24 af=1.2 ld=0.1u <nlev>)
+    /// .model nch nmos (level=3 vto=0.7 kp=50u gamma=0.5 phi=0.65 tox=20n nsub=1e16 uo=600 xj=0.3u delta=0.5 nfs=1e11 theta=0.1 eta=0.05 kappa=0 kf=1e-24 af=1.2 ld=0.1u <nlev>)
+    /// ```
+    ///
+    /// (No `vmax` and no `kappa`: with them SPICE's `gm`, which enters the noise, is not the slope of its own current.)
+    /// Without a selector the channel is right in both limits: `4kT (2/3) gm` and the flicker noise of
+    /// selector 2 in saturation, Nyquist's `4kT gds` with no drain voltage (where SPICE's `(2/3) gm` is zero).
+    #[test]
+    fn mos_noise_of_levels_2_and_3() {
+        let card = |level: i32| match level {
+            2 => "level=2 vto=0.7 kp=50u gamma=0.5 phi=0.65 tox=20n nsub=1e16 uo=600 ucrit=1e4 uexp=0.1 xj=0.3u delta=0.5 nfs=1e11 lambda=0.02 kf=1e-24 af=1.2 ld=0.1u",
+            _ => "level=3 vto=0.7 kp=50u gamma=0.5 phi=0.65 tox=20n nsub=1e16 uo=600 xj=0.3u delta=0.5 nfs=1e11 theta=0.1 eta=0.05 kappa=0 kf=1e-24 af=1.2 ld=0.1u",
+        };
+        let deck = |level: i32, selector: &str, vds: f64| format!("noise\nVd d 0 dc {vds}\nVg g 0 dc 2 ac 1\nVb b 0 -0.5\nM1 d g 0 b nch w=10u l=1u m=2\nH1 out 0 Vd 1\nR9 out 0 1k\n.model nch nmos ({} {selector})\n", card(level));
+        // level, selector, vds, thermal (A^2/Hz), flicker at 1 Hz and at 100 Hz
+        let reference = [
+            (2, "nlev=0", 3.0, 1.28405349e-23, 1.62834152e-13, 1.62834152e-15),
+            (2, "nlev=0", 0.3, 2.78711620e-24, 5.16605888e-14, 5.16605888e-16),
+            (2, "nlev=0", -0.3, 2.71930157e-24, 6.75912446e-14, 6.75912446e-16),
+            (2, "nlev=1", 3.0, 1.28405349e-23, 1.30267322e-14, 1.30267322e-16),
+            (2, "nlev=2", 3.0, 1.28405349e-23, 4.88743684e-17, 1.94572365e-19),
+            (2, "nlev=2", 0.3, 2.78711620e-24, 2.30263487e-18, 9.16695455e-21),
+            (2, "nlev=2", -0.3, 2.71930157e-24, 2.19194510e-18, 8.72629061e-21),
+            (2, "nlev=3", 3.0, 1.88737024e-23, 4.88743684e-17, 1.94572365e-19),
+            (2, "nlev=3", 0.3, 2.41003719e-23, 2.30263487e-18, 9.16695455e-21),
+            (2, "nlev=3", -0.3, 3.09148785e-23, 2.19194510e-18, 8.72629061e-21),
+            (2, "nlev=3", 0.0, 2.71908987e-23, 0.00000000e+00, 0.00000000e+00),
+            (2, "", 3.0, 1.28405349e-23, 4.88743684e-17, 1.94572365e-19),
+            (3, "nlev=0", 3.0, 1.52452254e-23, 2.17274335e-13, 2.17274335e-15),
+            (3, "nlev=0", 0.3, 3.27356366e-24, 6.39347165e-14, 6.39347165e-16),
+            (3, "nlev=0", -0.3, 3.08735236e-24, 8.33679934e-14, 8.33679934e-16),
+            (3, "nlev=1", 3.0, 1.52452254e-23, 1.73819468e-14, 1.73819468e-16),
+            (3, "nlev=2", 3.0, 1.52452254e-23, 6.88941943e-17, 2.74272728e-19),
+            (3, "nlev=2", 0.3, 3.27356366e-24, 3.17655593e-18, 1.26460969e-20),
+            (3, "nlev=2", -0.3, 3.08735236e-24, 2.82544803e-18, 1.12483112e-20),
+            (3, "nlev=3", 3.0, 1.98140275e-23, 6.88941943e-17, 2.74272728e-19),
+            (3, "nlev=3", 0.3, 2.40030261e-23, 3.17655593e-18, 1.26460969e-20),
+            (3, "nlev=3", -0.3, 3.09022739e-23, 2.82544803e-18, 1.12483112e-20),
+            (3, "nlev=3", 0.0, 2.68556382e-23, 0.00000000e+00, 0.00000000e+00),
+            (3, "", 3.0, 1.52452254e-23, 6.88941943e-17, 2.74272728e-19),
+        ];
+        for (level, selector, vds, thermal, flicker1, flicker100) in reference {
+            let r = noise(&deck(level, selector, vds), "vg", 1.0, 100.0);
+            let channel = part(&r, "m1", "channel");
+            assert!(close(channel[0], thermal + flicker1, 1e-5) && close(channel[2], thermal + flicker100, 1e-5), "level {level} {selector} at vds = {vds}: {channel:?}, {}", thermal + flicker1);
+        }
+        for level in [2, 3] {
+            // (the conductance of the channel: the current of a millivolt)
+            let mut e = engine(&deck(level, "", 1e-3).replace("kf=1e-24", "kf=0"));
+            let x = e.op().unwrap().x;
+            let gds = -x[e.unknown("i(vd)").unwrap()] / 1e-3;
+            let r = noise(&deck(level, "", 0.0), "vg", 1e3, 1e3);
+            assert!(close(part(&r, "m1", "channel")[0], 4.0 * BOLTZMANN * 300.15 * gds, 1e-3), "level {level}: {} against {}", part(&r, "m1", "channel")[0], 4.0 * BOLTZMANN * 300.15 * gds);
+            // nothing jumps where the channel saturates, and the noise falls from the one limit to the other
+            let thermal: Vec<f64> = (0..80).map(|k| part(&noise(&deck(level, "", 0.025 * k as f64).replace("kf=1e-24", "kf=0"), "vg", 1e3, 1e3), "m1", "channel")[0]).collect();
+            assert!(thermal.windows(2).all(|w| w[1] < 1.02 * w[0] && w[1] > 0.85 * w[0]), "level {level}: {thermal:?}");
+        }
+    }
+
+    /// The level of a card decides its parameters: those of another level are named as not modelled,
+    /// and a level the simulator does not have is refused by its number whatever else the card has.
+    #[test]
+    fn mos_cards_of_other_levels() {
+        let deck = |card: &str| format!("levels\nVd d 0 3\nVg g 0 2\nM1 d g 0 0 n w=10u l=1u\n.model n nmos ({card})\n");
+        for (card, does_nothing) in [
+            ("level=1 vto=0.7 kp=110u xj=0.2u vmax=1e5 theta=0.1", vec!["xj", "vmax", "theta"]),
+            ("level=2 vto=0.7 kp=50u xj=0.2u vmax=1e5 theta=0.1 kappa=0.2 utra=0.1", vec!["theta", "kappa", "utra"]),
+            ("level=3 vto=0.7 kp=50u xj=0.2u vmax=1e5 theta=0.1 kappa=0.2 lambda=0.02 ucrit=1e4", vec!["lambda", "ucrit"]),
+        ] {
+            let c = parse(&deck(card)).unwrap();
+            assert_eq!(c.warnings.len(), does_nothing.len(), "{card}: {:?}", c.warnings);
+            for name in does_nothing {
+                assert!(c.warnings.iter().any(|w| w.contains(&format!("parameter {name} "))), "{card}: {name} in {:?}", c.warnings);
+            }
+        }
+        for (card, words) in [
+            ("level=8 version=3.3.0 tox=10n capmod=3", "MOSFET level 8 is not implemented"),
+            ("level=49 version=3.3.0 vth0=0.5", "MOSFET level 49 is not implemented"),
+            ("level=6 vto=0.7", "MOSFET level 6 is not implemented"),
+            ("level=2 vto=0.7 tox=0", "tox must be positive"),
+            ("level=3 vto=0.7 tox=20n capmod=1", "capmod=1"),
+        ] {
+            let e = parse(&deck(card)).unwrap_err().to_string();
+            assert!(e.contains(words), "{card}: {e}");
+        }
+    }
+
     /// The series resistances of a level-1 MOSFET make thermal noise. Against ngspice 45.2
     /// (`noise v(out) vg dec 1 1e3 1e5 1`; `onoise_m1_id^2`, `onoise_m1_rs^2`, `onoise_m1_rd^2`, `onoise_spectrum^2`):
     ///

@@ -227,7 +227,8 @@ type), where the flat-band voltage `vfb` is the work-function difference of
 the gate (`tpg`) and the substrate less `q nss / cox`. They are derived at
 the nominal temperature. Parameters of the other levels (`xj`, `delta`,
 `nfs`, `vmax`, `theta`, `eta`, `kappa`, ...) do nothing in level 1: a card
-that sets them gets a warning.
+that sets them gets a warning. [Levels 2 and 3](#mosfet-levels-2-and-3) have
+them; any other level is refused by its number.
 
 Temperature (the equations of ngspice's level 1, with `T` and `Tnom` in
 kelvin and `eg(T) = 1.16 - 7.02e-4 T^2 / (T + 1108)`):
@@ -286,6 +287,52 @@ Parallel copies (`m`) contribute independent noise. When `tox` is absent the
 flicker calculation uses a 100 nm oxide, as ngspice does. Explicit selectors
 follow the ngspice MOS1 equations.
 [ngspice MOS1 source](https://github.com/imr/ngspice/blob/ngspice-45.2/src/spicelib/devices/mos1/mos1noi.c)
+
+## MOSFET, levels 2 and 3
+
+`.model name nmos|pmos (level=2 ...)` is the Grove-Frohman model of SPICE and
+`level=3` its semi-empirical short-channel model, with the equations of
+ngspice (`mos2load.c`, `mos3load.c`; Vladimirescu and Liu, *The simulation of
+MOS integrated circuits using SPICE2*, UCB/ERL M80/7, 1980). They take the
+parameters of level 1 (level 3 has no `lambda`) and:
+
+| Parameter | Level | Meaning | Default |
+|---|---|---|---|
+| `xj` | 2, 3 | depth of the source and drain junctions (m): short-channel threshold | 0 |
+| `delta` | 2, 3 | narrow-channel effect on the threshold | 0 |
+| `nfs` | 2, 3 | fast surface states (1/cm^2): weak inversion | 0 (none) |
+| `vmax` | 2, 3 | saturation velocity of the carriers (m/s) | 0 (none) |
+| `ucrit`, `uexp` | 2 | critical field (V/cm) and exponent of the mobility | 1e4, 0 |
+| `neff` | 2 | charge coefficient of the drain depletion layer, with `vmax` | 1 |
+| `theta` | 3 | mobility against the gate voltage (1/V) | 0 |
+| `eta` | 3 | threshold against the drain voltage | 0 |
+| `kappa` | 3 | field factor of the channel-length modulation | 0.2 |
+| `wd`, `xw`, `xl` | 3 | width lost at each side, and what the masks add to width and length (m) | 0 |
+| `delvto` | 3 | shift of the threshold (V) | 0 |
+
+`tox` is 100 nm and `mjsw` 0.33 when they are not given. Without `lambda`, and
+always in level 3, `nsub` gives the channel-length modulation by the depletion
+layer at the drain. A parameter of the other level does nothing and gives a
+warning, as does `utra`. The gate capacitances are Meyer's (`capmod=1` belongs
+to level 1), and the junctions, the series resistances, the temperature laws
+and the noise selectors are those of level 1.
+
+Currents agree with ngspice 45.2 in the linear region, saturation and weak
+inversion, for either channel, from -40 to 125 degrees C. Where the two differ, on purpose:
+
+- The conductances are the exact derivatives of the current. Those of ngspice
+  are approximate in a channel with `vmax` or with a channel-length modulation
+  from `nsub` (its `gm` is 1 to 13 % off the slope of its own current in the cards
+  tried), so small-signal gains and noise differ by as much from ngspice, while the
+  slope of the transfer curves of both programs agrees with the gains given here.
+- The saturation voltage of level 2 with `vmax` is always the root of its
+  equation. The closed solution in ngspice misses it when the velocity limits the
+  current only a little and then leaves `vmax` out. It also takes a root below
+  the source for a gate just below the threshold, which makes a current where
+  there is none.
+- Without a noise selector the channel has the noise of level 1's default: the
+  `(2/3) gm` of ngspice in saturation, and Nyquist's `4 k T gds` without drain
+  voltage, where ngspice has none.
 
 ## Cryogenic charge-based MOSFET
 

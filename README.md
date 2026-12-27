@@ -16,7 +16,7 @@ Version 0.1.0 is the first release. Its results agree with ngspice 45 to
 within 0.1 % of the signal range on twenty-seven circuits that cover every
 device model, the formula sources, the transmission line, compiled models
 and every analysis ([validation](https://developer.su3labs.com/electronsim/docs/validation/)). The built-in MOSFET
-model is level 1. The models that foundry kits use come as OSDI libraries
+models are levels 1 to 3. The models that foundry kits use come as OSDI libraries
 compiled from Verilog-A, which electronsim loads: circuits of the IHP SG13G2
 open kit (PSP 103 transistors compiled by OpenVAF, the kit's own model files
 and standard cells) agree with ngspice within 0.03 %, and a counter of 182
@@ -52,9 +52,9 @@ interface-trap charge, quasi-static gate C-V and inversion subbands ([device sim
   rational model in time.
 - **Devices:** junction diode (series resistance, breakdown, charge storage),
   bipolar transistor (Gummel-Poon with Early effect, high-level injection,
-  leakage, transit times and junction capacitances), MOSFET level 1 (body
-  effect, channel-length modulation, Meyer gate capacitances, junction
-  capacitances), JFET and MESFET (level 1),
+  leakage, transit times and junction capacitances), MOSFET levels 1 to 3
+  (body effect, channel-length modulation, short channels, Meyer gate
+  capacitances, junction capacitances), JFET and MESFET (level 1),
   voltage- and current-controlled switches, coupled inductors,
   the four controlled sources.
 - **Analyses:** `.op` (with gmin and source stepping), `.dc` (one or two
