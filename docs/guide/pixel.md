@@ -133,6 +133,10 @@ The surrogate interprets the 42% fill factor without microlenses as a square 3.5
 
 The 10-bit reconstruction uses the reference pixel's 1 V ADC span and unity post-column gain. Its transfer is the same 100 ns pulse after stationary illumination at 10¹² photons/(cm²·s) at the aperture. The commercial circuit uses pipelined global-shutter storage. Its extra memory node, proprietary column gain and spectral coating are outside this reconstruction. Dark and noise comparisons use a 298.15 K die temperature. The manufacturer's 13 e⁻ noise figure is in the analog domain. Compare it with the simulated CDS before quantization. [Architecture and electro-optical conditions, Table 7, p. 16](https://look.ams-osram.com/m/5ddf0ec561bcbdcc/original/CMV4000-Global-shutter-CMOS-image-sensor-for-machine-vision.pdf)
 
+At 540 and 550 nm the simulated green QE is 61.8% and 60.1%, compared with approximately 45.3% and 44.7% in the data sheet. At 800 nm the measured response rises to approximately 15.5%; the Gaussian filter transmits effectively zero there. The 1× and 2× device grids give green peaks of 61.82% and 61.81%. The visible and near-infrared discrepancies exceed the mesh effect by orders of magnitude. They identify a limit of the assumed filter and microlens model. The 60% value at 550 nm in Table 7 is the broadband response with microlenses. The comparison uses the **green** trace from Fig. 6. [CMV4000, Table 7, p. 16 and Fig. 6, p. 19](https://look.ams-osram.com/m/5ddf0ec561bcbdcc/original/CMV4000-Global-shutter-CMOS-image-sensor-for-machine-vision.pdf)
+
+![Measured and simulated full well at two fluxes, temperature dependence and CMV4000 green QE](../img/pixel-published.png)
+
 ## Running the example
 
 ```sh
