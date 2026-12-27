@@ -211,6 +211,9 @@ const LEAST_STEP: f64 = 1e-9;
 /// `itl1`: a search whose steps keep succeeding without getting anywhere
 /// ends.
 const BUDGET: usize = 100;
+/// Of the unknowns that never stand still in a solve, how many are asked
+/// whether rounding explains it (the ones furthest above their tolerances).
+const RESTLESS: usize = 100;
 
 impl Engine {
     /// Newton iteration from `x`. Returns the iteration count.
@@ -319,9 +322,8 @@ impl Engine {
             let mut settled = !exact;
             let before = flicker.take();
             if conv && !exact {
-                // (the unknowns that changed by more than their tolerance, and which of them by the most)
+                // (the unknowns that changed by more than their tolerance)
                 let mut moved: Vec<(usize, f64, f64)> = Vec::new();
-                let mut most = 0;
                 for i in 0..self.n {
                     let tol = o.reltol * xn[i].abs().max(x[i].abs()) + if self.is_voltage[i] { o.vntol } else { o.abstol };
                     let d = (xn[i] - x[i]).abs();
@@ -331,18 +333,16 @@ impl Engine {
                         if !balance {
                             break;
                         }
-                        if d * moved[most].2 > moved[most].1 * tol {
-                            most = moved.len() - 1;
-                        }
                     }
                     settled &= d <= 0.1 * tol;
                 }
                 if !moved.is_empty() {
-                    moved.swap(0, most);
+                    moved.sort_by(|a, b| (b.1 / b.2).total_cmp(&(a.1 / a.2)));
                     let (i, d, tol) = moved[0];
                     stall = Stall::Change(i, d, tol);
                     let times = before.map_or(0, |(before, times)| if d / tol >= before { times + 1 } else { 0 });
-                    if balance && times >= 2 && moved.iter().all(|(i, d, tol)| *d <= tol + 2.0 * self.rounding_of(*i)) {
+                    // (each takes a solution with the matrix: in a large circuit the ones that moved the most stand for all)
+                    if balance && times >= 2 && moved.iter().take(RESTLESS).all(|(i, d, tol)| *d <= tol + 2.0 * self.rounding_of(*i)) {
                         self.rested = Some(Stall::Change(i, if self.is_voltage[i] { d.max(self.rounding_of(i)) } else { d }, tol));
                         conv = true;
                     }
