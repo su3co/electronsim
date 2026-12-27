@@ -1545,7 +1545,47 @@ fn sweep_kind(s: &str) -> Result<SweepKind> {
     })
 }
 
+/// What shows that a line is written in the Spectre netlist language, if something does.
+fn spectre(line: &str) -> Option<String> {
+    const STATEMENTS: [&str; 18] = ["simulator", "parameters", "subckt", "ends", "model", "include", "ahdl_include", "global", "save", "ic", "nodeset", "library", "endlibrary", "section", "endsection", "statistics", "inline", "real"];
+    const ANALYSES: [&str; 20] = ["dc", "ac", "tran", "noise", "sp", "xf", "stb", "pz", "pss", "pac", "pnoise", "pxf", "hb", "envlp", "sweep", "montecarlo", "options", "info", "alter", "altergroup"];
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let first = *words.first()?;
+    if STATEMENTS.contains(&first) {
+        return Some(format!("the statement `{first}`"));
+    }
+    // an instance: name (nodes) master
+    if let Some(open) = line.find('(')
+        && line[..open].split_whitespace().count() == 1
+        && let Some(close) = line[open..].find(')')
+        && let Some(master) = line[open + close + 1..].split_whitespace().next()
+        && master.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !master.contains('=')
+    {
+        return Some(format!("an instance with its nodes in parentheses and the master `{master}`"));
+    }
+    // an analysis or a control statement: name kind [parameter=value ...]
+    if words.len() >= 2 && ANALYSES.contains(&words[1]) && words[2..].iter().all(|w| w.contains('=')) {
+        return Some(format!("the statement `{}`, named {first}", words[1]));
+    }
+    None
+}
+
+/// Put the elements of a block of lines into the circuit and read its directives.
 fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, String>, ctx: &mut Ctx, depth: usize) -> Result<()> {
+    let done = block(lines, scope, prefix, map, ctx, depth);
+    // a line that cannot be read and has the form of another netlist language: say so
+    if let Err(e) = &done
+        && let Some(line) = lines.iter().find(|l| (l.file, l.no) == ctx.here)
+        && let Some(what) = spectre(line)
+        && !format!("{e:#}").contains("Spectre netlist language")
+    {
+        bail!("{line}: this looks like the Spectre netlist language ({what}), which is not read: a netlist is written in SPICE. Read as SPICE, the line gives: {e:#}");
+    }
+    done
+}
+
+fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, String>, ctx: &mut Ctx, depth: usize) -> Result<()> {
     if depth > 30 {
         bail!("subcircuits are nested deeper than 30 levels: one contains itself");
     }
@@ -1572,6 +1612,14 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
         let head = toks[0].as_str();
         if head.starts_with('.') {
             continue;
+        }
+        // `simulator lang=spice` heads the SPICE part of a file written for Spectre: nothing to do
+        let compact: String = line.split_whitespace().collect();
+        if compact.starts_with("simulatorlang=spice") {
+            continue;
+        }
+        if compact.starts_with("simulatorlang=") {
+            bail!("{line}: the Spectre netlist language is not read: a netlist is written in SPICE (`simulator lang=spice` and the SPICE lines after it are read)");
         }
         let (pos, pairs) = split_pairs(&toks);
         let name = format!("{prefix}{head}");
@@ -2454,7 +2502,13 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             let (out, reference) = (ctx.circuit.find_node(&o).ok_or_else(|| anyhow!("{line}: node {o:?} does not exist"))?, ctx.circuit.find_node(&r).ok_or_else(|| anyhow!("{line}: node {r:?} does not exist"))?);
             ctx.circuit.analyses.push(Analysis::Pz { out, reference, input: t.first().cloned().ok_or_else(|| anyhow!("{line}: the input source is missing"))? });
         }
-        ".temp" => ctx.circuit.options.temp = num(1, scope)?,
+        ".temp" => {
+            let t = num(1, scope)?;
+            if t.is_nan() || t <= -273.15 {
+                bail!("{line}: the temperature {t} C is not above absolute zero (-273.15 C)");
+            }
+            ctx.circuit.options.temp = t;
+        }
         ".options" | ".option" => {
             let (pos, pairs) = split_pairs(toks);
             for (k, v) in pairs {
@@ -2466,6 +2520,9 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                     }
                     ctx.scale = x;
                     continue;
+                }
+                if matches!(k.as_str(), "temp" | "tnom") && (x.is_nan() || x <= -273.15) {
+                    bail!("{line}: {k} = {v} is not a temperature above absolute zero (-273.15 C)");
                 }
                 let o = &mut ctx.circuit.options;
                 match k.as_str() {
@@ -3034,6 +3091,47 @@ S10 d2 0 ctl 0 swx
         let f = Folder::new("param-error", &[("p.inc", "* parameters\n.param ok=1\n.param bad='2*(ok'\n")]);
         let e = f.parse("t\n.include p.inc\nV1 1 0 {ok}\nR1 1 0 1k\n").unwrap_err().to_string();
         assert!(e.contains("p.inc, line 3: .param bad: expected \")\""), "{e}");
+    }
+
+    #[test]
+    fn a_netlist_in_the_language_of_spectre_is_named_as_such() {
+        // Spectre user guide, "Spectre netlists": `simulator lang=`, `parameters`, instances `name (nodes) master`,
+        // analyses `name kind ...`. None is SPICE; the message says which language it is
+        let divider = "V1 in 0 1\nR1 in out 1k\nR2 out 0 3k\n";
+        for (line, shown) in [
+            ("simulator lang=spectre", "the Spectre netlist language is not read"),
+            ("parameters rpar=3k", "the statement `parameters`"),
+            ("R3 (out 0) resistor r=3k", "the master `resistor`"),
+            ("opPoint dc", "the statement `dc`, named oppoint"),
+            ("ac1 ac start=1k stop=1G dec=10", "the statement `ac`, named ac1"),
+            ("tran1 tran stop=10n", "the statement `tran`, named tran1"),
+            ("subckt half (a b)", "the statement `subckt`"),
+            ("model dd diode is=1e-14", "the statement `model`"),
+            ("include \"mylib.scs\" section=tt", "the statement `include`"),
+            ("global 0 vdd", "the statement `global`"),
+        ] {
+            let e = parse(&format!("t\n{line}\n{divider}")).err().unwrap_or_else(|| panic!("{line} was read")).to_string();
+            assert!(e.starts_with("line 2: ") && e.contains("Spectre netlist language") && e.contains(shown), "{line}: {e}");
+        }
+        // `simulator lang=spice` heads the SPICE part of such a file: the lines after it are read; a line
+        // that starts with // is a comment there and in ngspice
+        let c = parse(&format!("t\n// a comment line\nsimulator lang=spice\n{divider}")).unwrap();
+        assert_eq!((c.devices.len(), c.warnings.len()), (3, 0));
+        // a SPICE line that fails for its own reason and is not of that form keeps its message
+        let e = parse("t\nV1 in 0 1\nR1 in out\n").unwrap_err().to_string();
+        assert!(!e.contains("Spectre"), "{e}");
+        // a source named like a statement of Spectre is a source
+        assert!((op_value("t\nIc 0 c 1m\nR1 c 0 1k\n", "v(c)") - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_temperature_at_or_below_absolute_zero_is_refused() {
+        // 0 K is -273.15 C; `.temp -300` is a typing error
+        for net in ["t\nI1 0 a 1m\nR1 a 0 1k tc1=1e-3\n.temp -300\n", "t\nI1 0 a 1m\nR1 a 0 1k\n.temp -273.15\n", "t\nI1 0 a 1m\nR1 a 0 1k\n.options temp=-280\n", "t\nI1 0 a 1m\nR1 a 0 1k\n.options tnom=-273.15\n"] {
+            let e = parse(net).unwrap_err().to_string();
+            assert!(e.starts_with("line 4: ") && e.contains("absolute zero (-273.15 C)"), "{e}");
+        }
+        assert_eq!(parse("t\nI1 0 a 1m\nR1 a 0 1k\n.temp -272.15\n").unwrap().options.temp, -272.15);
     }
 
     #[test]

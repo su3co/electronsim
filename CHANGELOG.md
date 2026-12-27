@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A line of the Spectre netlist language (`simulator lang=spectre`, `parameters ...`, `R1 (in out) resistor r=1k`, `tran1 tran stop=10n`) is refused with a message that names the language and what shows it; before, the message was that of a SPICE element with something missing ("too few fields", "element type 'p' is not supported"). `simulator lang=spice` is passed over, so that the SPICE part of a file written for Spectre is read.
+
+- `.temp`, `.options temp=` and `.options tnom=` at or below absolute zero (-273.15 C) are refused. Before, `.temp -300` was taken and a resistor with a temperature coefficient was computed at -26.85 K.
+
 - A number followed by the letter `a` alone (`5A`, `1a`) gives a warning that names the line: it is read as atto (5e-18), as ngspice and HSPICE read it, and Xyce reads 5 amperes. The guide lists the lines of a Xyce netlist that have another meaning here.
 
 - The frequencies of a logarithmic `.ac` sweep are those of ngspice 45.2, so that results line up point for point. Per decade, the steps are spread evenly so that the last one is the stop frequency: `.ac dec 10 10k 5g` has 57 points with a ratio of 1.2641 (before: 58 points with a ratio of 10^(1/10) = 1.2589 and the stop frequency added as a closer last point). Per octave, the sweep ends on the last step that is not above the stop frequency: `.ac oct 100 250k 10meg` has 533 points and ends at 9.9866 MHz (before: 534, the last at 10 MHz). A sweep over whole decades or octaves is not changed, nor are the values at a given frequency; the sweeps of `.noise` and `.sp` are not changed.

@@ -279,6 +279,15 @@ Xyce netlist have another meaning there:
 
 `.incl` is `.include`, as in both.
 
+## Netlists written for Spectre
+
+The Spectre netlist language is not read. A line of it (`simulator
+lang=spectre`, `parameters rtop=1k`, `R1 (in out) resistor r=1k`,
+`tran1 tran stop=10n`, `subckt half (a b)`) is refused with a message that
+names the language and what shows it. `simulator lang=spice`, which heads the
+SPICE part of a file written for Spectre, is passed over and the SPICE lines
+after it are read; a line that starts with `//` is a comment.
+
 ## Errors
 
 A message about a line of the netlist starts with where the line is:
