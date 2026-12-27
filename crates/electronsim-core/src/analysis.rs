@@ -1,11 +1,12 @@
-//! The analyses: operating point, DC sweep, AC, transient, noise and
-//! transfer function.
+//! The analyses: operating point, DC sweep, AC, transient, noise, transfer
+//! function and sensitivities.
 
 use crate::circuit::{Analysis, Circuit, DcSweep, Kind, Node, SweepKind};
 use crate::engine::{Engine, Load};
 use crate::sparse::Solver;
 use anyhow::{Result, anyhow, bail};
 use num_complex::Complex64;
+use rayon::prelude::*;
 
 /// A converged DC solution.
 #[derive(Clone, Debug)]
@@ -83,6 +84,18 @@ pub struct PzResult {
     /// The transfer function is `leading * s^m * prod(1 - s/z) / prod(1 -
     /// s/p)`, over the zeros `z` away from the origin and the poles `p`.
     pub leading: f64,
+}
+
+/// The derivatives of an output with respect to the parameters of the
+/// elements (`.sens`), in units of the output per unit of the parameter.
+#[derive(Clone, Debug)]
+pub struct SensResult {
+    /// The frequencies; empty for the sensitivities of the operating point.
+    pub freqs: Vec<f64>,
+    /// The output itself: one value, or one per frequency.
+    pub output: Vec<Complex64>,
+    /// Name, value and derivatives of each parameter.
+    pub parameters: Vec<(String, f64, Vec<Complex64>)>,
 }
 
 /// The S-parameters of a circuit over frequency.
@@ -1280,6 +1293,146 @@ impl Engine {
         Ok((gain, rin, read(&rhs)))
     }
 
+    /// The sensitivities of an output to the parameters of the elements: of
+    /// its value at the operating point, or with a sweep `ac` of its
+    /// small-signal response at every frequency. `output` is a sum of
+    /// unknowns by name, each with its factor.
+    ///
+    /// The circuit is `F(x, p) = 0` at DC and `A(x, p) X = b(p)` at a
+    /// frequency. One solution of the transposed equations gives the
+    /// derivatives with respect to all parameters: `dy/dp = -u^T dF/dp` with
+    /// `J^T u = c`, and `dY/dp = z^T (db/dp - dA/dp X)` with `A^T z = c`. The
+    /// small-signal response also changes because the operating point moves
+    /// with the parameter; that part is `-w^T dF/dp`, where `w` solves `J^T w
+    /// = d/dx [z^T (b - A X)]`. What a parameter changes in the equations is
+    /// the central difference of the element alone, a relative step of 1e-5
+    /// to each side; the solution of the circuit is never differenced.
+    ///
+    /// The parameters are those of ngspice's `.sens`: the ones that are not
+    /// zero, of every element except formula sources, S-parameter blocks and
+    /// cryogenic cards. A model parameter is that of the one device.
+    pub fn sens(&mut self, output: &[(String, f64)], ac: Option<(SweepKind, usize, f64, f64)>) -> Result<SensResult> {
+        let c: Vec<(usize, f64)> = output.iter().map(|(name, k)| self.unknown(name).map(|i| (i, *k)).ok_or_else(|| anyhow!("sens: {name} is not an unknown of the circuit; the output is a node voltage, or the current of a voltage source, an inductor or a controlled voltage source"))).collect::<Result<_>>()?;
+        let op = self.op()?;
+        let ld = Load::dc(self.ckt.options.gmin);
+        self.load_at_bias(&op.x, &ld)?;
+        self.solver.factor()?;
+        let zero = Complex64::new(0.0, 0.0);
+        let mut r = SensResult { freqs: vec![], output: vec![], parameters: vec![] };
+        // `at_bias`: the factors on dF/dp, one vector per value of the output; `response`: frequency, X and z
+        let (mut at_bias, mut response) = (vec![], vec![]);
+        match ac {
+            None => {
+                let mut u = vec![0.0; self.n];
+                c.iter().for_each(|(i, k)| u[*i] += k);
+                self.solver.solve_transposed(&mut u);
+                at_bias.push(u.iter().map(|v| Complex64::new(-v, 0.0)).collect::<Vec<_>>());
+                r.output.push(Complex64::new(c.iter().map(|(i, k)| k * op.x[*i]).sum(), 0.0));
+            }
+            Some((kind, points, fstart, fstop)) => {
+                r.freqs = sweep_points(kind, points, fstart, fstop)?;
+                let mut solver = self.complex_solver();
+                for f in &r.freqs {
+                    let omega = 2.0 * std::f64::consts::PI * f;
+                    let mut x = self.load_ac(&op.x, omega, &mut solver);
+                    solver.factor()?;
+                    solver.solve(&mut x);
+                    let mut z = vec![zero; self.n];
+                    c.iter().for_each(|(i, k)| z[*i] += k);
+                    solver.solve_transposed(&mut z);
+                    r.output.push(c.iter().map(|(i, k)| x[*i] * *k).sum());
+                    response.push((omega, x, z));
+                }
+                at_bias = self.response_to_bias(&op.x, &ld, &response)?.into_iter().map(|w| {
+                    let part = |of: fn(&Complex64) -> f64| {
+                        let mut v: Vec<f64> = w.iter().map(of).collect();
+                        self.solver.solve_transposed(&mut v);
+                        v
+                    };
+                    part(|v| v.re).into_iter().zip(part(|v| v.im)).map(|(re, im)| -Complex64::new(re, im)).collect()
+                }).collect();
+            }
+        }
+        let rows: std::collections::HashMap<&str, usize> = self.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+        let ckt = &self.ckt;
+        r.parameters = (0..ckt.devices.len()).into_par_iter().map(|di| -> Result<Vec<_>> {
+            let (alone, me) = element_alone(ckt, di);
+            let count = parameters(&mut alone.devices[me].kind.clone(), ac.is_some()).len();
+            let mut found = vec![];
+            for k in 0..count {
+                // the output, to first order, with parameter `k` at another value: the element's part of the
+                // residuals against the solutions of the transposed equations
+                let value = |factor: f64| -> Result<Vec<Complex64>> {
+                    let mut changed = alone.clone();
+                    *parameters(&mut changed.devices[me].kind, ac.is_some())[k].1 *= factor;
+                    let mut e = Engine::new(changed)?;
+                    let at: Vec<Option<usize>> = e.names.iter().map(|n| rows.get(n.as_str()).copied()).collect();
+                    let x: Vec<f64> = at.iter().map(|i| i.map_or(0.0, |i| op.x[i])).collect();
+                    e.load_at_bias(&x, &ld)?;
+                    let mut residual: Vec<f64> = e.rhs.iter().map(|b| -b).collect();
+                    for (&(row, col), a) in e.solver.pattern.entries.iter().zip(&e.solver.values) {
+                        residual[row as usize] += a * x[col as usize];
+                    }
+                    let mut out: Vec<Complex64> = at_bias.iter().map(|u| at.iter().zip(&residual).filter_map(|(i, f)| i.map(|i| u[i] * *f)).sum()).collect();
+                    let mut solver = e.complex_solver();
+                    for ((omega, xf, z), o) in response.iter().zip(&mut out) {
+                        let b = e.load_ac(&x, *omega, &mut solver);
+                        *o += at.iter().zip(&b).filter_map(|(i, b)| i.map(|i| z[i] * *b)).sum::<Complex64>();
+                        for (&(row, col), a) in solver.pattern.entries.iter().zip(&solver.values) {
+                            if let (Some(row), Some(col)) = (at[row as usize], at[col as usize]) {
+                                *o -= z[row] * *a * xf[col];
+                            }
+                        }
+                    }
+                    Ok(out)
+                };
+                let mut kind = alone.devices[me].kind.clone();
+                let (name, p) = parameters(&mut kind, ac.is_some()).into_iter().map(|(n, p)| (n, *p)).nth(k).expect("one of them");
+                let h = 1e-5;
+                let combine = |terms: &[(f64, &Vec<Complex64>)]| (0..terms[0].1.len()).map(|j| terms.iter().map(|(w, v)| v[j] * *w).sum::<Complex64>() / (h * p)).collect::<Vec<_>>();
+                let d = match (value(1.0 + h), value(1.0 - h)) {
+                    (Ok(a), Ok(b)) => combine(&[(0.5, &a), (-0.5, &b)]),
+                    // the parameter stands at an end of the range its model allows: a difference to the other side
+                    (Ok(a), Err(_)) => combine(&[(-1.5, &value(1.0)?), (2.0, &a), (-0.5, &value(1.0 + 2.0 * h)?)]),
+                    (Err(_), Ok(b)) => combine(&[(1.5, &value(1.0)?), (-2.0, &b), (0.5, &value(1.0 - 2.0 * h)?)]),
+                    (Err(e), Err(_)) => return Err(e.context(format!("sens: {}{name}", ckt.devices[di].name))),
+                };
+                found.push((format!("{}{name}", ckt.devices[di].name), p, d));
+            }
+            Ok(found)
+        }).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
+        Ok(r)
+    }
+
+    /// For each frequency of `response` (`omega`, the solution `X`, the
+    /// solution `z` of the transposed equations): the derivative of `z^T (b -
+    /// A(x) X)` with respect to every unknown of the operating point `x`.
+    fn response_to_bias(&mut self, x: &[f64], ld: &Load, response: &[(f64, Vec<Complex64>, Vec<Complex64>)]) -> Result<Vec<Vec<Complex64>>> {
+        let mut w = vec![vec![Complex64::new(0.0, 0.0); self.n]; response.len()];
+        if self.linear {
+            return Ok(w);
+        }
+        let mut solver = self.complex_solver();
+        for i in 0..self.n {
+            // a small part of the thermal voltage, or of a current
+            let h = 1e-5 * if self.is_voltage[i] { x[i].abs().max(1.0) } else { x[i].abs() + 1e-3 };
+            for side in [1.0, -1.0] {
+                let mut moved = x.to_vec();
+                moved[i] += side * h;
+                self.load_at_bias(&moved, ld)?;
+                for ((omega, xf, z), w) in response.iter().zip(&mut w) {
+                    let _ = self.load_ac(&moved, *omega, &mut solver);
+                    let product: Complex64 = solver.pattern.entries.iter().zip(&solver.values).map(|(&(row, col), a)| z[row as usize] * *a * xf[col as usize]).sum();
+                    w[i] -= product * (0.5 * side / h);
+                }
+            }
+        }
+        // the matrix of the operating point again, for the solutions that follow
+        self.load_at_bias(x, ld)?;
+        self.solver.factor()?;
+        Ok(w)
+    }
+
     /// Run the analyses the netlist asks for.
     pub fn run_all(&mut self) -> Result<Vec<Outcome>> {
         let mut out = vec![];
@@ -1317,12 +1470,128 @@ impl Engine {
                 Analysis::Noise { out: o, reference, input, kind, points, fstart, fstop } => Outcome::Noise(self.noise(o, reference, &input, kind, points, fstart, fstop)?),
                 Analysis::Tf { out: o, reference, input } => Outcome::Tf(self.tf(o, reference, &input)?),
                 Analysis::TfCurrent { branch, input } => Outcome::Tf(self.tf_current(&branch, &input)?),
+                Analysis::Sens { output, ac } => Outcome::Sens(self.sens(&output, ac)?),
                 Analysis::Sp { kind, points, fstart, fstop } => Outcome::Sp(self.sp(kind, points, fstart, fstop)?),
                 Analysis::Pz { out: o, reference, input } => Outcome::Pz(self.pz(o, reference, &input)?),
             });
         }
         Ok(out)
     }
+}
+
+/// The parameters of an element that are not zero, each with what its name
+/// adds to that of the element, as in ngspice's `.sens`: nothing for the
+/// value of an element that has one, `_w` for a parameter of the device line,
+/// `:is` for one of its model. With `ac` also the amplitude and the phase of
+/// a source.
+fn parameters(kind: &mut Kind, ac: bool) -> Vec<(String, &mut f64)> {
+    macro_rules! named {
+        ($sign:literal, $of:expr, $($field:ident)*) => { vec![$((concat!($sign, stringify!($field)).to_string(), &mut $of.$field)),*] };
+    }
+    let mut all: Vec<(String, &mut f64)> = match kind {
+        Kind::Resistor { r, tc1, tc2, .. } => vec![(String::new(), r), ("_tc1".into(), tc1), ("_tc2".into(), tc2)],
+        Kind::Capacitor { c, tc1, tc2, .. } => vec![(String::new(), c), ("_tc1".into(), tc1), ("_tc2".into(), tc2)],
+        Kind::Inductor { l, .. } => vec![(String::new(), l)],
+        Kind::Mutual { k, .. } => vec![(String::new(), k)],
+        Kind::Vsource { src, .. } | Kind::Isource { src, .. } => {
+            let mut v = vec![(String::new(), &mut src.dc)];
+            if ac {
+                v.extend([("_acmag".to_string(), &mut src.ac_mag), ("_acphase".to_string(), &mut src.ac_phase)]);
+            }
+            v
+        }
+        Kind::Vcvs { gain, .. } | Kind::Cccs { gain, .. } => vec![(String::new(), gain)],
+        Kind::Vccs { gm, .. } => vec![(String::new(), gm)],
+        Kind::Ccvs { r, .. } => vec![(String::new(), r)],
+        Kind::Tline { z0, td, .. } => vec![("_z0".into(), z0), ("_td".into(), td)],
+        Kind::Switch { model, .. } => named!(":", model, ron roff vt vh),
+        Kind::Diode { model, area, .. } => {
+            let mut v = vec![("_area".to_string(), area), ("_pj".to_string(), &mut model.pj)];
+            v.extend(named!(":", model, is rs n tt cjo vj m eg xti kf af fc bv ibv tnom jsw ns cjsw php mjsw fcs isr nr ik ikr nbv));
+            v
+        }
+        Kind::Bjt { model, area, .. } => {
+            let mut v = vec![("_area".to_string(), area)];
+            v.extend(named!(":", model, is bf nf vaf ikf ise ne br nr var ikr isc nc rb re rc cje vje mje tf cjc vjc mjc xcjc tr cjs vjs mjs xtb eg xti fc kf af tnom));
+            v
+        }
+        Kind::Mosfet { model, w, l, ad, as_, pd, ps, m, .. } => {
+            let mut v = vec![("_w".to_string(), w), ("_l".to_string(), l), ("_ad".to_string(), ad), ("_as".to_string(), as_), ("_pd".to_string(), pd), ("_ps".to_string(), ps), ("_m".to_string(), m)];
+            v.extend(named!(":", model, vto kp gamma phi lambda rd rs cbd cbs is pb cgso cgdo cgbo cj mj cjsw mjsw js tox ld fc kf af tnom));
+            v
+        }
+        Kind::Osdi(dev) => {
+            let known = dev.module.params();
+            let mut v = vec![];
+            for (sign, given) in [("_", &mut dev.inst_params), (":", &mut dev.model_params)] {
+                for (id, value) in given {
+                    if let (crate::osdi::Value::Real(x), Some(p)) = (value, known.iter().find(|p| p.id == *id && p.ty == crate::osdi::Type::Real)) {
+                        v.push((format!("{sign}{}", p.names[0].to_ascii_lowercase()), x));
+                    }
+                }
+            }
+            v
+        }
+        Kind::CryoEkv { .. } | Kind::Behav { .. } | Kind::Nport { .. } => vec![],
+    };
+    // (a parameter that was not given may be written as not a number)
+    all.retain(|(_, p)| **p != 0.0 && p.is_finite());
+    all
+}
+
+/// One element in a circuit of its own, with what its equations refer to:
+/// its nodes, the current that controls it, the inductors it is coupled to.
+/// Nodes and elements keep their names, by which the unknowns of the two
+/// circuits are matched. Also the position of the element.
+fn element_alone(ckt: &Circuit, di: usize) -> (Circuit, usize) {
+    let mut c = Circuit::new("");
+    c.options = ckt.options.clone();
+    // (a circuit has at least one node)
+    c.node("#");
+    let mut with = vec![di];
+    match &ckt.devices[di].kind {
+        Kind::Mutual { l1, l2, .. } => with.extend([*l1, *l2]),
+        Kind::Inductor { .. } => {
+            for (m, d) in ckt.devices.iter().enumerate() {
+                if let Kind::Mutual { l1, l2, .. } = &d.kind && (*l1 == di || *l2 == di) {
+                    with.extend([m, *l1, *l2]);
+                }
+            }
+        }
+        _ => {}
+    }
+    with.sort_unstable();
+    with.dedup();
+    let place = |i: usize| with.iter().position(|w| *w == i).expect("one of the group");
+    for i in &with {
+        let mut kind = ckt.devices[*i].kind.clone();
+        let mut node = |n: &mut Node| *n = c.node(&ckt.nodes[*n]);
+        match &mut kind {
+            Kind::Resistor { a, b, .. } | Kind::Capacitor { a, b, .. } | Kind::Inductor { a, b, .. } => [a, b].into_iter().for_each(&mut node),
+            Kind::Mutual { l1, l2, .. } => (*l1, *l2) = (place(*l1), place(*l2)),
+            Kind::Vsource { p, n, .. } | Kind::Isource { p, n, .. } => [p, n].into_iter().for_each(&mut node),
+            Kind::Vcvs { p, n, cp, cn, .. } | Kind::Vccs { p, n, cp, cn, .. } | Kind::Switch { p, n, cp, cn, .. } => [p, n, cp, cn].into_iter().for_each(&mut node),
+            Kind::Cccs { p, n, ctrl, .. } | Kind::Ccvs { p, n, ctrl, .. } => {
+                [p, n].into_iter().for_each(&mut node);
+                *ctrl = 1;
+            }
+            Kind::Diode { a, k, optical, .. } => [a, k].into_iter().chain(optical).for_each(&mut node),
+            Kind::Bjt { c, b, e, s, .. } => [c, b, e, s].into_iter().for_each(&mut node),
+            Kind::Mosfet { d, g, s, b, .. } => [d, g, s, b].into_iter().for_each(&mut node),
+            Kind::Tline { p1, n1, p2, n2, .. } => [p1, n1, p2, n2].into_iter().for_each(&mut node),
+            Kind::Osdi(dev) => dev.nodes.iter_mut().for_each(&mut node),
+            // without parameters
+            Kind::CryoEkv { .. } | Kind::Behav { .. } | Kind::Nport { .. } => kind = Kind::Resistor { a: 0, b: 0, r: 1.0, tc1: 0.0, tc2: 0.0 },
+        }
+        c.add(&ckt.devices[*i].name, kind);
+    }
+    if let Kind::Cccs { ctrl, .. } | Kind::Ccvs { ctrl, .. } = &ckt.devices[di].kind {
+        // the element whose current controls this one: a voltage source of its name carries the same unknown
+        let d = &ckt.devices[*ctrl];
+        let name = if matches!(d.kind, Kind::Tline { .. }) { format!("{}#1", d.name) } else { d.name.clone() };
+        c.add(&name, Kind::Vsource { p: 0, n: 0, src: Default::default() });
+    }
+    (c, place(di))
 }
 
 /// A step that cannot shrink further is taken as it is.
@@ -1342,6 +1611,7 @@ pub enum Outcome {
     Tran(TranResult),
     Noise(NoiseResult),
     Tf(TfResult),
+    Sens(SensResult),
     Sp(SpResult),
     Pz(PzResult),
 }
@@ -1489,6 +1759,159 @@ mod tests {
         for (line, what) in [(".tf i(vx) vb", "element \"vx\" does not exist"), (".tf i(vs)", "the input source is missing"), (".tf col vb", ".tf takes v(out[,ref]) or i(element), and a source")] {
             let text = stage.replace(".tf I(VS) VB", line);
             assert!(format!("{:#}", parse(&text).err().unwrap()).contains(what), "{line}");
+        }
+    }
+
+    /// The derivative of the output with respect to one parameter (the last value of a sweep).
+    fn sens_of(r: &SensResult, name: &str) -> Complex64 {
+        *r.parameters.iter().find(|p| p.0 == name).unwrap_or_else(|| panic!("no {name} in {:?}", r.parameters.iter().map(|p| &p.0).collect::<Vec<_>>())).2.last().unwrap()
+    }
+
+    fn sens_run(netlist: &str) -> Vec<SensResult> {
+        engine(netlist).run_all().unwrap().into_iter().map(|o| if let Outcome::Sens(r) = o { r } else { panic!("{o:?}") }).collect()
+    }
+
+    #[test]
+    fn sensitivities_of_a_divider() {
+        let net = "divider\nV1 in 0 5\nR1 in out 1k\nR2 out 0 2k\nRL out 0 10k\nC1 out 0 1n\nV0 z 0 0\nR0 z 0 1\n";
+        let r = &sens_run(&format!("{net}.sens v(out)\n"))[0];
+        // v = 5 g1 / g with g = 1/1k + 1/2k + 1/10k
+        let g = 1.6e-3;
+        let v = 5e-3 / g;
+        assert!((r.output[0].re - v).abs() < 1e-9 && r.freqs.is_empty());
+        for (name, exact) in [("r1", -(5.0 - v) / (g * 1e6)), ("r2", v / (g * 4e6)), ("rl", v / (g * 1e8)), ("v1", 1e-3 / g), ("c1", 0.0)] {
+            assert!((sens_of(r, name).re - exact).abs() <= 1e-9 * exact.abs(), "{name}: {} {exact}", sens_of(r, name));
+        }
+        // ngspice 45.2, `sens v(out)` on the same circuit
+        for (name, theirs) in [("r1", -1.17187e-3), ("r2", 4.882808e-4), ("rl", 1.953123e-5), ("v1", 0.625)] {
+            assert!((sens_of(r, name).re / theirs - 1.0).abs() < 1e-5, "{name}");
+        }
+        // a parameter that is zero is left out, as there
+        assert_eq!(r.parameters.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["v1", "r1", "r2", "rl", "c1", "r0"]);
+        // a voltage between two nodes, and a current: i(v1) = -(5 - v) / 1k
+        let two = sens_run(&format!("{net}.sens v(in,out) dc\n.sens i(v1)\n"));
+        assert!((sens_of(&two[0], "r1").re - (5.0 - v) / (g * 1e6)).abs() < 1e-12);
+        let exact = (5.0 - v) / 1e6 - (5.0 - v) / (g * 1e6) / 1e3;
+        assert!((sens_of(&two[1], "r1").re - exact).abs() < 1e-9 * exact, "{}", sens_of(&two[1], "r1"));
+        // what the line gets wrong is said
+        for (line, says) in [(".sens v(no)", "does not exist"), (".sens i(no)", "does not exist"), (".sens i(r1)", "not an unknown"), (".sens", "takes v(out"), (".sens v(out) ac dec 10", "takes v(out"), (".sens v(out) r1", "takes v(out")] {
+            let e = parse(&format!("{net}{line}\n")).and_then(Engine::new).and_then(|mut e| e.run_all()).err().unwrap_or_else(|| panic!("{line}"));
+            assert!(format!("{e:#}").contains(says), "{line}: {e:#}");
+        }
+    }
+
+    #[test]
+    fn sensitivities_of_a_diode_and_its_bias() {
+        // R from V1 to a diode: i(v) = is (exp(v / nvt) - 1) + gmin v = (V1 - v) / R
+        let (r0, is, nvt) = (1e3, 1e-14, 1.5 * K_OVER_Q * 300.15);
+        let net = "diode\nV1 in 0 2 ac 1\nR1 in out 1k\nD1 out 0 dm\nC1 out 0 1n\n.model dm d is=1e-14 n=1.5\n.options reltol=1e-10 vntol=1e-14 abstol=1e-18\n.sens v(out)\n.sens v(out) ac lin 2 1 1meg\n";
+        let res = sens_run(net);
+        let v = res[0].output[0].re;
+        let (e, gmin) = ((v / nvt).exp(), 1e-12);
+        let (i, gd, dgd) = (is * (e - 1.0) + gmin * v, is * e / nvt + gmin, is * e / (nvt * nvt));
+        assert!((i - (2.0 - v) / r0).abs() < 1e-12);
+        let g = 1.0 / r0 + gd;
+        // the junction voltage of `n` is v / n: di/dn = -v is e / (n nvt)
+        let (di_dis, di_dn) = (e - 1.0, -v * is * e / (1.5 * nvt));
+        let moves = [("v1", 1.0 / (r0 * g)), ("r1", -i / (r0 * g)), ("d1:is", -di_dis / g), ("d1_area", -di_dis * is / g), ("d1:n", -di_dn / g)];
+        for (name, exact) in moves {
+            let found = sens_of(&res[0], name).re;
+            assert!((found / exact - 1.0).abs() < 1e-6, "{name}: {found} {exact}");
+        }
+        // the response 1 / (1 + R (gd + j w C)) changes with the element and with the operating point it moves
+        let w = 2.0 * std::f64::consts::PI * 1e6;
+        let y = Complex64::new(gd, w * 1e-9);
+        let h = 1.0 / (1.0 + r0 * y);
+        assert!((res[1].output[1] - h).norm() < 1e-8);
+        let of_gd = -h * h * r0;
+        // (gd at a fixed voltage: gd / is; for n the exponential and the factor 1 / nvt)
+        let fixed = [("v1", 0.0), ("d1:is", (gd - gmin) / is), ("d1_area", gd - gmin), ("d1:n", -(gd - gmin) / 1.5 * (1.0 + v / nvt))];
+        for (name, at_v) in fixed {
+            let dv = moves.iter().find(|m| m.0 == name).unwrap().1;
+            let exact = of_gd * (at_v + dgd * dv);
+            let found = sens_of(&res[1], name);
+            assert!((found - exact).norm() < 1e-6 * exact.norm(), "{name}: {found} {exact}");
+        }
+        let exact = -h * h * y + of_gd * dgd * moves[1].1;
+        assert!((sens_of(&res[1], "r1") - exact).norm() < 1e-6 * exact.norm());
+        let exact = -h * h * r0 * Complex64::new(0.0, w);
+        assert!((sens_of(&res[1], "c1") - exact).norm() < 1e-9 * exact.norm());
+        assert!((sens_of(&res[1], "v1_acmag") - h).norm() < 1e-9);
+    }
+
+    #[test]
+    fn sensitivities_of_an_amplifier_with_every_kind_of_element() {
+        let net = "
+VDD vdd 0 5
+Vin in 0 1.1 ac 1 30
+Rs in g 1k
+M1 d g s 0 nm w=20u l=2u ad=40p as=40p pd=24u ps=24u
+Rd vdd d 5k
+Rss s 0 200
+Cs s 0 1n
+Cc d b 1n
+Rb1 vdd b 100k
+Rb2 b 0 20k
+Q1 c b e 0 qn area=2
+Rc vdd c 3k
+Re e 0 1k
+Ce e 0 2n
+Vm c c1 0
+L1 c1 x 1u
+L2 y 0 2u
+K1 L1 L2 0.8
+Rx x 0 100k
+Ry y 0 50
+F1 0 out Vm 2
+H1 h 0 Vm 100
+Rh h out 1k
+G1 out 0 y 0 1m
+E1 e2 0 y 0 3
+Re2 e2 out 2k
+T1 out 0 tl 0 z0=75 td=20n
+Rl tl 0 150
+D1 out dd dm area=3
+Vd dd 0 -1
+.model nm nmos vto=0.7 kp=50u gamma=0.4 phi=0.65 lambda=0.02 tox=20n cgso=0.3n cgdo=0.3n cj=0.3m mj=0.5 cjsw=0.3n
+.model qn npn is=1e-15 bf=120 vaf=60 ikf=20m ise=1e-14 ne=1.6 rb=100 re=1 rc=20 cje=1p cjc=0.6p tf=0.3n tr=10n
+.model dm d is=1e-14 rs=3 n=1.1 cjo=2p tt=5n vj=0.7
+.options reltol=1e-12 abstol=1e-18 vntol=1e-13 gmin=1e-15
+.sens v(out,c)
+.sens v(out,c) ac lin 1 3meg 3meg
+";
+        let r = sens_run(net);
+        // ngspice 45.2: `op` and `ac lin 1 3meg 3meg` of the same netlist, v(out)-v(c) with 16 digits, the
+        // parameter 0.2 and 0.4 % up and down, the difference quotient of fourth order (its Boltzmann constant
+        // over the charge is 3.4e-7 below the exact one)
+        let close = |found: Complex64, theirs: (f64, f64), name: &str| {
+            let t = Complex64::new(theirs.0, theirs.1);
+            assert!((found - t).norm() < 1e-5 * t.norm(), "{name}: {found} {t}");
+        };
+        for (name, theirs) in [("q1:is", 6.0437494e13), ("q1_area", 0.028114963), ("rb1", -1.5468172e-5), ("d1:is", -2.5753341e12), ("f1", 5.09393e-4), ("h1", 5.09393e-7), ("vdd", -0.59977012)] {
+            close(sens_of(&r[0], name), (theirs, 0.0), name);
+        }
+        for (name, re, im) in [
+            ("m1:vto", 20.154196, -4.379975),
+            ("m1:cgdo", 12648313.0, 22070957.0),
+            ("m1_l", 4051371.9, -882739.33),
+            ("q1:is", -5.3890833e14, 4.5938657e14),
+            ("q1_area", 2.2719135, 1.8409632),
+            ("q1:cjc", 6.9671228e12, 4.4461049e12),
+            ("rb1", 1.2497745e-4, -1.1215522e-4),
+            ("l1", -22.97409, -8.9588642),
+            ("k1", 4.2539266e-6, 3.880841e-5),
+            ("t1_z0", 1.1080889e-6, 1.7733376e-6),
+            ("t1_td", -3760.7833, -3203.5256),
+            ("d1:is", -1.3708889e10, 5.7369265e9),
+            ("f1", 8.9301253e-4, -3.288904e-4),
+            ("h1", 8.9301254e-7, -3.288904e-7),
+            ("e1", 7.0194173e-6, 4.5057081e-6),
+            ("g1", -0.014038834, -0.0090114162),
+            ("vdd", -3.4852494, 2.5798263),
+            ("vin_acphase", -0.034200002, -0.14578765),
+            ("cs", -34122608.0, 1.0764244e8),
+        ] {
+            close(sens_of(&r[1], name), (re, im), name);
         }
     }
 

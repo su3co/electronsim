@@ -1834,6 +1834,29 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             let (out, reference) = (ctx.circuit.find_node(&o).ok_or_else(|| anyhow!("{line}: node {o:?} does not exist"))?, ctx.circuit.find_node(&r).ok_or_else(|| anyhow!("{line}: node {r:?} does not exist"))?);
             ctx.circuit.analyses.push(Analysis::Tf { out, reference, input: t.first().cloned().ok_or_else(|| anyhow!("{line}: the input source is missing"))? });
         }
+        ".sens" => {
+            // `.sens v(out[,ref]) | i(element) [dc | ac dec|oct|lin points fstart fstop]`
+            let usage = ".sens takes v(out[,ref]) or i(element), and for the small-signal response ac dec|oct|lin points fstart fstop";
+            let body = line[5..].trim_start();
+            let end = body.find(')').ok_or_else(|| anyhow!("{line}: {usage}"))?;
+            let output = if let Some(branch) = body[..end].strip_prefix("i(") {
+                if ctx.circuit.find_device(branch.trim()).is_none() {
+                    bail!("{line}: element {:?} does not exist", branch.trim());
+                }
+                vec![(format!("i({})", branch.trim()), 1.0)]
+            } else {
+                let (o, r) = voltage_refs(&body[..=end]).first().cloned().ok_or_else(|| anyhow!("{line}: {usage}"))?;
+                let node = |n: &str| ctx.circuit.find_node(n).ok_or_else(|| anyhow!("{line}: node {n:?} does not exist"));
+                crate::run::voltage(&ctx.circuit, node(&o)?, node(&r)?)
+            };
+            let t = tokens(&body[end + 1..]);
+            let ac = match t.first().map(String::as_str) {
+                None | Some("dc") if t.len() < 2 => None,
+                Some("ac") if t.len() == 5 => Some((sweep_kind(&t[1])?, value(&t[2], scope)? as usize, value(&t[3], scope)?, value(&t[4], scope)?)),
+                _ => bail!("{line}: {usage}"),
+            };
+            ctx.circuit.analyses.push(Analysis::Sens { output, ac });
+        }
         ".pz" => {
             let refs = voltage_refs(line);
             let (o, r) = refs.first().cloned().ok_or_else(|| anyhow!("{line}: .pz takes v(out[,ref]) source"))?;

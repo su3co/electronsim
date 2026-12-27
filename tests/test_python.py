@@ -40,6 +40,20 @@ def test_op_dc_ac_tran():
         es.Circuit("D1 a 0 missing\nR1 a 0 1k\n")
 
 
+def test_sensitivities():
+    # v = 5 g1 / (g1 + g2 + gl)
+    s = es.Circuit("V1 in 0 5\nR1 in out 1k\nR2 out 0 2k\nRL out 0 10k\nC1 out 0 1n\n")
+    dc = s.sens("out")
+    assert dc["r1"] == pytest.approx(-(5 - 3.125) / 1.6e-3 / 1e6) and dc["v1"] == pytest.approx(0.625)
+    assert dc.meta["values"]["r1"] == 1e3 and dc.meta["output"] == [pytest.approx(3.125)]
+    ac = es.Circuit("V1 in 0 0 ac 1\nR1 in out 1k\nC1 out 0 1n\n").sens("v(out)", "dec", 1, 1e4, 1e6)
+    s = 2j * np.pi * ac.frequency
+    assert np.allclose(ac["c1"], -1e3 * s / (1 + 1e-6 * s) ** 2, rtol=1e-8)
+    # the line of a netlist runs, and is not an operating point
+    [run] = es.Circuit("V1 in 0 5\nR1 in out 1k\nR2 out 0 2k\n.sens v(out)\n").run()
+    assert run.kind == "sens" and run["r2"] == pytest.approx(5 / 3e3 - 5 * 2e3 / 3e3**2)
+
+
 def test_parameters_and_monte_carlo():
     ckt = es.Circuit(".param r=1k\nV1 in 0 1\nR1 in out {r}\nR2 out 0 1k\n")
     assert ckt.op()["v(out)"] == pytest.approx(0.5)

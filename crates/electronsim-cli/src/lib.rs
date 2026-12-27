@@ -157,6 +157,12 @@ fn run(args: &[String]) -> Result<()> {
                     println!("  {n:<8} {re:>14.6e} {im:>+14.6e}j rad/s   ({:.6e} Hz)", (re * re + im * im).sqrt() / (2.0 * std::f64::consts::PI));
                 }
             }
+            "sens" if t.imag.is_none() => {
+                println!("sensitivities of the output, {:.6e}: per unit of the parameter, and for a change of it by 1 %:", t.meta["output"][0].as_f64().unwrap_or(f64::NAN));
+                for (n, d) in t.names.iter().zip(&t.data) {
+                    println!("  {n:<24} {:>14.6e} {:>14.6e}", d[0], 0.01 * d[0] * t.meta["values"][n].as_f64().unwrap_or(f64::NAN));
+                }
+            }
             k => println!("{k}: {} points of {} signals", t.sweep.len(), t.names.len()),
         }
         if let Some(dir) = &out {

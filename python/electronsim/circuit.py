@@ -30,6 +30,8 @@ class Result:
         self.data = data
         self.meta = json.loads(table["meta"]) if isinstance(table["meta"], str) else table["meta"]
         self._rows = None
+        # one value per name, not a signal over a sweep
+        self._single = self.kind in ("op", "tf") or (self.kind == "sens" and not self.sweep_name)
 
     def _row(self, name):
         if self._rows is None:
@@ -44,14 +46,14 @@ class Result:
 
     def __getitem__(self, name):
         v = self.data[self._row(name)]
-        return v[0] if self.kind in ("op", "tf") else v
+        return v[0] if self._single else v
 
     def signals(self, names):
         """Several signals as one array with a row per name: the voltages of
         the nodes of a mesh, say, as `res.signals(names).reshape(n, n, -1)`.
         After `op` the array has one value per name."""
         v = self.data[[self._row(n) for n in names]]
-        return v[:, 0] if self.kind in ("op", "tf") else v
+        return v[:, 0] if self._single else v
 
     def __contains__(self, name):
         if self._rows is None:
@@ -433,6 +435,25 @@ class Circuit:
         `"i(vsense)"`: that through a voltage source, an inductor or a
         controlled voltage source."""
         return self._run({"type": "tf", "output": output, "reference": reference, "input": source})
+
+    def sens(self, output, sweep=None, points=1, fstart=None, fstop=None, reference=None):
+        """Sensitivities of an output to the parameters of the elements, in
+        units of the output per unit of the parameter: of its value at the
+        operating point, or with a sweep ("dec", "oct" or "lin") of the
+        small-signal response over frequency (complex). `output` is a node
+        or a current, as for `tf`.
+
+            s = ckt.sens("out")
+            s["r1"], s["q1:bf"], s["m1_w"]          # element, model, device line
+            s["r1"] * s.meta["values"]["r1"]        # the change for a change of 100 %
+
+        `meta["values"]` has the values of the parameters, `meta["output"]`
+        (and `meta["output_imag"]`) the output. The names are those of
+        ngspice's `.sens`; parameters that are zero are left out."""
+        request = {"type": "sens", "output": output, "reference": reference}
+        if sweep is not None:
+            request |= {"sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop if fstop is not None else fstart}
+        return self._run(request)
 
     def pz(self, output, source, reference=None):
         """Poles and zeros of the small-signal transfer function from an

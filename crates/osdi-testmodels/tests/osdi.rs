@@ -387,6 +387,22 @@ fn a_noise_density_with_a_sign_counts_by_its_magnitude() {
 }
 
 #[test]
+fn sensitivities_to_the_parameters_of_a_compiled_model() {
+    // the twin with the built-in diode has the same equations; its sensitivities are checked against closed forms
+    let t = run(&format!("{DIODES}V1 a 0 1.2 ac 1\nR1 a x 100\nN1 x 0 dmod area=2\nR2 a y 100\nD1 y 0 dref 2\n.sens v(x)\n.sens v(y)\n.sens v(x) ac lin 1 30meg 30meg\n.sens v(y) ac lin 1 30meg 30meg\n.options reltol=1e-10 vntol=1e-13\n"));
+    for (x, y) in [(&t[0], &t[1]), (&t[2], &t[3])] {
+        let get = |t: &Table, name: &str| (signal(t, name)[0], t.imag.as_ref().map_or(0.0, |_| imag(t, name)[0]));
+        for (ours, built_in) in [("n1:is", "d1:is"), ("n1:n", "d1:n"), ("n1:rs", "d1:rs"), ("n1:cj0", "d1:cjo"), ("n1:tt", "d1:tt"), ("n1_area", "d1_area"), ("r1", "r2")] {
+            let (a, b) = (get(x, ours), get(y, built_in));
+            let size = b.0.hypot(b.1);
+            assert!((a.0 - b.0).hypot(a.1 - b.1) <= 1e-6 * size, "{} {ours}: {a:?} {b:?}", x.sweep_name);
+        }
+    }
+    // a parameter of the other branch changes nothing
+    assert_eq!(signal(&t[0], "d1:is")[0], 0.0);
+}
+
+#[test]
 fn an_instance_parameter_on_the_model_line_is_the_default_of_its_devices() {
     // `r` is a parameter of the instance. Given on the model line it holds for every device that does
     // not give its own: 1 V across 500 Ohm draws 2 mA. With the library of version 0.3 the set-up of an

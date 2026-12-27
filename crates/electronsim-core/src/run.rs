@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 /// The result of one analysis: signals over a sweep variable.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Table {
-    /// `op`, `dc`, `ac`, `tran`, `noise` or `tf`.
+    /// `op`, `dc`, `ac`, `tran`, `noise`, `tf`, `sens`, ...
     pub kind: String,
     /// Name of the sweep variable (`time`, `frequency`, a source).
     pub sweep_name: String,
@@ -54,6 +54,10 @@ pub enum Request {
     Tran { tstep: f64, tstop: f64, #[serde(default)] tstart: f64, #[serde(default)] tmax: Option<f64>, #[serde(default)] uic: bool },
     Noise { output: String, #[serde(default)] reference: Option<String>, input: String, sweep: String, points: usize, fstart: f64, fstop: f64 },
     Tf { output: String, #[serde(default)] reference: Option<String>, input: String },
+    /// Sensitivities of `output` (a node, or `i(name)`) to the parameters
+    /// of the elements: at the operating point, or with `sweep` over
+    /// frequency.
+    Sens { output: String, #[serde(default)] reference: Option<String>, #[serde(default)] sweep: Option<String>, #[serde(default)] points: usize, #[serde(default)] fstart: f64, #[serde(default)] fstop: f64 },
     /// Poles and zeros of the transfer function from `input` to `output`.
     Pz { output: String, #[serde(default)] reference: Option<String>, input: String },
     /// S-parameters seen from `ports` (pairs of node names, the second one
@@ -115,6 +119,11 @@ fn node_of(e: &Engine, name: &str) -> Result<usize> {
     e.ckt.find_node(n).ok_or_else(|| anyhow!("node {n:?} does not exist"))
 }
 
+/// The voltage between two nodes as a sum of unknowns.
+pub(crate) fn voltage(ckt: &crate::circuit::Circuit, out: usize, reference: usize) -> Vec<(String, f64)> {
+    [(out, 1.0), (reference, -1.0)].into_iter().filter(|(n, _)| *n > 0).map(|(n, k)| (format!("v({})", ckt.nodes[n]), k)).collect()
+}
+
 impl Request {
     fn to_analysis(&self, e: &Engine) -> Result<Analysis> {
         Ok(match self {
@@ -158,6 +167,19 @@ impl Request {
                 Some(r) => node_of(e, r)?,
                 None => 0,
             }, input: input.to_ascii_lowercase() },
+            Request::Sens { output, reference, sweep, points, fstart, fstop } => {
+                let ac = sweep.as_deref().map(|s| Ok::<_, anyhow::Error>((kind_of(s)?, *points, *fstart, *fstop))).transpose()?;
+                let name = output.trim().to_ascii_lowercase();
+                let output = if name.starts_with("i(") {
+                    if reference.is_some() {
+                        bail!("sens: the output {output:?} is a current, which has no reference node");
+                    }
+                    vec![(name, 1.0)]
+                } else {
+                    voltage(&e.ckt, node_of(e, &name)?, reference.as_ref().map_or(Ok(0), |r| node_of(e, r))?)
+                };
+                Analysis::Sens { output, ac }
+            }
             Request::Pz { output, reference, input } => Analysis::Pz { out: node_of(e, output)?, reference: match reference {
                 Some(r) => node_of(e, r)?,
                 None => 0,
@@ -238,6 +260,21 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
                 data: all.iter().map(|(_, s)| vec![s.re]).collect(),
                 imag: Some(all.iter().map(|(_, s)| vec![s.im]).collect()),
                 meta: json!({"poles": r.poles.len(), "zeros": r.zeros.len(), "gain": if r.gain.is_finite() { json!(r.gain) } else { Value::Null }, "leading": if r.leading.is_finite() { json!(r.leading) } else { Value::Null }, "unit": "rad/s"}),
+            }
+        }
+        // one signal per parameter; the output and the values of the parameters under `meta`
+        Outcome::Sens(r) => {
+            let part = |of: fn(&num_complex::Complex64) -> f64| r.parameters.iter().map(|(_, _, d)| d.iter().map(of).collect()).collect::<Vec<Vec<f64>>>();
+            let ac = !r.freqs.is_empty();
+            let values: Value = r.parameters.iter().map(|(name, p, _)| (name.clone(), json!(p))).collect::<serde_json::Map<_, _>>().into();
+            Table {
+                kind: "sens".into(),
+                sweep_name: if ac { "frequency".into() } else { String::new() },
+                sweep: if ac { r.freqs.clone() } else { vec![0.0] },
+                names: r.parameters.iter().map(|(name, ..)| name.clone()).collect(),
+                data: part(|d| d.re),
+                imag: ac.then(|| part(|d| d.im)),
+                meta: json!({"values": values, "output": r.output.iter().map(|y| y.re).collect::<Vec<_>>(), "output_imag": r.output.iter().map(|y| y.im).collect::<Vec<_>>()}),
             }
         }
         Outcome::Tf(r) => Table { kind: "tf".into(), sweep_name: String::new(), sweep: vec![0.0], names: vec!["gain".into(), "input_resistance".into(), "output_resistance".into()], data: vec![vec![r.gain], vec![r.input_resistance], vec![r.output_resistance]], imag: None, meta: json!({}) },

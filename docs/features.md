@@ -57,7 +57,8 @@ except its bipolar transistors, which are VBIC models.
 | Transfer function | yes |
 | S-parameters of a circuit (`.sp` between RF ports, or between named nodes from Python), written as a Touchstone file | yes: each port with its own reference resistance |
 | Pole-zero | yes, for circuits of lumped elements up to a few thousand unknowns |
-| Sensitivity, distortion | no |
+| Sensitivity to every element and model parameter, at DC and over frequency (`.sens`) | yes, not to formula sources, S-parameter blocks and cryogenic cards |
+| Distortion | no |
 | Periodic steady state | Shooting for driven and autonomous charge-based lumped circuits |
 | Periodic AC and transfer | driven-orbit sideband gains |
 | Periodic noise | time-domain adjoint and Fourier folding with per-source spectra. The time-domain solver resolves induced gate noise in the switched PSP mixer and uses a matrix-free boundary solve above 200 circuit unknowns. [Driven periodic noise](guide/analyses.md#periodic-ac-transfer-and-noise) |
@@ -206,8 +207,7 @@ In the order planned:
    on it. The measurement below sets the bar: a GPU thread per system only
    matches some tens of CPU threads.
 3. `.measure`, lossy and coupled lines.
-4. Sensitivity.
-5. Co-simulation with atomsim: a MEMS device as a circuit element with its
+4. Co-simulation with atomsim: a MEMS device as a circuit element with its
    mechanics solved alongside.
 
 The ngspice manual describes experimental time-domain shooting for autonomous

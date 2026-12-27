@@ -579,6 +579,10 @@ pub enum Analysis {
     /// `.tf` with a current for its output: that through the element `branch`,
     /// a voltage source or another element whose current is an unknown.
     TfCurrent { branch: String, input: String },
+    /// Sensitivities of an output (`.sens`) to the parameters of the
+    /// elements: a sum of unknowns by name (`v(node)`, `i(device)`) with
+    /// their factors, at the operating point or over an AC sweep.
+    Sens { output: Vec<(String, f64)>, ac: Option<(SweepKind, usize, f64, f64)> },
     /// S-parameters between the RF ports of the circuit (`.sp`).
     Sp { kind: SweepKind, points: usize, fstart: f64, fstop: f64 },
     /// Poles and zeros of the transfer function from a source to an output (`.pz`).

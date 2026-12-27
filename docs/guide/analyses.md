@@ -77,6 +77,53 @@ is then a transconductance or a current gain, and the output resistance is
 the one in series with that element, seen from it. (ngspice prints 1e20 for
 the output resistance here unless the output is the input source itself.)
 
+## Sensitivity
+
+`.sens v(out[,ref])`, `ckt.sens(output)`: the derivative of the output at the
+operating point with respect to every parameter of the elements, in units of
+the output per unit of the parameter. `.sens v(out) ac dec|oct|lin points
+fstart fstop`, `ckt.sens(output, sweep, points, fstart, fstop)`: the same for
+the small-signal response, a complex number per frequency. The output can be a
+current, `i(name)`, as for `.tf`.
+
+```python
+import electronsim as es
+
+ckt = es.Circuit("""
+V1 in 0 5
+R1 in out 1k
+R2 out 0 2k
+RL out 0 10k
+""")
+s = ckt.sens("out")
+for name in s.names:
+    print(f"{name}: {s[name]:.6e} per unit, {s[name] * s.meta['values'][name] / 100:+.6f} V for 1 %")
+```
+
+```text
+v1: 6.250000e-01 per unit, +0.031250 V for 1 %
+r1: -1.171875e-03 per unit, -0.011719 V for 1 %
+r2: 4.882813e-04 per unit, +0.009766 V for 1 %
+rl: 1.953125e-05 per unit, +0.001953 V for 1 %
+```
+
+The names are those of ngspice: `r1` for the value of an element, `m1_w` for a
+parameter of the device line, `q1:bf` for one of the model, `v1_acmag` and
+`v1_acphase` for a source in the small-signal analysis. As there, a parameter
+that is zero is left out, and a model parameter is that of the one device: the
+sensitivity to a card that several devices share is the sum over them. An area
+includes the multiplier `m` of the line. For a compiled model the list has the
+real parameters that its card and its line give. Formula sources, S-parameter
+blocks and the cryogenic cards have none; for the parameters of a netlist
+(`.param`), run the analysis with `ckt.with_params` on both sides.
+
+One solution of the transposed equations gives all derivatives, so the work
+does not grow with the solutions of the circuit but with the evaluations of
+its elements. The small-signal sensitivities include the shift of the
+operating point: the resistor that sets the current of a stage changes its
+gain. (The AC sensitivities of ngspice 45.2 do not: it linearises the devices
+at zero bias for them. Those of a linear circuit agree.)
+
 ## Poles and zeros
 
 `.pz v(out[,ref]) source`, `ckt.pz(output, source)`: the poles and zeros of
