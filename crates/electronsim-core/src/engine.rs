@@ -104,9 +104,10 @@ enum Elem {
     Fet { op: FetOp, br: Vec<Branch>, meyer: Vec<Meyer>, res: Vec<([usize; 4], f64)>, vgs: f64, vgd: f64 },
     /// `width`: the half-width of the smooth step of a switch without a state (`None`: a switch with a state). `on`
     /// and `at`: the state and the control at the last accepted point; `now` and `flips`: the state in the
-    /// iterations of the solution in hand and how often it changed there; `seen`: time and control at the last
-    /// accepted time point.
-    Switch { br: Branch, model: SwitchModel, on: bool, at: f64, now: bool, flips: u32, seen: Option<(f64, f64)>, width: Option<f64> },
+    /// iterations of the solution in hand and how often it changed there; `during`: the state in that solution or,
+    /// once a point is accepted, in the step that led to it (its thermal noise is that of this state); `seen`:
+    /// time and control at the last accepted time point.
+    Switch { br: Branch, model: SwitchModel, on: bool, at: f64, now: bool, flips: u32, during: bool, seen: Option<(f64, f64)>, width: Option<f64> },
     /// A formula source. `br` holds the terminals and, as its controls, the
     /// variables of the formula. `vs` is set for a voltage: the branch
     /// unknown, the slots of the source and those of the formula's
@@ -737,7 +738,7 @@ impl Engine {
                     let br = Branch { p, n, ctrl: vec![Ctrl { cp: p, cn: n, s: quad(&mut pat, p, n, p, n) }, Ctrl { cp, cn, s: quad(&mut pat, p, n, cp, cn) }], charge: None };
                     // a positive hysteresis gives the switch a state; without one it is a smooth step of 1 mV, or of |vh|
                     let width = (model.vh <= 0.0).then(|| model.vh.abs().max(1e-3));
-                    Elem::Switch { br, model: model.clone(), on: *initially_on, at: f64::NAN, now: *initially_on, flips: 0, seen: None, width }
+                    Elem::Switch { br, model: model.clone(), on: *initially_on, at: f64::NAN, now: *initially_on, flips: 0, during: *initially_on, seen: None, width }
                 }
                 Kind::CSwitch { p, n, ctrl, model, initially_on } => {
                     let (p, n) = (idx(*p), idx(*n));
@@ -745,7 +746,7 @@ impl Engine {
                     let br = Branch { p, n, ctrl: vec![Ctrl { cp: p, cn: n, s: quad(&mut pat, p, n, p, n) }, Ctrl { cp: cbr, cn: -1, s: quad(&mut pat, p, n, cbr, -1) }], charge: None };
                     // the control is the current of the source; a negative hysteresis asks for a smooth step of |ih|
                     let width = (model.vh < 0.0).then(|| model.vh.abs());
-                    Elem::Switch { br, model: model.clone(), on: *initially_on, at: f64::NAN, now: *initially_on, flips: 0, seen: None, width }
+                    Elem::Switch { br, model: model.clone(), on: *initially_on, at: f64::NAN, now: *initially_on, flips: 0, during: *initially_on, seen: None, width }
                 }
                 Kind::Behav { p, n, mode, prog } => {
                     let (p, n) = (idx(*p), idx(*n));
@@ -1195,7 +1196,7 @@ impl Engine {
                         self.stamp(&br, q, &[c], &[volts[k]], ld);
                     }
                 }
-                Elem::Switch { br, model, on, at, now, flips, width, .. } => {
+                Elem::Switch { br, model, on, at, now, flips, during, width, .. } => {
                     let vsw = v(br.p) - v(br.n);
                     let vctl = v(br.ctrl[1].cp) - v(br.ctrl[1].cn);
                     // A switch with a state is on above its upper threshold, off below its lower one, and between
@@ -1225,8 +1226,7 @@ impl Engine {
                         }
                         let want = switch_on(model, vctl, *now);
                         if want != *now && !guess {
-                            let threshold = if *on { model.vt - model.vh } else { model.vt + model.vh };
-                            if ld.dc || want == *on || (threshold - *at).abs() < 0.5 * (vctl - *at).abs() {
+                            if ld.dc || want == *on || switches_early(model, *at, vctl, *on) {
                                 let limit = if ld.dc { SWITCH_FLIPS } else { STEP_FLIPS };
                                 *flips = flips.saturating_add(1);
                                 let to = if *flips <= limit { want } else { *on };
@@ -1237,6 +1237,7 @@ impl Engine {
                                 astable |= ld.dc && !ld.tran_op && *flips > limit;
                             }
                         }
+                        *during = *now;
                     }
                     let (g, dg) = switch_conductance(model, *width, vctl, *now);
                     self.stamp(br, g * vsw, &[g, dg * vsw], &[vsw, vctl], ld);
@@ -1397,10 +1398,13 @@ impl Engine {
     pub(crate) fn accept_switches(&mut self,x:&[f64]) {
         let v=|i:i32| if i<0 {0.} else {x[i as usize]};
         for &i in &self.hysteretic {
-            if let Elem::Switch {br,model,on,at,now,flips,..}=&mut self.elems[i] {
-                // (`now`: the state the solution settled in)
-                *at=v(br.ctrl[1].cp)-v(br.ctrl[1].cn);
-                *on=switch_on(model,*at,*now);
+            if let Elem::Switch {br,model,on,at,now,flips,during,..}=&mut self.elems[i] {
+                let vc=v(br.ctrl[1].cp)-v(br.ctrl[1].cn);
+                // (`now`: the state the solution settled in. The points of a stored orbit come without a
+                // solution: the state in the step between two of them follows from the rule of the step.)
+                *during=if *now==*on && *flips==0 && switch_on(model,vc,*on)!=*on && switches_early(model,*at,vc,*on) {!*on} else {*now};
+                *at=vc;
+                *on=switch_on(model,vc,*now);
                 (*now,*flips)=(*on,0);
             }
         }
@@ -1966,7 +1970,7 @@ impl Engine {
                         out.push(NoiseSource { device: name.into(), kind, p: o.glob[nb.p], n: o.glob[nb.n], white: 0.0, flicker: 0.0, exponent:1., model: Some((ei, k)) });
                     }
                 }
-                Elem::Switch { br, model, on, width, .. } => thermal(&mut out,name,"thermal",br.p,br.n,switch_conductance(model,*width,v(br.ctrl[1].cp)-v(br.ctrl[1].cn),*on).0),
+                Elem::Switch { br, model, during, width, .. } => thermal(&mut out,name,"thermal",br.p,br.n,switch_conductance(model,*width,v(br.ctrl[1].cp)-v(br.ctrl[1].cn),*during).0),
                 // (ngspice's density too is that of the resistance of the operating point where `ac=` gives another)
                 Elem::Res { a, b, g, kt4, .. } => {
                     if *kt4 > 0.0 {
@@ -2166,6 +2170,13 @@ impl Engine {
 
 fn switch_on(m:&SwitchModel, vc:f64, previous:bool) -> bool {
     if vc>m.vt+m.vh {true} else if vc<m.vt-m.vh {false} else {previous}
+}
+
+/// Whether a control that goes from `at` to `vc` in one step passes the
+/// threshold of the state `on` in the first half of it, on the straight line.
+fn switches_early(m:&SwitchModel, at:f64, vc:f64, on:bool) -> bool {
+    let threshold=if on {m.vt-m.vh} else {m.vt+m.vh};
+    (threshold-at).abs()<0.5*(vc-at).abs()
 }
 
 /// Conductance and control derivative for a switch starting in its off state.
@@ -2836,6 +2847,27 @@ mod tests {
         let i = e.unknown(name).unwrap();
         let steps = r.time.windows(2).zip(r.x.windows(2)).filter(|(_, x)| (x[0][i] < level) != (x[1][i] < level));
         steps.map(|(t, x)| t[0] + (level - x[0][i]) * (t[1] - t[0]) / (x[1][i] - x[0][i])).collect()
+    }
+
+    /// The noise of a switch belongs to the state it had in a step, not to that after it: the held samples of
+    /// a track-and-hold (`R` into `C`, tracking for half of the period `T`) have the one-sided spectrum
+    /// `(2 T kT/C) (1 - r^2) / |1 - r exp(-j w T)|^2`, `r = exp(-T / 2 R C)`, however few steps the orbit has.
+    /// (The clock falls within one step; counting that step as on for the charge and as off for the noise
+    /// took `2 h / RC` off the spectrum, 0.5 % here.)
+    #[test]
+    fn a_sampling_switch_has_the_noise_of_its_state_in_each_step() {
+        use crate::conversion::{Conversion, NoiseMethod, Probe, Sample};
+        let (r, c, period) = (2e5, 1e-12, 1e-6);
+        let mut e = engine("sampler\nVin in 0 0\nVck ck 0 pulse(0 1 0 0.1n 0.1n 499.9n 1u)\nS1 in out ck 0 sw\nC1 out 0 1p\n.model sw sw (ron=200k roff=1e12 vt=0.5 vh=0.1)\n");
+        let out = e.ckt.find_node("out").unwrap();
+        let orbit = crate::periodic::PssOptions { period: Some(period), steps: 2000, ..Default::default() };
+        let t = e.conversion(&orbit, &Conversion { probe: Probe::Noise { out, reference: 0, input: "vin".into(), method: NoiseMethod::Time, sample: Some(Sample::Phase(0.75)), flicker_band: None }, sidebands: 0, output_band: 0, kind: SweepKind::Lin, points: 3, fstart: 1e3, fstop: 4.9e5 }).unwrap();
+        let rho = (-0.5 * period / (r * c)).exp();
+        for (f, s) in t.sweep.iter().zip(t.signal("onoise").unwrap()) {
+            let w = 2.0 * std::f64::consts::PI * f * period;
+            let want = 2.0 * period * BOLTZMANN * 300.15 / c * (1.0 - rho * rho) / (1.0 - 2.0 * rho * w.cos() + rho * rho);
+            assert!(close(*s, want, 2e-4), "{f} Hz: {s} against {want}");
+        }
     }
 
     /// The switch example of the ngspice manual ("Switch test": `vt=1 vh=0.2 ron=1 roff=10k`, and its
