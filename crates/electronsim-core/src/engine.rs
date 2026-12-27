@@ -8,6 +8,7 @@
 //! routine stamps them, for the Newton iteration of DC and transient
 //! analyses and for the small-signal matrices of AC and noise analyses.
 
+use crate::analysis::Stall;
 use crate::behav::{BVar, Program};
 use crate::circuit::*;
 use crate::models::*;
@@ -568,9 +569,9 @@ pub struct Engine {
     pub(crate) solves: usize,
     /// The solver holds the factorisation of the matrix of the last load.
     pub(crate) factored: bool,
-    /// The last Newton solve ended with this equation above its tolerance,
-    /// the iteration having come to rest (unknown, residual, tolerance).
-    pub(crate) rested: Option<(usize, f64, f64)>,
+    /// The last Newton solve ended with this equation or this current above
+    /// its tolerance, the iteration having come to rest.
+    pub(crate) rested: Option<Stall>,
     pub temp: f64,
     /// Time of the last load.
     pub time: f64,
@@ -1560,7 +1561,17 @@ impl Engine {
     /// Say so when the last Newton solve was accepted at rest above a
     /// tolerance (once per unknown).
     pub(crate) fn note_rest(&mut self) {
-        let Some((i, r, tol)) = self.rested.take() else { return };
+        let (i, r, tol) = match self.rested.take() {
+            Some(Stall::Balance(off)) => off,
+            Some(Stall::Change(i, d, tol)) => {
+                let start = format!("{} is uncertain", self.names[i]);
+                if !self.warnings.iter().any(|w| w.starts_with(&start)) {
+                    self.warnings.push(format!("{start} by about {d:.1e} A where the tolerance is {tol:.1e} A: it is the difference of currents that rounding leaves uncertain by as much (the conductances of a wire or inside a compact model beside it are large)"));
+                }
+                return;
+            }
+            _ => return,
+        };
         let start = if self.is_voltage[i] { format!("the currents into {} sum to", self.names[i].trim_start_matches("v(").trim_end_matches(')')) } else { format!("the equation of {} is left with", self.names[i]) };
         if !self.warnings.iter().any(|w| w.starts_with(&start)) {
             let unit = if self.is_voltage[i] { "A" } else { "V" };
@@ -1589,11 +1600,7 @@ impl Engine {
         }
         self.residuals(x, &[]);
         let o = &self.ckt.options;
-        let mut filled = vec![1.0f64; n];
-        for (r, _) in &self.solver.pattern.entries {
-            filled[*r as usize] += 1.0;
-        }
-        let w: Vec<f64> = (0..n).map(|i| filled[i] * 0.5 * f64::EPSILON * self.terms[i]).collect();
+        let w = self.rounding_of_terms();
         // (one over the tolerance of each voltage; nothing is asked of a current, see `note_rounding`)
         let per: Vec<f64> = (0..n).map(|i| if self.is_voltage[i] { 1.0 / (o.reltol * x[i].abs() + o.vntol) } else { 0.0 }).collect();
         if w.iter().chain(&per).any(|v| !v.is_finite()) {
@@ -1639,6 +1646,27 @@ impl Engine {
             v[j] = 1.0;
         }
         (est > 1.0 && per[at] > 0.0).then(|| (at, est / per[at], 1.0 / per[at]))
+    }
+
+    /// What rounding can leave in each equation of the last load: half a unit
+    /// of the machine precision of its terms (of the last
+    /// [`Engine::residuals`]) for each of them.
+    fn rounding_of_terms(&self) -> Vec<f64> {
+        let mut filled = vec![1.0f64; self.n];
+        for (r, _) in &self.solver.pattern.entries {
+            filled[*r as usize] += 1.0;
+        }
+        (0..self.n).map(|i| filled[i] * 0.5 * f64::EPSILON * self.terms[i]).collect()
+    }
+
+    /// How far rounding alone can move the unknown `i` of the solution just
+    /// refined: the bound of [`Engine::rounding_reach`] for one unknown,
+    /// which takes one solution with the transposed matrix.
+    pub(crate) fn rounding_of(&self, i: usize) -> f64 {
+        let mut y = vec![0.0; self.n];
+        y[i] = 1.0;
+        self.solver.solve_transposed(&mut y);
+        y.iter().zip(self.rounding_of_terms()).map(|(y, w)| y.abs() * w).sum()
     }
 
     /// Say so when rounding leaves a node voltage of the accepted solution

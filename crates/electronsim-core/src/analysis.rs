@@ -184,7 +184,8 @@ pub fn sweep_points(kind: SweepKind, points: usize, start: f64, stop: f64) -> Re
 }
 
 /// What kept Newton's iteration from converging, for its message.
-enum Stall {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Stall {
     Start,
     /// A device limited the step of its voltages.
     Limiting,
@@ -234,7 +235,10 @@ impl Engine {
     /// the solution, or `abstol` is below what its arithmetic resolves) the
     /// iteration comes to rest: a second solution in a row passes the first
     /// test with the equations no nearer to holding. It is accepted then,
-    /// and [`Engine::rested`] says with what left.
+    /// and [`Engine::rested`] says with what left. The same goes for the
+    /// first test where every voltage passes it and a branch current goes on
+    /// changing, twice in a row no less than before, within what the
+    /// rounding of the equations moves it by ([`Engine::rounding_of`]).
     ///
     /// Each solution of the linearised equations of a DC solve is refined
     /// (see [`Engine::refine`]).
@@ -249,6 +253,9 @@ impl Engine {
         let mut candidate = false;
         // (how far the equations were from holding there, for the next solution to be compared with)
         let mut rest: Option<f64> = None;
+        // (how much the currents still changed, relative to their tolerances, in a solution in which every voltage passed,
+        // and how many times in a row that has not become less)
+        let mut flicker: Option<(f64, usize)> = None;
         let mut stall = Stall::Start;
         self.rested = None;
         self.solver.strict = ld.dc;
@@ -263,6 +270,7 @@ impl Engine {
             let before = rest.take();
             if candidate {
                 if self.noncon {
+                    self.rested = None;
                     stall = Stall::Limiting;
                 } else {
                     match self.unbalanced(x, current) {
@@ -277,9 +285,10 @@ impl Engine {
                             // the equations nearer at every step and goes on.)
                             let over = (off.1 / off.2).abs();
                             if before.is_some_and(|before| over >= before) {
-                                self.rested = Some(off);
+                                self.rested = Some(Stall::Balance(off));
                                 return Ok(it);
                             }
+                            self.rested = None;
                             rest = Some(over);
                             stall = Stall::Balance(off);
                         }
@@ -308,16 +317,36 @@ impl Engine {
             }
             // (`settled`: the last change is a tenth of what convergence asks, or less)
             let mut settled = !exact;
+            let before = flicker.take();
             if conv && !exact {
+                // (the current that changed the most, against its tolerance, while every voltage passes)
+                let mut current: Option<(usize, f64, f64)> = None;
                 for i in 0..self.n {
                     let tol = o.reltol * xn[i].abs().max(x[i].abs()) + if self.is_voltage[i] { o.vntol } else { o.abstol };
                     let d = (xn[i] - x[i]).abs();
                     if d > tol {
                         conv = false;
+                        if balance && !self.is_voltage[i] {
+                            if current.is_none_or(|(_, most, of)| d * of > most * tol) {
+                                current = Some((i, d, tol));
+                            }
+                            continue;
+                        }
+                        current = None;
                         stall = Stall::Change(i, d, tol);
                         break;
                     }
                     settled &= d <= 0.1 * tol;
+                }
+                if let Some((i, d, tol)) = current {
+                    stall = Stall::Change(i, d, tol);
+                    let times = before.map_or(0, |(before, times)| if d / tol >= before { times + 1 } else { 0 });
+                    if times >= 2 && d <= tol + 2.0 * self.rounding_of(i) {
+                        self.rested = Some(stall);
+                        conv = true;
+                        settled = false;
+                    }
+                    flicker = Some((d / tol, times));
                 }
             }
             if conv && !balance {
@@ -2194,6 +2223,45 @@ Rload out 0 5
         let mut e = engine("held\nV1 s 0 1\nR0 s 0 1k\nI1 0 x 1m\nR1 x 0 5k\nD1 0 x d\n.model d d (is=1e-20)\n");
         let op = e.op().unwrap();
         assert!((v(&e, &op.x, "v(x)") - 5.0).abs() < 1e-6 && e.warnings.is_empty(), "{} {:?}", v(&e, &op.x, "v(x)"), e.warnings);
+    }
+
+    #[test]
+    fn a_current_that_rounding_moves_by_more_than_its_tolerance_ends_the_iteration() {
+        // A source feeds a diode and a resistor in series through a conductance of 1 to 1000 kS that the
+        // netlist writes as a behavioural source, evaluated anew in every iteration as the series resistances
+        // inside a compact model are. The current is a difference of two terms of up to 1e6 A, whose last
+        // digit is 1e-10 A: in some of the circuits it goes on changing by more than `abstol` for ever, with
+        // every voltage at rest (about 1 in 60, and which ones depends on the last bit of the exponential).
+        // The exact current solves v1 = i/g + vd + i r with i = is (exp(vd/vt) - 1) + gmin vd.
+        let vt = 1.380649e-23 * 300.15 / 1.602176634e-19;
+        let mut seed = 1u64;
+        let mut uniform = |lo: f64, hi: f64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lo + (hi - lo) * ((seed >> 11) as f64 / (1u64 << 53) as f64)
+        };
+        let mut uncertain = 0;
+        for k in 0..2000 {
+            let (v1, g, r) = (uniform(0.3, 1.2), 10f64.powf(uniform(3.0, 6.0)), 10f64.powf(uniform(8.0, 10.0)));
+            let current = |vd: f64| 1e-14 * ((vd / vt).exp() - 1.0) + 1e-12 * vd;
+            let (mut lo, mut hi) = (0.0, v1);
+            for _ in 0..200 {
+                let vd = 0.5 * (lo + hi);
+                if vd + current(vd) * (r + 1.0 / g) < v1 { lo = vd } else { hi = vd }
+            }
+            let i = current(lo);
+            let mut e = engine(&format!("series\nV1 a 0 {v1:e}\nB1 a b I = {g:e}*(v(a) - v(b))\nD1 b m d\nR1 m 0 {r:e}\n.model d d (is=1e-14)\n"));
+            let op = e.op().unwrap_or_else(|why| panic!("circuit {k}: {why}"));
+            assert!(op.method == "newton" && op.iterations < 60, "circuit {k}: {} iterations, {}", op.iterations, op.method);
+            assert!((v(&e, &op.x, "v(m)") - i * r).abs() < 1e-3 * i * r + 1e-6, "circuit {k}: {} V, exact {}", v(&e, &op.x, "v(m)"), i * r);
+            // (the rounding of the two terms, and of the voltages the source refers to)
+            let rounding = 4.0 * f64::EPSILON * g * v1;
+            assert!((v(&e, &op.x, "i(v1)") + i).abs() < 1e-3 * i + 1e-12 + rounding, "circuit {k}: {} A, exact {i}", -v(&e, &op.x, "i(v1)"));
+            for w in &e.warnings {
+                assert!(w.starts_with("i(v1) is uncertain by about"), "circuit {k}: {w}");
+                uncertain += 1;
+            }
+        }
+        assert!((1..200).contains(&uncertain), "{uncertain}");
     }
 
     #[test]
