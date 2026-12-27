@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A `.model` or `.subckt` defined inside a subcircuit is local to that subcircuit. Before, it replaced a definition of the same name in the netlist for every element after the first instance, without a message. The expressions of a model card are evaluated with the parameters of the place the card is written in.
+
 - `m=` on a subcircuit instance is that many instances in parallel, as in SPICE: every element of the subcircuit gets the multiplier, and nested multipliers multiply. Before, the value was ignored without a message unless the subcircuit declared a parameter `m`; a subcircuit that does still receives it as its own parameter. A current source takes `m=`.
 
 - The lines of an included file now stand in the place of the `.include` line before continuation lines are joined. A file of `+` lines continues the statement before the `.include`. A `.end` line in an included file no longer ends the netlist; before, every element after such an `.include` was dropped without a message. `.incl` is read as `.include`. A quoted file name may hold blanks. A `.lib` call for a section the file does not have is an error that lists the sections; before, it was accepted and the netlist ran without the section.

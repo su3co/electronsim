@@ -84,10 +84,29 @@ struct RawModel {
     params: Vec<(String, String)>,
 }
 
+/// The definitions of one block: the netlist itself, or the body of one
+/// subcircuit instance. A name is looked up in the block being read, then
+/// in the block that holds the definition of its subcircuit, and so on
+/// outwards: a model or a subcircuit defined inside a subcircuit is local
+/// to it.
+#[derive(Default)]
+struct Block {
+    models: HashMap<String, RawModel>,
+    subckts: HashMap<String, std::rc::Rc<Subckt>>,
+    /// The block that holds the definition of this block's subcircuit.
+    outer: Option<usize>,
+    /// The parameters of the block, kept when it places subcircuits: the
+    /// expressions of its models are evaluated with them wherever the
+    /// models are used.
+    params: Option<HashMap<String, f64>>,
+}
+
 struct Ctx {
     circuit: Circuit,
-    subckts: HashMap<String, Subckt>,
-    models: HashMap<String, RawModel>,
+    /// The blocks being read, innermost last; the first is the netlist itself.
+    blocks: Vec<Block>,
+    /// The block being read.
+    block: usize,
     globals: HashSet<String>,
     /// controlled sources and couplings to resolve by name at the end:
     /// (device index, referenced name, prefix it was used under, how many
@@ -118,6 +137,28 @@ impl Ctx {
     /// Where the line being read stands: `line 12`, or `models.lib, line 12`.
     fn place(&self) -> String {
         place(&self.files, self.here.0, self.here.1)
+    }
+    /// The model `name` as the block being read sees it, and the block that defines it.
+    fn find_model(&self, name: &str) -> Option<(usize, &RawModel)> {
+        let mut at = Some(self.block);
+        while let Some(b) = at {
+            if let Some(m) = self.blocks[b].models.get(name) {
+                return Some((b, m));
+            }
+            at = self.blocks[b].outer;
+        }
+        None
+    }
+    /// The subcircuit `name` as the block being read sees it, and the block that defines it.
+    fn find_subckt(&self, name: &str) -> Option<(usize, std::rc::Rc<Subckt>)> {
+        let mut at = Some(self.block);
+        while let Some(b) = at {
+            if let Some(s) = self.blocks[b].subckts.get(name) {
+                return Some((b, s.clone()));
+            }
+            at = self.blocks[b].outer;
+        }
+        None
     }
     /// A warning about the line being read, once.
     fn warn(&mut self, message: impl std::fmt::Display) {
@@ -673,7 +714,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     for l in &mut lines {
         l.text = lower_outside_quotes(&l.text);
     }
-    let mut ctx = Ctx { circuit: Circuit::new(&title), subckts: HashMap::new(), models: HashMap::new(), globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), funcs: Funcs::new(), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0), mult: 1.0, multiplied: vec![] };
+    let mut ctx = Ctx { circuit: Circuit::new(&title), blocks: vec![Block::default()], block: 0, globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), funcs: Funcs::new(), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0), mult: 1.0, multiplied: vec![] };
     for lib in &opts.osdi {
         ctx.load_osdi(&lib.to_string_lossy())?;
     }
@@ -684,7 +725,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         let l = &lines[i];
         if l.starts_with(".subckt") {
             let (name, sub, next) = read_subckt(&lines, i)?;
-            ctx.subckts.insert(name, sub);
+            ctx.blocks[0].subckts.insert(name, std::rc::Rc::new(sub));
             i = next;
         } else if l.starts_with(".control") {
             // of a control block, only the loading of OSDI libraries is done
@@ -903,8 +944,38 @@ fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
         }
         Some(std::sync::Arc::new(card))
     } else { None };
-    ctx.models.insert(pos[1].clone(), RawModel { kind: pos[2].clone(), params, card });
+    ctx.blocks[ctx.block].models.insert(pos[1].clone(), RawModel { kind: pos[2].clone(), params, card });
     Ok(())
+}
+
+/// The model `name` as the block being read sees it. The expressions of its
+/// parameters belong to the block that defines the model: when that is not
+/// the block being read, they are evaluated with the parameters of their
+/// own block (a parameter of the same name further inside does not change
+/// a model of the netlist).
+fn model(ctx: &mut Ctx, name: &str, scope: &mut Scope) -> Option<RawModel> {
+    let (home, m) = ctx.find_model(name)?;
+    let mut m = m.clone();
+    if home != ctx.block {
+        // (the values that are text stay as they are: file names, and the text parameters of a compiled model)
+        let module = ctx.osdi.get(&m.kind).cloned();
+        if let Some(own) = ctx.blocks[home].params.as_mut() {
+            std::mem::swap(&mut scope.params, own);
+            for (k, v) in m.params.iter_mut() {
+                let text = matches!(k.as_str(), "file" | "tstonefile" | "polarity") || module.as_ref().and_then(|md| md.param(k)).is_some_and(|p| matches!(p.ty, osdi::Type::Text));
+                if text || crate::expr::parse_number(v).is_some() {
+                    continue;
+                }
+                if let Ok(x) = value(v, scope) {
+                    if x.is_finite() {
+                        *v = format!("{x:e}");
+                    }
+                }
+            }
+            std::mem::swap(&mut scope.params, own);
+        }
+    }
+    Some(m)
 }
 
 fn cryo_instance(model:&RawModel, base:&Card, pairs:&[(String,String)], scope:&mut Scope, nodes:[Node;4]) -> Result<Kind> {
@@ -1110,8 +1181,6 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
         if head.starts_with('.') {
             if depth == 0 {
                 directive(line, &toks, scope, ctx)?;
-            } else if head == ".model" {
-                read_model(line, ctx)?;
             } else if head == ".func" {
                 read_func(line, ctx)?;
             }
@@ -1133,7 +1202,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 let key = kind.to_string();
                 // a capacitor given by its geometry and a model of its dielectric (`C1 a b cmim l=7u w=7u`):
                 // the area times `cj` and the perimeter times `cjsw`
-                if let Some(cm) = pos.get(3).filter(|_| kind == 'c').and_then(|n| ctx.models.get(n)).filter(|m| m.kind == "c").cloned() {
+                if let Some(cm) = pos.get(3).filter(|n| kind == 'c' && ctx.find_model(n).is_some_and(|(_, m)| m.kind == "c")).and_then(|n| model(ctx, n, scope)) {
                     let p = model_params(&cm, scope, CAPACITOR_KEYS, &[], &pos[3], &mut ctx.circuit.warnings)?;
                     let of = |k: &str, default: f64| p.get(k).copied().unwrap_or(default);
                     let mut num = |k: &str| -> Result<Option<f64>> {
@@ -1321,7 +1390,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 let (mut file, mut tol, mut order) = (pair("file").or_else(|| pair("tstonefile")), 1e-3, 40.0);
                 if file.is_none() {
                     let mname = nodes.pop().ok_or_else(|| anyhow!("{line}: YLIN takes the port nodes, then a model name or file = \"...\""))?;
-                    let m = ctx.models.get(&mname).cloned().ok_or_else(|| anyhow!("{line}: model {mname:?} is not defined"))?;
+                    let m = model(ctx, &mname, scope).ok_or_else(|| anyhow!("{line}: model {mname:?} is not defined"))?;
                     if m.kind != "lin" {
                         bail!("{line}: model {mname:?} is not a LIN model");
                     }
@@ -1453,7 +1522,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
             'd' => {
                 need(4)?;
                 let (a, k) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
-                let mut m = ctx.models.get(&pos[3]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[3]))?;
+                let mut m = model(ctx, &pos[3], scope).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[3]))?;
                 if m.kind != "d" {
                     bail!("{line}: model {:?} is not a diode model", pos[3]);
                 }
@@ -1480,9 +1549,9 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
             'q' => {
                 need(5)?;
                 // q c b e [s [t]] model [area]: the model is the first name after the three nodes that a .model line defines
-                let model_at = (4..pos.len().min(7)).find(|i| ctx.models.contains_key(&pos[*i])).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[4]))?;
+                let model_at = (4..pos.len().min(7)).find(|i| ctx.find_model(&pos[*i]).is_some()).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[4]))?;
                 let has_sub = model_at >= 5;
-                let m = ctx.models[&pos[model_at]].clone();
+                let m = model(ctx, &pos[model_at], scope).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[model_at]))?;
                 if m.kind != "npn" && m.kind != "pnp" {
                     bail!("{line}: model {:?} is not a bipolar transistor model", pos[model_at]);
                 }
@@ -1516,7 +1585,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
             'm' => {
                 need(6)?;
                 let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
-                let m = ctx.models.get(&pos[5]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?;
+                let m = model(ctx, &pos[5], scope).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?;
                 if let Some(card)=&m.card {
                     anyhow::ensure!(pos.len()==6,"{line}: unexpected EKV instance fields");
                     let mut kind=cryo_instance(&m,card,&pairs,scope,[n[0],n[1],n[2],n[3]]).map_err(|e| anyhow!("{line}: {e:#}"))?;
@@ -1549,7 +1618,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
             's' => {
                 need(6)?;
                 let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
-                let m = ctx.models.get(&pos[5]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?;
+                let m = model(ctx, &pos[5], scope).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?;
                 if m.kind != "sw" && m.kind != "vswitch" {
                     bail!("{line}: model {:?} is not a switch model", pos[5]);
                 }
@@ -1563,7 +1632,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 need(2)?;
                 let pos: Vec<String> = pos.into_iter().filter(|p| p != "params:").collect();
                 let sub_name = pos.last().unwrap().clone();
-                let sub = ctx.subckts.get(&sub_name).cloned().ok_or_else(|| anyhow!("{line}: subcircuit {sub_name:?} is not defined"))?;
+                let (home, sub) = ctx.find_subckt(&sub_name).ok_or_else(|| anyhow!("{line}: subcircuit {sub_name:?} is not defined"))?;
                 let actual = &pos[1..pos.len() - 1];
                 if actual.len() != sub.ports.len() {
                     bail!("{line}: subcircuit {sub_name} has {} terminals, {} given", sub.ports.len(), actual.len());
@@ -1590,13 +1659,20 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 for (k, x) in &given {
                     inner.params.insert(k.clone(), *x);
                 }
+                // the block of this instance: what the subcircuit defines is seen inside it only, and around
+                // it stands what the block of the subcircuit's definition sees
+                if ctx.blocks[ctx.block].params.is_none() && !ctx.blocks[ctx.block].models.is_empty() {
+                    ctx.blocks[ctx.block].params = Some(scope.params.clone());
+                }
+                let block = ctx.blocks.len();
+                ctx.blocks.push(Block { outer: Some(home), ..Default::default() });
                 // nested definitions and local parameters
                 let mut body = vec![];
                 let mut i = 0;
                 while i < sub.lines.len() {
                     if sub.lines[i].starts_with(".subckt") {
                         let (n, s, next) = read_subckt(&sub.lines, i)?;
-                        ctx.subckts.insert(n, s);
+                        ctx.blocks[block].subckts.insert(n, std::rc::Rc::new(s));
                         i = next;
                     } else {
                         body.push(sub.lines[i].clone());
@@ -1607,8 +1683,10 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 // subcircuit: kits declare the parameters of a device there instead of on the `.subckt` line)
                 let body = active_lines(&body, &mut inner, &given)?;
                 // the models of the block may be used above their definition
+                let around = std::mem::replace(&mut ctx.block, block);
                 for l in &body {
                     if l.starts_with(".model") {
+                        ctx.here = (l.file, l.no);
                         read_model(l, ctx)?;
                     }
                 }
@@ -1624,12 +1702,14 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 }
                 instantiate(&body, &mut inner, &format!("{name}."), &inner_map, ctx, depth + 1)?;
                 ctx.mult = outer_mult;
+                ctx.block = around;
+                ctx.blocks.truncate(block);
                 scope.rng = inner.rng.take();
             }
             'n' => {
                 need(3)?;
                 let model_name = pos.last().unwrap().clone();
-                let m = ctx.models.get(&model_name).cloned().ok_or_else(|| anyhow!("{line}: model {model_name:?} is not defined"))?;
+                let m = model(ctx, &model_name, scope).ok_or_else(|| anyhow!("{line}: model {model_name:?} is not defined"))?;
                 let module = ctx.osdi.get(&m.kind).cloned().ok_or_else(|| {
                     let known: Vec<&str> = ctx.osdi.keys().map(|k| k.as_str()).collect();
                     anyhow!("{line}: model {model_name:?} has the type {:?}, which is not a module of a loaded OSDI library ({}); load the library with .osdi FILE", m.kind, if known.is_empty() { "none is loaded".to_string() } else { format!("loaded: {}", known.join(", ")) })
@@ -2302,6 +2382,70 @@ Rtop t 0 1k
         // what cannot be multiplied is refused with the reason
         let e = parse("m\n.subckt cell a k\nVs a mid 0\nR1 mid k 1k\nB1 a k I = 2*i(vs)\n.ends\nI1 0 a 1m\nX1 a 0 cell m=2\n").unwrap_err();
         assert!(format!("{e:#}").contains("i(x1.vs)") && format!("{e:#}").contains("m = 2"), "{e:#}");
+    }
+
+    #[test]
+    fn definitions_inside_a_subcircuit_are_local() {
+        // ngspice manual 2.6.1: "any device models or subcircuit definitions included as part of a
+        // subcircuit definition are strictly local"
+        let c = parse(
+            "scope
+Vc ctl 0 5
+.model swx sw (ron=100 roff=1e9 vt=0.5)
+.subckt s a k c
+S1 a k c 0 swx
+.model swx sw (ron=700 roff=1e9 vt=0.5)
+.ends
+S1 a1 0 ctl 0 swx
+X2 a2 0 ctl s
+S3 a3 0 ctl 0 swx
+.subckt child p n
+R1 p n 100
+.ends
+.subckt par p n
+.subckt child p n
+R1 p n 700
+.ends
+X1 p n child
+.ends
+X4 b1 0 child
+X5 b2 0 par
+X6 b3 0 child
+.param ronx = 100
+.model swg sw (ron={ronx} roff=1e9 vt=0.5)
+.subckt t a k c
+.param ronx = 700
+S1 a k c 0 swg
+.ends
+S7 c1 0 ctl 0 swg
+X8 c2 0 ctl t
+.subckt deep a k c
+S1 a k c 0 swx
+X1 a k c s
+S2 a k c 0 swx
+.model swx sw (ron=300 roff=1e9 vt=0.5)
+.ends
+X9 d1 0 ctl deep
+S10 d2 0 ctl 0 swx
+",
+        )
+        .unwrap();
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        let ron = |name: &str| match &c.devices[c.find_device(name).unwrap()].kind {
+            Kind::Switch { model, .. } => model.ron,
+            _ => panic!(),
+        };
+        // the model of the netlist before and after an instance of a subcircuit with its own model of that name
+        assert_eq!((ron("s1"), ron("x2.s1"), ron("s3")), (100.0, 700.0, 100.0));
+        // the same for a subcircuit defined inside another one
+        assert_eq!((resistance(&c, "x4.r1"), resistance(&c, "x5.x1.r1"), resistance(&c, "x6.r1")), (100.0, 700.0, 100.0));
+        // the expression of a model is evaluated where the model is defined
+        assert_eq!((ron("s7"), ron("x8.s1")), (100.0, 100.0));
+        // inside a subcircuit: its model, an inner subcircuit's own, its model again; then the netlist's
+        assert_eq!((ron("x9.s1"), ron("x9.x1.s1"), ron("x9.s2"), ron("s10")), (300.0, 700.0, 300.0, 100.0));
+        // a model of a subcircuit is not known outside it
+        let e = parse("t\n.subckt s a k\nD1 a k dloc\n.model dloc d\n.ends\nX1 a 0 s\nD2 a 0 dloc\nV1 a 0 1\n").unwrap_err();
+        assert!(format!("{e:#}").contains("model \"dloc\" is not defined"), "{e:#}");
     }
 
     #[test]

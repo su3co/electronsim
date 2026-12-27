@@ -128,6 +128,13 @@ instance line stands over a `.param` of that name in the body, which is how
 process kits declare the parameters of their devices. The devices of an
 instance are named `x1.m1`, its internal nodes `x1.node`.
 
+A `.model` or a `.subckt` written inside a subcircuit is local to it: it is
+used inside that subcircuit (and the subcircuits defined in it) and
+nowhere else, and it stands over a definition of the same name outside.
+The expressions of a model card are evaluated where the card is written: a
+model of the netlist keeps its values when it is used in a subcircuit that
+has a parameter of the same name as one in the card.
+
 `m=` on an instance line is that many instances in parallel: every element
 of the subcircuit is taken `m` times (times its own `m`), and the `m` of
 nested instances multiply. This holds for resistors, capacitors, inductors,
