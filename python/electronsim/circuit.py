@@ -361,25 +361,26 @@ class Circuit:
         return self._run(dict(type="pnoise", method=method, input="", output=output, reference=reference, sweep=sweep,
                               points=points, fstart=fstart, fstop=fstop, sample={edge:threshold}, orbit=orbit))
 
-    def transient_noise(self, tstep, tstop, seed=1, tstart=0., uic=False, fmin=None, fmax=None, source=None):
+    def transient_noise(self, tstep, tstop, seed=1, tstart=0., uic=False, fmin=None, fmax=None, source=None, common_draws=False):
         """Fixed-step noise transient. source selects one or more device:kind labels."""
         if isinstance(source, (list, tuple)):
             source = ",".join(source)
         return self._run(dict(type="tran_noise", tstep=tstep, tstop=tstop, seed=seed, tstart=tstart,
-                              uic=uic, fmin=fmin, fmax=fmax, source=source))
+                              uic=uic, fmin=fmin, fmax=fmax, source=source, common_draws=common_draws))
 
-    def transient_noise_moment(self, output, tstep, tstop, *, fmin, fmax=None, reference=None, seeds=(), source=None):
+    def transient_noise_moment(self, output, tstep, tstop, *, fmin, fmax=None, reference=None, seeds=(), source=None, common_draws=False):
         """Source variances at the final sample of a fixed-step transient.
 
         Sum the second moments of the independent current innovations along
         the noiseless trajectory. Sources use the transient generator's OU
         bank. The initial circuit voltages are deterministic. For each seed,
         meta['samples'] also contains the linear response to that transient's
-        actual draws, for paired comparisons with a nonlinear noise ensemble.
+        actual draws. Set common_draws=True on both simulations to keep the
+        same innovations even when a source density passes through zero.
         """
         if isinstance(source, (tuple, list)):
             source = ",".join(source)
-        return self._run(dict(type="tran_noise_moment", output=output, reference=reference, seeds=list(seeds), source=source,
+        return self._run(dict(type="tran_noise_moment", output=output, reference=reference, seeds=list(seeds), source=source, common_draws=common_draws,
                               tstep=tstep, tstop=tstop, fmin=fmin, fmax=.5/tstep if fmax is None else fmax))
 
     def noise_ensemble(self, runs, tstep, tstop, signals=(), seed=1, **options):

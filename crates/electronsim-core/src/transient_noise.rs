@@ -21,6 +21,8 @@ pub struct TransientNoise {
     /// Comma-separated device:kind labels. A /white or /flicker suffix can
     /// select one component of a generator that carries both.
     pub source:Option<String>,
+    /// Keep drawing the selected innovations through zero-density intervals.
+    #[serde(default)] pub common_draws:bool,
 }
 
 fn first_seed() -> u64 {1}
@@ -72,13 +74,13 @@ impl Generator {
         Self {rng:StdRng::seed_from_u64(seed),bank:FlickerBank::new(h,low,high),states:vec![vec![];count]}
     }
 
-    fn current(&mut self, i:usize, white:f64, flicker:f64, exponent:f64, h:f64) -> f64 {
-        let mut sample=if white>0. {
+    fn current(&mut self, i:usize, white:f64, flicker:f64, exponent:f64, h:f64, always:(bool,bool)) -> f64 {
+        let mut sample=if white>0. || always.0 {
             let z:f64=StandardNormal.sample(&mut self.rng);
             z*(white/(2.*h)).sqrt()
         } else {0.};
         let states=&mut self.states[i];
-        if flicker>0. && states.is_empty() {
+        if (flicker>0. || always.1) && states.is_empty() {
             states.extend(self.bank.poles.iter().map(|_| -> f64 {StandardNormal.sample(&mut self.rng)}));
         }
         if !states.is_empty() {
@@ -183,7 +185,7 @@ impl Engine {
                 ensure!(s.white.is_finite() && s.white>=0. && s.flicker.is_finite() && s.flicker>=0.,
                     "{} {} has invalid transient noise density",s.device,s.kind);
                 ensure!(s.flicker==0. || s.exponent>0. && s.exponent<2.,"transient flicker requires a frequency exponent between zero and two");
-                let v=noise.current(i,if white {s.white} else {0.},if colored {s.flicker} else {0.},s.exponent,h);
+                let v=noise.current(i,if white {s.white} else {0.},if colored {s.flicker} else {0.},s.exponent,h,(o.common_draws && white,o.common_draws && colored));
                 if s.p>=0 {rhs[s.p as usize]-=v;}
                 if s.n>=0 {rhs[s.n as usize]+=v;}
             }
@@ -218,7 +220,7 @@ impl Engine {
     /// Finite-record variance of the linearized stochastic transient. The
     /// independent white and OU innovations have unit covariance, so the
     /// squared response to each innovation sums to the output variance.
-    pub(crate) fn transient_noise_moment(&mut self,h:f64,stop:f64,low:f64,high:f64,out:usize,reference:usize,seeds:&[u64],sources:Option<&str>) -> Result<crate::run::Table> {
+    pub(crate) fn transient_noise_moment(&mut self,h:f64,stop:f64,low:f64,high:f64,out:usize,reference:usize,seeds:&[u64],sources:Option<&str>,common_draws:bool) -> Result<crate::run::Table> {
         use crate::sparse::StepFactor;
         struct Frame { factor:StepFactor, charge:Vec<f64>, density:Vec<[f64;3]> }
         let count=(stop/h).round();
@@ -297,7 +299,7 @@ impl Engine {
             for (frame,response) in frames.iter().zip(&projection) {
                 for (&(k,white,flicker),&z) in selected.iter().zip(response) {
                     let [sw,sf,alpha]=frame.density[k];
-                    sample+=z*rng.current(k,if white {sw} else {0.},if flicker {sf} else {0.},alpha,h);
+                    sample+=z*rng.current(k,if white {sw} else {0.},if flicker {sf} else {0.},alpha,h,(common_draws && white,common_draws && flicker));
                 }
             }
             sample

@@ -334,7 +334,10 @@ Its `white(device:kind)` and `flicker(device:kind)` results include finite
 record startup. Pass `seeds` and `source` to get the linearized voltage
 perturbation for each corresponding nonlinear noise draw in `meta["samples"]`.
 The initial capacitor voltages are deterministic and the initial flicker
-states have stationary variance.
+states have stationary variance. Set `common_draws=True` in both calls
+to keep each selected Gaussian innovation at the same step even if a
+density crosses zero in only one of the trajectories. A `/white` or
+`/flicker` selection limits which innovations the pair needs to draw.
 
 `examples/transient_noise.py` compares ensembles with closed forms and with
 the periodic analyses. Each figure is a mean over runs with its standard

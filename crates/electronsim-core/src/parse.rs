@@ -1519,10 +1519,11 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             let uic=pos.last().is_some_and(|s| s=="uic");
             anyhow::ensure!(pos.len()==3+usize::from(uic),".trannoise step stop [uic] [seed=N] [fmin=Hz] [fmax=Hz] [tstart=s]");
             let mut o=crate::transient_noise::TransientNoise {tstep:value(&pos[1],scope)?,tstop:value(&pos[2],scope)?,
-                tstart:0.,uic,seed:1,fmin:None,fmax:None,source:None};
+                tstart:0.,uic,seed:1,fmin:None,fmax:None,source:None,common_draws:false};
             for (k,v) in pairs {
                 match k.as_str() {
                     "source" => o.source=Some(v),
+                    "common_draws" => o.common_draws=match v.as_str() {"1"|"true"=>true,"0"|"false"=>false,_=>bail!("common_draws must be true or false")},
                     "seed" => o.seed=v.parse().context("noise seed must be an unsigned integer")?,
                     "fmin" => o.fmin=Some(value(&v,scope)?), "fmax" => o.fmax=Some(value(&v,scope)?),
                     "tstart" => o.tstart=value(&v,scope)?, _ => bail!("unknown transient-noise option {k}"),

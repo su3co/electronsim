@@ -754,3 +754,14 @@ def test_linear_transient_and_its_adjoint_use_the_same_white_noise_draws():
     ref = c.transient_noise_moment("a", h, stop, fmin=1e4, reference="b", seeds=[9, 10], source=group)
     actual = c.noise_ensemble(2, h, stop, fmin=1e4, signals=["v(a)", "v(b)"], seed=9, source=group)
     assert np.allclose(ref.meta["samples"], actual["v(a)"][:, -1]-actual["v(b)"][:, -1], rtol=1e-11, atol=1e-18)
+
+
+def test_common_noise_draws_keep_a_quiet_generator_from_shifting_the_other_sources():
+    net = "D1 a 0 junction\n.model junction d(is=1e-14)\nVbias a 0 {}\nRload b 0 2k\nC2 b 0 2p"
+    on, off = [es.Circuit(net.format(bias)) for bias in (.4, 0.)]
+    args = dict(fmin=1e4, seed=12, source=["d1:shot/white", "rload:thermal/white"])
+    a, b = [c.transient_noise(1e-10, 2e-8, common_draws=True, **args) for c in (on, off)]
+    assert np.array_equal(a["v(b)"], b["v(b)"])
+    assert np.std(a["i(vbias)"]) > np.std(b["i(vbias)"])
+    a, b = [c.transient_noise(1e-10, 2e-8, **args) for c in (on, off)]
+    assert not np.array_equal(a["v(b)"], b["v(b)"])
