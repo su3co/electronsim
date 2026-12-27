@@ -6,9 +6,10 @@
 //! matrix), written so that the same expressions run in the GPU kernels.
 
 pub mod cryo_ekv;
+pub mod mos_levels;
 
 use crate::dual::Dual;
-use crate::circuit::{BjtModel, CHARGE, DiodeModel, EPS_OX, K_OVER_Q, MosModel};
+use crate::circuit::{BjtModel, CHARGE, DiodeModel, EPS_OX, FetModel, K_OVER_Q, MosModel, silicon_gap};
 
 /// Largest exponent passed to `exp`.
 pub const MAX_EXP: f64 = 709.0;
@@ -109,6 +110,51 @@ pub fn is_at(is: f64, temp_c: f64, tnom_c: f64, eg: f64, xti: f64, n: f64) -> f6
     }
     let ratio = t / tn;
     is * (ratio.powf(xti / n) * ((ratio - 1.0) * eg / (n * K_OVER_Q * t)).exp())
+}
+
+/// The temperature (K) at which SPICE's junction formulas are anchored.
+const REFTEMP: f64 = 300.15;
+
+/// The term `pbfact = -2 vt (1.5 ln(T / 300.15) + q arg)` of SPICE's
+/// built-in potentials at `t` kelvin, with `q arg = -eg(T) / (2 vt) +
+/// 1.1150877 / (2 vt(300.15))`.
+fn pbfact(t: f64) -> f64 {
+    pbfact_of(t, silicon_gap(t))
+}
+
+/// [`pbfact`] with the energy gap `eg` (eV) at `t` given.
+fn pbfact_of(t: f64, eg: f64) -> f64 {
+    let vt = K_OVER_Q * t;
+    -2.0 * vt * (1.5 * (t / REFTEMP).ln() - eg / (2.0 * vt) + 1.1150877 / (2.0 * K_OVER_Q * REFTEMP))
+}
+
+/// A potential that follows the energy gap (a junction's built-in
+/// potential, the surface potential of a MOSFET) at `t` kelvin, from its
+/// value at `tnom`: `pb(T) = (T / Tnom) (pb - pbfact(Tnom)) + pbfact(T)`.
+pub fn potential_at(pb: f64, t: f64, tnom: f64) -> f64 {
+    if (t - tnom).abs() < 1e-9 {
+        return pb;
+    }
+    t / tnom * (pb - pbfact(tnom)) + pbfact(t)
+}
+
+/// Built-in potential of a junction at `t` kelvin and the factor on its
+/// zero-bias capacitance, from the potential `pb` and the grading `mj` at
+/// `tnom` (SPICE: the capacitance carries `1 + mj (4e-4 (T - 300.15) -
+/// (pb(T) - pb0) / pb0)`, with `pb0` the potential referred to 300.15 K).
+pub fn junction_at(pb: f64, mj: f64, t: f64, tnom: f64) -> (f64, f64) {
+    junction_with_gap(pb, mj, t, tnom, silicon_gap(t), silicon_gap(tnom))
+}
+
+/// [`junction_at`] with the energy gaps (eV) at `t` and at `tnom` given.
+pub fn junction_with_gap(pb: f64, mj: f64, t: f64, tnom: f64, eg: f64, egnom: f64) -> (f64, f64) {
+    if (t - tnom).abs() < 1e-9 {
+        return (pb, 1.0);
+    }
+    let pbo = (pb - pbfact_of(tnom, egnom)) * REFTEMP / tnom;
+    let pbt = t / REFTEMP * pbo + pbfact_of(t, eg);
+    let factor = |temp: f64, p: f64| 1.0 + mj * (4e-4 * (temp - REFTEMP) - (p - pbo) / pbo);
+    (pbt, factor(t, pbt) / factor(tnom, pb))
 }
 
 /// Current and conductance of a p-n junction with saturation current `is`
@@ -214,11 +260,33 @@ impl DiodeOp {
     pub fn new(m: &DiodeModel, area: f64, temp: f64, tnom: f64) -> DiodeOp {
         let tn = if m.tnom.is_nan() { tnom } else { m.tnom };
         let vt = thermal_voltage(temp);
-        let is = is_at(m.is, temp, tn, m.eg, m.xti, m.n) * area;
+        // temperature coefficients of the card (ngspice, `diotemp.c`)
+        let dt = temp - tn;
+        let poly = |c1: f64, c2: f64| 1.0 + c1 * dt + c2 * dt * dt;
+        let (tk, tnk) = (temp + 273.15, tn + 273.15);
+        let grading = (m.m * poly(m.tm1, m.tm2)).min(0.9);
+        // the energy gap of the card (`tlev=2`), or silicon's
+        let gap = |t: f64| if m.tlev == 2.0 { m.eg - m.gap1 * t * t / (t + m.gap2) } else { silicon_gap(t) };
+        let ((vj, cfac), (php, cfacsw)) = if m.tlevc == 0.0 {
+            (junction_with_gap(m.vj, grading, tk, tnk, gap(tk), gap(tnk)), junction_with_gap(m.php, m.mjsw, tk, tnk, gap(tk), gap(tnk)))
+        } else {
+            ((m.vj - m.tpb * dt, 1.0 + m.cta * dt), (m.php - m.tphp * dt, 1.0 + m.ctp * dt))
+        };
+        let bv = if m.bv > 0.0 { if m.tlev == 0.0 { m.bv - m.tcv * dt } else { m.bv * (1.0 - m.tcv * dt) } } else { m.bv };
+        let m = &DiodeModel { m: grading, vj, php, bv, cjo: m.cjo * cfac, cjsw: m.cjsw * cfacsw, tt: m.tt * poly(m.ttt1, m.ttt2), rs: m.rs * poly(m.trs1, m.trs2), ..m.clone() };
+        // a saturation current at the device temperature: with the constant gap of the card, or
+        // (`tlev=2`) with a gap that follows the temperature
+        let sat = |is: f64, n: f64| {
+            if m.tlev != 2.0 || dt.abs() < 1e-9 {
+                return is_at(is, temp, tn, m.eg, m.xti, n);
+            }
+            is * (gap(tnk) / (n * K_OVER_Q * tnk) - gap(tk) / (n * vt) + m.xti / n * (tk / tnk).ln()).exp()
+        };
+        let is = sat(m.is, m.n) * area;
         let vte = m.n * vt;
         let ns = if m.ns.is_nan() { m.n } else { m.ns };
-        let (isw, vtesw) = (is_at(m.jsw, temp, tn, m.eg, m.xti, ns) * m.pj, ns * vt);
-        let (isr, vter) = (is_at(m.isr, temp, tn, m.eg, m.xti, m.nr) * area, m.nr * vt);
+        let (isw, vtesw) = (sat(m.jsw, ns) * m.pj, ns * vt);
+        let (isr, vter) = (sat(m.isr, m.nr) * area, m.nr * vt);
         // the voltage where the current takes off, and the slope a step is limited by: those of the
         // exponential that gets there first (a side wall with a smaller emission coefficient than the bottom)
         let (mut vc, mut vlim) = (f64::INFINITY, vte);
@@ -299,21 +367,27 @@ impl DiodeOp {
         let df = -self.m * u / self.vj * t1.powf(self.m / 2.0 - 1.0);
         (r * f, gr * f + r * df)
     }
+    /// The breakdown exponential of SPICE below `-3 n vt`: `-is exp(-(bvt +
+    /// v) / (nbv vt))`.
+    ///
+    /// A broad breakdown (a large `nbv`) starts from a voltage `bvt` inside
+    /// `-3 n vt`, where the exponential already exceeds the reverse
+    /// saturation current by orders of magnitude: SPICE's current jumps
+    /// there, and with it the stored diffusion charge. The jump is taken
+    /// out over the next `3 n vt` (a cubic step, so that the current stays
+    /// continuous and rising); beyond them the current is SPICE's, which is
+    /// what a card's leakage below the breakdown voltage was fitted with.
     fn breakdown(&self, v:f64, is:f64, vte:f64) -> (f64,f64) {
-        let knee=3.*vte;
-        if self.bvt<knee && self.bv>knee {
-            // A broad breakdown exponential can already exceed the reverse
-            // saturation current at the forward/reverse branch boundary.
-            // Match its offset and amplitude at -3 n Vt and -BV. A jump in
-            // current here would also be a jump in stored diffusion charge.
-            let start=junction(-knee,is,vte).0;
-            let end=-is*((self.bv-self.bvt)/self.vtebrk).min(MAX_EXP).exp();
-            let amplitude=(end-start)/-((knee-self.bv)/self.vtebrk).exp_m1();
-            let exp=((-self.bv-v)/self.vtebrk).min(MAX_EXP).exp();
-            return (start-amplitude*exp*((v+knee)/self.vtebrk).exp_m1(), -amplitude*exp/self.vtebrk);
-        }
         let exp=(-(self.bvt+v)/self.vtebrk).min(MAX_EXP).exp();
-        (-is*exp,is*exp/self.vtebrk)
+        let (mut i,mut g)=(-is*exp,is*exp/self.vtebrk);
+        let knee=3.*vte;
+        let s=2.+v/knee; // 1 at -3 n vt, 0 at -6 n vt
+        if self.bvt<knee && s>0. {
+            let jump=-is*((knee-self.bvt)/self.vtebrk).min(MAX_EXP).exp()-junction(-knee,is,vte).0;
+            i-=jump*s*s*(3.-2.*s);
+            g-=jump*6.*s*(1.-s)/knee;
+        }
+        (i,g)
     }
     /// Current and conductance at the junction voltage `v`, gmin included.
     #[inline]
@@ -401,10 +475,15 @@ pub struct BjtOp {
     pub bf: f64,
     pub br: f64,
     pub cje: f64,
+    /// The base-collector capacitance at the internal base (the fraction `xcjc`).
     pub cjc: f64,
+    /// The rest of it, between the external base and the internal collector.
+    pub cjx: f64,
     pub cjs: f64,
     pub ikf: f64,
     pub ikr: f64,
+    /// The current at which the transit time has risen half-way (`itf` of this area; 0: none).
+    pub itf: f64,
     pub gb: f64,
     pub ge: f64,
     pub gc: f64,
@@ -439,6 +518,10 @@ impl BjtOp {
         let is = is_at(m.is, temp, tn, m.eg, m.xti, 1.0) * area;
         let ratio = (temp + 273.15) / (tn + 273.15);
         let bfac = ratio.powf(m.xtb);
+        // the junction potentials and their capacitances at the device temperature
+        let at = |pb: f64, mj: f64| junction_at(pb, mj, temp + 273.15, tn + 273.15);
+        let ((vje, fe), (vjc, fc), (vjs, fs)) = (at(m.vje, m.mje), at(m.vjc, m.mjc), at(m.vjs, m.mjs));
+        let m = &BjtModel { vje, vjc, vjs, ..m.clone() };
         BjtOp {
             polarity: m.polarity,
             is,
@@ -448,11 +531,13 @@ impl BjtOp {
             isc: is_at(m.isc, temp, tn, m.eg, m.xti, m.nc) / bfac * area,
             bf: m.bf * bfac,
             br: m.br * bfac,
-            cje: m.cje * area,
-            cjc: m.cjc * area,
-            cjs: m.cjs * area,
+            cje: m.cje * area * fe,
+            cjc: m.cjc * area * fc * m.xcjc,
+            cjx: m.cjc * area * fc * (1.0 - m.xcjc),
+            cjs: m.cjs * area * fs,
             ikf: m.ikf * area,
             ikr: m.ikr * area,
+            itf: m.itf * area,
             gb: if m.rb > 0.0 { area / m.rb } else { 0.0 },
             ge: if m.re > 0.0 { area / m.re } else { 0.0 },
             gc: if m.rc > 0.0 { area / m.rc } else { 0.0 },
@@ -496,16 +581,190 @@ impl BjtOp {
         // charges: diffusion (transit times) and depletion
         let (qje, cje) = depletion(vbe, self.cje, m.vje, m.mje, m.fc);
         let (qjc, cjc) = depletion(vbc, self.cjc, m.vjc, m.mjc, m.fc);
-        e.qbe = m.tf * cbe / qb + qje;
-        e.cbe_dvbe = m.tf * (gbe - cbe * dqb_dvbe / qb) / qb + cje;
-        e.cbe_dvbc = -m.tf * cbe * dqb_dvbc / (qb * qb);
+        // The transit time rises with the current and with the base-collector voltage (SPICE's `xtf`, `itf`,
+        // `vtf`): the stored charge is `tf (1 + x) If / qb`, `x = xtf (If / (If + itf))^2 exp(vbc / (1.44 vtf))`,
+        // for a forward-biased emitter junction.
+        let (mut x, mut dx_dvbe, mut x_dvbc) = (0.0, 0.0, 0.0);
+        if m.xtf != 0.0 && vbe > 0.0 {
+            let ovtf = if m.vtf != 0.0 { 1.0 / (1.44 * m.vtf) } else { 0.0 };
+            x = m.xtf * (vbc * ovtf).exp();
+            // (the derivative of `If x` in `If`, less 1)
+            dx_dvbe = x;
+            if self.itf != 0.0 {
+                let part = cbe / (cbe + self.itf);
+                x *= part * part;
+                dx_dvbe = x * (3.0 - 2.0 * part);
+            }
+            x_dvbc = cbe * x * ovtf;
+        }
+        let stored = cbe * (1.0 + x) / qb;
+        e.qbe = m.tf * stored + qje;
+        e.cbe_dvbe = m.tf * (gbe * (1.0 + dx_dvbe) - stored * dqb_dvbe) / qb + cje;
+        e.cbe_dvbc = m.tf * (x_dvbc - stored * dqb_dvbc) / qb;
         e.qbc = m.tr * cbc + qjc;
         e.cbc = m.tr * gbc + cjc;
         e
     }
 }
 
-/// A MOSFET prepared for a geometry and a temperature (level 1).
+/// A JFET or a MESFET at its temperature and area. Voltages are in the frame
+/// of the channel type (those of a p-channel are reversed by the caller).
+#[derive(Clone, Debug)]
+pub struct FetOp {
+    pub m: FetModel,
+    pub polarity: f64,
+    pub vto: f64,
+    pub beta: f64,
+    /// Saturation current of each gate junction and its emission voltage `n vt`.
+    pub is: f64,
+    pub vte: f64,
+    pub vcrit: f64,
+    pub cgs: f64,
+    pub cgd: f64,
+    pub pb: f64,
+    /// JFET: the slope of the doping tail, `(1 - b) / (pb - vto)`.
+    pub bfac: f64,
+    pub gd: f64,
+    pub gs: f64,
+}
+
+/// Currents, conductances and gate charges of a FET at one bias.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FetEval {
+    /// Channel current from drain to source and its derivatives in `vgs` (at
+    /// constant `vds`) and in `vds`.
+    pub id: f64,
+    pub gm: f64,
+    pub gds: f64,
+    pub igs: f64,
+    pub ggs: f64,
+    pub igd: f64,
+    pub ggd: f64,
+    /// Gate-source and gate-drain charges (JFET) and capacitances.
+    pub qgs: f64,
+    pub cgs: f64,
+    pub qgd: f64,
+    pub cgd: f64,
+    /// Conductance of the channel's thermal noise (times `4 k T`).
+    pub noise: f64,
+}
+
+impl FetOp {
+    pub fn new(m: &FetModel, area: f64, temp: f64, tnom: f64) -> FetOp {
+        let (t, tn) = (temp + 273.15, m.tnom.unwrap_or(tnom) + 273.15);
+        let (gd, gs) = (if m.rd > 0.0 { area / m.rd } else { 0.0 }, if m.rs > 0.0 { area / m.rs } else { 0.0 });
+        let mut op = FetOp { m: m.clone(), polarity: m.polarity, vto: m.vto, beta: m.beta * area, is: m.is * area, vte: K_OVER_Q * REFTEMP, vcrit: 0.0, cgs: m.cgs * area, cgd: m.cgd * area, pb: m.pb, bfac: 0.0, gd, gs };
+        if m.mesfet {
+            // (the MESFET of SPICE does not follow the temperature: its junctions are at 300.15 K)
+            op.vcrit = op.vte * (op.vte / (std::f64::consts::SQRT_2 * m.is)).ln();
+            return op;
+        }
+        let vt = K_OVER_Q * t;
+        let ratio = t / tn - 1.0;
+        op.vte = m.n * vt;
+        let is = m.is * (ratio * m.eg / op.vte).exp() * m.xti.map_or(1.0, |x| (ratio + 1.0).powf(x));
+        op.is = is * area;
+        op.vcrit = vt * (vt / (std::f64::consts::SQRT_2 * is)).ln();
+        let (pb, factor) = junction_at(m.pb, 0.5, t, tn);
+        op.pb = pb;
+        op.cgs *= factor;
+        op.cgd *= factor;
+        op.vto = m.vto + m.vtotc.unwrap_or(-m.tcv) * (t - tn);
+        op.beta *= match m.betatce {
+            Some(c) => 1.01f64.powf(c * (t - tn)),
+            None => (t / tn).powf(m.bex),
+        };
+        op.bfac = (1.0 - m.b) / (m.pb - m.vto);
+        op
+    }
+
+    /// Channel current for `vds >= 0` and its derivatives in the gate voltage and in `vds`.
+    fn channel(&self, vg: f64, vds: f64) -> (f64, f64, f64) {
+        let m = &self.m;
+        let vgst = vg - self.vto;
+        if vgst <= 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let betap = self.beta * (1.0 + m.lambda * vds);
+        if m.mesfet {
+            // Statz et al.: beta vgst^2 / (1 + b vgst), times 1 - (1 - alpha vds / 3)^3 below the knee
+            let denom = 1.0 + m.b * vgst;
+            let (sat, gm) = (vgst * vgst / denom, vgst * (1.0 + denom) / (denom * denom));
+            if vds >= 3.0 / m.alpha {
+                return (betap * sat, betap * gm, m.lambda * self.beta * sat);
+            }
+            let a = 1.0 - m.alpha * vds / 3.0;
+            let knee = 1.0 - a * a * a;
+            return (betap * sat * knee, betap * gm * knee, self.beta * sat * (m.alpha * a * a * (1.0 + m.lambda * vds) + knee * m.lambda));
+        }
+        // Shichman and Hodges with the doping tail of Parker and Skellern (`b = 1`: the square law)
+        if vgst >= vds {
+            let apart = 2.0 * m.b + 3.0 * self.bfac * (vgst - vds);
+            let cpart = vds * (vds * (self.bfac * vds - m.b) + vgst * apart);
+            (betap * cpart, betap * vds * (apart + 3.0 * self.bfac * vgst), betap * (vgst - vds) * apart + self.beta * m.lambda * cpart)
+        } else {
+            let tail = vgst * self.bfac;
+            let cpart = vgst * vgst * (m.b + tail);
+            (betap * cpart, betap * vgst * (2.0 * m.b + 3.0 * tail), m.lambda * self.beta * cpart)
+        }
+    }
+
+    /// The device at gate-source and gate-drain voltages (`gmin` across each junction).
+    pub fn eval(&self, vgs: f64, vgd: f64, gmin: f64) -> FetEval {
+        let m = &self.m;
+        let mut e = FetEval::default();
+        let (i, g) = junction(vgs, self.is, self.vte);
+        (e.igs, e.ggs) = (i + gmin * vgs, g + gmin);
+        let (i, g) = junction(vgd, self.is, self.vte);
+        (e.igd, e.ggd) = (i + gmin * vgd, g + gmin);
+        // the channel is symmetric: with the drain below the source the two change places
+        let vds = vgs - vgd;
+        let (current, gate, drain) = if vds >= 0.0 { self.channel(vgs, vds) } else { self.channel(vgd, -vds) };
+        (e.id, e.gm, e.gds) = if vds >= 0.0 { (current, gate, drain) } else { (-current, -gate, gate + drain) };
+        // Thermal noise of the channel, in the frame of the conducting direction.
+        let vgst = vgs.max(vgd) - self.vto;
+        e.noise = match m.nlev {
+            // ngspice's nlev = 3 (its `beta` is half the square-law gain factor of a JFET)
+            Some(3) if vgst > 0.0 => {
+                let a = if vgst >= vds.abs() { 1.0 - vds.abs() / vgst } else { 0.0 };
+                2.0 / 3.0 * self.beta * vgst * (1.0 + a + a * a) / (1.0 + a) * m.gdsnoi
+            }
+            Some(3) => 0.0,
+            Some(_) => 2.0 / 3.0 * gate,
+            // (2/3) gm in saturation and the channel conductance at zero drain voltage (Nyquist); between
+            // them as in a long channel, where the factor on the conductance is (2/3) (1 + 2 a) / (1 + a)
+            // with a = gch / (gm + gch). The output conductance of `lambda` is no channel conductance.
+            None => {
+                let gch = (drain - m.lambda * current / (1.0 + m.lambda * vds.abs())).max(0.0);
+                let a = if gate + gch > 0.0 { gch / (gate + gch) } else { 0.0 };
+                2.0 / 3.0 * (gate + gch * (1.0 + 2.0 * a) / (1.0 + a))
+            }
+        };
+        if m.mesfet {
+            (e.cgs, e.cgd) = self.statz(vgs, vgd);
+        } else {
+            (e.qgs, e.cgs) = depletion(vgs, self.cgs, self.pb, 0.5, m.fc);
+            (e.qgd, e.cgd) = depletion(vgd, self.cgd, self.pb, 0.5, m.fc);
+        }
+        e
+    }
+
+    /// Gate-source and gate-drain capacitances of the MESFET (Statz et al.): the derivatives of one gate
+    /// charge, a depletion charge on the larger of the two voltages and `cgd` times the smaller one, with
+    /// smooth changes of side (over `1 / alpha`) and at the threshold (over 0.2 V).
+    fn statz(&self, vgs: f64, vgd: f64) -> (f64, f64) {
+        let (width, vmax) = (1.0 / self.m.alpha, 0.5);
+        let root = ((vgs - vgd) * (vgs - vgd) + width * width).sqrt();
+        let upper = 0.5 * (vgs + vgd + root);
+        let above = ((upper - self.vto) * (upper - self.vto) + 0.04).sqrt();
+        let v = (0.5 * (upper + self.vto + above)).min(vmax);
+        let depletion = self.cgs / (1.0 - v / self.pb).sqrt() * 0.5 * (1.0 + (upper - self.vto) / above);
+        let side = (vgs - vgd) / root;
+        (depletion * 0.5 * (1.0 + side) + self.cgd * 0.5 * (1.0 - side), depletion * 0.5 * (1.0 - side) + self.cgd * 0.5 * (1.0 + side))
+    }
+}
+
+/// A MOSFET prepared for a geometry and a temperature (levels 1, 2 and 3).
 #[derive(Clone, Debug)]
 pub struct MosOp {
     pub nlev:u8,
@@ -542,6 +801,12 @@ pub struct MosOp {
     pub af: f64,
     pub leff: f64,
     pub coxa: f64,
+    /// Factor on the channel thermal noise of `nlev=3`.
+    pub gdsnoi: f64,
+    /// The card names its noise selector.
+    pub nlev_given: bool,
+    /// The channel of level 2 or 3 (`None`: level 1).
+    pub levels: Option<Box<mos_levels::Levels>>,
 }
 
 /// Drain current of the channel (normalised frame, drain to source) and its
@@ -555,6 +820,9 @@ pub struct MosEval {
     /// Threshold and saturation voltage of the mode in use.
     pub von: f64,
     pub vdsat: f64,
+    /// Its gate overdrive and its bulk voltage (against the conducting source).
+    pub vgst: f64,
+    pub vbs: f64,
     /// True when source and drain are exchanged (`vds < 0`).
     pub reversed: bool,
 }
@@ -564,19 +832,35 @@ impl MosOp {
     pub fn new(m: &MosModel, w: f64, l: f64, ad: f64, as_: f64, pd: f64, ps: f64, mult: f64, temp: f64, tnom: f64) -> MosOp {
         let tn = if m.tnom.is_nan() { tnom } else { m.tnom };
         let vt = thermal_voltage(temp);
-        let ratio = (temp + 273.15) / (tn + 273.15);
+        let (tk, tnk) = (temp + 273.15, tn + 273.15);
+        let ratio = tk / tnk;
+        // (what the masks add and the width that is lost are parameters of level 3)
+        let width = w - 2.0 * m.short.wd;
+        let (w, l) = (width + m.short.xw, l + m.short.xl);
         let leff = (l - 2.0 * m.ld).max(1e-12);
-        let kp = m.kp / (ratio * ratio.sqrt());
+        let (vto, kp, gamma, phi) = m.electrical(tn);
+        let vto = vto + m.short.delvto;
+        let kp = kp / (ratio * ratio.sqrt());
         let coxa = if m.tox > 0.0 { EPS_OX / m.tox } else { 0.0 };
-        let sat = |area: f64| if m.js > 0.0 && area > 0.0 { m.js * area } else { m.is };
+        // SPICE level 1 over temperature (ngspice, `mos1temp.c`): the surface potential follows the
+        // energy gap as a junction potential does, and the threshold moves with half the change of
+        // the gap (signed with the channel type) and half that of the surface potential
+        let tphi = potential_at(phi, tk, tnk);
+        let shift = if (tk - tnk).abs() < 1e-9 { 0.0 } else { m.polarity * 0.5 * (silicon_gap(tnk) - silicon_gap(tk)) + 0.5 * (tphi - phi) };
+        let vbi = vto * m.polarity - gamma * phi.sqrt() + shift;
+        // the junctions: saturation current with the gap, potential and capacitances as SPICE's junctions
+        let leak = if (tk - tnk).abs() < 1e-9 { 1.0 } else { (-silicon_gap(tk) / vt + silicon_gap(tnk) / (K_OVER_Q * tnk)).exp() };
+        let sat = |area: f64| if m.js > 0.0 && area > 0.0 { m.js * area } else { m.is } * leak;
+        let (pb, cfac) = junction_at(m.pb, m.mj, tk, tnk);
+        let cfacsw = junction_at(m.pb, m.mjsw, tk, tnk).1;
         MosOp {
             polarity: m.polarity,
-            beta: kp * w / leff * mult, nlev:m.nlev, width:w, mult,
-            vto: m.vto,
-            gamma: m.gamma,
-            phi: m.phi,
+            beta: kp * w / leff * mult, nlev:m.nlev, width, mult,
+            vto: (vbi + gamma * tphi.sqrt()) * m.polarity,
+            gamma,
+            phi: tphi,
             lambda: m.lambda,
-            vbi: m.vto * m.polarity - m.gamma * m.phi.sqrt(),
+            vbi,
             vt,
             conserved_charge: m.conserved_charge,
             cox: coxa * w * leff * mult,
@@ -585,11 +869,11 @@ impl MosOp {
             cgbo: m.cgbo * leff * mult,
             isd: sat(ad) * mult,
             iss: sat(as_) * mult,
-            cbd: if m.cbd > 0.0 { m.cbd } else { m.cj * ad } * mult,
-            cbs: if m.cbs > 0.0 { m.cbs } else { m.cj * as_ } * mult,
-            cbdsw: m.cjsw * pd * mult,
-            cbssw: m.cjsw * ps * mult,
-            pb: m.pb,
+            cbd: if m.cbd > 0.0 { m.cbd } else { m.cj * ad } * mult * cfac,
+            cbs: if m.cbs > 0.0 { m.cbs } else { m.cj * as_ } * mult * cfac,
+            cbdsw: m.cjsw * pd * mult * cfacsw,
+            cbssw: m.cjsw * ps * mult * cfacsw,
+            pb,
             mj: m.mj,
             mjsw: m.mjsw,
             fc: m.fc,
@@ -599,14 +883,42 @@ impl MosOp {
             af: m.af,
             leff,
             coxa,
+            gdsnoi: m.gdsnoi,
+            nlev_given: m.nlev_given,
+            levels: (m.level != 1.0).then(|| Box::new(mos_levels::Levels::new(m, w, leff, vt, ratio, pb))),
         }
     }
 
     /// Channel noise conductance and flicker PSD at 1 Hz with its frequency exponent.
+    ///
+    /// Thermal noise: selectors 0 to 2 give SPICE's `(2/3) |gm|`, which is
+    /// right in saturation and vanishes with the drain voltage, where the
+    /// channel is a conductance `gds` in equilibrium. Selector 3 is
+    /// ngspice's `(2/3) beta vov (1 + a + a^2) / (1 + a)` with `a = 1 -
+    /// |vds| / vdsat` (0 in saturation): the conductance `beta vov` at zero
+    /// drain voltage, and `(2/3) beta vov` in saturation, which is `(2/3)
+    /// gm` less the channel-length modulation. A card without a selector
+    /// gets that expression with the `beta (1 + lambda |vds|)` of the drain
+    /// current: `gds` at zero drain voltage and `(2/3) gm` in saturation.
+    ///
+    /// Levels 2 and 3 have the same selectors (ngspice, `mos2noi.c`,
+    /// `mos3noi.c`: the overdrive `vgs - von` in the place of `vov`). Without
+    /// one, the noise is `(2/3) (gm + g (1 + 2 a) / (1 + a))` with `a = g /
+    /// (gm + g)`, where `g` is the channel conductance `gds` less the part
+    /// `|vds| / vdsat` of its value at `vdsat`, and none in saturation: the
+    /// same two limits, and between them the long-channel law of level 1.
     pub fn channel_noise(&self, ev:&MosEval, vd:f64) -> (f64,f64,f64) {
-        let thermal=if self.nlev<3 {2./3.*ev.gm.abs()} else if ev.vdsat>0. {
+        let thermal=if self.nlev<3 {2./3.*ev.gm.abs()} else if self.levels.is_some() && !self.nlev_given {
+            let gm=ev.gm.abs();
+            let gds=if ev.reversed {ev.gds+ev.gm+ev.gmbs} else {ev.gds};
+            let end=self.forward(ev.vgst+ev.von,ev.vdsat,ev.vbs).2;
+            let g=if vd.abs()<ev.vdsat {(gds-end*vd.abs()/ev.vdsat).max(0.)} else {0.};
+            let a=if gm+g>0. {g/(gm+g)} else {0.};
+            2./3.*(gm+g*(1.+2.*a)/(1.+a))
+        } else if ev.vgst>0. && ev.vdsat>0. {
             let alpha=(1.-vd.abs()/ev.vdsat).max(0.);
-            (2./3.)*self.beta*ev.vdsat*(1.+alpha+alpha*alpha)/(1.+alpha)
+            let beta=if self.nlev_given {self.beta} else {self.beta*(1.+self.lambda*vd.abs())};
+            (2./3.)*beta*ev.vgst*(1.+alpha+alpha*alpha)/(1.+alpha)*self.gdsnoi
         } else {0.};
         let cox=if self.coxa>0. {self.coxa} else {EPS_OX/1e-7};
         let (flicker,exponent)=if self.nlev<2 {
@@ -621,6 +933,10 @@ impl MosOp {
     /// Channel current in the normalised frame for `vds >= 0`.
     #[inline]
     fn forward(&self, vgs: f64, vds: f64, vbs: f64) -> (f64, f64, f64, f64, f64, f64) {
+        if let Some(levels) = &self.levels {
+            let c = levels.channel(self.beta, self.vbi, self.gamma, self.phi, vgs, vds, vbs);
+            return (c.id.v, c.id.d[0], c.id.d[1], c.id.d[2], c.von, c.vdsat);
+        }
         // sqrt(phi - vbs), continued linearly for a forward-biased bulk
         let (sarg, dsarg) = if vbs <= 0.0 {
             let s = (self.phi - vbs).sqrt();
@@ -655,11 +971,11 @@ impl MosOp {
     pub fn eval(&self, vgs: f64, vds: f64, vbs: f64) -> MosEval {
         if vds >= 0.0 {
             let (ids, gm, gds, gmbs, von, vdsat) = self.forward(vgs, vds, vbs);
-            MosEval { ids, gm, gds, gmbs, von, vdsat, reversed: false }
+            MosEval { ids, gm, gds, gmbs, von, vdsat, vgst: vgs - von, vbs, reversed: false }
         } else {
             // source and drain exchanged: i(d->s) = -f(vgd, -vds, vbd)
             let (i, gm, gds, gmbs, von, vdsat) = self.forward(vgs - vds, -vds, vbs - vds);
-            MosEval { ids: -i, gm: -gm, gds: gm + gds + gmbs, gmbs: -gmbs, von, vdsat, reversed: true }
+            MosEval { ids: -i, gm: -gm, gds: gm + gds + gmbs, gmbs: -gmbs, von, vdsat, vgst: vgs - vds - von, vbs: vbs - vds, reversed: true }
         }
     }
 
@@ -697,24 +1013,40 @@ impl MosOp {
 
     /// Half the Meyer gate capacitances `(cgs, cgd, cgb)` for the gate
     /// overdrive `vgst = vgs - von`, `vds >= 0` and saturation voltage
-    /// `vdsat` (SPICE `qmeyer`): the caller sums two of them (now and the
-    /// previous time point) for the trapezoidal average.
+    /// `vdsat` (ngspice's `DEVqmeyer`): the caller sums two of them (now
+    /// and the previous time point) for the trapezoidal average.
+    ///
+    /// The gate-channel capacitance (which rises from half the surface
+    /// potential below the threshold to `2/3 cox` at it) is divided
+    /// between source and drain by the same weights below the threshold as
+    /// above it, so that the two are equal at `vds = 0` and continuous at
+    /// the threshold; the saturation voltage in the weights is at least
+    /// 25 mV.
     pub fn meyer(&self, vgst: f64, vds: f64, vdsat: f64) -> (f64, f64, f64) {
         let cox = self.cox;
         let phi = self.phi;
+        let vdsat = vdsat.max(0.025);
+        // half the gate-channel capacitance `c` (of a saturated channel) to the source and to the drain
+        let divide = |c: f64| {
+            if vdsat <= vds {
+                (c, 0.0)
+            } else {
+                let vddif = 2.0 * vdsat - vds;
+                let vddif1 = vdsat - vds;
+                let vddif2 = vddif * vddif;
+                (c * (1.0 - vddif1 * vddif1 / vddif2), c * (1.0 - vdsat * vdsat / vddif2))
+            }
+        };
         if vgst <= -phi {
             (0.0, 0.0, cox / 2.0)
         } else if vgst <= -phi / 2.0 {
             (0.0, 0.0, -vgst * cox / (2.0 * phi))
         } else if vgst <= 0.0 {
-            (vgst * cox / (1.5 * phi) + cox / 3.0, 0.0, -vgst * cox / (2.0 * phi))
-        } else if vdsat <= vds {
-            (cox / 3.0, 0.0, 0.0)
+            let (cgs, cgd) = divide(vgst * cox / (1.5 * phi) + cox / 3.0);
+            (cgs, cgd, -vgst * cox / (2.0 * phi))
         } else {
-            let vddif = 2.0 * vdsat - vds;
-            let vddif1 = vdsat - vds;
-            let vddif2 = vddif * vddif;
-            (cox * (1.0 - vddif1 * vddif1 / vddif2) / 3.0, cox * (1.0 - vdsat * vdsat / vddif2) / 3.0, 0.0)
+            let (cgs, cgd) = divide(cox / 3.0);
+            (cgs, cgd, 0.0)
         }
     }
 
@@ -847,6 +1179,158 @@ mod tests {
         assert!((2.0 * cgs - 2.0 / 3.0 * cox).abs() < 1e-20 && cgd == 0.0 && cgb == 0.0);
         let (cgs, cgd, _) = m.meyer(0.8, 0.0, 0.8);
         assert!((2.0 * cgs - 0.5 * cox).abs() < 1e-20 && (cgs - cgd).abs() < 1e-22);
+    }
+
+    fn params(list: &[(&str, f64)]) -> HashMap<String, f64> {
+        list.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    /// The level-1 MOSFET over temperature against ngspice 45.2 (`ngspice -b` on the deck below with
+    /// `.temp` -40, 27 and 125; `print i(vd) @m1[von] i(vdp) @m2[von]`):
+    ///
+    /// ```text
+    /// Vd d 0 3
+    /// Vg g 0 2
+    /// Vb b 0 -1
+    /// M1 d g 0 b nch w=10u l=1u
+    /// Vdp dp 0 -3
+    /// Vgp gp 0 -2
+    /// M2 dp gp 0 0 pch w=10u l=1u
+    /// .model nch nmos (level=1 vto=0.7 kp=110u gamma=0.45 phi=0.7 lambda=0.04)
+    /// .model pch pmos (level=1 vto=-0.8 kp=40u gamma=0.5 phi=0.65 lambda=0.05)
+    /// ```
+    #[test]
+    fn mos_threshold_and_gain_follow_spice_over_temperature() {
+        let n = MosModel::from_params(&params(&[("vto", 0.7), ("kp", 110e-6), ("gamma", 0.45), ("phi", 0.7), ("lambda", 0.04)]), true);
+        let p = MosModel::from_params(&params(&[("vto", -0.8), ("kp", 40e-6), ("gamma", 0.5), ("phi", 0.65), ("lambda", 0.05)]), false);
+        // temperature, von and id of the n-channel device at vbs = -1 V, von and |id| of the p-channel one
+        let reference = [
+            (-40.0, 9.852506338593e-01, 9.26515487478e-04, -9.16010404025e-01, 3.947593807045e-04),
+            (27.0, 9.102312045279e-01, 7.31559157002e-04, -8.00000000000e-01, 3.312000030100e-04),
+            (125.0, 7.935106661996e-01, 5.86902323948e-04, -6.09142561444e-01, 2.912271939777e-04),
+        ];
+        let close = |got: f64, want: f64| (got - want).abs() <= 2e-7 * want.abs();
+        for (temp, von_n, id_n, von_p, id_p) in reference {
+            // the current of the drain supply: the channel's and the reverse current of the drain
+            // junction (the default `is` of 1e-14 A grows to a nanoampere at 125 C; gmin is 1e-12 S)
+            let op = MosOp::new(&n, 10e-6, 1e-6, 0.0, 0.0, 0.0, 0.0, 1.0, temp, 27.0);
+            let e = op.eval(2.0, 3.0, -1.0);
+            let id = e.ids - op.bulk_diode(-4.0, op.isd, 1e-12).0;
+            assert!(close(e.von, von_n) && close(id, id_n), "nmos at {temp} C: von {} id {id}", e.von);
+            // (the p-channel device in its own frame: the signs of its voltages and of the threshold reversed)
+            let op = MosOp::new(&p, 10e-6, 1e-6, 0.0, 0.0, 0.0, 0.0, 1.0, temp, 27.0);
+            let e = op.eval(2.0, 3.0, 0.0);
+            let id = e.ids - op.bulk_diode(-3.0, op.isd, 1e-12).0;
+            assert!(close(-e.von, von_p) && close(id, id_p) && close(op.vto, von_p), "pmos at {temp} C: von {} id {id}", -e.von);
+        }
+        // the nominal temperature of the card decides, not that of the circuit, and at it nothing moves
+        let hot = MosModel::from_params(&params(&[("vto", 0.7), ("kp", 110e-6), ("gamma", 0.45), ("phi", 0.7), ("tnom", 125.0)]), true);
+        let op = MosOp::new(&hot, 10e-6, 1e-6, 0.0, 0.0, 0.0, 0.0, 1.0, 125.0, 27.0);
+        assert!((op.vto - 0.7).abs() < 1e-15 && op.phi == 0.7 && (op.beta - 110e-6 * 10.0).abs() < 1e-18);
+    }
+
+    /// A level-1 card that gives the process instead of the electrical parameters, against ngspice
+    /// 45.2 (`.temp` -40, 27, 125; `print i(vd) @m2[von] i(vdq) @m3[von]`):
+    ///
+    /// ```text
+    /// Vd d 0 3
+    /// Vg g 0 2
+    /// M2 d g 0 0 nproc w=10u l=1u
+    /// Vdq dq 0 -3
+    /// Vgq gq 0 -2
+    /// M3 dq gq 0 0 pproc w=10u l=1u
+    /// .model nproc nmos (level=1 tox=20n nsub=5e16 u0=600 tpg=1 nss=1e10 lambda=0.04)
+    /// .model pproc pmos (level=1 tox=20n nsub=2e16 u0=250 tpg=-1 nss=2e10 lambda=0.04)
+    /// ```
+    ///
+    /// ngspice's vacuum permittivity is 3e-6 above the CODATA value used here, which moves the oxide
+    /// capacitance, and with it the threshold by a microvolt and the current by a few parts in a million.
+    #[test]
+    fn mos_threshold_from_the_process_parameters() {
+        let n = MosModel::from_params(&params(&[("tox", 20e-9), ("nsub", 5e16), ("u0", 600.0), ("tpg", 1.0), ("nss", 1e10), ("lambda", 0.04)]), true);
+        let p = MosModel::from_params(&params(&[("tox", 20e-9), ("nsub", 2e16), ("u0", 250.0), ("tpg", -1.0), ("nss", 2e10), ("lambda", 0.04)]), false);
+        let reference = [
+            (-40.0, 5.698341480107e-01, 1.73320984330e-03, -1.44340933114e+00, 1.093802597236e-04),
+            (27.0, 4.809861740455e-01, 1.33858945796e-03, -1.34532789689e+00, 1.036001506783e-04),
+            (125.0, 3.362474437636e-01, 1.05108841733e-03, -1.18492222563e+00, 1.051119668933e-04),
+        ];
+        for (temp, von_n, id_n, von_p, id_p) in reference {
+            let e = MosOp::new(&n, 10e-6, 1e-6, 0.0, 0.0, 0.0, 0.0, 1.0, temp, 27.0).eval(2.0, 3.0, 0.0);
+            assert!((e.von - von_n).abs() < 5e-6 && (e.ids / id_n - 1.0).abs() < 2e-5, "nmos at {temp} C: von {} id {}", e.von, e.ids);
+            let e = MosOp::new(&p, 10e-6, 1e-6, 0.0, 0.0, 0.0, 0.0, 1.0, temp, 27.0).eval(2.0, 3.0, 0.0);
+            assert!((-e.von - von_p).abs() < 5e-6 && (e.ids / id_p - 1.0).abs() < 2e-5, "pmos at {temp} C: von {} id {}", -e.von, e.ids);
+        }
+        // what the card gives is kept: only the threshold is derived here
+        let m = MosModel::from_params(&params(&[("tox", 20e-9), ("nsub", 5e16), ("kp", 50e-6), ("gamma", 0.3), ("phi", 0.7)]), true);
+        assert!(m.kp == 50e-6 && m.gamma == 0.3 && m.phi == 0.7 && m.vto != 0.0);
+        // and without an oxide thickness nothing is derived
+        let m = MosModel::from_params(&params(&[("nsub", 5e16)]), true);
+        assert_eq!((m.vto, m.kp, m.gamma, m.phi), (0.0, 2e-5, 0.0, 0.6));
+    }
+
+    /// The bulk junctions of the level-1 MOSFET over temperature against ngspice 45.2: all four
+    /// terminals but the bulk grounded, the bulk at -2 V (`op`, `print i(vb)`; `ac lin 1 1e6 1e6`,
+    /// `print imag(i(vb))/(2*pi*1e6)`), `.temp` -40, 27, 125:
+    ///
+    /// ```text
+    /// Vb b 0 dc -2 ac 1
+    /// M1 0 0 0 b nch w=10u l=1u ad=20p as=30p pd=14u ps=16u
+    /// .model nch nmos (level=1 vto=0.7 kp=110u cj=4e-4 mj=0.45 cjsw=3e-10 mjsw=0.3 pb=0.85 js=1e-4)
+    /// ```
+    #[test]
+    fn mos_bulk_junctions_follow_spice_over_temperature() {
+        let m = MosModel::from_params(&params(&[("vto", 0.7), ("kp", 110e-6), ("cj", 4e-4), ("mj", 0.45), ("cjsw", 3e-10), ("mjsw", 0.3), ("pb", 0.85), ("js", 1e-4)]), true);
+        // temperature, capacitance of the two junctions at -2 V (F), their reverse current less ngspice's gmin (A)
+        let reference = [(-40.0, 1.73926079295e-14, 9.177e-21), (27.0, 1.78640640970e-14, 5.0e-15), (125.0, 1.83420891456e-14, 4.763254131154e-10 - 4e-12)];
+        for (temp, cap, leak) in reference {
+            let op = MosOp::new(&m, 10e-6, 1e-6, 20e-12, 30e-12, 14e-6, 16e-6, 1.0, temp, 27.0);
+            let c = op.bulk_charge(-2.0, op.cbd, op.cbdsw).1 + op.bulk_charge(-2.0, op.cbs, op.cbssw).1;
+            assert!((c / cap - 1.0).abs() < 1e-7, "capacitance at {temp} C: {c}");
+            // (the current to four digits: it carries exp(eg / vt), and ngspice's constants differ in the ninth digit)
+            assert!(((op.isd + op.iss) / leak - 1.0).abs() < 2e-4, "leakage at {temp} C: {}", op.isd + op.iss);
+        }
+    }
+
+    /// Meyer's gate capacitances around the threshold against ngspice 45.2: the capacitance seen at
+    /// the gate (`ac lin 1 1e6 1e6`, `print imag(i(vg))/(2*pi*1e6)`) of
+    ///
+    /// ```text
+    /// Vg g 0 dc <vgs> ac 1
+    /// Vd d 0 <vds>
+    /// Vs s 0 0
+    /// M1 d g s 0 n w=10u l=1u
+    /// .model n nmos (level=1 vto=0.7 kp=110u gamma=0.45 phi=0.7 tox=20n)
+    /// ```
+    ///
+    /// (ngspice's vacuum permittivity is 3e-6 above the CODATA value: the tolerance is 1e-5.)
+    #[test]
+    fn meyer_capacitances_divide_between_source_and_drain_below_the_threshold() {
+        let m = MosOp::new(&MosModel::from_params(&params(&[("vto", 0.7), ("kp", 110e-6), ("gamma", 0.45), ("phi", 0.7), ("tox", 20e-9)]), true), 10e-6, 1e-6, 0.0, 0.0, 0.0, 0.0, 1.0, 27.0, 27.0);
+        // vgs, vds, gate capacitance (F)
+        let reference = [
+            (0.3, 0.0, 9.866125142e-15),
+            (0.4, 0.0, 9.866125142e-15),
+            (0.4, 0.01, 9.814739074e-15),
+            (0.4, 0.1, 9.043948047e-15),
+            (0.6, 0.0, 1.479918771e-14),
+            (0.6, 0.01, 1.454225737e-14),
+            (0.6, 0.1, 1.068830224e-14),
+            (0.7, 0.0, 1.726571900e-14),
+            (0.7, 0.01, 1.690601652e-14),
+            (0.71, 0.01, 1.690601652e-14),
+            (1.0, 0.01, 1.726406567e-14),
+            (1.0, 0.1, 1.703550941e-14),
+        ];
+        for (vgs, vds, total) in reference {
+            let e = m.eval(vgs, vds, 0.0);
+            let (cgs, cgd, cgb) = m.meyer(vgs - e.von, vds, e.vdsat);
+            assert!((2.0 * (cgs + cgd + cgb) / total - 1.0).abs() < 1e-5, "vgs {vgs} vds {vds}: {}", 2.0 * (cgs + cgd + cgb));
+            // a device without drain bias is symmetric
+            assert!(vds != 0.0 || cgs == cgd, "vgs {vgs}: {cgs} {cgd}");
+        }
+        // nothing jumps at the threshold
+        let (below, above) = (m.meyer(-1e-9, 0.0, 0.0), m.meyer(1e-9, 0.0, 1e-9));
+        assert!((below.0 - above.0).abs() < 1e-6 * m.cox && (below.1 - above.1).abs() < 1e-6 * m.cox && (below.2 - above.2).abs() < 1e-6 * m.cox);
     }
 
     #[test]

@@ -210,7 +210,9 @@ impl Ctx {
             'd' => "a diode",
             'q' => "a bipolar transistor",
             'm' => "a MOSFET",
-            's' => "a switch",
+            's' | 'w' => "a switch",
+            'j' => "a JFET",
+            'z' => "a MESFET",
             'e' | 'g' | 'f' | 'h' => "a controlled source",
             'y' => "an S-parameter block",
             _ => "this element",
@@ -942,14 +944,36 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
             i += 1;
         }
     }
-    // global functions, parameters, models and globals first: they may be used above their definition
-    let mut scope = Scope { rng: ctx.rng.take(), ..Default::default() };
-    let top = match block_funcs(&top, &mut scope, &mut ctx.here).and_then(|_| active_lines(&top, &mut scope, &opts.overrides, &mut ctx.here)) {
-        Ok(top) => top,
-        Err(e) => bail!("{}: {e:#}", ctx.place()),
+    // global functions, parameters, models and globals first: they may be used above their definition.
+    // `temper` in an expression is the circuit temperature of `.temp` or `.options temp=`, wherever the
+    // file sets it: the parameters are read with it, and read again when the temperature that the file
+    // asks for is itself an expression of them and comes out as another one.
+    let rng = ctx.rng.take();
+    let default = ctx.circuit.options.temp;
+    let mut temper = asked_temperature(&top, &Scope::default()).unwrap_or(default);
+    let mut passes = 0;
+    let (mut scope, top) = loop {
+        let mut scope = Scope { rng: rng.clone(), ..Default::default() };
+        scope.params.insert("temper".into(), temper);
+        let kept = match block_funcs(&top, &mut scope, &mut ctx.here).and_then(|_| active_lines(&top, &mut scope, &opts.overrides, &mut ctx.here)) {
+            Ok(kept) => kept,
+            Err(e) => bail!("{}: {e:#}", ctx.place()),
+        };
+        let asked = asked_temperature(&kept, &scope).unwrap_or(default);
+        if asked == temper {
+            break (scope, kept);
+        }
+        passes += 1;
+        if passes > 3 {
+            bail!("the circuit temperature (.temp, .options temp=) is written as an expression of temper, the circuit temperature");
+        }
+        temper = asked;
     };
     ctx.blocks[0].funcs = scope.funcs.clone();
     ctx.take_notes(&scope);
+    if let Some(l) = top.iter().find(|l| l.starts_with(".param") && l.contains("temper") && split_pairs(&tokens(&whole_values(&param_functions(l).0))).1.iter().any(|(k, _)| k == "temper")) {
+        ctx.circuit.warnings.push(format!("{}: .param temper is not used: temper is the circuit temperature ({temper} degrees C; set it with .temp)", place(&ctx.files, l.file, l.no)));
+    }
     for l in &top {
         if let Some(file) = l.strip_prefix(".osdi ") {
             ctx.load_osdi(file)?;
@@ -982,6 +1006,17 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         let is_l = matches!(ctx.circuit.devices[target].kind, Kind::Inductor { .. });
         let dname = ctx.circuit.devices[dev].name.clone();
         match &mut ctx.circuit.devices[dev].kind {
+            // (a current-controlled switch inside the block carries `mult` currents, and so does its source)
+            Kind::CSwitch { ctrl, model, .. } => {
+                if !is_v {
+                    bail!("{dname}: the controlling element {name:?} must be a voltage source");
+                }
+                *ctrl = target;
+                if shared {
+                    model.vt *= mult;
+                    model.vh *= mult;
+                }
+            }
             Kind::Cccs { ctrl, gain, .. } => {
                 if !is_v {
                     bail!("{dname}: the controlling element {name:?} must be a voltage source");
@@ -1096,7 +1131,8 @@ fn resolve_params(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String,
     for (k, v) in overrides {
         scope.params.insert(k.to_ascii_lowercase(), *v);
     }
-    todo.retain(|(k, ..)| !overrides.contains_key(k));
+    // (`temper` is the circuit temperature: a parameter of that name does not replace it)
+    todo.retain(|(k, ..)| !overrides.contains_key(k) && !(k == "temper" && scope.params.contains_key("temper")));
     while !todo.is_empty() {
         let before = todo.len();
         let mut rest = vec![];
@@ -1164,6 +1200,28 @@ fn model_pairs(toks: &[String], line: &str) -> Result<Vec<(String, String)>> {
         i = at + 1;
     }
     Ok(params)
+}
+
+/// The circuit temperature that the lines ask for (`.temp`, `.options temp=`; the last one counts).
+/// (One that cannot be evaluated is reported when the line itself is read.)
+fn asked_temperature(lines: &[Line], scope: &Scope) -> Option<f64> {
+    let mut asked = None;
+    for l in lines {
+        let text = if l.starts_with(".temp") {
+            let toks = tokens(l);
+            if toks[0] == ".temp" { toks.get(1).cloned() } else { None }
+        } else if l.starts_with(".option") {
+            split_pairs(&tokens(l)).1.into_iter().find(|(k, _)| k == "temp").map(|(_, v)| v)
+        } else {
+            None
+        };
+        if let Some(text) = text {
+            // (remarks on the numbers are made when the line is read)
+            let mut own = Scope { notes: Default::default(), ..scope.inner() };
+            asked = value(&text, &mut own).ok();
+        }
+    }
+    asked
 }
 
 fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
@@ -1312,6 +1370,22 @@ fn cryo_instance(model:&RawModel, base:&Card, pairs:&[(String,String)], scope:&m
 
 // Like compact-card vectors, diode table entries are separated by colons.
 fn diode_model(raw:&mut RawModel,scope:&mut Scope,wavelength:Option<f64>,name:&str,warnings:&mut Vec<String>) -> Result<DiodeModel> {
+    // the built-in diode is the junction diode of SPICE (level 1): a card of another level would be read as one
+    let mut number=|key:&str,default:f64| -> Result<f64> {
+        raw.params.iter().find(|(k,_)| k==key).map_or(Ok(default),|(_,v)| value(v,scope).with_context(|| format!(".model {name}, parameter {key}")))
+    };
+    let level=number("level",1.)?;
+    if level!=1. {
+        let which=match level as i64 {
+            3 => " (the diode with geometry scaling of ngspice and HSPICE)",
+            200 => " (JUNCAP200)",
+            2002 => " (diode_cmc)",
+            _ => "",
+        };
+        bail!("model {name} is a diode model of level {level}{which}, which is not built in: the built-in diode is the junction diode of SPICE (level 1). A model that is published as Verilog-A can be compiled to OSDI and used as an N device");
+    }
+    anyhow::ensure!(matches!(number("tlev",0.)?,0.|1.|2.),"model {name}: tlev must be 0, 1 or 2");
+    anyhow::ensure!(matches!(number("tlevc",0.)?,0.|1.),"model {name}: tlevc must be 0 (capacitances follow the energy gap) or 1 (linear coefficients cta, ctp, tpb, tphp)");
     let mut take=|key:&str| -> Result<Vec<f64>> {
         let Some(i)=raw.params.iter().position(|(k,_)| k==key) else {return Ok(vec![])};
         let entries=raw.params.remove(i).1.split(':').map(|s| value(s,scope)).collect::<Result<Vec<_>>>()?;
@@ -1650,33 +1724,6 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 need(3)?;
                 let (a, b) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
                 let key = kind.to_string();
-                // a capacitor given by its geometry and a model of its dielectric (`C1 a b cmim l=7u w=7u`):
-                // the area times `cj` and the perimeter times `cjsw`
-                if let Some(cm) = pos.get(3).filter(|n| kind == 'c' && ctx.find_model(n).is_some_and(|(_, m)| m.kind == "c")).and_then(|n| model(ctx, n, scope)) {
-                    let p = model_params(&cm, scope, CAPACITOR_KEYS, &[], &pos[3], &mut ctx.circuit.warnings)?;
-                    let of = |k: &str, default: f64| p.get(k).copied().unwrap_or(default);
-                    let mut num = |k: &str| -> Result<Option<f64>> {
-                        match pair(k) {
-                            Some(x) => Ok(Some(value(&x, scope).with_context(|| line.to_string())?)),
-                            None => Ok(None),
-                        }
-                    };
-                    // (`.options scale`: the lengths on the line are in that unit)
-                    let unit = ctx.scale;
-                    let (w, l) = (num("w")?.map(|w| w * unit).unwrap_or(of("defw", 10e-6)) - of("narrow", 0.0), num("l")?.map(|l| l * unit).unwrap_or(of("defl", 0.0)) - of("short", 0.0));
-                    let c = match p.get("cap") {
-                        Some(c) => *c,
-                        None => of("cj", 0.0) * w * l + 2.0 * of("cjsw", 0.0) * (w + l),
-                    };
-                    let c = c * num("scale")?.unwrap_or(1.0) * num("m")?.unwrap_or(1.0) * mult;
-                    if !(c > 0.0) {
-                        bail!("{line}: the model {} gives this capacitor {c} F (a length l = and a width w = are needed)", pos[3]);
-                    }
-                    let ic = num("ic")?;
-                    ctx.circuit.add(&name, Kind::Capacitor { a, b, c, ic, tc1: of("tc1", 0.0), tc2: of("tc2", 0.0) });
-                    ignored.extend(pos.iter().skip(4).cloned());
-                    break 'element;
-                }
                 // a capacitor given by its charge (`C1 a b q = '1n * v(a, b)'`): the charge of a behavioural source
                 if let Some(q) = pair("q").filter(|_| kind == 'c' && pos.len() == 3) {
                     let m = mult * match pair("m") {
@@ -1691,56 +1738,128 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     }
                     break 'element;
                 }
-                let raw = pos.get(3).cloned().or_else(|| pair(&key)).or_else(|| pair("value")).ok_or_else(|| anyhow!("{line}: value missing"))?;
-                // a resistance that is a formula of voltages or currents of the circuit (`r = '1k * (1 + v(a, b))'`):
-                // the current v / r of a behavioural source
-                let inner = raw.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).or_else(|| raw.strip_prefix('{').and_then(|t| t.strip_suffix('}'))).unwrap_or(&raw);
+                // `tc = first, second` of a resistor: the second coefficient is a field of its own after the comma
+                let mut words = toks.clone();
+                let second = words.windows(2).position(|w| w[0] == "tc" && w[1] == "=").map(|at| at + 3).filter(|at| kind == 'r' && *at < words.len() && words.get(at + 1).is_none_or(|t| t != "=") && ctx.find_model(&words[*at]).is_none());
+                let tc_second = second.map(|at| words.remove(at));
+                let pos = split_pairs(&words).0;
+                let num = |k: &str, scope: &mut Scope| -> Result<Option<f64>> { pair(k).map(|x| value(&x, scope).with_context(|| line.to_string())).transpose() };
+                // what the line may say, whether or not it has a use here (a length beside a value); anything
+                // else is reported, not dropped
+                let known: &[&str] = match kind {
+                    'r' => &["r", "value", "tc1", "tc2", "tc", "tce", "m", "scale", "temp", "dtemp", "noisy", "noise", "ac", "l", "w"],
+                    'c' => &["c", "value", "ic", "tc1", "tc2", "m", "scale", "temp", "dtemp", "l", "w"],
+                    _ => &["l", "value", "ic", "tc1", "tc2", "m", "scale", "temp", "dtemp"],
+                };
+                for k in known {
+                    pair(k);
+                }
+                // a model of the material, before or after a value: a capacitor by its geometry and its dielectric
+                // (`C1 a b cmim l=7u w=7u`), the semiconductor resistor of SPICE (`R1 a b rpoly l=20u w=2u`)
+                let model_at = (3..pos.len().min(5)).find(|i| kind != 'l' && ctx.find_model(&pos[*i]).is_some_and(|(_, m)| m.kind == key));
+                let value_at = (3..pos.len().min(5)).find(|i| Some(*i) != model_at);
+                ignored.extend(pos.iter().enumerate().skip(3).filter(|(i, _)| Some(*i) != model_at && Some(*i) != value_at).map(|(_, field)| field.clone()));
+                let card = model_at.and_then(|i| model(ctx, &pos[i], scope).map(|m| (i, m)));
+                let model = match card {
+                    Some((i, m)) => {
+                        let (keys, unmodelled): (&[&str], &[&str]) = if kind == 'r' { (RESISTOR_KEYS, RESISTOR_UNMODELLED) } else { (CAPACITOR_KEYS, &[]) };
+                        Some(model_params(&m, scope, keys, unmodelled, &pos[i], &mut ctx.circuit.warnings)?)
+                    }
+                    None => None,
+                };
+                let of = |k: &str| model.as_ref().and_then(|p| p.get(k).copied());
+                let raw = value_at.map(|i| pos[i].clone()).or_else(|| pair(&key)).or_else(|| pair("value"));
+                let (m, scale) = (num("m", scope)?.unwrap_or(1.0) * mult, num("scale", scope)?.unwrap_or(1.0));
+                // (`.options scale`: the lengths on the line are in that unit)
+                let unit = ctx.scale;
+                // the coefficients of the line before those of the model; `tc` is a resistor's other way to write them
+                let (mut tc1, mut tc2) = (num("tc1", scope)?, num("tc2", scope)?);
+                if kind == 'r' {
+                    tc1 = tc1.or(num("tc", scope)?);
+                    if let Some(x) = &tc_second {
+                        tc2 = tc2.or(Some(value(x, scope).with_context(|| line.to_string())?));
+                    }
+                }
+                let (tc1, tc2) = (tc1.or(of("tc1")).unwrap_or(0.0), tc2.or(of("tc2")).unwrap_or(0.0));
+                let mut own = Passive { temp: num("temp", scope)?, dtemp: num("dtemp", scope)?.unwrap_or(0.0), tnom: of("tnom"), ..Default::default() };
+                // a value that is a formula of voltages or currents of the circuit
+                let inner = raw.as_ref().map(|raw| raw.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).or_else(|| raw.strip_prefix('{').and_then(|t| t.strip_suffix('}'))).unwrap_or(raw));
                 let probes = |t: &str| {
                     let t = t.replace(' ', "");
                     ["v(", "i("].iter().any(|f| t.match_indices(f).any(|(at, _)| at == 0 || !t.as_bytes()[at - 1].is_ascii_alphanumeric() && t.as_bytes()[at - 1] != b'_'))
                 };
-                if kind == 'r' && probes(inner) {
-                    let m = mult * match pair("m") {
-                        Some(x) => value(&x, scope).with_context(|| line.to_string())?,
-                        None => 1.0,
-                    };
-                    let text = format!("({m:e})*v({},{})/({inner})", pos[1], pos[2]);
-                    let prog = formula(&text, scope, prefix, map, ctx, line)?;
-                    let d = ctx.circuit.add(&name, Kind::Behav { p: a, n: b, mode: BMode::Current, prog });
-                    if mult != 1.0 {
-                        ctx.multiplied.push((d, mult));
-                    }
-                    ignored.extend(pos.iter().skip(4).cloned());
-                    break 'element;
+                let inner = inner.filter(|t| probes(t));
+                if inner.is_some() && kind == 'c' {
+                    bail!("{line}: a capacitance that is a formula of voltages or currents is not read; give the charge instead (the integral of the capacitance over the voltage): {head} {} {} q = '...', or a B source with Q = ...", pos[1], pos[2]);
                 }
-                if probes(inner) {
-                    if kind == 'c' {
-                        bail!("{line}: a capacitance that is a formula of voltages or currents is not read; give the charge instead (the integral of the capacitance over the voltage): {head} {} {} q = '...', or a B source with Q = ...", pos[1], pos[2]);
-                    }
+                if inner.is_some() && kind == 'l' {
                     bail!("{line}: an inductance that is a formula of voltages or currents is not read (a formula can give a voltage, a current or a charge, not a flux)");
                 }
-                let v = value(&raw, scope).with_context(|| line.to_string())?;
-                ignored.extend(pos.iter().skip(4).cloned());
-                let opt = |k: &str, scope: &mut Scope| -> Result<Option<f64>> {
-                    match pair(k) {
-                        Some(x) => Ok(Some(value(&x, scope)?)),
-                        None => Ok(None),
-                    }
-                };
-                let m = opt("m", scope)?.unwrap_or(1.0) * mult;
-                match kind {
+                let made = match kind {
                     'r' => {
-                        if v == 0.0 {
+                        own.tce = num("tce", scope)?.or(of("tce"));
+                        own.noiseless = num("noisy", scope)?.or(num("noise", scope)?).is_some_and(|x| x == 0.0);
+                        own.ac = num("ac", scope)?.map(|r| r * scale / m);
+                        // the formula of a resistor: the current v / r of a behavioural source
+                        if let Some(inner) = inner {
+                            if own.ac.take().is_some() {
+                                ctx.circuit.warnings.push(format!("{name}: ac = is not used by a resistor that is a formula"));
+                            }
+                            let text = format!("({:e})*v({},{})/({inner})", m / scale, pos[1], pos[2]);
+                            let prog = formula(&text, scope, prefix, map, ctx, line)?;
+                            (own.tc1, own.tc2) = (tc1, tc2);
+                            let d = ctx.circuit.add(&name, Kind::Behav { p: a, n: b, mode: BMode::Current, prog });
+                            ctx.circuit.devices[d].passive = Some(own);
+                            if mult != 1.0 {
+                                ctx.multiplied.push((d, mult));
+                            }
+                            break 'element;
+                        }
+                        let r = match (&raw, model_at) {
+                            (Some(raw), _) => value(raw, scope).with_context(|| line.to_string())?,
+                            // sheet resistance times the squares that are left of the length and the width
+                            (None, Some(i)) => {
+                                let (rsh, l, w) = (of("rsh").unwrap_or(0.0), num("l", scope)?.map(|l| l * unit).unwrap_or(0.0), num("w", scope)?.map(|w| w * unit).or(of("defw")).unwrap_or(10e-6));
+                                let (narrow, short) = (of("narrow").or(of("dw")).unwrap_or(0.0), of("short").or(of("dlr")).unwrap_or(0.0));
+                                let r = if rsh * l * w > 0.0 { Some(rsh * (l - 2.0 * short) / (w - 2.0 * narrow)) } else { of("r").or(of("res")) };
+                                match r {
+                                    Some(r) if r > 0.0 => r,
+                                    Some(r) => bail!("{line}: the model {} gives this resistor {r} ohm", pos[i]),
+                                    None => bail!("{line}: the model {} gives this resistor no resistance (a length l = with the sheet resistance rsh of the model, or r = in the model)", pos[i]),
+                                }
+                            }
+                            (None, None) => bail!("{line}: value missing"),
+                        };
+                        if r == 0.0 {
                             bail!("{line}: a resistor of 0 ohm (use a 0 V source to measure a current)");
                         }
-                        ctx.circuit.add(&name, Kind::Resistor { a, b, r: v / m, tc1: opt("tc1", scope)?.unwrap_or(0.0), tc2: opt("tc2", scope)?.unwrap_or(0.0) });
+                        Kind::Resistor { a, b, r: r * scale / m, tc1, tc2 }
                     }
                     'c' => {
-                        ctx.circuit.add(&name, Kind::Capacitor { a, b, c: v * m, ic: opt("ic", scope)?, tc1: opt("tc1", scope)?.unwrap_or(0.0), tc2: opt("tc2", scope)?.unwrap_or(0.0) });
+                        let c = match (&raw, model_at) {
+                            (Some(raw), _) => value(raw, scope).with_context(|| line.to_string())?,
+                            // the area times `cj` and the perimeter times `cjsw`
+                            (None, Some(i)) => {
+                                let (w, l) = (num("w", scope)?.map(|w| w * unit).or(of("defw")).unwrap_or(10e-6) - of("narrow").unwrap_or(0.0), num("l", scope)?.map(|l| l * unit).or(of("defl")).unwrap_or(0.0) - of("short").unwrap_or(0.0));
+                                let c = of("cap").unwrap_or(of("cj").unwrap_or(0.0) * w * l + 2.0 * of("cjsw").unwrap_or(0.0) * (w + l));
+                                if !(c * scale * m > 0.0) {
+                                    bail!("{line}: the model {} gives this capacitor {} F (a length l = and a width w = are needed)", pos[i], c * scale * m);
+                                }
+                                c
+                            }
+                            (None, None) => bail!("{line}: value missing"),
+                        };
+                        Kind::Capacitor { a, b, c: c * scale * m, ic: num("ic", scope)?, tc1, tc2 }
                     }
                     _ => {
-                        ctx.circuit.add(&name, Kind::Inductor { a, b, l: v / m, ic: opt("ic", scope)? });
+                        let l = value(raw.as_ref().ok_or_else(|| anyhow!("{line}: value missing"))?, scope).with_context(|| line.to_string())?;
+                        (own.tc1, own.tc2) = (tc1, tc2);
+                        Kind::Inductor { a, b, l: l * scale / m, ic: num("ic", scope)? }
                     }
+                };
+                let d = ctx.circuit.add(&name, made);
+                if own != Passive::default() {
+                    ctx.circuit.devices[d].passive = Some(own);
                 }
             }
             'k' => {
@@ -2121,11 +2240,41 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 };
                 ctx.circuit.add(&name, Kind::Bjt { c, b, e, s, model: BjtModel::from_params(&p, m.kind == "npn"), area: area * mult });
             }
+            'j' | 'z' => {
+                need(5)?;
+                // j d g s model [area] [off]: the JFET; z: the MESFET
+                let (what, kinds, law) = if kind == 'j' { ("JFET", ["njf", "pjf"], "Shichman and Hodges with the doping-tail parameter b") } else { ("MESFET", ["nmf", "pmf"], "Statz et al.") };
+                let m = model(ctx, &pos[4], scope).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[4]))?;
+                if !kinds.contains(&m.kind.as_str()) {
+                    bail!("{line}: model {:?} is not a {what} model (.model name {} or {})", pos[4], kinds[0], kinds[1]);
+                }
+                // one level of each is built in: a card of another level would be read as that one
+                let level = match m.params.iter().find(|(k, _)| k == "level") {
+                    Some((_, v)) => value(v, scope).unwrap_or(1.0),
+                    None => 1.0,
+                };
+                if level != 1.0 {
+                    bail!("{line}: model {} is a {what} model of level {level}, which is not built in: the built-in {what} is level 1 ({law}). A model that is published as Verilog-A can be compiled to OSDI and used as an N device", pos[4]);
+                }
+                let (d, g, s) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map), node(ctx, &pos[3], prefix, map));
+                let p = model_params(&m, scope, if kind == 'j' { JFET_KEYS } else { MESFET_KEYS }, &[], &pos[4], &mut ctx.circuit.warnings)?;
+                anyhow::ensure!(p.get("nlev").is_none_or(|n| matches!(*n, 0. | 1. | 2. | 3.)), "{line}: JFET nlev must be 0, 1, 2 or 3");
+                anyhow::ensure!(p.get("pb").is_none_or(|pb| *pb > if kind == 'z' { 0.5 } else { 0.0 }), "{line}: model {}: the gate potential pb must be {}", pos[4], if kind == 'z' { "above 0.5 V" } else { "positive" });
+                let area = match pos.get(5).filter(|x| x.as_str() != "off").cloned().or_else(|| pair("area")) {
+                    Some(x) => value(&x, scope)?,
+                    None => 1.0,
+                };
+                let mult = mult * match pair("m") {
+                    Some(x) => value(&x, scope)?,
+                    None => 1.0,
+                };
+                ctx.circuit.add(&name, Kind::Fet { d, g, s, model: FetModel::from_params(&p, &m.kind), area: area * mult });
+            }
             'm' => {
                 need(5)?;
                 // (a VDMOS has three terminals: its model stands one word earlier)
                 if let Some(v) = pos[4..pos.len().min(6)].iter().find(|w| ctx.find_model(w).is_some_and(|(_, m)| m.kind == "vdmos")) {
-                    bail!("{line}: model {v} is a VDMOS model (a power MOSFET), which is not built in: the built-in MOSFET is level 1");
+                    bail!("{line}: model {v} is a VDMOS model (a power MOSFET), which is not built in: the built-in MOSFETs are levels 1, 2 and 3");
                 }
                 need(6)?;
                 let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
@@ -2156,14 +2305,14 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 if m.kind != "nmos" && m.kind != "pmos" {
                     bail!("{line}: model {card_name:?} is not a MOSFET model");
                 }
-                // the level decides what the other parameters of the card mean: it is looked at before them
+                // (the level decides which parameters the card may have)
                 let level = match m.params.iter().find(|(k, _)| k == "level") {
                     Some((_, v)) => value(v, scope).with_context(|| format!("{line}: the level of model {card_name}"))?,
                     None => 1.0,
                 };
-                if level != 1.0 {
+                if level != 1.0 && level != 2.0 && level != 3.0 {
                     let family = match level as i64 {
-                        2 | 3 | 6 | 9 => "",
+                        6 | 9 => "",
                         4 | 5 => " (BSIM1, BSIM2)",
                         8 | 49 => " (BSIM3)",
                         14 | 54 => " (BSIM4)",
@@ -2176,10 +2325,22 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                         _ => "",
                     };
                     let card = if card_name == pos[5] { format!("model {card_name}") } else { format!("model {card_name}, the bin of {} for this length and width,", pos[5]) };
-                    bail!("{line}: MOSFET level {level}{family} is not implemented (level 1 is): {card} cannot be used. A model that is published as Verilog-A can be compiled to OSDI and used as an N device");
+                    bail!("{line}: MOSFET level {level}{family} is not implemented (levels 1, 2 and 3 are): {card} cannot be used. A model that is published as Verilog-A can be compiled to OSDI and used as an N device");
                 }
-                let p = model_params(&m, scope, MOS_KEYS, &[], &card_name, &mut ctx.circuit.warnings)?;
+                let (keys, unmodelled): (Vec<&str>, _) = match level as i64 {
+                    1 => (MOS_KEYS.to_vec(), MOS_UNMODELLED),
+                    2 => ([MOS_KEYS, MOS2_KEYS].concat(), MOS2_UNMODELLED),
+                    _ => (MOS_KEYS.iter().filter(|k| **k != "lambda").chain(MOS3_KEYS).copied().collect(), MOS3_UNMODELLED),
+                };
+                let p = model_params(&m, scope, &keys, unmodelled, &card_name, &mut ctx.circuit.warnings)?;
+                // (squares that a card without a sheet resistance has no use for)
+                pair("nrd");
+                pair("nrs");
+                // (as SPICE: a substrate lighter than intrinsic silicon has no surface potential)
+                anyhow::ensure!(p.get("nsub").is_none_or(|n| n * 1e6 > 1.45e16) || level == 1.0 && !p.contains_key("tox"), "{line}: model {card_name}: nsub is below the intrinsic concentration of silicon (1.45e10 /cm^3)");
                 anyhow::ensure!(matches!(p.get("capmod").copied().unwrap_or(0.),0. | 1.),"{line}: level 1 capmod must be 0 (Meyer) or 1 (terminal charges)");
+                anyhow::ensure!(level == 1.0 || p.get("capmod").copied().unwrap_or(0.) == 0., "{line}: model {card_name}: the terminal charges of capmod=1 are those of level 1 (level {level} has Meyer's capacitances)");
+                anyhow::ensure!(level == 1.0 || p.get("tox").is_none_or(|t| *t > 0.0), "{line}: model {card_name}: tox must be positive");
                 anyhow::ensure!(matches!(p.get("nlev").copied().unwrap_or(3.),0.|1.|2.|3.),"{line}: MOS nlev must be 0, 1, 2 or 3");
                 // (`.options scale`: the lengths on the line are in that unit, the areas in its square)
                 let unit = ctx.scale;
@@ -2190,7 +2351,17 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     }
                 };
                 let (w, l) = (geom("w", 1e-4, 1)?, geom("l", 1e-4, 1)?);
-                let kind = Kind::Mosfet { d: n[0], g: n[1], s: n[2], b: n[3], model: MosModel::from_params(&p, m.kind == "nmos"), w, l, ad: geom("ad", 0.0, 2)?, as_: geom("as", 0.0, 2)?, pd: geom("pd", 0.0, 1)?, ps: geom("ps", 0.0, 1)?, m: geom("m", 1.0, 0)? * mult };
+                let mut model = MosModel::from_params(&p, m.kind == "nmos");
+                // squares of the sheet resistance in series with drain and source
+                if let Some(rsh) = p.get("rsh") {
+                    if !p.contains_key("rd") {
+                        model.rd = rsh * geom("nrd", 1.0, 0)?;
+                    }
+                    if !p.contains_key("rs") {
+                        model.rs = rsh * geom("nrs", 1.0, 0)?;
+                    }
+                }
+                let kind = Kind::Mosfet { d: n[0], g: n[1], s: n[2], b: n[3], model, w, l, ad: geom("ad", 0.0, 2)?, as_: geom("as", 0.0, 2)?, pd: geom("pd", 0.0, 1)?, ps: geom("ps", 0.0, 1)?, m: geom("m", 1.0, 0)? * mult };
                 ctx.circuit.add(&name, kind);
             }
             's' => {
@@ -2205,6 +2376,24 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 model.ron /= mult;
                 model.roff /= mult;
                 ctx.circuit.add(&name, Kind::Switch { p: n[0], n: n[1], cp: n[2], cn: n[3], initially_on: pos.get(6).is_some_and(|s| s=="on"), model });
+            }
+            // a switch controlled by the current through a voltage source: `W1 n+ n- Vname model [on|off]`
+            'w' => {
+                // HSPICE gives the letter to its lossy line
+                if let Some((k, _)) = pairs.iter().find(|(k, _)| matches!(k.as_str(), "rlgcmodel" | "rlgcfile" | "tabularmodel" | "umodel" | "fsmodel" | "smodel")) {
+                    bail!("{line}: a lossy transmission line (element type 'w' with {k} =) is not supported; `Wname n+ n- Vname model` is a current-controlled switch");
+                }
+                need(5)?;
+                let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
+                let m = model(ctx, &pos[4], scope).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[4]))?;
+                if m.kind != "csw" && m.kind != "iswitch" {
+                    bail!("{line}: model {:?} is not a model of a current-controlled switch (csw)", pos[4]);
+                }
+                let mut model = SwitchModel::from_current_params(&model_params(&m, scope, CSWITCH_KEYS, &[], &pos[4], &mut ctx.circuit.warnings)?);
+                model.ron /= mult;
+                model.roff /= mult;
+                let d = ctx.circuit.add(&name, Kind::CSwitch { p, n, ctrl: usize::MAX, initially_on: pos.get(5).is_some_and(|s| s == "on"), model });
+                ctx.pending.push((d, pos[3].clone(), prefix.to_string(), mult));
             }
             'x' => {
                 need(2)?;
@@ -2345,7 +2534,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 }
                 ctx.circuit.add(&name, Kind::Osdi(osdi::Device { module, nodes, model_params, inst_params }));
             }
-            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q M S X, and N for a model of an OSDI library)"),
+            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q J Z M S W X, and N for a model of an OSDI library)"),
         }
         }
         // what the line holds and the element does not take
@@ -3520,10 +3709,37 @@ S10 d2 0 ctl 0 swx
         let vt = K_OVER_Q * 300.15;
         assert!((v - 2.0 * vt * (1e9f64 + 1.0).ln()).abs() < 1e-6, "{v}");
         // the level of a card is read in this form too: a level the simulator does not have is refused
-        let e = parse("m\nvd d 0 5\nm1 d d 0 0 nm w=10u l=2u\n.model nm nmos(vto 1 kp 2e-5 level 2)\n").unwrap_err();
-        assert!(format!("{e:#}").contains("level 2"), "{e:#}");
+        let e = parse("m\nvd d 0 5\nm1 d d 0 0 nm w=10u l=2u\n.model nm nmos(vto 1 kp 2e-5 level 6)\n").unwrap_err();
+        assert!(format!("{e:#}").contains("level 6"), "{e:#}");
         // a name without a value is an error that names it
         let e = parse("m\nvd d 0 5\nm1 d d 0 0 nm\n.model nm nmos(vto 1 kp)\n").unwrap_err();
         assert!(format!("{e:#}").contains("\"kp\" has no value"), "{e:#}");
+    }
+
+    /// Elements with a model of their own in the places where a model, a multiplier, the unit of length and
+    /// `temper` can come from: a local card, an instance with `m=`, `.options scale=`, a `.func`. Against
+    /// ngspice 45.2 (the operating point of each deck, or of the deck with the instances written out).
+    #[test]
+    fn elements_with_models_inside_multiplied_and_scaled_blocks() {
+        // a resistor by its geometry, its card inside the subcircuit, three instances in parallel: 100 * 18 / (3 * 1.8)
+        let r = |options: &str, l: &str, w: &str| op_value(&format!("r\nv1 a 0 1\nx1 a 0 s m=3\n.subckt s p n\nr1 p n rm l={l} w={w}\n.model rm r(rsh=100 narrow=0.1u short=1u)\n.ends\n{options}\n"), "i(v1)");
+        assert!((r("", "20u", "2u") + 3.0 / 1000.0).abs() < 1e-12, "{}", r("", "20u", "2u"));
+        assert!((r(".options scale=1u", "20", "2") + 3.0 / 1000.0).abs() < 1e-12);
+        // a resistor that is a formula, a JFET and a MESFET: four in parallel carry four times the current of one
+        // (but for `gmin`, 1e-12 S at each junction, which is not multiplied)
+        for one in ["r1 p n r='1k*(1+v(p,n))'", "j1 p n n jm 2\n.model jm njf(vto=-2 beta=1m rd=20)", "z1 p n n zm\n.model zm nmf(vto=-1 beta=2m)"] {
+            let i = |m: u32| op_value(&format!("m\nv1 a 0 1.5\nx1 a 0 s m={m}\n.subckt s p n\n{one}\n.ends\n"), "i(v1)");
+            assert!((i(4) / i(1) - 4.0).abs() < 1e-7 && i(1) < -1e-4, "{one}: {} {}", i(1), i(4));
+        }
+        // a current-controlled switch in a block that stands four times: each copy sees its own 1.5 mA and is on
+        // (its threshold is 1 mA), though the source of the four carries 6 mA; at 0.75 mA each copy is off
+        let w = |i: f64| op_value(&format!("w\ni1 0 a {}\nx1 a b s m=4\nv2 c 0 1\nr2 c b 1k\n.subckt s p q\nv1 p 0 0\nw1 q 0 v1 wm\n.model wm csw(it=1m ih=0.1m ron=4 roff=4g)\n.ends\n", 4.0 * i), "v(b)");
+        assert!((w(1.5e-3) - 1.0 / 1001.0).abs() < 1e-9 && w(0.75e-3) > 0.999, "{} {}", w(1.5e-3), w(0.75e-3));
+        // the circuit temperature in a function, a condition and a parameter, set after them
+        let deck = "t\n.func k(x) {x*(temper+273.15)/300.15}\n.param r={k(1k)}\n.if (temper > 100)\nr1 a 0 {r}\n.else\nr1 a 0 1\n.endif\nv1 a 0 1\n.temp 127\n";
+        assert!((op_value(deck, "i(v1)") + 300.15 / 400.15 / 1e3).abs() < 1e-12, "{}", op_value(deck, "i(v1)"));
+        // one remark on a line is made once, however often the parameters are read for the temperature
+        let c = parse("t\n.param t0={temper*0+85} c=5a\nr1 a 0 1k\nv1 a 0 1\n.temp {t0}\n.param temper=3\n").unwrap();
+        assert_eq!((c.options.temp, c.warnings.len()), (85.0, 2), "{:?}", c.warnings);
     }
 }

@@ -353,6 +353,54 @@ pub struct DiodeModel {
     /// breakdown current scales with it alone).
     #[serde(default = "one")]
     pub mult: f64,
+    /// Temperature coefficients (per kelvin and per kelvin squared from the
+    /// nominal temperature): of the breakdown voltage (`tcv`: `bv - tcv dT`,
+    /// or `bv (1 - tcv dT)` with `tlev` 1 or 2), of the series resistance,
+    /// the transit time and the grading coefficient (`x (1 + c1 dT + c2
+    /// dT^2)`).
+    #[serde(default)]
+    pub tcv: f64,
+    #[serde(default)]
+    pub trs1: f64,
+    #[serde(default)]
+    pub trs2: f64,
+    #[serde(default)]
+    pub ttt1: f64,
+    #[serde(default)]
+    pub ttt2: f64,
+    #[serde(default)]
+    pub tm1: f64,
+    #[serde(default)]
+    pub tm2: f64,
+    /// `tlevc=1`: the capacitances and potentials of bottom and side wall
+    /// are linear in temperature, `cjo (1 + cta dT)`, `vj - tpb dT`, `cjp
+    /// (1 + ctp dT)`, `php - tphp dT`, instead of following the energy gap.
+    #[serde(default)]
+    pub cta: f64,
+    #[serde(default)]
+    pub ctp: f64,
+    #[serde(default)]
+    pub tpb: f64,
+    #[serde(default)]
+    pub tphp: f64,
+    /// `tlev=2`: the saturation currents follow the energy gap `eg - gap1
+    /// T^2 / (T + gap2)` at both temperatures (`eg` then defaults to 1.16)
+    /// instead of the constant `eg`.
+    #[serde(default)]
+    pub tlev: f64,
+    #[serde(default)]
+    pub tlevc: f64,
+    #[serde(default = "default_gap1")]
+    pub gap1: f64,
+    #[serde(default = "default_gap2")]
+    pub gap2: f64,
+}
+
+fn default_gap1() -> f64 {
+    7.02e-4
+}
+fn default_gap2() -> f64 {
+    1108.0
 }
 
 fn nan() -> f64 {
@@ -372,7 +420,7 @@ fn half() -> f64 {
     0.5
 }
 
-pub const DIODE_KEYS: &[&str] = &["is", "js", "rs", "n", "tt", "cjo", "cj0", "cj", "vj", "pb", "m", "mj", "eg", "xti", "kf", "af", "fc", "bv", "ibv", "tnom", "level", "jsw", "ns", "cjp", "cjsw", "php", "mjsw", "fcs", "isr", "nr", "ik", "ikf", "ikr", "nbv"];
+pub const DIODE_KEYS: &[&str] = &["is", "js", "rs", "n", "tt", "cjo", "cj0", "cj", "vj", "pb", "m", "mj", "eg", "xti", "kf", "af", "fc", "bv", "ibv", "tnom", "tref", "level", "jsw", "ns", "cjp", "cjsw", "php", "mjsw", "fcs", "isr", "nr", "ik", "ikf", "ikr", "nbv", "tcv", "tbv1", "trs1", "trs", "trs2", "ttt1", "ttt2", "tm1", "tm2", "cta", "ctc", "ctp", "tpb", "tvj", "tphp", "tlev", "tlevc", "gap1", "gap2"];
 
 impl DiodeModel {
     pub fn from_params(p: &HashMap<String, f64>) -> DiodeModel {
@@ -385,14 +433,14 @@ impl DiodeModel {
             cjo: get(p, "cjo", get(p, "cj0", get(p, "cj", 0.0))),
             vj: get(p, "vj", get(p, "pb", 1.0)),
             m: get(p, "m", get(p, "mj", 0.5)),
-            eg: get(p, "eg", 1.11),
+            eg: get(p, "eg", if get(p, "tlev", 0.0) == 2.0 { 1.16 } else { 1.11 }),
             xti: get(p, "xti", 3.0),
             kf: get(p, "kf", 0.0),
             af: get(p, "af", 1.0),
             fc: get(p, "fc", 0.5),
             bv: get(p, "bv", 0.0),
             ibv: get(p, "ibv", 1e-3),
-            tnom: get(p, "tnom", f64::NAN),
+            tnom: get(p, "tnom", get(p, "tref", f64::NAN)),
             jsw: get(p, "jsw", 0.0),
             ns: get(p, "ns", f64::NAN),
             cjsw: get(p, "cjp", get(p, "cjsw", 0.0)),
@@ -407,6 +455,21 @@ impl DiodeModel {
             ikr: get(p, "ikr", 0.0),
             nbv: get(p, "nbv", f64::NAN),
             mult: 1.0,
+            tcv: get(p, "tcv", get(p, "tbv1", 0.0)),
+            trs1: get(p, "trs1", get(p, "trs", 0.0)),
+            trs2: get(p, "trs2", 0.0),
+            ttt1: get(p, "ttt1", 0.0),
+            ttt2: get(p, "ttt2", 0.0),
+            tm1: get(p, "tm1", 0.0),
+            tm2: get(p, "tm2", 0.0),
+            cta: get(p, "cta", get(p, "ctc", 0.0)),
+            ctp: get(p, "ctp", 0.0),
+            tpb: get(p, "tpb", get(p, "tvj", 0.0)),
+            tphp: get(p, "tphp", 0.0),
+            tlev: get(p, "tlev", 0.0),
+            tlevc: get(p, "tlevc", 0.0),
+            gap1: get(p, "gap1", 7.02e-4),
+            gap2: get(p, "gap2", 1108.0),
         }
     }
 }
@@ -440,6 +503,15 @@ pub struct BjtModel {
     pub vjc: f64,
     pub mjc: f64,
     pub xcjc: f64,
+    /// The rise of the forward transit time with current and with the
+    /// base-collector voltage: `tf (1 + xtf (If / (If + itf))^2 exp(vbc / (1.44 vtf)))`
+    /// (`vtf = 0`: no voltage dependence; `itf = 0`: no current dependence).
+    #[serde(default)]
+    pub xtf: f64,
+    #[serde(default)]
+    pub vtf: f64,
+    #[serde(default)]
+    pub itf: f64,
     pub tr: f64,
     pub cjs: f64,
     pub vjs: f64,
@@ -454,12 +526,12 @@ pub struct BjtModel {
 }
 
 pub const BJT_KEYS: &[&str] = &[
-    "is", "bf", "nf", "vaf", "va", "ikf", "ik", "ise", "ne", "br", "nr", "var", "vb", "ikr", "isc", "nc", "rb", "re", "rc", "cje", "vje", "pe", "mje", "me", "tf", "cjc", "vjc", "pc", "mjc", "mc", "xcjc", "tr", "cjs", "ccs", "vjs", "ps", "mjs",
+    "is", "bf", "nf", "vaf", "va", "ikf", "ik", "ise", "ne", "br", "nr", "var", "vb", "ikr", "isc", "nc", "rb", "re", "rc", "cje", "vje", "pe", "mje", "me", "tf", "xtf", "vtf", "itf", "cjc", "vjc", "pc", "mjc", "mc", "xcjc", "tr", "cjs", "ccs", "vjs", "ps", "mjs",
     "ms", "xtb", "eg", "xti", "fc", "kf", "af", "tnom", "level",
 ];
 /// Parameters that are read but not modelled (they change little in most
 /// circuits; a netlist that sets them is told so).
-pub const BJT_UNMODELLED: &[&str] = &["irb", "rbm", "xtf", "vtf", "itf", "ptf", "nk", "iss", "ns"];
+pub const BJT_UNMODELLED: &[&str] = &["irb", "rbm", "ptf", "nk", "iss", "ns"];
 
 impl BjtModel {
     pub fn from_params(p: &HashMap<String, f64>, npn: bool) -> BjtModel {
@@ -489,6 +561,9 @@ impl BjtModel {
             vjc: get(p, "vjc", get(p, "pc", 0.75)),
             mjc: get(p, "mjc", get(p, "mc", 0.33)),
             xcjc: get(p, "xcjc", 1.0),
+            xtf: get(p, "xtf", 0.0),
+            vtf: get(p, "vtf", 0.0),
+            itf: get(p, "itf", 0.0),
             tr: get(p, "tr", 0.0),
             cjs: get(p, "cjs", get(p, "ccs", 0.0)),
             vjs: get(p, "vjs", get(p, "ps", 0.75)),
@@ -540,43 +615,105 @@ pub struct MosModel {
     pub kf: f64,
     pub af: f64,
     pub tnom: f64,
+    /// Process parameters, from which level 1 derives those of `vto`, `kp`,
+    /// `gamma` and `phi` that the card does not give: substrate doping
+    /// (1/cm^3; 0: not given), gate material `tpg` (1: doped opposite to the
+    /// substrate, -1: as the substrate, 0: aluminium), surface-state density
+    /// (1/cm^2) and surface mobility (cm^2/V/s).
+    #[serde(default)]
+    pub nsub: f64,
+    #[serde(default = "one")]
+    pub tpg: f64,
+    #[serde(default)]
+    pub nss: f64,
+    #[serde(default = "default_u0")]
+    pub u0: f64,
+    /// Which of `vto`, `kp`, `gamma`, `phi` the card gives (the fields of
+    /// the others hold what the process parameters give at 27 C; a device
+    /// derives them again at its nominal temperature, [`MosModel::electrical`]).
+    #[serde(default = "all_given")]
+    pub given: [bool; 4],
+    /// Factor on the channel thermal noise of `nlev=3`.
+    #[serde(default = "one")]
+    pub gdsnoi: f64,
+    /// The card names a noise selector `nlev` (without one, the channel
+    /// thermal noise is that of selector 3 with the channel-length
+    /// modulation of the drain current in it).
+    #[serde(default)]
+    pub nlev_given: bool,
+    /// What the levels 2 and 3 have beyond level 1.
+    #[serde(default)]
+    pub short: MosShort,
+}
+
+/// The parameters of the MOSFET levels 2 and 3 that level 1 does not have
+/// (level 2 has no `theta`, `eta`, `kappa`, `wd`, `xw`, `xl` and `delvto`,
+/// level 3 no `neff`, `ucrit` and `uexp`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MosShort {
+    /// Depth of the source and drain junctions (m).
+    pub xj: f64,
+    /// Narrow-channel effect on the threshold.
+    pub delta: f64,
+    /// Density of fast surface states (1/cm^2): weak inversion (0: none).
+    pub nfs: f64,
+    /// Saturation velocity of the carriers (m/s; 0: none).
+    pub vmax: f64,
+    /// Level 2: coefficient of the fixed and mobile charge in the drain depletion layer.
+    pub neff: f64,
+    /// Level 2: critical field (V/cm) and exponent of the mobility.
+    pub ucrit: f64,
+    pub uexp: f64,
+    /// Level 3: the mobility falls with the gate voltage (1/V).
+    pub theta: f64,
+    /// Level 3: the threshold falls with the drain voltage.
+    pub eta: f64,
+    /// Level 3: field factor of the channel-length modulation.
+    pub kappa: f64,
+    /// Level 3: width lost at each side, and what the masks add to width and length (m).
+    pub wd: f64,
+    pub xw: f64,
+    pub xl: f64,
+    /// Level 3: shift of the threshold (V).
+    pub delvto: f64,
 }
 
 fn default_nlev() -> u8 {3}
+fn default_u0() -> f64 {
+    600.0
+}
+fn all_given() -> [bool; 4] {
+    [true; 4]
+}
 
-pub const MOS_KEYS: &[&str] = &["level", "vto", "vt0", "kp", "gamma", "phi", "lambda", "rd", "rs", "cbd", "cbs", "is", "pb", "cgso", "cgdo", "cgbo", "cj", "mj", "cjsw", "mjsw", "js", "tox", "ld", "fc", "kf", "af", "tnom", "u0", "uo", "nsub", "tpg", "nss", "rsh", "xj", "delta", "nfs", "capmod", "nlev"];
+/// Energy gap of silicon (eV) at `t` kelvin, as SPICE has it.
+pub fn silicon_gap(t: f64) -> f64 {
+    1.16 - 7.02e-4 * t * t / (t + 1108.0)
+}
+
+pub const MOS_KEYS: &[&str] = &["level", "vto", "vt0", "kp", "gamma", "phi", "lambda", "rd", "rs", "cbd", "cbs", "is", "pb", "cgso", "cgdo", "cgbo", "cj", "mj", "cjsw", "mjsw", "js", "tox", "ld", "fc", "kf", "af", "tnom", "u0", "uo", "nsub", "tpg", "nss", "rsh", "capmod", "nlev", "gdsnoi"];
+/// Parameters of the other levels: a level-1 card that sets them is told
+/// that they do nothing.
+pub const MOS_UNMODELLED: &[&str] = &["xj", "delta", "nfs", "vmax", "neff", "ucrit", "uexp", "utra", "theta", "eta", "kappa", "xd"];
+/// What the cards of level 2 and of level 3 have beyond [`MOS_KEYS`] (`lambda`
+/// is none of level 3's), and what of the other levels they are told does nothing.
+pub const MOS2_KEYS: &[&str] = &["xj", "delta", "nfs", "vmax", "neff", "ucrit", "uexp"];
+pub const MOS2_UNMODELLED: &[&str] = &["utra", "theta", "eta", "kappa", "xd"];
+pub const MOS3_KEYS: &[&str] = &["xj", "delta", "nfs", "vmax", "theta", "eta", "kappa", "wd", "xw", "xl", "delvto", "delvt0"];
+pub const MOS3_UNMODELLED: &[&str] = &["lambda", "neff", "ucrit", "uexp", "utra", "xd", "alpha"];
 
 impl MosModel {
     pub fn from_params(p: &HashMap<String, f64>, nmos: bool) -> MosModel {
-        let tox = get(p, "tox", 0.0);
-        let cox = if tox > 0.0 { EPS_OX / tox } else { 0.0 };
-        // process parameters stand in for the electrical ones when those are absent
-        let u0 = get(p, "u0", get(p, "uo", 600.0)) * 1e-4;
-        let kp = match p.get("kp") {
-            Some(v) => *v,
-            None if cox > 0.0 => u0 * cox,
-            None => 2e-5,
-        };
-        let nsub = p.get("nsub").map(|v| v * 1e6);
-        let vt = K_OVER_Q * 300.15;
-        let phi = match (p.get("phi"), nsub) {
-            (Some(v), _) => *v,
-            (None, Some(n)) => (2.0 * vt * (n / 1.45e16).ln()).max(0.1),
-            _ => 0.6,
-        };
-        let gamma = match (p.get("gamma"), nsub) {
-            (Some(v), _) => *v,
-            (None, Some(n)) if cox > 0.0 => (2.0 * EPS_SI * CHARGE * n).sqrt() / cox,
-            _ => 0.0,
-        };
-        MosModel {
+        let level = get(p, "level", 1.0);
+        let higher = level == 2.0 || level == 3.0;
+        let mut m = MosModel {
             nlev: get(p,"nlev",3.) as u8,
             polarity: if nmos { 1.0 } else { -1.0 },
-            level: get(p, "level", 1.0),
+            level,
             vto: get(p, "vto", get(p, "vt0", 0.0)),
-            kp,
-            gamma,
-            phi,
+            kp: get(p, "kp", 2e-5),
+            gamma: get(p, "gamma", 0.0),
+            phi: get(p, "phi", 0.6),
             lambda: get(p, "lambda", 0.0),
             rd: get(p, "rd", 0.0),
             rs: get(p, "rs", 0.0),
@@ -590,20 +727,183 @@ impl MosModel {
             cj: get(p, "cj", 0.0),
             mj: get(p, "mj", 0.5),
             cjsw: get(p, "cjsw", 0.0),
-            mjsw: get(p, "mjsw", 0.5),
+            mjsw: get(p, "mjsw", if higher { 0.33 } else { 0.5 }),
             js: get(p, "js", 0.0),
-            tox,
+            tox: get(p, "tox", if higher { 1e-7 } else { 0.0 }),
             conserved_charge: get(p, "capmod", 0.) == 1.,
             ld: get(p, "ld", 0.0),
             fc: get(p, "fc", 0.5),
             kf: get(p, "kf", 0.0),
             af: get(p, "af", 1.0),
             tnom: get(p, "tnom", f64::NAN),
+            nsub: get(p, "nsub", 0.0),
+            tpg: get(p, "tpg", 1.0),
+            nss: get(p, "nss", 0.0),
+            u0: get(p, "u0", get(p, "uo", 600.0)),
+            given: [p.contains_key("vto") || p.contains_key("vt0"), p.contains_key("kp"), p.contains_key("gamma"), p.contains_key("phi")],
+            gdsnoi: get(p, "gdsnoi", 1.0),
+            nlev_given: p.contains_key("nlev"),
+            short: MosShort {
+                xj: get(p, "xj", 0.0),
+                delta: get(p, "delta", 0.0),
+                nfs: get(p, "nfs", 0.0),
+                vmax: get(p, "vmax", 0.0),
+                neff: get(p, "neff", 1.0),
+                ucrit: get(p, "ucrit", 1e4),
+                uexp: get(p, "uexp", 0.0),
+                theta: get(p, "theta", 0.0),
+                eta: get(p, "eta", 0.0),
+                kappa: get(p, "kappa", 0.2),
+                wd: get(p, "wd", 0.0),
+                xw: get(p, "xw", 0.0),
+                xl: get(p, "xl", 0.0),
+                delvto: get(p, "delvto", get(p, "delvt0", 0.0)),
+            },
+        };
+        // a sheet resistance stands in for a series resistance the card does not give (one square;
+        // a device with `nrd`, `nrs` scales it)
+        let rsh = get(p, "rsh", 0.0);
+        if !p.contains_key("rd") {
+            m.rd = rsh;
+        }
+        if !p.contains_key("rs") {
+            m.rs = rsh;
+        }
+        (m.vto, m.kp, m.gamma, m.phi) = m.electrical(if m.tnom.is_nan() { 27.0 } else { m.tnom });
+        m
+    }
+
+    /// `(vto, kp, gamma, phi)` at the nominal temperature `tnom` (Celsius):
+    /// the card's values, and for those it does not give the ones SPICE
+    /// level 1 derives from `tox`, `u0`, `nsub`, `tpg` and `nss` (ngspice,
+    /// `mos1temp.c`): `kp = u0 cox`, `phi = 2 vt ln(nsub / ni)`, `gamma =
+    /// sqrt(2 eps_si q nsub) / cox` and `vto = vfb + gamma sqrt(phi) + phi`
+    /// (signed with the channel type), where the flat-band voltage `vfb`
+    /// is the work-function difference of gate and substrate less `q nss /
+    /// cox`. Without `tox` nothing is derived (levels 2 and 3 have a default,
+    /// 100 nm). Level 3 takes the intrinsic concentration `ni` at `tnom`.
+    pub fn electrical(&self, tnom: f64) -> (f64, f64, f64, f64) {
+        let (mut vto, mut kp, mut gamma, mut phi) = (self.vto, self.kp, self.gamma, self.phi);
+        let [has_vto, has_kp, has_gamma, has_phi] = self.given;
+        if self.tox <= 0.0 {
+            return (if has_vto { vto } else { 0.0 }, if has_kp { kp } else { 2e-5 }, if has_gamma { gamma } else { 0.0 }, if has_phi { phi } else { 0.6 });
+        }
+        let cox = EPS_OX / self.tox;
+        if !has_kp {
+            kp = self.u0 * 1e-4 * cox;
+        }
+        if self.nsub <= 0.0 {
+            return (if has_vto { vto } else { 0.0 }, kp, if has_gamma { gamma } else { 0.0 }, if has_phi { phi } else { 0.6 });
+        }
+        let tk = tnom + 273.15;
+        let n = self.nsub * 1e6;
+        if !has_phi {
+            phi = (2.0 * K_OVER_Q * tk * (n / self.intrinsic(tnom)).ln()).max(0.1);
+        }
+        if !has_gamma {
+            gamma = (2.0 * EPS_SI * CHARGE * n).sqrt() / cox;
+        }
+        if !has_vto {
+            let eg = silicon_gap(tk);
+            let fermis = self.polarity * 0.5 * phi;
+            let wkfng = if self.tpg != 0.0 { 3.25 + 0.5 * eg - self.polarity * self.tpg * 0.5 * eg } else { 3.2 };
+            let vfb = wkfng - (3.25 + 0.5 * eg + fermis) - self.nss * 1e4 * CHARGE / cox;
+            vto = vfb + self.polarity * (gamma * phi.sqrt() + phi);
+        }
+        (vto, kp, gamma, phi)
+    }
+
+    /// The intrinsic concentration of silicon (1/m^3) that the model has at
+    /// the nominal temperature `tnom` (Celsius): SPICE's 1.45e10 /cm^3, in
+    /// level 3 moved from 300 K to `tnom`.
+    pub fn intrinsic(&self, tnom: f64) -> f64 {
+        let t = tnom + 273.15;
+        1.45e16 * if self.level == 3.0 { (t / 300.0).powf(1.5) * (0.5 * silicon_gap(t) * (1.0 / 300.0 - 1.0 / t) / K_OVER_Q).exp() } else { 1.0 }
+    }
+}
+
+/// Parameters of the junction field-effect transistor (`njf`/`pjf`, SPICE
+/// level 1 with the doping-tail parameter `b`) and of the MESFET (`nmf`/`pmf`,
+/// level 1, the model of Statz et al.).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FetModel {
+    /// +1 for an n-channel, -1 for a p-channel.
+    pub polarity: f64,
+    /// The MESFET of Statz et al. (else the JFET).
+    pub mesfet: bool,
+    pub vto: f64,
+    pub beta: f64,
+    pub lambda: f64,
+    /// JFET: the doping-tail parameter (1: the square law). MESFET: the
+    /// doping-tail extending parameter (1/V).
+    pub b: f64,
+    /// MESFET: the saturation-voltage parameter (1/V).
+    pub alpha: f64,
+    pub rd: f64,
+    pub rs: f64,
+    pub cgs: f64,
+    pub cgd: f64,
+    pub pb: f64,
+    pub is: f64,
+    pub n: f64,
+    pub fc: f64,
+    pub kf: f64,
+    pub af: f64,
+    /// Channel thermal noise: `None`, the form that is right at zero drain
+    /// voltage and in saturation; 0 to 2, `(2/3) |gm|`; 3, ngspice's `nlev=3`.
+    pub nlev: Option<u8>,
+    pub gdsnoi: f64,
+    pub tnom: Option<f64>,
+    /// Threshold over temperature: `vtotc` (V/K) if given, else `-tcv`.
+    pub tcv: f64,
+    pub vtotc: Option<f64>,
+    /// Gain over temperature: `1.01^(betatce dT)` if given, else `(T/Tnom)^bex`.
+    pub bex: f64,
+    pub betatce: Option<f64>,
+    pub eg: f64,
+    pub xti: Option<f64>,
+}
+
+pub const JFET_KEYS: &[&str] = &["vto", "vt0", "beta", "lambda", "b", "rd", "rs", "cgs", "cgd", "pb", "is", "n", "fc", "kf", "af", "nlev", "gdsnoi", "tnom", "tcv", "vtotc", "bex", "betatce", "eg", "xti", "level"];
+pub const MESFET_KEYS: &[&str] = &["vto", "vt0", "beta", "lambda", "b", "alpha", "rd", "rs", "cgs", "cgd", "pb", "is", "fc", "kf", "af", "level"];
+
+impl FetModel {
+    /// From the parameters of a card of kind `njf`, `pjf`, `nmf` or `pmf`.
+    pub fn from_params(p: &HashMap<String, f64>, kind: &str) -> FetModel {
+        let mesfet = kind.ends_with("mf");
+        FetModel {
+            polarity: if kind.starts_with('n') { 1.0 } else { -1.0 },
+            mesfet,
+            vto: get(p, "vto", get(p, "vt0", -2.0)),
+            beta: get(p, "beta", if mesfet { 2.5e-3 } else { 1e-4 }),
+            lambda: get(p, "lambda", 0.0),
+            b: get(p, "b", if mesfet { 0.3 } else { 1.0 }),
+            alpha: get(p, "alpha", 2.0),
+            rd: get(p, "rd", 0.0),
+            rs: get(p, "rs", 0.0),
+            cgs: get(p, "cgs", 0.0),
+            cgd: get(p, "cgd", 0.0),
+            pb: get(p, "pb", 1.0),
+            is: get(p, "is", 1e-14),
+            n: get(p, "n", 1.0),
+            fc: get(p, "fc", 0.5).min(0.95),
+            kf: get(p, "kf", 0.0),
+            af: get(p, "af", 1.0),
+            nlev: p.get("nlev").map(|x| *x as u8),
+            gdsnoi: get(p, "gdsnoi", 1.0),
+            tnom: p.get("tnom").copied(),
+            tcv: get(p, "tcv", 0.0),
+            vtotc: p.get("vtotc").copied(),
+            bex: get(p, "bex", 0.0),
+            betatce: p.get("betatce").copied(),
+            eg: get(p, "eg", 1.11),
+            xti: p.get("xti").copied(),
         }
     }
 }
 
-/// Voltage-controlled switch. A positive vh selects hysteresis.
+/// A switch, controlled by a voltage or (`Kind::CSwitch`: `vt` and `vh` in
+/// amperes) by a current. A positive vh selects hysteresis.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SwitchModel {
     pub ron: f64,
@@ -613,13 +913,72 @@ pub struct SwitchModel {
 }
 
 pub const SWITCH_KEYS: &[&str] = &["ron", "roff", "vt", "vh"];
+/// The model of a current-controlled switch: threshold and hysteresis currents.
+pub const CSWITCH_KEYS: &[&str] = &["ron", "roff", "it", "ih"];
 /// A capacitor model: capacitance per area and per perimeter, default and
 /// lost dimensions, or the capacitance itself; temperature coefficients.
 pub const CAPACITOR_KEYS: &[&str] = &["cj", "cjsw", "defw", "defl", "narrow", "short", "cap", "tc1", "tc2", "tnom"];
+/// A resistor model (the semiconductor resistor of SPICE): sheet resistance,
+/// default width and lost dimensions, or the resistance itself; temperature
+/// coefficients.
+pub const RESISTOR_KEYS: &[&str] = &["rsh", "defw", "narrow", "dw", "short", "dlr", "r", "res", "tc1", "tc2", "tce", "tnom"];
+/// Read but not modelled: the flicker noise of a resistor model and its voltage limit.
+pub const RESISTOR_UNMODELLED: &[&str] = &["kf", "af", "lf", "wf", "ef", "bv_max"];
+
+/// What the line of a resistor, capacitor or inductor says beyond its value.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Passive {
+    /// Temperature coefficients of an element whose [`Kind`] has none (an
+    /// inductor, a resistor written as a formula): the value carries `1 +
+    /// tc1 dT + tc2 dT^2`.
+    #[serde(default)]
+    pub tc1: f64,
+    #[serde(default)]
+    pub tc2: f64,
+    /// Exponential temperature coefficient of a resistor (`tce`, per cent
+    /// per kelvin): the value carries `1.01^(tce dT)` instead of the
+    /// polynomial.
+    #[serde(default)]
+    pub tce: Option<f64>,
+    /// The element's own temperature (`temp=`, degrees C).
+    #[serde(default)]
+    pub temp: Option<f64>,
+    /// Its temperature above the circuit's (`dtemp=`, kelvin), when `temp`
+    /// is not given.
+    #[serde(default)]
+    pub dtemp: f64,
+    /// The nominal temperature of its model (degrees C), when it has one
+    /// that says so.
+    #[serde(default)]
+    pub tnom: Option<f64>,
+    /// `noisy=0` (or `noise=0`): a resistor without thermal noise.
+    #[serde(default)]
+    pub noiseless: bool,
+    /// `ac=`: the resistance in the small-signal analyses (ohm).
+    #[serde(default)]
+    pub ac: Option<f64>,
+}
+
+impl Passive {
+    /// The temperature of the element (degrees C) and the factor its value
+    /// carries there, in a circuit at `temp` with the nominal temperature
+    /// `tnom`; `tc1` and `tc2` are the coefficients of the element's kind.
+    pub fn at(&self, temp: f64, tnom: f64, tc1: f64, tc2: f64) -> (f64, f64) {
+        let t = self.temp.unwrap_or(temp + self.dtemp);
+        let dt = t - self.tnom.unwrap_or(tnom);
+        let (tc1, tc2) = (tc1 + self.tc1, tc2 + self.tc2);
+        (t, self.tce.map_or(1.0 + tc1 * dt + tc2 * dt * dt, |tce| 1.01f64.powf(tce * dt)))
+    }
+}
 
 impl SwitchModel {
     pub fn from_params(p: &HashMap<String, f64>) -> SwitchModel {
         SwitchModel { ron: get(p, "ron", 1.0), roff: get(p, "roff", 1e12), vt: get(p, "vt", 0.0), vh: get(p, "vh", 0.0) }
+    }
+
+    /// The model of a current-controlled switch (`it`, `ih`).
+    pub fn from_current_params(p: &HashMap<String, f64>) -> SwitchModel {
+        SwitchModel { ron: get(p, "ron", 1.0), roff: get(p, "roff", 1e12), vt: get(p, "it", 0.0), vh: get(p, "ih", 0.0) }
     }
 }
 
@@ -663,9 +1022,15 @@ pub enum Kind {
     Ccvs { p: Node, n: Node, ctrl: usize, r: f64 },
     Diode { a: Node, k: Node, model: DiodeModel, area: f64, #[serde(default)] optical: Option<Node> },
     Bjt { c: Node, b: Node, e: Node, s: Node, model: BjtModel, area: f64 },
+    /// A JFET or a MESFET (`area`: the area factor times the multiplier).
+    Fet { d: Node, g: Node, s: Node, model: FetModel, area: f64 },
     CryoEkv { nodes: [Node; 4], card: Box<crate::models::cryo_ekv::Card>, scale: f64 },
     Mosfet { d: Node, g: Node, s: Node, b: Node, model: MosModel, w: f64, l: f64, ad: f64, as_: f64, pd: f64, ps: f64, m: f64 },
     Switch { p: Node, n: Node, cp: Node, cn: Node, model: SwitchModel, #[serde(default)] initially_on: bool },
+    /// A switch controlled by the current through a voltage source (device
+    /// index): `vt` and `vh` of its model are the threshold current and the
+    /// hysteresis current.
+    CSwitch { p: Node, n: Node, ctrl: usize, model: SwitchModel, #[serde(default)] initially_on: bool },
     /// A source given by a formula of voltages, currents and time (`B`
     /// elements, `E` and `G` sources with `value =`, `POLY` and `TABLE`).
     Behav { p: Node, n: Node, mode: BMode, prog: Program },
@@ -683,6 +1048,11 @@ pub enum Kind {
 pub struct Device {
     pub name: String,
     pub kind: Kind,
+    /// What the line of a resistor, capacitor or inductor says beyond its
+    /// value. A behavioural current source that has it is a resistor
+    /// written as a formula of voltages or currents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive: Option<Passive>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -821,7 +1191,7 @@ impl Circuit {
         self.device_names.find(&self.devices, |d| &d.name, &name.to_ascii_lowercase())
     }
     pub fn add(&mut self, name: &str, kind: Kind) -> usize {
-        self.devices.push(Device { name: name.to_ascii_lowercase(), kind });
+        self.devices.push(Device { name: name.to_ascii_lowercase(), kind, passive: None });
         self.device_names.follow(&self.devices, |d| &d.name);
         self.devices.len() - 1
     }

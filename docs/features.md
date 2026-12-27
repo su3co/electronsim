@@ -17,7 +17,7 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | Behavioural sources (`B`), `value = {...}` on `E` and `G`, `POLY`, `TABLE`, `.func` | yes, with exact derivatives; no `ddt`/`idt` inside a formula (a charge is written `Q = ...`) |
 | Ideal transmission line (`T`) | yes |
 | S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted rational model in the operating point and transient analyses; no noise of the block |
-| Lossy and coupled lines (`O`, `U`, `P`, W-element), JFETs, MESFETs | no |
+| Lossy and coupled lines (`O`, `U`, `P`, W-element) | no |
 | `.measure`, `.four`, `.step`, `.control` scripts | no (the Python API takes their place) |
 | HSPICE forms | partly: those the [netlist guide](guide/netlists.md) names (numbers such as `1.5x` and `1d3`, `$` comments, functions in `.param`, `.options scale`, `vcvs` and `vccs` with `min` and `max`, the waveforms `pu` and `pl`) |
 | Spectre netlist language | no: a line of it is refused with a message that names the language |
@@ -29,14 +29,16 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | Diode with charge storage and breakdown | yes, with the level-1 equations of ngspice: the breakdown placed by its current (`bv`, `ibv`, `nbv`), high injection (`ik`, `ikr`), recombination (`isr`, `nr`), a side wall with its own current and capacitance (`jsw`, `ns`, `cjp`, `php`, `mjsw`, the perimeter `pj`) |
 | Bipolar transistor, VBIC, HICUM, MEXTRAM built in | no (a model card of such a level is refused, not read as Gummel-Poon) |
 | Resistor whose value is a formula of voltages; capacitor from its geometry and a model (`cj`, `cjsw`) | yes |
-| Bipolar transistor, Gummel-Poon | yes, without base-resistance modulation and bias-dependent transit time |
+| Bipolar transistor, Gummel-Poon | yes, without base-resistance modulation and excess phase |
+| JFET (`J`, level 1) and MESFET (`Z`, level 1 of Statz et al.) | yes, with the equations of ngspice; other levels are refused by their level |
 | MOSFET level 1 | Meyer capacitances by default, conserved terminal charges with `capmod=1` |
 | Cryogenic four-terminal MOSFET | `CRYOEKV` with JSON cards, charge-conserving transient, AC, and selectable grid or measurement-transferred channel and flicker noise for all committed library lengths and corners. Independent uniform and local meshes agree within 4.87% on the 4.2 K noise spectra at all 40 biases. [Cold circuits](guide/device-simulation.md#circuits-with-an-extracted-card) · [Mesh comparison](guide/device-simulation.md#42-k-spatial-convergence) |
-| MOSFET levels 2, 3; BSIM3, BSIM4 built in | no |
+| MOSFET levels 2 and 3 | yes, with the equations of ngspice (short and narrow channels, field-dependent mobility, velocity saturation, weak inversion) and exact derivatives; Meyer capacitances |
+| BSIM3, BSIM4 built in | no (a model card of such a level is refused by its number) |
 | Three-dimensional silicon device simulation | Classical isothermal Poisson and drift–diffusion on tensor grids with CPU and double-precision Vulkan linear solvers, including interface traps, band tails, surface mobility and quasi-static contact capacitances. Extruding a planar MOSFET reproduces every signed capacitance entry within 2.30e−11 relative over the tested transfer curves. [Volume devices](guide/device-simulation.md#three-dimensional-devices) |
 | Trench-isolated MOSFET and gate-all-around wire | Reducing active width from 1 µm to 150 nm lowers the simulated threshold by 25.1 mV at 300 K and 53.1 mV at 4.2 K. The gated wire with a 3.5 meV band tail gives 8.416 mV/dec at 0.1 K over a transfer with zero retried steps. [Device checks](guide/device-simulation.md#what-was-checked) |
 | Compact models compiled from Verilog-A (OSDI 0.3 and 0.4: PSP, BSIM-BULK, BSIM-CMG, BSIM-SOI, HiSIM, HICUM, ...) | yes; checked against ngspice on the IHP SG13G2 open kit, whose transistors, resistors and varactors are PSP 103, r3_cmc and MOSVAR models compiled by OpenVAF (within 0.03 % in DC, small-signal, transient and noise analyses, [validation](validation.md)), and on a hand-written library; other model families go through the same interface and have not been run |
-| Temperature dependence | partly: saturation currents, gain, mobility |
+| Temperature dependence | the MOSFET levels 1 to 3 as in ngspice (gain, surface potential, threshold, junction currents, potentials and capacitances); diode and bipolar transistor: saturation currents, gain, junction potentials and capacitances, and the diode card's coefficients of breakdown, resistance, transit time and grading |
 
 Foundry design kits describe their transistors with PSP or BSIM (bulk
 CMOS) or BSIM-CMG (FinFET), as Verilog-A that OpenVAF compiles to an OSDI
