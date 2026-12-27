@@ -16,6 +16,7 @@ def main():
     parser.add_argument("--settling", type=float, help="low hold after transfer in seconds")
     parser.add_argument("--temperature", type=float, default=300., help="kelvin")
     parser.add_argument("--flux", type=float, help="650 nm exposure in photons/cm²/s")
+    parser.add_argument("--dark-exposure", type=float, help="measure dark collection over an exposure in seconds")
     parser.add_argument("--device", default="cpu", help="backend for the transfer transient")
     parser.add_argument("--no-adjustment", action="store_true", help="omit the channel threshold implant")
     args = parser.parse_args()
@@ -30,8 +31,12 @@ def main():
         print("well (electrons), electrons per µm", full, full/(pixel.WIDTH/pixel.UM))
     elif args.case == "dark":
         for temp in [250, 270, 290, 300, 310, 330]:
-            print("K, pinned and unpinned electrons/s", temp,
-                  *(pixel.dark_current(temp, pinned=pinned, **geometry) for pinned in [True, False]))
+            if args.dark_exposure is None:
+                rates = [pixel.dark_current(temp, pinned=pin, **geometry) for pin in [True, False]]
+            else:
+                rates = [pixel.dark_accumulation(temp, pinned=pin, exposure=args.dark_exposure, **geometry)
+                         for pin in [True, False]]
+            print("K, pinned and unpinned electrons/s", temp, *rates)
     elif args.case == "optics":
         wave = np.arange(400., 1001., 100.)
         transmission = [[400., .74], [550., .90], [800., .88], [1000., .82]]

@@ -2,7 +2,8 @@
 
 The 2.5 µm square storage implant and 80 nm spacer follow Marcelot et al.,
 IEEE Transactions on Electron Devices 64 (2017), §§II–III. The mask depths
-and uniform implant densities are assumptions. All charges include the
+and implant concentrations are assumptions. The default includes a local
+threshold adjustment at the entrance to the transfer gate. All charges include the
 out-of-plane width. Voltages use the substrate contact as reference.
 """
 import heapq
@@ -28,7 +29,7 @@ def _axis(breaks, spacings, refine):
     return lines + [breaks[-1] * UM]
 
 
-def section(refine=1, *, pinned=True, pair=False, threshold_implant=False):
+def section(refine=1, *, pinned=True, pair=False, threshold_implant=True):
     """Return input masks for one pixel or two adjacent pixels sharing the epi."""
     if not isinstance(refine, int) or refine < 1:
         raise ValueError("refine must be a positive integer")
@@ -74,17 +75,21 @@ def section(refine=1, *, pinned=True, pair=False, threshold_implant=False):
     return dict(x=x, y=y, width=WIDTH, regions=regions, contacts=contacts, interfaces=interfaces)
 
 
-def simulate(temperature, bias, *, refine=1, pinned=True, pair=False, threshold_implant=False, generation=None, **controls):
+def simulate(temperature, bias, *, refine=1, pinned=True, pair=False, threshold_implant=True, generation=None, **controls):
     """Solve each bias with the same masks and SRH lifetimes."""
     physics = dict(PHYSICS)
     if generation is not None:
         physics["generation"] = generation
+    if controls.setdefault("device", "cpu") == "cpu":
+        # Keep the same factorization across grid refinements. The depleted
+        # pixel's minority-carrier equations can stall iterative solves.
+        controls.setdefault("linear_solver", "lu")
     return device.regions(temperature, bias, physics=physics, controls=controls,
                           **section(refine, pinned=pinned, pair=pair, threshold_implant=threshold_implant))
 
 
 def transfer(high, duration, *, refine=1, temperature=300., low=-.5, reset=2.5,
-             device_name="cpu", tolerance=.005, generation=None, edge=1e-10, settling=None, threshold_implant=False):
+             device_name="cpu", tolerance=.005, generation=None, edge=1e-10, settling=None, threshold_implant=True):
     """Release the diffusion, pulse the gate and allow charge under the gate to settle.
 
     The initial DC solution includes the specified generation profile. The
@@ -151,7 +156,7 @@ def escape_saddle(result, point=0):
 
 
 def spectrum(wavelength_nm, transmission, *, temperature=300., refine=1, pair=False,
-             aperture=(.30*UM, 2.80*UM), photon_flux=1e14, threshold_implant=False):
+             aperture=(.30*UM, 2.80*UM), photon_flux=1e14, threshold_implant=True):
     """External QE through the specified opening with the transfer gates conducting.
 
     The denominator counts photons incident on the clear opening before
@@ -179,13 +184,13 @@ def spectrum(wavelength_nm, transmission, *, temperature=300., refine=1, pair=Fa
     return np.array(response)
 
 
-def empty_well(temperature=300., *, low=-.5, reset=2.5, refine=1, pinned=True, threshold_implant=False):
+def empty_well(temperature=300., *, low=-.5, reset=2.5, refine=1, pinned=True, threshold_implant=True):
     """Full-depletion limit with electrons referenced to the reset drain and holes to the substrate."""
     return device.regions(temperature, [dict(tg=low, fd=reset)], **section(refine, pinned=pinned, threshold_implant=threshold_implant), physics=PHYSICS,
                           reference=["fd", "body"], controls=dict(carriers="none", fields=True))
 
 
-def well_capacity(temperature=300., *, low=-.5, photon_flux=None, wavelength_nm=650., refine=1, threshold_implant=False):
+def well_capacity(temperature=300., *, low=-.5, photon_flux=None, wavelength_nm=650., refine=1, threshold_implant=True):
     """Stored electrons at thermal equilibrium or stationary illuminated overflow.
 
     In the dark the body and diffusion are equipotential. For nonzero incident
@@ -206,7 +211,7 @@ def well_capacity(temperature=300., *, low=-.5, photon_flux=None, wavelength_nm=
     return float(result.carrier_counts("well")[-1, 0])
 
 
-def dark_current(temperature, *, pinned=True, refine=1, collecting=False, threshold_implant=False):
+def dark_current(temperature, *, pinned=True, refine=1, collecting=False, threshold_implant=True):
     """Initial dark generation in the empty well's silicon column, in electrons/s.
 
     With collecting=True, return the independently solved dark terminal
@@ -229,7 +234,30 @@ def dark_current(temperature, *, pinned=True, refine=1, collecting=False, thresh
     return float(result.current("fd")[0] / Q)
 
 
-def diffusion_capacitance(voltages, *, frequency=1e5, temperature=300., low=-.5, refine=1, threshold_implant=False):
+def dark_accumulation(temperature, *, pinned=True, refine=1, low=-.5, reset=2.5,
+                      exposure=1e-5, threshold_implant=True):
+    """Measure electrons accumulated per second during a dark exposure.
+
+    Start with the reset diffusion and transfer gate conducting. Close
+    the gate in 100 ps, allow 100 ns for the transient to clear, then
+    difference the stored carrier counts across the requested exposure.
+    """
+    if not np.isfinite(exposure) or exposure <= 0:
+        raise ValueError("dark exposure must be finite and positive")
+    geometry = dict(pinned=pinned, refine=refine, threshold_implant=threshold_implant)
+    saddle = escape_saddle(empty_well(temperature, low=low, reset=reset, **geometry))[0]
+    probe = dict(storage=dict(x=[0., saddle], y=[0., 4.25*UM]))
+    waveform = [dict(duration=1e-10, bias=dict(tg=low), ramp=True),
+                dict(duration=1e-7), dict(duration=exposure)]
+    run = simulate(temperature, [dict(tg=3.3, fd=reset)], **geometry, carrier_probes=probe,
+                   waveform=waveform, transient=dict(duration=exposure, tolerance=.003))
+    trace = run.transient()
+    begin = np.argmin(abs(trace["time"]-(1e-10+1e-7)))
+    n = trace["carrier_counts"]["storage"][:, 0]
+    return float((n[-1]-n[begin])/(trace["time"][-1]-trace["time"][begin]))
+
+
+def diffusion_capacitance(voltages, *, frequency=1e5, temperature=300., low=-.5, refine=1, threshold_implant=True):
     """Return the biased diffusion's Im(Yfd,fd)/ω in farads with the gate low."""
     bias = [dict(tg=low, fd=float(v)) for v in voltages]
     if not bias or not np.isfinite(frequency) or frequency <= 0:
