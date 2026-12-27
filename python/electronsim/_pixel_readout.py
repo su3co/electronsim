@@ -36,10 +36,28 @@ class PixelCard:
     dark_rate: list
     reference_temperature: float = 300.
     bits: int = BITS
+    adc_span: float = ADC_SPAN
+    analog_gain: float = 1.
+    pedestal: float = None
 
     def __post_init__(self):
         if not isinstance(self.bits, int) or not 1 <= self.bits <= 32:
             raise ValueError("ADC resolution must be an integer from 1 to 32 bits")
+        if not (np.isfinite(self.adc_span) and self.adc_span > 0
+                and np.isfinite(self.analog_gain) and self.analog_gain > 0):
+            raise ValueError("the ADC span in volts and the gain ahead of it must be positive")
+        if self.pedestal is not None and not 0 <= self.pedestal < 1 << self.bits:
+            raise ValueError("the pedestal must be a code inside the ADC range")
+
+    @property
+    def step(self):
+        """One ADC code in volts at the sampled column, ahead of the ideal post-column gain."""
+        return self.adc_span/self.analog_gain/(1 << self.bits)
+
+    @property
+    def zero(self):
+        """Code of zero signal. Half scale unless a pedestal is set."""
+        return (1 << self.bits)/2 if self.pedestal is None else float(self.pedestal)
 
     @property
     def dark(self):
@@ -135,9 +153,25 @@ def column_gain(card, *, pdk=None, steps=2048):
             (empty["fd_signal"]-filled["fd_signal"])/n, (empty["signal"]-filled["signal"])/n)
 
 
-def noise_budget(card, *, pdk=None, steps=2048, points=48, min_frequency=2e3, transient_band=True):
-    """One-sided sampled source variance in V² at the input to an ideal ADC.
+def full_well_span(card, margin=0., *, pdk=None, steps=2048):
+    """ADC span in volts that places a full packet 1/(1+margin) of the way up the codes above the pedestal.
 
+    The signal is the simulated double-sampled column difference of a full
+    packet, with the card's post-column gain and pedestal.
+    """
+    if not np.isfinite(margin) or margin < 0:
+        raise ValueError("the margin above full well must be nonnegative")
+    empty, full = (levels(card, n, pdk=pdk, steps=steps) for n in (0., card.full_well))
+    swing = full["reset"]-full["signal"]-(empty["reset"]-empty["signal"])
+    scale = 1 << card.bits
+    return float(swing*card.analog_gain*(1+margin)*scale/(scale-card.zero))
+
+
+def noise_budget(card, *, pdk=None, steps=2048, points=48, min_frequency=2e3, transient_band=True):
+    """One-sided sampled source variance in V² at the sampled column, the input of an ideal ADC at unity gain.
+
+    The ADC entry is one code step referred to that point through the card's
+    span and ideal post-column gain.
     Integrate to the readout Nyquist frequency. Independent subtractive dither
     gives one uniform quantization error after analogue subtraction. The
     low flicker corner sets the slowest pole of the sampled noise generator.
@@ -181,20 +215,28 @@ def noise_budget(card, *, pdk=None, steps=2048, points=48, min_frequency=2e3, tr
             budget["follower_white"] = variance
             sources["follower_white"] = ["msf:channel/white"]
             sources["follower_flicker"] = ["msf:channel/flicker"]
-        budget["adc"] = (ADC_SPAN/(1 << card.bits))**2/12
+        budget["adc"] = card.step**2/12
         results[label] = budget
     return dict(gain=gain, single_gain=single, fd_gain=fd, variance=results, sources=sources)
 
 
-def digitize(voltage, dither, bits=BITS):
-    """Ideal midrise ADC with half-scale pedestal and known subtractive dither.
+def digitize(voltage, dither, bits=BITS, span=ADC_SPAN, pedestal=None):
+    """Ideal midrise ADC with a pedestal and known subtractive dither.
 
+    The span is the input range in volts. The pedestal is the code of zero
+    input, half scale unless given. Codes clip at both ends of the range.
     Return digital numbers relative to the pedestal. Subtractive dither is in
     LSB, uniformly distributed between −0.5 and +0.5 for a noise measurement.
     """
     scale = 1 << bits
-    shifted = np.asarray(voltage)*scale/ADC_SPAN + scale/2 + dither
-    return np.clip(np.floor(shifted), 0, scale-1) + .5 - dither - scale/2
+    zero = scale/2 if pedestal is None else pedestal
+    shifted = np.asarray(voltage)*scale/span + zero + dither
+    return np.clip(np.floor(shifted), 0, scale-1) + .5 - dither - zero
+
+
+def convert(card, voltage, dither):
+    """Digitize a sampled column voltage with the card's gain, span, resolution and pedestal."""
+    return digitize(voltage, dither, card.bits, card.adc_span/card.analog_gain, card.pedestal)
 
 
 def photon_transfer(card, *, pdk=None, frames=16384, seed=2731, steps=2048, budget=None):
@@ -223,7 +265,7 @@ def photon_transfer(card, *, pdk=None, frames=16384, seed=2731, steps=2048, budg
     for n in means:
         packets = np.minimum(rng.poisson(n, frames), card.full_well)
         v = np.interp(packets, electrons, signal) + rng.normal(0., analog, frames)
-        dn = digitize(v, rng.uniform(-.5, .5, frames), card.bits)
+        dn = convert(card, v, rng.uniform(-.5, .5, frames))
         mean.append(dn.mean())
         variance.append(dn.var(ddof=1))
         blocks.append(dn.reshape(groups, -1))
@@ -241,7 +283,7 @@ def photon_transfer(card, *, pdk=None, frames=16384, seed=2731, steps=2048, budg
     if fit.sum() < 3:
         raise ValueError("insufficient linear shot-noise region to fit photon-transfer gain")
     def estimate(x,y):
-        factor = np.interp(x*ADC_SPAN/(1 << card.bits)/signal[-1],norm_v,shape)
+        factor = np.interp(x*card.step/signal[-1],norm_v,shape)
         return 1/np.polyfit((x*factor)[fit], y[fit], 1, w=weight)[0]
     grouped = np.array(blocks)
     fits = [estimate(batch.mean(axis=1), batch.var(axis=1, ddof=1)) for batch in grouped.transpose(1,0,2)]
@@ -308,7 +350,7 @@ def ensemble_noise(card, *, pdk=None, steps=2048, runs=96, cycles=8, seed=5219,
     x -= x.mean(axis=0)
     if converter:
         dither = np.random.default_rng(seed+17001).uniform(-.5,.5,x.shape)
-        x = digitize(x,dither,card.bits)*ADC_SPAN/(1<<card.bits)
+        x = convert(card,x,dither)*card.step
         x -= x.mean(axis=0)
     variance = np.mean(x**2, axis=1)*runs/(runs-1)
     rms = np.sqrt(variance.mean(axis=0))

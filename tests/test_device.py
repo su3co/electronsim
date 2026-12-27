@@ -1691,3 +1691,67 @@ def test_ten_bit_camera_uses_its_converter_step_in_the_noise_budget():
     assert c.qe[np.argmax(c.qe)] > c.qe[-1]
     budget = noise_budget(c, pdk=False, steps=256, points=4)
     assert budget["variance"]["cds"]["adc"] == pytest.approx(1/(12*1024**2))
+
+
+def test_converter_span_gain_and_pedestal_change_the_code_step_and_nothing_else():
+    from dataclasses import replace
+    from electronsim import pixel
+    from electronsim._pixel_readout import convert, digitize, noise_budget
+    c = pixel.reference_card("cmv4000-green")
+    assert c.adc_span == 1. and c.analog_gain == 1. and c.pedestal is None and c.zero == 512.
+    rng = np.random.default_rng(3)
+    v, d = rng.uniform(-.6, .6, 4096), rng.uniform(-.5, .5, 4096)
+    # The defaults are the earlier 1 V converter with its pedestal at half scale.
+    earlier = np.clip(np.floor(v*1024 + 512 + d), 0, 1023) + .5 - d - 512
+    np.testing.assert_array_equal(digitize(v, d, 10), earlier)
+    np.testing.assert_array_equal(convert(c, v, d), earlier)
+    # A 0.25 V range with zero at code 16: 1,024 equal steps, clipped at both ends.
+    codes = digitize(np.array([-1., 0., .25*100/1024, 1.]), 0., 10, .25, 16) + 16 - .5
+    assert codes.tolist() == [0., 16., 116., 1023.]
+    ramp = (np.arange(-16, 1008) + .5)*.25/1024
+    np.testing.assert_array_equal(digitize(ramp, 0., 10, .25, 16) + 16 - .5, np.arange(1024))
+    assert np.mean(digitize(np.full(4096, .0731), d, 10, .25, 16)) == pytest.approx(.0731*1024/.25, abs=.03)
+    # An ideal gain of two ahead of a 0.5 V, 12-bit converter: only the quantization entry moves.
+    base = noise_budget(c, pdk=False, steps=256, points=4)
+    other = noise_budget(replace(c, adc_span=.5, analog_gain=2., bits=12), pdk=False, steps=256, points=4)
+    assert other["gain"] == base["gain"]
+    for name, variance in base["variance"]["cds"].items():
+        assert other["variance"]["cds"][name] == (pytest.approx((.25/4096)**2/12) if name == "adc" else variance)
+    # Gain and span in the same ratio leave every code where it was.
+    np.testing.assert_array_equal(convert(replace(c, adc_span=4., analog_gain=4.), v, d), earlier)
+    for bad in [dict(adc_span=0.), dict(analog_gain=-1.), dict(adc_span=np.inf), dict(pedestal=1024.), dict(pedestal=-1.)]:
+        with pytest.raises(ValueError):
+            replace(c, **bad)
+
+
+def test_converter_range_matched_to_the_simulated_full_well():
+    from dataclasses import replace
+    from electronsim import pixel
+    from electronsim._pixel_readout import column_gain, full_well_span, levels, photon_transfer
+    c = replace(pixel.reference_card("cmv4000-green"), pedestal=16.)
+    opts = dict(pdk=False, steps=256)
+    empty, full = (levels(c, n, **opts) for n in (0., c.full_well))
+    swing = full["reset"]-full["signal"]-empty["reset"]+empty["signal"]
+    matched = replace(c, adc_span=full_well_span(c, .05, **opts))
+    # A full packet reads 1/1.05 of the 1,008 codes above the pedestal.
+    assert swing/matched.step == pytest.approx(1008/1.05, rel=1e-12)
+    assert full_well_span(replace(c, analog_gain=3.), .05, **opts) == pytest.approx(3*matched.adc_span, rel=1e-12)
+    gain = column_gain(c, **opts)[0]
+    record = pixel.camera_record(c, full_well_margin=.05, **opts)
+    assert record["pedestal"] == 16. and record["bits"] == 10
+    assert record["gain"] == pytest.approx(matched.step/gain, rel=1e-12)
+    # The column is nearly linear, so the step is close to full well over the codes it spans.
+    assert record["gain"] == pytest.approx(c.full_well*1.05/1008, rel=.01)
+    wide = pixel.camera_record(c, **opts)
+    # Against the 1 V default, the step scales with the span and only the quantization changes.
+    assert wide["gain"]/record["gain"] == pytest.approx(1/matched.adc_span, rel=1e-12)
+    assert wide["read_noise"]**2-record["read_noise"]**2 == pytest.approx((wide["gain"]**2-record["gain"]**2)/12, rel=1e-9)
+    assert pixel.camera_record(c, adc_span=matched.adc_span, **opts) == record
+    # The digitized variance-mean slope returns the same electrons per code.
+    curve = photon_transfer(matched, frames=8192, **opts)
+    assert abs(curve["conversion"]-record["gain"]) < 4*curve["standard_error"] < .05*record["gain"]
+    assert curve["read_noise"] == pytest.approx(record["read_noise"], rel=1e-12)
+    with pytest.raises(ValueError):
+        pixel.camera_record(c, adc_span=1., full_well_margin=0., **opts)
+    with pytest.raises(ValueError):
+        full_well_span(c, -.1, **opts)

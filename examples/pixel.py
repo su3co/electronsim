@@ -1,6 +1,6 @@
 """Solve the device cross-section of a pinned-photodiode pixel."""
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -32,6 +32,12 @@ def main():
     parser.add_argument("--steps", type=int, default=2048, help="readout time steps per period")
     parser.add_argument("--runs", type=int, default=96, help="independent noise transients of eight frames each")
     parser.add_argument("--frames", type=int, default=131072, help="exposures per photon-transfer point")
+    parser.add_argument("--bits", type=int, help="ADC resolution, default the card's")
+    parser.add_argument("--adc-span", type=float, help="ADC input range in volts, default 1")
+    parser.add_argument("--analog-gain", type=float, help="ideal voltage gain between the column and the ADC, default 1")
+    parser.add_argument("--pedestal", type=float, help="ADC code of zero signal, default half scale")
+    parser.add_argument("--full-well-margin", type=float,
+                        help="set the ADC span from the simulated full-well signal, leaving this fraction above it")
     args = parser.parse_args()
     layout = {"reference": pixel.REFERENCE, "cmv4000-green": pixel.CMV4000,
               "pelamatti-2015": pixel.PELAMATTI_2015}[args.photosite]
@@ -50,15 +56,27 @@ def main():
     elif args.case in {"readout", "ensemble", "photon-transfer", "record"}:
         card = column.PixelCard(**json.loads(args.card.read_text())) if args.card else pixel.reference_card(args.photosite)
         opts = dict(pdk=args.pdk, steps=args.steps)
+        settings = {k: getattr(args, k) for k in ("bits", "adc_span", "analog_gain", "pedestal")}
+        card = replace(card, **{k: v for k, v in settings.items() if v is not None})
+        if args.full_well_margin is not None:
+            if args.adc_span is not None:
+                parser.error("give --adc-span or --full-well-margin, not both")
+            card = replace(card, adc_span=column.full_well_span(card, args.full_well_margin, **opts))
+            if args.case != "record":
+                print("ADC span from the full-well signal (V), pedestal code", card.adc_span, card.zero)
         if args.case == "readout":
             budget = column.noise_budget(card, **opts)
-            print("column µV/e, e/DN", budget["gain"]*1e6, column.ADC_SPAN/(1<<card.bits)/budget["gain"])
+            print("column µV/e, e/DN", budget["gain"]*1e6, card.step/budget["gain"])
             for mode, variance in budget["variance"].items():
                 g = budget["gain"] if mode == "cds" else budget["single_gain"]
                 print(mode, "rms electrons", {k: np.sqrt(v)/g for k,v in variance.items()},
                       "total", np.sqrt(sum(variance.values()))/g)
-            for n in np.linspace(0.,card.full_well,9):
-                print("packet (e), sampled levels (V)",n,column.levels(card,n,**opts))
+            sampled = [(n, column.levels(card,n,**opts)) for n in np.linspace(0.,card.full_well,9)]
+            for n, level in sampled:
+                print("packet (e), sampled levels (V)",n,level)
+            swing = np.diff([r["reset"]-r["signal"] for _, r in (sampled[0], sampled[-1])])[0]
+            print("full-well signal (V), in ADC codes, codes above the pedestal",
+                  swing, swing/card.step, (1 << card.bits)-card.zero)
         elif args.case == "ensemble":
             print("sampled rms and standard error (V)", column.ensemble_noise(card, runs=args.runs, **opts))
         elif args.case == "photon-transfer":

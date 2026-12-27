@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The pixel converter's range, an ideal gain ahead of it and its zero-signal code are settings of the pixel card and of `camera_record`. The range can be set from the simulated full-well signal with a stated margin. The camera record now includes the zero-signal code as `pedestal`. The defaults give the earlier numbers.
+
 - The pixel example includes a 10-bit green CMV4000 reconstruction and comparisons with published full-well and spectral measurements. Pixel layouts can specify the pitch, storage and transfer-gate dimensions.
 
 - Pinned-photodiode cross-sections expose the storage implant, transfer gate and floating diffusion. Planar carrier integrals, optical apertures and voltage ramps support charge-transfer and two-pixel collection studies.

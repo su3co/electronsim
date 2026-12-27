@@ -75,7 +75,7 @@ For QE, two adjacent pixels share the epilayer. Illuminate one opening, subtract
 
 ## Sampled readout
 
-The transfer transistor is represented by the device-measured packet. Its integral drives the nonlinear diffusion charge, obtained by integrating the AC capacitance piecewise in voltage. A reset MOSFET, source follower and row-select MOSFET drive the column. The assumed circuit has a 2 MΩ reset-path resistance, 5 fF of extra diffusion loading, a 4 µA current mirror and 25 fF column load. Buffered 2 kΩ sampling switches charge two 4 pF hold capacitors 240 ns apart in a 512 ns frame. The converter digitizes their difference. All converter results assume independent subtractive dither and a 1 V span. Set `IHP_PDK` for the foundry's 3.3 V transistors, or leave it unset for the Level-1 circuit.
+The transfer transistor is represented by the device-measured packet. Its integral drives the nonlinear diffusion charge, obtained by integrating the AC capacitance piecewise in voltage. A reset MOSFET, source follower and row-select MOSFET drive the column. The assumed circuit has a 2 MΩ reset-path resistance, 5 fF of extra diffusion loading, a 4 µA current mirror and 25 fF column load. Buffered 2 kΩ sampling switches charge two 4 pF hold capacitors 240 ns apart in a 512 ns frame. The converter digitizes their difference. All converter results assume independent subtractive dither. Unless stated, the converter has a 1 V span with zero signal at half scale and unity gain after the column. [Converter settings](#converter-settings) change these. Set `IHP_PDK` for the foundry's 3.3 V transistors, or leave it unset for the Level-1 circuit.
 
 | Equivalent input noise, e⁻ rms | IHP single | IHP CDS | Level-1 single | Level-1 CDS |
 |---|---:|---:|---:|---:|
@@ -140,12 +140,14 @@ The 10-bit reconstruction uses the reference pixel's 1 V ADC span and unity post
 | Conversion gain, e⁻/DN | 13.33 | 63.67 | 58.87 |
 | Analog CDS noise, e⁻ rms | 13 | 12.82 | 11.66 |
 | Digitized CDS noise, e⁻ rms | 13.56, derived | 22.41 | 20.61 |
+| Conversion gain with the range set from full well, e⁻/DN | 13.33 | 15.10 | 15.05 |
+| Digitized CDS noise with that range, e⁻ rms | 13.56, derived | 13.54 | 12.44 |
 | Dark rate, e⁻/s/pixel | 125 | 274.5 | 274.5 |
 | Dark doubling interval, K | 6.5 | 7.69 | 7.69 |
 
 The data sheet gives typical values at room temperature. It states a die temperature of 25 °C for the dark signal alone, and the 10-bit mode at unity gain for the conversion gain alone. The commercial conversion gain is published as 0.075 DN/e⁻. Its reciprocal gives the value above. Combining the published analog noise with one ideal 10-bit quantizer at that gain gives 13.56 e⁻ rms. The manufacturer specifies the analog noise alone. The modeled diffusion falls from 2.5 to 1.594 V during readout, or 59.35 µV per delivered electron. Its independently integrated AC capacitance predicts 15,287 e⁻, within 0.09% of the transient packet. The loaded IHP column gives only 15.34 µV/e⁻, and a converter step corresponds to 4.78 times as many electrons as in the commercial sensor. Quantization alone then contributes 18.38 e⁻ rms. [CMV4000, Table 7, p. 16](https://look.ams-osram.com/m/5ddf0ec561bcbdcc/original/CMV4000-Global-shutter-CMOS-image-sensor-for-machine-vision.pdf)
 
-That difference comes from the assumed converter range and not from the pixel. The simulated full well spans 0.234 V at the column, about 240 of the 1,024 codes of the assumed 1 V converter. In the sensor the slope of the converter's ramp is a register setting, raised during calibration until saturated pixels read full scale, and the typical values put the full well at 1,012 codes (13,500 e⁻ × 0.075 DN/e⁻). With the range matched to the simulated full well, the same analog chain would give 14.9 e⁻/DN, 4.3 e⁻ of quantization and 13.5 e⁻ digitized. These three numbers are arithmetic on the values above and not a rerun; the range of the converter is not yet an argument of `camera_record`. The analog noise, 12.82 against 13 e⁻, compares a four-transistor column with assumed component values with a global-shutter pixel that samples inside the pixel, at a gain setting the sheet does not state for that number. The closeness is not evidence for the readout model. [CMV4000, §7.6.1.2, p. 69 and §8.2.1, p. 80](https://look.ams-osram.com/m/5ddf0ec561bcbdcc/original/CMV4000-Global-shutter-CMOS-image-sensor-for-machine-vision.pdf)
+That difference comes from the assumed converter range and not from the pixel. The simulated full well spans 0.233 V at the column. The assumed converter has a 1 V range with zero signal at half scale, so the full well reaches 239 of the 512 codes above zero. In the sensor the slope of the converter's ramp is a register setting, raised during calibration until saturated pixels read full scale, and the typical values put the full well at 1,012 codes (13,500 e⁻ × 0.075 DN/e⁻). Rerun with the range set from the simulated full well and zero signal at code 16 (`--full-well-margin 0 --pedestal 16`), the same analog chain gives 15.10 e⁻/DN, 4.36 e⁻ of quantization and 13.54 e⁻ digitized with the IHP column, and 15.05, 4.34 and 12.44 with Level-1. These are the last two rows of the table. The pedestal of 16 codes is a choice made here and leaves 1,008 codes for the signal; with zero signal at code 0 the step would be 14.86 e⁻/DN. For that setting the digitized photon-transfer slope returns 15.092 ± 0.022 e⁻/DN with 131,072 exposures per level, and four sets of 128 noisy transients give 13.13 ± 0.31, 13.20 ± 0.25, 13.53 ± 0.31 and 13.95 ± 0.32 e⁻. The analog noise, 12.82 against 13 e⁻, compares a four-transistor column with assumed component values with a global-shutter pixel that samples inside the pixel, at a gain setting the sheet does not state for that number. The closeness is not evidence for the readout model. [CMV4000, §7.6.1.2, p. 69 and §8.2.1, p. 80](https://look.ams-osram.com/m/5ddf0ec561bcbdcc/original/CMV4000-Global-shutter-CMOS-image-sensor-for-machine-vision.pdf)
 
 The 30 × 25, 57 × 43 and 113 × 85 meshes deliver 13,212, 16,690 and 15,274 e⁻. The last refinement changes full well by 8.5%, against a 13.1% difference from the data sheet on the finest grid. The sheet states no light level or criterion for its full well. The simulated one is for 10¹² photons/(cm²·s) and rises with flux. The CPU and a physical Vulkan adapter both took 258 accepted steps on that grid. Their final delivered charges differ by 0.0000011 e⁻ and their diffusion voltages by 0.094 nV. The dark rate is 2.20 times the typical value. The unmeasured lifetime, interface generation velocity and depleted volume enter that prediction, and it counts the photodiode alone, while the sheet's dark signal belongs to the complete pixel with its storage node. The electronic gain depends on the unreported node loading, output amplifier and ADC span. These quantities were held fixed across comparisons. [Commercial operating conditions and typical values, Table 7, p. 16](https://look.ams-osram.com/m/5ddf0ec561bcbdcc/original/CMV4000-Global-shutter-CMOS-image-sensor-for-machine-vision.pdf)
 
@@ -165,6 +167,7 @@ python examples/pixel.py readout
 python examples/pixel.py ensemble --runs 128
 python examples/pixel.py photon-transfer
 python examples/pixel.py record --photosite cmv4000-green
+python examples/pixel.py record --photosite cmv4000-green --full-well-margin 0 --pedestal 16
 ```
 
 `record` reads the bundled device extraction and solves the column. To regenerate the capacitance, dark exposures, spectrum and pulse from silicon, use `python examples/pixel.py extract --photosite cmv4000-green --refine 2 > green.json`, then `python examples/pixel.py record --card green.json`. A fresh extraction includes several transport transients. The `optics` case reports the lit and neighbouring diffusion currents per photon arriving at the clear opening. The `record` case reports flat-field external QE with the selected photosite’s fill factor or microlens and filter. [Runnable example](../../examples/pixel.py)
@@ -178,5 +181,30 @@ python examples/pixel.py record --photosite cmv4000-green
 | `dark`, `reference_temperature` | Collected dark electrons per second per pixel, and die temperature in K |
 | `doubling_temperature` | Local doubling interval in K from dark exposures 10 K either side of the reference |
 | `gain`, `bits` | Small-signal electrons per DN, and ADC resolution |
+| `pedestal` | ADC code of zero signal |
 
-To form a mean signal for one exposure, multiply integrated incident photons per wavelength bin by the corresponding QE, sum, add dark rate times exposure, and clip at full well. Convert the resulting electrons to DN with the record's gain. The detailed column example also resolves curvature, noise and converter clipping.
+To form a mean signal for one exposure, multiply integrated incident photons per wavelength bin by the corresponding QE, sum, add dark rate times exposure, and clip at full well. Convert the resulting electrons to DN with the record's gain, add the pedestal and clip to the codes of the converter. The detailed column example also resolves curvature, noise and converter clipping.
+
+## Converter settings
+
+The pixel card carries four converter settings, and `camera_record` accepts the same names.
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `bits` | ADC resolution | The card's: 14 for the reference pixel, 10 for the green photosite |
+| `adc_span` | ADC input range in volts | 1 |
+| `analog_gain` | Voltage gain between the sampled column and the ADC | 1 |
+| `pedestal` | ADC code of zero signal | Half scale |
+
+```python
+from dataclasses import replace
+from electronsim import pixel
+
+green = pixel.reference_card("cmv4000-green")
+record = pixel.camera_record(green, pedestal=16, full_well_margin=0.)   # 15.10 e⁻/DN with IHP_PDK set
+doubled = replace(green, analog_gain=2.)                                 # a card for the column functions
+```
+
+`full_well_margin` replaces `adc_span`. It solves the column for an empty and a full packet and sets the span so that a full packet reads 1/(1 + margin) of the codes above the pedestal. The example applies the same settings to its column functions. It takes `--bits`, `--adc-span`, `--analog-gain`, `--pedestal` and `--full-well-margin` in its `readout`, `ensemble`, `photon-transfer` and `record` cases, and `readout` prints how many codes the full-well signal covers.
+
+The gain is an ideal multiplier. It adds no noise and has no bandwidth, so a gain of two acts exactly as half the span. The converter clips at code 0 and at its top code. A pedestal of a few standard deviations of the read noise, in codes, keeps dark frames off the lower clip. The noise budget and the record do not model clipping; the `ensemble` and `photon-transfer` cases do.

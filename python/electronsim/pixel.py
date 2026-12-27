@@ -413,23 +413,39 @@ def reference_card(name="reference"):
     return PixelCard(**json.loads(files(__package__).joinpath(names[name]).read_text()))
 
 
-def camera_record(card=None, *, pdk=None, steps=2048):
+def camera_record(card=None, *, pdk=None, steps=2048, bits=None, adc_span=None, analog_gain=None,
+                  pedestal=None, full_well_margin=None):
     """Return a flat-field detector record in metres, kelvin, electrons and DN.
 
     The saved device extraction is used by default. Pass a fresh device_card()
     to repeat with a different mesh or temperature. If the IHP_PDK environment
     variable is set, the column uses its 3.3 V transistors. Pass pdk=False to
     select the Level-1 circuit explicitly.
+
+    The converter settings default to the card's: its resolution, a 1 V span,
+    unity ideal gain after the column and a half-scale pedestal. Give the
+    resolution, the span in volts, the gain or the pedestal code to change
+    them. Give full_well_margin in place of the span to set it from the
+    simulated full-well signal: a full packet then reads 1/(1+margin) of the
+    codes above the pedestal.
     """
     import os
-    from ._pixel_readout import ADC_SPAN, noise_budget
+    from dataclasses import replace
+    from ._pixel_readout import full_well_span, noise_budget
 
     if card is None:
         card = reference_card()
-    budget = noise_budget(card, pdk=os.getenv("IHP_PDK") if pdk is None else pdk, steps=steps)
+    pdk = os.getenv("IHP_PDK") if pdk is None else pdk
+    settings = dict(bits=bits, adc_span=adc_span, analog_gain=analog_gain, pedestal=pedestal)
+    card = replace(card, **{k: v for k, v in settings.items() if v is not None})
+    if full_well_margin is not None:
+        if adc_span is not None:
+            raise ValueError("give the ADC span or a margin above full well, not both")
+        card = replace(card, adc_span=full_well_span(card, full_well_margin, pdk=pdk, steps=steps))
+    budget = noise_budget(card, pdk=pdk, steps=steps)
     gain = budget["gain"]
     return dict(qe=[list(card.wavelength), list(card.qe)], pitch=float(card.pitch),
                 full_well=float(card.full_well), reference_temperature=float(card.reference_temperature),
                 dark=card.dark, doubling_temperature=card.doubling_temperature,
                 read_noise=float(np.sqrt(sum(budget["variance"]["cds"].values()))/gain),
-                gain=float((ADC_SPAN/(1 << card.bits))/gain), bits=card.bits)
+                gain=float(card.step/gain), bits=card.bits, pedestal=card.zero)
