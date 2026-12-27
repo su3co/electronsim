@@ -1478,7 +1478,7 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                     "osc" => opts.oscillator = true,
                     "auto" => {}
                     _ if opts.period.is_none() => opts.period = Some(value(token,scope)?),
-                    _ => bail!("{line}: expected .pss [period|auto] [osc] [steps=N] [tstab=T] [phase=node]"),
+                    _ => bail!("{line}: expected .pss [period|auto] [osc] [steps=N] [tstab=T] [phase=node] [method=gear|trap]"),
                 }
             }
             for (k,v) in pairs {
@@ -1490,6 +1490,11 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                         opts.steps = n as usize;
                     }
                     "tstab" => opts.tstab = value(&v,scope)?,
+                    "method" => opts.method = match v.to_ascii_lowercase().as_str() {
+                        "gear" => crate::periodic::PssMethod::Gear,
+                        "trap" => crate::periodic::PssMethod::Trap,
+                        _ => bail!("PSS method must be gear or trap"),
+                    },
                     _ => bail!("unknown PSS option {k}"),
                 }
             }

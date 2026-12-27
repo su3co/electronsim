@@ -1230,6 +1230,17 @@ impl Engine {
         }
     }
 
+    /// The state each switch with hysteresis remembers, in element order.
+    pub(crate) fn switch_memory(&self) -> Vec<bool> {
+        self.hysteretic.iter().map(|&i| matches!(&self.elems[i],Elem::Switch {on:true,..})).collect()
+    }
+
+    pub(crate) fn set_switch_memory(&mut self,states:&[bool]) {
+        for (&i,&state) in self.hysteretic.iter().zip(states) {
+            if let Elem::Switch {on,..}=&mut self.elems[i] { *on=state; }
+        }
+    }
+
     /// Accept the last load as a time point: its charges and currents
     /// become the history of the next step.
     pub fn accept(&mut self, x: &[f64]) {

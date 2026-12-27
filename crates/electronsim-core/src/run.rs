@@ -194,7 +194,7 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
         Outcome::Harmonic(t) | Outcome::Conversion(t) => t.clone(),
         Outcome::Pss(r) => Table { kind: "pss".into(), sweep_name: "time".into(), sweep: r.time.clone(),
             names, data: columns(&r.x,n), imag: None, meta: json!({"period": r.period, "frequency": 1.0/r.period, "start_time":r.start_time,
-            "harmonics": r.harmonics, "iterations": r.iterations, "mismatch": r.mismatch, "matrix_free": r.matrix_free}) },
+            "harmonics": r.harmonics, "iterations": r.iterations, "mismatch": r.mismatch, "matrix_free": r.matrix_free, "points": r.points}) },
         Outcome::Op(op) => {
             let devices: Value = e.op_info(&op.x).into_iter().map(|(name, vals)| (name, vals.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>().into())).collect::<serde_json::Map<String, Value>>().into();
             Table { kind: "op".into(), sweep_name: String::new(), sweep: vec![0.0], names, data: op.x.iter().map(|v| vec![*v]).collect(), imag: None, meta: json!({"iterations": op.iterations, "method": op.method, "devices": devices}) }

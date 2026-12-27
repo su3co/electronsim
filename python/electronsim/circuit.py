@@ -319,10 +319,11 @@ class Circuit:
         return self._run({"type": "hb", "frequencies": np.atleast_1d(frequencies).tolist(),
                           "harmonics": np.atleast_1d(harmonics).tolist(), "guard": guard})
 
-    def pss(self, period=None, steps=256, tstab=0., oscillator=False, phase=None):
-        """Shoot a driven circuit or find an oscillator period from a startup transient."""
+    def pss(self, period=None, steps=256, tstab=0., oscillator=False, phase=None, method="gear"):
+        """Shoot a driven circuit or find an oscillator period from a startup transient.
+        `method` is the integration formula of the period: "gear" or "trap"."""
         return self._run(dict(type="pss", period=period, steps=steps, tstab=tstab,
-                              oscillator=oscillator, phase=phase))
+                              oscillator=oscillator, phase=phase, method=method))
 
     def phase_noise(self, offsets, orbit=None, method="auto"):
         """Oscillator SSB phase noise (dBc/Hz), PPV, Floquet modes and white period jitter."""
