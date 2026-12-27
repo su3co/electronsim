@@ -220,9 +220,14 @@ by (2π/N)²/3 (200 ppm at N = 256). `method=trap` integrates with the
 trapezoidal rule, which adds no loss and lowers the frequency by
 (2π/N)²/12 (50 ppm at N = 256). Use it for crystal and other high-Q
 oscillators, and refine `steps` for a frequency to parts per million.
-The trapezoidal rule does not suit relaxation oscillators and hard-switched
-converters. The choice is independent of `.options method`, which applies
-to `.tran`.
+It rings on the switch node of a hard-switched converter. The choice is
+independent of `.options method`, which applies to `.tran`.
+
+A relaxation oscillator with a comparator that switches within one step is
+the hardest case for shooting, since each turn moves with the steps around
+it. The accuracy of its period follows `reltol` as in a transient. If the
+analysis stops with a closure error, change `reltol` (1e-4 or below) or
+keep equal steps with a large `trtol`.
 
 ```python
 from electronsim import Circuit
