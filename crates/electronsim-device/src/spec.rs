@@ -45,6 +45,8 @@ pub struct Spec {
 /// One bias point.
 #[derive(Clone, Debug, Serialize)]
 pub struct Point {
+    #[serde(skip_serializing_if="BTreeMap::is_empty")]
+    pub carrier_counts:BTreeMap<String,[f64;2]>,
     #[serde(flatten,skip_serializing_if="Option::is_none")]
     pub dot:Option<crate::solve::dot::DotPoint>,
     #[serde(skip_serializing_if="Option::is_none")]
@@ -180,7 +182,6 @@ pub fn run(spec: &Spec) -> Result<Output> {
     anyhow::ensure!(spec.controls.floating.is_empty() || spec.controls.floating.len()==spec.bias.len(), "floating needs one list of contact names per bias point");
     anyhow::ensure!(spec.controls.waveform.is_empty() || (spec.bias.len()==1 && spec.controls.transient.is_some()),
         "a transient waveform needs one initial DC bias and transient controls");
-    anyhow::ensure!(spec.controls.carrier_probes.is_empty() || spec.controls.transient.is_some(),"carrier probes require a transient");
     let (mut sim,mut profile)=prepare(spec)?;
     let names: Vec<String> = sim.device.contacts.iter().map(|c| c.name.clone()).collect();
     let mut points = vec![];
@@ -225,7 +226,7 @@ pub fn run(spec: &Spec) -> Result<Output> {
         let export_fields=spec.controls.fields.at(k);
         let terminals=sim.terminal_currents(export_fields);
         let fields=export_fields.then(||sim.fields());
-        points.push(Point { dot,fields,bias: names.iter().cloned().zip(sim.bias.iter().copied()).collect(), terminals, charges: sim.contact_charges(),
+        points.push(Point { carrier_counts:sim.carrier_counts()?,dot,fields,bias: names.iter().cloned().zip(sim.bias.iter().copied()).collect(), terminals, charges: sim.contact_charges(),
             effective_mobility, effective_field, capacitance, spectrum, cutoff_frequency, heat:sim.heat.clone(), effort,linear_profile:spec.controls.profile.then(|| sim.take_linear_profile()) });
         if let Some(p)=&mut profile {p.observables_seconds+=start.elapsed().as_secs_f64();}
     }

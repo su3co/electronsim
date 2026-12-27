@@ -1,0 +1,183 @@
+"""Two-dimensional pinned-photodiode cross-section, with lengths in cm.
+
+The 2.5 µm square storage implant and 80 nm spacer follow Marcelot et al.,
+IEEE Transactions on Electron Devices 64 (2017), §§II–III. The mask depths
+and uniform implant densities are assumptions. All charges include the
+out-of-plane width. Voltages use the substrate contact as reference.
+"""
+import heapq
+
+import numpy as np
+
+from . import device
+
+UM = 1e-4
+Q = 1.602176634e-19
+PITCH = 4.5 * UM
+WIDTH = 2.5 * UM
+PHYSICS = dict(statistics="boltzmann", incomplete_ionization=False, mobility_model="constant",
+               electron_mobility=1000, hole_mobility=350, velocity_saturation=True,
+               recombination=True, electron_lifetime=1e-4, hole_lifetime=1e-4)
+
+
+def _axis(breaks, spacings, refine):
+    lines = []
+    for a, b, h in zip(breaks, breaks[1:], spacings):
+        count = refine * int(np.ceil(round((b - a) / h, 10)))
+        lines.extend(np.linspace(a * UM, b * UM, count + 1)[:-1])
+    return lines + [breaks[-1] * UM]
+
+
+def section(refine=1, *, pinned=True, pair=False):
+    """Return input masks for one pixel or two adjacent pixels sharing the epi."""
+    if not isinstance(refine, int) or refine < 1:
+        raise ValueError("refine must be a positive integer")
+    x = _axis([0, .14, .30, 2.70, 2.80, 3.12, 3.20, 3.74, 4.36, 4.5],
+              [.1, .08, .12, .05, .05, .04, .09, .15, .1], refine)
+    y = _axis([-.007, 0, .06, .15, .30, .32, .50, .70, 4, 4.25],
+              [.007, .02, .03, .04, .02, .06, .08, .20, .125], refine)
+    regions, contacts, interfaces = [], [], []
+    if pair:
+        x = x + [value + PITCH for value in x[1:]]
+    for k in range(2 if pair else 1):
+        offset = k * PITCH
+
+        def region(a, b, top, bottom, material="si", **dopants):
+            regions.append(dict(x=[offset + a*UM, offset + b*UM], y=[top*UM, bottom*UM],
+                                material=material, **dopants))
+
+        def edge(a, b, depth):
+            return {"from": [offset + a*UM, depth*UM], "to": [offset + b*UM, depth*UM]}
+
+        region(0, 4.5, 0, 4, acceptors=3e15)
+        region(0, 4.5, 4, 4.25, acceptors=1e18)
+        region(2.80, 4.36, 0, .70, acceptors=8e16)
+        region(2.80, 3.20, .15, .50, acceptors=2e17)
+        region(.30, 2.80, .06, .30, donors=4e16)
+        if pinned:
+            region(.30, 2.70, 0, .06, acceptors=3e18)
+        region(3.12, 3.74, 0, .15, donors=3e18)
+        region(0, .14, 0, .32, "oxide")
+        region(4.36, 4.5, 0, .32, "oxide")
+        region(.14, 3.20, -.007, 0, "oxide")
+        suffix = "2" if k else ""
+        contacts.extend([dict(name="tg"+suffix, barrier=.15, **edge(2.70, 3.12, -.007)),
+                         dict(name="fd"+suffix, **edge(3.20, 3.74, 0))])
+        interfaces.append(dict(velocity=5., **edge(.30, 2.70, 0)))
+    contacts.append({"name": "body", "from": [0, y[-1]], "to": [x[-1], y[-1]]})
+    return dict(x=x, y=y, width=WIDTH, regions=regions, contacts=contacts, interfaces=interfaces)
+
+
+def simulate(temperature, bias, *, refine=1, pinned=True, pair=False, generation=None, **controls):
+    """Solve each bias with the same masks and SRH lifetimes."""
+    physics = dict(PHYSICS)
+    if generation is not None:
+        physics["generation"] = generation
+    return device.regions(temperature, bias, physics=physics, controls=controls,
+                          **section(refine, pinned=pinned, pair=pair))
+
+
+def transfer(high, duration, *, refine=1, temperature=300., low=-.5, reset=2.5,
+             device_name="cpu", tolerance=.005, generation=None, edge=1e-10):
+    """Release the diffusion, raise the transfer gate, then return it low for the same duration."""
+    probes = {name: dict(x=[left*UM, right*UM], y=[0, 4.25*UM]) for name, left, right in
+              [("well", 0, 2.80), ("channel", 2.80, 3.12), ("diffusion", 3.12, 4.5)]}
+    if edge <= 0:
+        raise ValueError("transfer-gate edge time must be positive")
+    pulse = []
+    for level in [high, low]:
+        pulse.append(dict(duration=edge, ramp=True, bias=dict(tg=level), floating=["fd"]))
+        pulse.append(dict(duration=duration, bias=dict(tg=level), floating=["fd"]))
+    light = dict(light=dict(dc=1., levels=[0.]*len(pulse))) if generation is not None else {}
+    return simulate(temperature, [dict(fd=reset, tg=low)], refine=refine, generation=generation, **light,
+                    carrier_probes=probes, waveform=pulse, transient=dict(duration=duration, tolerance=tolerance),
+                    device=device_name, profile=True)
+
+
+def escape_barrier(result, point=0):
+    """Return the midwell potential and the least barrier along any silicon path to the FD, in V."""
+    x, y = result.axes
+    fields = result.fields(point)
+    potential = fields["potential"]
+    silicon = fields["silicon_volume"] > 0
+    ix = np.argmin(abs(x - 1.55*UM))
+    iy = np.argmax(np.where((y >= .06*UM) & (y <= .30*UM), potential[:, ix], -np.inf))
+    start = (iy, ix)
+    fd = (np.argmin(abs(y)), np.argmin(abs(x - 3.45*UM)))
+    # A path can only carry charge over its lowest potential. Visit the path
+    # with the highest such minimum first; the first arrival at the FD wins.
+    queue, visited = [(-potential[start], start)], set()
+    while queue:
+        cost, node = heapq.heappop(queue)
+        if node == fd:
+            return potential[start], potential[start] + cost
+        if node in visited:
+            continue
+        visited.add(node)
+        j, i = node
+        for ny, nx in [(j+1, i), (j-1, i), (j, i+1), (j, i-1)]:
+            if 0 <= ny < len(y) and 0 <= nx < len(x) and silicon[ny, nx] and (ny, nx) not in visited:
+                heapq.heappush(queue, (max(cost, -potential[ny, nx]), (ny, nx)))
+    raise ValueError("no silicon path connects the storage well to the diffusion")
+
+
+def spectrum(wavelength_nm, transmission, *, temperature=300., refine=1, pair=False,
+             aperture=(.30*UM, 2.80*UM), photon_flux=1e14):
+    """External QE through the specified opening with the transfer gates conducting.
+
+    The denominator counts photons incident on the clear opening before
+    surface transmission. A second column gives the adjacent diffusion's QE
+    when two pixels share the epi. Each column has its own dark subtraction.
+    """
+    if photon_flux <= 0:
+        raise ValueError("incident photon flux must be positive")
+    bias = dict(tg=3.3, fd=2.5)
+    names = ["fd"]
+    if pair:
+        bias.update(tg2=3.3, fd2=2.5)
+        names.append("fd2")
+    def currents(light=None):
+        result = simulate(temperature, [bias], refine=refine, pair=pair, generation=light)
+        return np.array([result.current(name)[0] for name in names])
+
+    dark = currents()
+    incident = Q * photon_flux * (aperture[1] - aperture[0]) * WIDTH
+    response = []
+    for wavelength in wavelength_nm:
+        illumination = dict(face="y-", aperture=[list(aperture)], transmission=transmission,
+                            spectrum=[dict(wavelength_nm=float(wavelength), photon_flux=photon_flux)])
+        response.append((currents(dict(illumination=illumination)) - dark)/incident)
+    return np.array(response)
+
+
+def empty_well(temperature=300., *, low=-.5, reset=2.5, refine=1):
+    """Full-depletion limit with electrons referenced to the reset drain and holes to the substrate."""
+    return device.regions(temperature, [dict(tg=low, fd=reset)], **section(refine), physics=PHYSICS,
+                          reference=["fd", "body"], controls=dict(carriers="none", fields=True))
+
+
+def well_capacity(temperature=300., *, low=-.5, photon_flux=None, wavelength_nm=650., refine=1):
+    """Stored electrons at thermal equilibrium or stationary illuminated overflow.
+
+    In the dark the body and diffusion are equipotential. For nonzero incident
+    flux the diffusion is held at 2.5 V. A conducting gate establishes the
+    initial depleted solution before the stationary solve at the off voltage.
+    """
+    opening = [.30*UM, 2.80*UM]
+    probes = dict(well=dict(x=[0., 2.80*UM], y=[0., 4.25*UM]))
+    if photon_flux is None:
+        result = simulate(temperature, [dict(tg=low, fd=0.)], refine=refine, carrier_probes=probes)
+    else:
+        if photon_flux <= 0:
+            raise ValueError("photon_flux must be positive for illuminated overflow")
+        light = dict(illumination=dict(face="y-", aperture=[opening],
+                                       spectrum=[dict(wavelength_nm=wavelength_nm, photon_flux=photon_flux)]))
+        result = simulate(temperature, [dict(tg=3.3, fd=2.5), dict(tg=low)], generation=light,
+                          refine=refine, carrier_probes=probes)
+    return float(result.carrier_counts("well")[-1, 0])
+
+
+def dark_current(temperature, *, pinned=True, refine=1):
+    """Steady dark collection rate at the reset diffusion with the transfer gate conducting, e⁻/s."""
+    result = simulate(temperature, [dict(tg=3.3, fd=2.5)], pinned=pinned, refine=refine)
+    return float(result.current("fd")[0] / Q)

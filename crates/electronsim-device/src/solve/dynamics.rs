@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 #[serde(deny_unknown_fields)]
 pub struct Hold {
     pub duration:f64,
+    #[serde(default)] pub ramp:bool,
     #[serde(default)] pub bias:BTreeMap<String,f64>,
     #[serde(default)] pub floating:Vec<String>,
 }
@@ -398,11 +399,18 @@ impl Simulation {
     }
 
     fn terminal_step(&mut self, solver:&mut TimeSolver, old:&History, older:Option<&History>, h:f64, bias:&[f64], free:&[usize], released:&[f64]) -> Result<(History,Vec<f64>)> {
-        if free.is_empty() {return self.time_step(solver,old,older,h,bias);}
+        if free.is_empty() {return self.time_step(solver,old,older,h,bias,false);}
         let mut start=bias.to_vec();
         for &k in free {start[k]=old.bias[k];}
+        let mut warm=false;
         let (_,solved)=super::floating::open_circuit(&start,free,self.material.vt,self.material.vt*self.controls.tolerance,|v| {
-            let step=self.time_step(solver,old,older,h,v)?;
+            // Perturbed terminal voltages refer to the same time step and
+            // history. Reuse the previous nonlinear solution as a guess.
+            let step=match self.time_step(solver,old,older,h,v,warm) {
+                Err(_) if warm=>self.time_step(solver,old,older,h,v,false)?,
+                result=>result?,
+            };
+            warm=true;
             // Use the integrated terminal equation so the finite Newton
             // tolerance cannot accumulate charge over a floating plateau.
             let residual=step.0.transferred.iter().zip(released).map(|(q,target)|q-target).collect();
@@ -411,15 +419,15 @@ impl Simulation {
         Ok(solved)
     }
 
-    fn time_step(&mut self, solver:&mut TimeSolver, old: &History, older: Option<&History>, h: f64, bias: &[f64]) -> Result<(History,Vec<f64>)> {
+    fn time_step(&mut self, solver:&mut TimeSolver, old: &History, older: Option<&History>, h: f64, bias: &[f64], warm:bool) -> Result<(History,Vec<f64>)> {
         let ratio = if older.is_some() { h/old.h } else { 0.0 };
         let rate = (1.0+2.0*ratio)/((1.0+ratio)*h);
         let memory = ratio*ratio/(1.0+2.0*ratio);
         let bdf = Bdf { old, older:older.unwrap_or(old), rate, memory };
-        self.state.clone_from(&old.state);
+        if !warm {self.state.clone_from(&old.state);}
         self.bias.clone_from_slice(bias);
         self.hold_contacts();
-        if !self.log_pairs.is_empty() {self.seed_light_step(old,h);}
+        if !warm && !self.log_pairs.is_empty() {self.seed_light_step(old,h);}
 
         let mut polished = false;
         for _ in 0..self.controls.max_iterations.min(80) {
@@ -633,6 +641,13 @@ impl Simulation {
             let free=if let Some(hold)=hold {self.floating_names(&hold.floating,false)?}
                 else {self.floating_at(if self.controls.floating.len()==1 {0} else {plateau+1})?};
             ensure!(bias.len()==self.bias.len() && bias.iter().all(|v| v.is_finite()),"invalid transient bias");
+            let start_time=time;
+            let start_voltage=old.bias.clone();
+            let ramp=hold.is_some_and(|h|h.ramp);
+            let at_time=|t:f64| {
+                let fraction=((t-start_time)/duration).clamp(0.,1.);
+                start_voltage.iter().zip(bias).map(|(a,b)|a+(b-a)*fraction).collect::<Vec<_>>()
+            };
             let end = time+duration;
             ensure!(end.is_finite() && end>time,"transient end time is outside floating-point resolution");
             let mut older = None;
@@ -659,11 +674,15 @@ impl Simulation {
                 ensure!(time+h>time,"transient step is below floating-point resolution at {time} s");
                 let attempt = (|| -> Result<_> {
                     if let Some(l)=light {sim.log_light=l.scale(plateau,time+h).ln();}
-                    let full = sim.terminal_step(&mut solver,&old,older.as_ref(),h,bias,&free,&released)?;
+                    let end_voltage=ramp.then(||at_time(time+h));
+                    let mid_voltage=ramp.then(||at_time(time+h/2.));
+                    let end_bias=end_voltage.as_deref().unwrap_or(bias);
+                    let mid_bias=mid_voltage.as_deref().unwrap_or(bias);
+                    let full = sim.terminal_step(&mut solver,&old,older.as_ref(),h,end_bias,&free,&released)?;
                     if let Some(l)=light {sim.log_light=l.scale(plateau,time+h/2.).ln();}
-                    let (half,_) = sim.terminal_step(&mut solver,&old,older.as_ref(),h/2.,bias,&free,&released)?;
+                    let (half,_) = sim.terminal_step(&mut solver,&old,older.as_ref(),h/2.,mid_bias,&free,&released)?;
                     if let Some(l)=light {sim.log_light=l.scale(plateau,time+h).ln();}
-                    let (fine,_) = sim.terminal_step(&mut solver,&half,Some(&old),h/2.,bias,&free,&released)?;
+                    let (fine,_) = sim.terminal_step(&mut solver,&half,Some(&old),h/2.,end_bias,&free,&released)?;
                     let a = &full.0.state;
                     let b = &fine.state;
                     let error = a.psi.iter().zip(&b.psi).chain(a.phi.iter().flatten().zip(b.phi.iter().flatten()))
@@ -675,7 +694,7 @@ impl Simulation {
                     Ok(((next,current),error)) => {
                         retries = 0;
                         time += h;
-                        let mut voltage=driven.clone();
+                        let mut voltage=if ramp && time<end {next.bias.iter().map(|v|v+gauge).collect()} else {driven.clone()};
                         for &k in &free {voltage[k]=next.bias[k]+gauge;}
                         trace.push(TimePoint { carrier_counts:probes.counts(&next.pop),time,light_scale:light.map(|l|l.scale(plateau,time)),bias:voltage,charge:next.charge.clone(),current,injected:next.injected.clone(),transferred:next.transferred.clone() });
                         older = Some(std::mem::replace(&mut old,next));

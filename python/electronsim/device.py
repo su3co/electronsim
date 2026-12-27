@@ -341,6 +341,12 @@ class Result:
         self.frequencies()
         return np.array([p.get("cutoff_frequency", np.nan) for p in self.points])
 
+    def carrier_counts(self, name: str) -> np.ndarray:
+        """Electron and hole counts in a named planar aperture, one row per DC point."""
+        if any(name not in p.get("carrier_counts", {}) for p in self.points):
+            raise ValueError(f"request the aperture {name!r} in controls.carrier_probes")
+        return np.asarray([p["carrier_counts"][name] for p in self.points])
+
     def transient(self) -> dict:
         """Accepted time steps and terminal arrays in contact order. Time in s, current in
         A and charge in C (per cm² for a stack). At each terminal transferred

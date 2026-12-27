@@ -153,7 +153,7 @@ pub fn spectra_with_fields(section:&CrossSection,t:f64,volts:&[[f64;4]],frequenc
         if std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some() {
             eprintln!("external bias {v:?} mesh {divisions} drop {drop} DC {dc:.3} s spectrum {:.3} s",begin.elapsed().as_secs_f64()-dc);
         }
-        let point=Point {dot:None,fields,bias,terminals,charges,effective_mobility,effective_field,capacitance:None,
+        let point=Point {carrier_counts:Default::default(),dot:None,fields,bias,terminals,charges,effective_mobility,effective_field,capacitance:None,
             spectrum,cutoff_frequency,heat:None,effort,linear_profile:None};
         Ok((grid,point,axes))
     }).collect::<Result<Vec<_>>>()?;

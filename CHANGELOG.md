@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Pinned-photodiode cross-sections expose the storage implant, transfer gate and floating diffusion. Planar carrier integrals, optical apertures and voltage ramps support charge-transfer and two-pixel collection studies.
+
 - Planar devices accept rectangular material and implant masks, named contacts, interface charge and surface generation. Ohmic contacts can float at open circuit and switch between driven and floating during time integration.
 
 - Driven shooting resolves source corners and switch transitions between output samples. Periodic AC and transfer use the internal time steps for the charge derivative and harmonic projection.

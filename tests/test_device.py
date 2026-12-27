@@ -1585,6 +1585,22 @@ def test_transient_probes_partition_a_graded_bar_at_each_hold():
                            waveform=[dict(duration=1e-12, bias={"a": .001}), dict(duration=2e-12, bias={"a": 0.})]))
     trace = r.transient()
     n = trace["carrier_counts"]
+    np.testing.assert_allclose(r.carrier_counts("all")[0], n["all"][0], rtol=1e-14)
     np.testing.assert_allclose(n["left"] + n["right"], n["all"], rtol=2e-14)
     assert n["all"][0, 0] == pytest.approx(1e16*width**2*depth, rel=1e-9)
     assert len(r.points) == 1 and trace["time"][-1] == pytest.approx(3e-12, abs=1e-22)
+
+
+def test_an_optical_aperture_clips_the_incident_flux_inside_a_mesh_cell():
+    um = 1e-4
+    structure = dict(x=[0, .5*um, um], y=[0, .2*um, .6*um, um], width=um,
+                     regions=[dict(x=[0, um], y=[0, um], material="si", donors=1e15)],
+                     contacts=[{"name": "a", "from": [0, 0], "to": [um, 0]},
+                               {"name": "b", "from": [0, um], "to": [um, um]}])
+    def pairs(aperture):
+        light = dict(face="y-", spectrum=[dict(wavelength_nm=650, photon_flux=1e14)], aperture=aperture)
+        r = device.regions(300, [{}], controls=dict(fields=True), physics=dict(TEXTBOOK, generation=dict(illumination=light)),
+                           **structure)
+        f = r.fields()
+        return np.sum(f["silicon_volume"]*f["generation"])
+    assert pairs([[.23*um, .72*um]]) == pytest.approx(.49*pairs([]), rel=1e-12)

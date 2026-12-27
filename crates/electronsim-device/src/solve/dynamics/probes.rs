@@ -49,3 +49,10 @@ impl Probes {
         }).collect()
     }
 }
+
+impl Simulation {
+    pub(crate) fn carrier_counts(&self) -> Result<BTreeMap<String,[f64;2]>> {
+        if self.controls.carrier_probes.is_empty() {return Ok(BTreeMap::new());}
+        Ok(Probes::new(self)?.counts(&self.populations()))
+    }
+}

@@ -42,6 +42,8 @@ pub struct Profile {
 #[serde(deny_unknown_fields)]
 pub struct Illumination {
     pub face: String,
+    /// Illuminated intervals in the transverse coordinates, in axis order.
+    #[serde(default)] pub aperture:Vec<[f64;2]>,
     pub spectrum: Vec<Band>,
     #[serde(default)] pub absorption: Absorption,
     #[serde(default)] pub transmission: Vec<[f64;2]>,
@@ -216,6 +218,9 @@ impl Illumination {
             "z-"=>(2,false),"z+"=>(2,true),_=>bail!("illumination face must be x-, x+, y-, y+, z- or z+"),
         };
         ensure!(d<axes.len() && !self.spectrum.is_empty(),"illumination requires a device face and a nonempty spectrum");
+        let aperture=&self.aperture;
+        ensure!(aperture.is_empty() || (aperture.len()==axes.len()-1 && aperture.iter().all(|r|
+            r[0].is_finite() && r[1].is_finite() && r[0]<r[1])),"illumination aperture needs an increasing interval for each transverse axis");
         let surface=&self.transmission;
         ensure!(surface.iter().all(|[w,t]| w.is_finite() && *w>0. && (0. ..=1.).contains(t)) &&
             surface.windows(2).all(|v|v[0][0]<v[1][0]),"transmission needs increasing wavelengths and fractions from zero to one");
@@ -241,6 +246,18 @@ impl Illumination {
             };
             for start in 0..dev.cells.len() {
                 if start/cell_stride[d]%cells[d]!=0 {continue;}
+                // Each transverse half-cell receives its own fraction of the
+                // incident ray. This also covers apertures ending inside a cell.
+                let mut fraction=[[1.;2];3];
+                if !aperture.is_empty() {
+                    for (r,k) in aperture.iter().zip((0..axes.len()).filter(|&k|k!=d)) {
+                        let j=start/cell_stride[k]%cells[k];
+                        let (a,b)=(axes[k][j],axes[k][j+1]);
+                        let mid=a+0.5*(b-a);
+                        fraction[k]=[(a,mid),(mid,b)].map(|(lo,hi)| ((hi.min(r[1])-lo.max(r[0]))/(hi-lo)).clamp(0.,1.));
+                    }
+                    if fraction.iter().any(|s|s==&[0.,0.]) {continue;}
+                }
                 let mut log_incident=flux.ln()+transmission.ln();
                 for depth in 0..cells[d] {
                     let cell=start+(if reverse {cells[d]-1-depth} else {depth})*cell_stride[d];
@@ -262,7 +279,10 @@ impl Illumination {
                             if corner&(1<<k)!=0 {node+=s;}
                         }
                         let first=(corner&(1<<d)==0)!=reverse;
-                        add_log(&mut pairs[node],if first {log_absorbed} else {log_absorbed-optical_depth});
+                        let log_area=if aperture.is_empty() {0.} else {
+                            (0..axes.len()).map(|k|fraction[k][(corner>>k)&1]).product::<f64>().ln()
+                        };
+                        add_log(&mut pairs[node],log_area+if first {log_absorbed} else {log_absorbed-optical_depth});
                     }
                     log_incident-=2.*optical_depth;
                 }
@@ -348,7 +368,7 @@ mod tests {
         let slab:Stack=serde_json::from_str(r#"{"layers":[{"material":"si","thickness":0.1,"spacing":0.001,"max_spacing":0.001}]}"#).unwrap();
         let dev=slab.build().unwrap();
         let g=dev.geometry(11.7*EPS0);
-        let light=Illumination {absorption:Absorption::default(),face:"y-".into(),transmission:vec![],spectrum:vec![
+        let light=Illumination {aperture:vec![],absorption:Absorption::default(),face:"y-".into(),transmission:vec![],spectrum:vec![
             Band {wavelength_nm:450.,photon_flux:Some(1.),irradiance:None}]};
         let pairs=Generation::Spatial(Distribution {illumination:Some(light),..Default::default()}).log_pairs(&dev,&g,300.).unwrap();
         let last=pairs[dev.nodes()-1];
@@ -365,7 +385,7 @@ mod tests {
         let alpha=silicon_absorption(650.,77.).unwrap();
         for (axis,depth,area) in [("x",length,wire.width*wire.height),("y",wire.height,length*wire.width),("z",wire.width,length*wire.height)] {
             for side in ["-","+"] {
-                let light=Illumination {absorption:Absorption::default(),face:format!("{axis}{side}"),transmission:vec![[600.,0.5],[700.,0.9]],
+                let light=Illumination {aperture:vec![],absorption:Absorption::default(),face:format!("{axis}{side}"),transmission:vec![[600.,0.5],[700.,0.9]],
                     spectrum:vec![Band {wavelength_nm:650.,photon_flux:Some(1e14),irradiance:None}]};
                 let log=Generation::Spatial(Distribution {illumination:Some(light),..Default::default()}).log_pairs(&dev,&geometry,77.).unwrap();
                 let integrated=log.iter().map(|v| v.exp()).sum::<f64>()*dev.width;
