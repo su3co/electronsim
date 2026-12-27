@@ -432,6 +432,7 @@ dependencies = [
  "electronsim-core",
  "num-complex",
  "pollster",
+ "rayon",
  "wgpu",
 ]
 

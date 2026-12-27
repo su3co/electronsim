@@ -92,7 +92,7 @@ pub fn gpu_list() -> Vec<String> {
     }
     #[cfg(any(feature = "vulkan", feature = "metal"))]
     for g in electronsim_wgpu::all_devices() {
-        d.push(format!("{} {}{}", g.id(), g.name, if g.double { "" } else { " (no double precision: not used)" }));
+        d.push(format!("{} {}{}", g.id(), g.name, if g.usable() { "" } else { " (no double precision: not used)" }));
     }
     d
 }

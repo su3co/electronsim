@@ -98,7 +98,8 @@ fn main() {
             }
             let mut b = vec![];
             let t_gpu = best(|| b = gpu.solve(&lu, &pattern, &samples, &omegas, &select).unwrap());
-            let diff = a.iter().flatten().zip(b.iter().flatten()).fold(0.0f64, |m, (x, y)| m.max((x.as_ref().unwrap()[0] - y.as_ref().unwrap()[0]).norm() / x.as_ref().unwrap()[0].norm()));
+            // (the far end of the long ladder at the highest frequencies is below the range of double precision)
+            let diff = a.iter().flatten().zip(b.iter().flatten()).filter(|(x, _)| x.as_ref().unwrap()[0].norm() > 1e-290).fold(0.0f64, |m, (x, y)| m.max((x.as_ref().unwrap()[0] - y.as_ref().unwrap()[0]).norm() / x.as_ref().unwrap()[0].norm()));
             print!(" {:>12.3} {:>8.1} {:>8.0e}", t_gpu, t_cpu / t_gpu, diff);
         }
         println!();

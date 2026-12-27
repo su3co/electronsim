@@ -1,8 +1,10 @@
 //! The batch solver on a GPU against the CPU: the same systems, the same
 //! recorded factorisation. The tests run on the device named by
-//! `ELECTRONSIM_WGPU_DEVICE` (`vulkan:0`, ...; `auto` takes the first GPU
-//! with double precision) and pass without running when it is not set: a
-//! test run must not take a GPU that someone else is using.
+//! `ELECTRONSIM_WGPU_DEVICE` (`vulkan:0`, `metal:0`, ...; `auto` takes the
+//! first GPU the kernels run on) and pass without running when it is not
+//! set: a test run must not take a GPU that someone else is using. A device
+//! with double precision is tested twice, with the kernels in double
+//! precision and with those in pairs of f32 that Metal gets.
 
 use electronsim_core::batch::{self, Cpu, Device, SmallSignal};
 use electronsim_core::circuit::SweepKind;
@@ -12,7 +14,8 @@ use electronsim_core::sparse::Lu;
 use electronsim_wgpu::{Api, Gpu};
 use num_complex::Complex64;
 
-fn gpu() -> Option<Gpu> {
+/// The device the tests run on.
+fn named() -> Option<(Api, usize)> {
     let named = match std::env::var("ELECTRONSIM_WGPU_DEVICE") {
         Ok(s) => s,
         Err(_) => {
@@ -20,29 +23,33 @@ fn gpu() -> Option<Gpu> {
             return None;
         }
     };
-    let (api, index) = if named == "auto" {
-        match electronsim_wgpu::all_devices().iter().find(|d| d.kind != "CPU" && d.double) {
-            Some(d) => (d.api, d.index),
-            None => {
-                eprintln!("no GPU with double precision: skipping");
-                return None;
-            }
+    if named == "auto" {
+        let first = electronsim_wgpu::all_devices().iter().find(|d| d.kind != "CPU" && d.usable()).map(|d| (d.api, d.index));
+        if first.is_none() {
+            eprintln!("no GPU the kernels run on: skipping");
         }
-    } else {
-        Api::parse(&named).unwrap_or_else(|| panic!("ELECTRONSIM_WGPU_DEVICE={named}: expected vulkan:N, metal:N or auto"))
-    };
-    let dev = Gpu::new(api, index).expect("opening the device");
-    eprintln!("device: {}", dev.name());
-    Some(dev)
+        return first;
+    }
+    Some(Api::parse(&named).unwrap_or_else(|| panic!("ELECTRONSIM_WGPU_DEVICE={named}: expected vulkan:N, metal:N or auto")))
+}
+
+/// That device with each set of kernels it can run, and their arithmetic.
+fn gpus() -> Vec<(&'static str, Gpu)> {
+    let Some((api, index)) = named() else { return vec![] };
+    let mut all = vec![];
+    if api == Api::Vulkan {
+        all.push(("double precision", Gpu::new(api, index).expect("opening the device")));
+    }
+    all.push(("pairs of f32", Gpu::new_double_word(api, index).expect("opening the device")));
+    eprintln!("device: {}", all[0].1.name());
+    all
 }
 
 /// A device is opened once and shared by the batches that follow it; let
 /// go of, it is opened again, and the batch gives the same numbers.
 #[test]
 fn a_device_is_opened_once_and_shared_by_the_batches_that_follow() {
-    let Some(dev) = gpu() else { return };
-    let (api, index) = Api::parse(&dev.info().id()).unwrap();
-    drop(dev);
+    let Some((api, index)) = named() else { return };
     let (e, ss) = equations(&amplifier(4, 1.0));
     let omegas: Vec<f64> = (0..9).map(|k| 1e3 * 10f64.powi(k)).collect();
     let pattern = e.solver.pattern.clone();
@@ -79,20 +86,25 @@ fn equations(netlist: &str) -> (Engine, SmallSignal) {
 
 #[test]
 fn a_sweep_on_the_gpu_equals_the_cpu() {
-    let Some(dev) = gpu() else { return };
+    for (arithmetic, dev) in gpus() {
+        sweep_equals_the_cpu(arithmetic, &dev);
+    }
+}
+
+fn sweep_equals_the_cpu(arithmetic: &str, dev: &Gpu) {
     let (mut e, ss) = equations(&amplifier(40, 1.0));
     let ac = e.ac(SweepKind::Dec, 25, 10.0, 1e9).unwrap();
     let omegas: Vec<f64> = ac.freqs.iter().map(|f| 2.0 * std::f64::consts::PI * f).collect();
     let pattern = e.solver.pattern.clone();
     let (lu, _) = Lu::analyze(&pattern, &ss.values(omegas[omegas.len() / 2]), &|i| format!("x{i}")).unwrap();
     let select: Vec<usize> = (0..e.n).collect();
-    let got = batch::solve(&dev, &lu, &pattern, std::slice::from_ref(&ss), &omegas, &select).unwrap();
+    let got = batch::solve(dev, &lu, &pattern, std::slice::from_ref(&ss), &omegas, &select).unwrap();
     let mut worst = 0.0f64;
     for (k, x) in ac.x.iter().enumerate() {
         let scale = x.iter().fold(0.0f64, |m, v| m.max(v.norm()));
         worst = worst.max(x.iter().zip(&got[0][k]).fold(0.0f64, |m, (a, b)| m.max((a - b).norm())) / scale);
     }
-    eprintln!("{} frequencies of {} unknowns: the GPU differs from the CPU sweep by {worst:.1e}", omegas.len(), e.n);
+    eprintln!("{arithmetic}: {} frequencies of {} unknowns: the GPU differs from the CPU sweep by {worst:.1e}", omegas.len(), e.n);
     assert!(worst < 1e-9, "{worst}");
 }
 
@@ -131,8 +143,7 @@ fn ladder_voltages(n: usize, rp: f64, w: f64) -> Vec<Complex64> {
 /// sections and seven of a thousand, on either.
 #[test]
 fn a_sweep_over_a_sharp_resonance_keeps_its_digits_on_the_gpu() {
-    let Some(dev) = gpu() else { return };
-    for (n, q) in [(100, 1e4), (1000, 1e4)] {
+    for ((arithmetic, dev), (n, q)) in gpus().iter().flat_map(|d| [(d, (100, 1e4)), (d, (1000, 1e4))]) {
         let (net, f1, rp) = ladder(n, q);
         let (e, ss) = equations(&net);
         let omegas: Vec<f64> = (0..11).map(|k| 2.0 * std::f64::consts::PI * f1 * (1.0 + (k as f64 - 5.0) / q)).collect();
@@ -149,14 +160,19 @@ fn a_sweep_over_a_sharp_resonance_keeps_its_digits_on_the_gpu() {
                 between = between.max((x - c).norm() / v.norm());
             }
         }
-        eprintln!("ladder of {n} sections, Q = {q:e}: the GPU is {exact:.1e} from the closed form and {between:.1e} from the CPU");
+        eprintln!("{arithmetic}: ladder of {n} sections, Q = {q:e}: the GPU is {exact:.1e} from the closed form and {between:.1e} from the CPU");
         assert!(exact < 1e-10 && between < 1e-10, "{n} sections: {exact:.1e} from the closed form, {between:.1e} from the CPU");
     }
 }
 
 #[test]
 fn a_batch_of_samples_equals_the_cpu_and_reports_failed_pivots() {
-    let Some(dev) = gpu() else { return };
+    for (arithmetic, dev) in gpus() {
+        samples_equal_the_cpu(arithmetic, &dev);
+    }
+}
+
+fn samples_equal_the_cpu(arithmetic: &str, dev: &Gpu) {
     // samples of one circuit with spread parameters, a few unknowns asked for
     let spreads: Vec<f64> = (0..37).map(|i| 0.8 + 0.01 * i as f64).collect();
     let mut samples = vec![];
@@ -192,7 +208,7 @@ fn a_batch_of_samples_equals_the_cpu_and_reports_failed_pivots() {
         }
     }
     assert!(got[5].iter().all(|x| x.is_none()));
-    eprintln!("{} samples x {} frequencies: the GPU differs from the CPU batch by {worst:.1e}", samples.len(), omegas.len());
+    eprintln!("{arithmetic}: {} samples x {} frequencies: the GPU differs from the CPU batch by {worst:.1e}", samples.len(), omegas.len());
     assert!(worst < 1e-9, "{worst}");
 }
 
@@ -200,10 +216,13 @@ fn a_batch_of_samples_equals_the_cpu_and_reports_failed_pivots() {
 fn volume_patches_and_coarse_correction_solve_a_nonsymmetric_system() {
     use electronsim_core::sparse::Pattern;
     use electronsim_wgpu::volume::{VolumeDevice,VolumeMatrix};
-    let Ok(mut name)=std::env::var("ELECTRONSIM_WGPU_DEVICE") else {return};
-    if name=="auto" {
-        let Some(d)=electronsim_wgpu::all_devices().into_iter().find(|d|d.double && d.kind!="CPU") else {return};
-        name=d.id();
+    let Some((api,index))=named() else {return};
+    let name=format!("{}:{index}",api.name());
+    if api==Api::Metal {
+        // no double precision: refused, not solved to less
+        let refusal=VolumeDevice::open(&name).err().expect("Metal has no volume solve").to_string();
+        assert!(refusal.contains(&name) && refusal.contains("no double precision"),"{refusal}");
+        return;
     }
     let first=VolumeDevice::open(&name).unwrap();
     let program=std::sync::Arc::downgrade(&first);

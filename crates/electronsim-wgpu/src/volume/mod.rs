@@ -89,7 +89,7 @@ impl VolumeDevice {
         }).cloned()) {
             return Ok(dev);
         }
-        let gpu=Gpu::open(api,id,profile)?;
+        let gpu=Gpu::open(api,id,profile,super::Arithmetic::Double)?;
         let device=&gpu.device;
         // A storage binding can be much smaller than device memory. Factor
         // pages span bindings; the same pivot indices still address the LU.
@@ -504,6 +504,7 @@ mod tests {
     fn a_padded_inverse_dispatch_visits_the_coarse_factor_once() {
         let Ok(name)=std::env::var("ELECTRONSIM_WGPU_DEVICE") else {return};
         let Some(name)=(if name=="auto" {VolumeDevice::automatic(1024)} else {Some(name)}) else {return};
+        if name.starts_with("metal") {return;} // no volume solve there
         let dev=VolumeDevice::open(&name).unwrap();
         // Dense diagonal patches and one edge between each pair give both
         // the patch and coarse bands a nontrivial diagonal-block inverse.
