@@ -1,14 +1,20 @@
 """Solve the device cross-section of a pinned-photodiode pixel."""
 import argparse
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
 
 import numpy as np
 
 from electronsim import pixel
+from electronsim import _pixel_readout as column
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=["well", "dark", "optics", "capacitance", "transfer"])
+    parser.add_argument("case", choices=["well", "dark", "optics", "capacitance", "transfer",
+                                         "extract", "readout", "ensemble", "photon-transfer", "record", "white"])
     parser.add_argument("--refine", type=float, default=1, help="relative mesh density within each mask interval")
     parser.add_argument("--high", type=float, default=3.3, help="transfer-gate high voltage")
     parser.add_argument("--low", type=float, default=-.5, help="transfer-gate low voltage")
@@ -19,10 +25,43 @@ def main():
     parser.add_argument("--dark-exposure", type=float, help="measure dark collection over an exposure in seconds")
     parser.add_argument("--device", default="cpu", help="backend for the transfer transient")
     parser.add_argument("--no-adjustment", action="store_true", help="omit the channel threshold implant")
+    parser.add_argument("--card", type=Path, help="JSON from the extract case, default the saved nominal extraction")
+    parser.add_argument("--pdk", default=os.environ.get("IHP_PDK"), help="3.3 V kit root, default IHP_PDK")
+    parser.add_argument("--steps", type=int, default=2048, help="readout time steps per period")
+    parser.add_argument("--runs", type=int, default=96, help="independent noise transients of eight frames each")
+    parser.add_argument("--frames", type=int, default=131072, help="exposures per photon-transfer point")
     args = parser.parse_args()
     geometry = dict(refine=args.refine, threshold_implant=not args.no_adjustment)
     t = args.temperature
-    if args.case == "well":
+    if args.case == "extract":
+        print(json.dumps(asdict(pixel.device_card(refine=args.refine, temperature=t,
+                                                  flux=1e12 if args.flux is None else args.flux)), indent=2))
+    elif args.case == "white":
+        for tau in [20e-9, 240e-9, 1e-6]:
+            print("column time constant (s), sampled and closed-form variances (V²)",
+                  tau, column.single_pole_check(tau, temperature=t, steps=args.steps))
+    elif args.case in {"readout", "ensemble", "photon-transfer", "record"}:
+        card = column.PixelCard(**json.loads(args.card.read_text())) if args.card else pixel.reference_card()
+        opts = dict(pdk=args.pdk, steps=args.steps)
+        if args.case == "readout":
+            budget = column.noise_budget(card, **opts)
+            print("column µV/e, e/DN", budget["gain"]*1e6, column.ADC_SPAN/(1<<column.BITS)/budget["gain"])
+            for mode, variance in budget["variance"].items():
+                g = budget["gain"] if mode == "cds" else budget["single_gain"]
+                print(mode, "rms electrons", {k: np.sqrt(v)/g for k,v in variance.items()},
+                      "total", np.sqrt(sum(variance.values()))/g)
+            for n in np.linspace(0.,card.full_well,9):
+                print("packet (e), sampled levels (V)",n,column.levels(card,n,**opts))
+        elif args.case == "ensemble":
+            print("sampled rms and standard error (V)", column.ensemble_noise(card, runs=args.runs, **opts))
+        elif args.case == "photon-transfer":
+            curve = column.photon_transfer(card, frames=args.frames, **opts)
+            print("fitted e/DN, standard error",curve["conversion"],curve["standard_error"])
+            for values in zip(curve["illumination"], curve["mean"], curve["variance"]):
+                print("mean incident charge (e), mean DN, variance DN²",*values)
+        else:
+            print(json.dumps(pixel.camera_record(card, **opts), indent=2))
+    elif args.case == "well":
         empty = pixel.empty_well(t, low=args.low, **geometry)
         occupied = pixel.simulate(t, [dict(tg=args.low, fd=0.)], fields=True, **geometry)
         u, barrier = pixel.escape_barrier(empty)

@@ -1641,3 +1641,22 @@ def test_pixel_mesh_refinement_keeps_thin_layers_and_mask_edges():
         for axis, edges in [("x", [.30, 2.70, 2.80, 3.12]), ("y", [-.007, 0, .06, .15, .30])]:
             for edge in edges:
                 assert np.min(abs(np.array(grid[axis])-edge*pixel.UM)) < 1e-18
+
+
+def test_extracted_pixel_cards_conserve_packet_charge_and_serialize_the_camera_inputs():
+    import json
+    from electronsim import pixel, Circuit
+    card = pixel.reference_card()
+    wave = np.array(card.wavelength)
+    np.testing.assert_array_less(0., np.diff(wave))
+    photons = np.linspace(0., 100., len(wave))
+    assert card.packet(photons, .1) == pytest.approx(photons @ card.qe + .1*card.dark)
+    assert card.packet(photons*1e9, 0.) == card.full_well
+    index = 6
+    c = Circuit(f"Vtest fd 0 {card.bias[index]} ac 1\n"+card.charge_source())
+    ac = c.ac("lin", 1, 1e5, 1e5)
+    assert -ac["i(vtest)"][0].imag/(2*np.pi*1e5) == pytest.approx(card.capacitance[index], abs=1e-28)
+    record = pixel.camera_record(card, pdk=False, steps=512)
+    assert json.loads(json.dumps(record, allow_nan=False)) == record
+    assert 1 < record["read_noise"] < 25 and 1 < record["gain"] < 5
+    assert record["full_well"] == card.full_well and record["bits"] == 14

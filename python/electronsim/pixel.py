@@ -339,3 +339,25 @@ def reference_card():
     from ._pixel_readout import PixelCard
 
     return PixelCard(**json.loads(files(__package__).joinpath("pinned_pixel.json").read_text()))
+
+
+def camera_record(card=None, *, pdk=None, steps=2048):
+    """Return a flat-field detector record in metres, kelvin, electrons and DN.
+
+    The saved device extraction is used by default. Pass a fresh device_card()
+    to repeat with a different mesh or temperature. If the IHP_PDK environment
+    variable is set, the column uses its 3.3 V transistors. Pass pdk=False to
+    select the Level-1 circuit explicitly.
+    """
+    import os
+    from ._pixel_readout import ADC_SPAN, BITS, noise_budget
+
+    if card is None:
+        card = reference_card()
+    budget = noise_budget(card, pdk=os.getenv("IHP_PDK") if pdk is None else pdk, steps=steps)
+    gain = budget["gain"]
+    return dict(qe=[list(card.wavelength), list(card.qe)], pitch=float(card.pitch),
+                full_well=float(card.full_well), reference_temperature=float(card.reference_temperature),
+                dark=card.dark, doubling_temperature=card.doubling_temperature,
+                read_noise=float(np.sqrt(sum(budget["variance"]["cds"].values()))/gain),
+                gain=float((ADC_SPAN/(1 << BITS))/gain), bits=BITS)

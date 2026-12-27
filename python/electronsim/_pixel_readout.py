@@ -12,6 +12,14 @@ PERIOD = 512e-9
 BITS = 14
 ADC_SPAN = 1.0
 SAMPLE_PHASE = 15/16
+SAMPLE_STAGE = """Ebuf buf 0 col 0 1
+VsampleR cr 0 pulse(0 1 112n 2n 2n 70n 512n)
+VsampleS cs 0 pulse(0 1 352n 2n 2n 70n 512n)
+Sr buf hr cr 0 sample
+Ss buf hs cs 0 sample
+.model sample sw(ron=2k roff=1e15 vt=.5 vh=0)
+Chr hr 0 4p
+Chs hs 0 4p"""
 
 
 @dataclass
@@ -86,22 +94,18 @@ Vsup vdd 0 3.3
 Vref ref 0 2.5
 Vrow row 0 3.3
 Vreset rst 0 pulse(3.3 0 8n 4n 4n 84n 512n)
-Rdrive ref supply 100k
-{prefix}reset fd rst supply vdd {pch} w=.5u l=.5u
+Rdrive fd gateend 2meg
+{prefix}reset gateend rst ref vdd {pch} w=.35u l=.4u
 {prefix}sf vdd fd src 0 {nch} w=1.4u l=.5u
 {prefix}row src row col 0 {nch} w=2u l=.5u
-Ibias col 0 4u
-Ccol col 0 250f
+Ibias vdd mir 4u
+{prefix}reference mir mir 0 0 {nch} w=2u l=2u
+{prefix}load col mir 0 0 {nch} w=2u l=2u
+Ccol col 0 25f
+Cmetal fd 0 5f
 {card.charge_source()}
 Ipacket fd 0 pulse(0 {amplitude:.17g} 192n 2n 2n 98n 512n)
-Ebuf buf 0 col 0 1
-VsampleR cr 0 pulse(0 1 112n 2n 2n 58n 512n)
-VsampleS cs 0 pulse(0 1 352n 2n 2n 58n 512n)
-Sr buf hr cr 0 sample
-Ss buf hs cs 0 sample
-.model sample sw(ron=2k roff=1e15 vt=.5 vh=0)
-Chr hr 0 2p
-Chs hs 0 2p
+{SAMPLE_STAGE}
 .pss 512n tstab=512n steps={int(steps)}"""
     return Circuit(net, osdi=osdi)
 
@@ -113,3 +117,186 @@ def levels(card, electrons, *, pdk=None, steps=512):
         return float(np.interp(phase*PERIOD, orbit.time, orbit[f"v({node})"]))
     return dict(reset=sample("hr", SAMPLE_PHASE), signal=sample("hs", SAMPLE_PHASE),
                 fd_reset=sample("fd", .32), fd_signal=sample("fd", SAMPLE_PHASE))
+
+
+def column_gain(card, *, pdk=None, steps=2048):
+    """CDS column, FD and single-sample responses in volts per electron."""
+    empty = levels(card, 0., pdk=pdk, steps=steps)
+    n = min(5., card.full_well)
+    filled = levels(card, n, pdk=pdk, steps=steps)
+    def difference(r):
+        return r["reset"]-r["signal"]
+    return ((difference(filled)-difference(empty))/n,
+            (empty["fd_signal"]-filled["fd_signal"])/n, (empty["signal"]-filled["signal"])/n)
+
+
+def noise_budget(card, *, pdk=None, steps=2048, points=12, min_frequency=2e3):
+    """One-sided sampled source variance in V² at the input to an ideal ADC.
+
+    Integrate to the readout Nyquist frequency. Independent subtractive dither
+    gives one uniform quantization error after analogue subtraction. The
+    observation bandwidth sets the low-frequency limit for raw flicker noise.
+    """
+    c = readout(card, pdk=pdk, steps=steps)
+    def spectra(circuit, double):
+        return circuit.sampled_noise("hr" if double else "hs", SAMPLE_PHASE, "dec",
+                                     points, min_frequency, .5/PERIOD,
+                                     reference="hs" if double else None)
+    gain, fd, single = column_gain(card, pdk=pdk, steps=steps)
+    results, sources = {}, {}
+    for double, label in [(False, "single"), (True, "cds")]:
+        spectrum = spectra(c, double)
+        budget = {k: 0. for k in ("reset", "follower_white", "follower_flicker", "column", "adc")}
+        for name in spectrum.names:
+            if not name.startswith("onoise("):
+                continue
+            source = name[7:-1]
+            if source.startswith(("xreset.", "mreset:", "rdrive:")):
+                group = "reset"
+            elif source.startswith(("xsf.", "msf:")):
+                group = "follower_flicker" if "flicker" in source else "follower_white"
+            else:
+                group = "column"
+            if not double:
+                sources.setdefault(group, []).append(source)
+            budget[group] += float(np.trapezoid(spectrum[name], spectrum.frequency))
+        if not pdk:
+            # Level 1 exposes the channel's thermal and flicker densities as
+            # one generator. Removing KF leaves its operating point unchanged.
+            white = spectra(Circuit(c.netlist.replace("kf=2e-26", "kf=0"), title=False), double)
+            variance = float(np.trapezoid(white["onoise(msf:channel)"], white.frequency))
+            budget["follower_flicker"] = max(0., budget["follower_white"]-variance)
+            budget["follower_white"] = variance
+            sources["follower_white"] = ["msf:channel/white"]
+            sources["follower_flicker"] = ["msf:channel/flicker"]
+        budget["adc"] = (ADC_SPAN/(1 << BITS))**2/12
+        results[label] = budget
+    return dict(gain=gain, single_gain=single, fd_gain=fd, variance=results, sources=sources)
+
+
+def digitize(voltage, dither):
+    """Ideal midrise ADC with half-scale pedestal and known subtractive dither.
+
+    Return digital numbers relative to the pedestal. Subtractive dither is in
+    LSB, uniformly distributed between −0.5 and +0.5 for a noise measurement.
+    """
+    scale = 1 << BITS
+    shifted = np.asarray(voltage)*scale/ADC_SPAN + scale/2 + dither
+    return np.clip(np.floor(shifted), 0, scale-1) + .5 - dither - scale/2
+
+
+def photon_transfer(card, *, pdk=None, frames=16384, seed=2731, steps=2048, budget=None):
+    """Variance–mean sweep through measured column voltages and quantization.
+
+    Each exposure draws a Poisson packet, saturates the storage capacity,
+    follows the nonlinear transfer, adds correlated-double-sampled analogue
+    noise and passes through the ADC. The gain fit excludes clipping and uses
+    the dimensionless curvature of the measured voltage response.
+    """
+    budget = budget if budget is not None else noise_budget(card, pdk=pdk, steps=steps)
+    variances = budget["variance"]["cds"]
+    analog = np.sqrt(sum(v for k, v in variances.items() if k != "adc"))
+    read = np.sqrt(sum(variances.values()))/budget["gain"]
+    electrons = np.r_[0., 1., np.linspace(card.full_well/16, card.full_well, 16)]
+    curve = [levels(card, n, pdk=pdk, steps=steps) for n in electrons]
+    signal = np.array([r["reset"]-r["signal"] for r in curve])
+    signal -= signal[0]
+    means = np.unique(np.r_[0., np.geomspace(.2, 1.4*card.full_well, 34),
+                            card.full_well*np.array([.95, 1., 1.05])])
+    rng = np.random.default_rng(seed)
+    groups = 32
+    if frames < groups*4 or frames % groups:
+        raise ValueError("frames must be a multiple of 32 with at least 128 exposures")
+    mean, variance, blocks = [], [], []
+    for n in means:
+        packets = np.minimum(rng.poisson(n, frames), card.full_well)
+        v = np.interp(packets, electrons, signal) + rng.normal(0., analog, frames)
+        dn = digitize(v, rng.uniform(-.5, .5, frames))
+        mean.append(dn.mean())
+        variance.append(dn.var(ddof=1))
+        blocks.append(dn.reshape(groups, -1))
+    mean, variance = np.array(mean), np.array(variance)
+    # For a nonlinear response v(n), shot variance is n*v'(n)^2. Divide
+    # both axes of the response curve by their endpoints: the resulting
+    # shape factor is independent of the absolute e/DN calibration.
+    norm_n = electrons/card.full_well
+    norm_v = signal/signal[-1]
+    slope = np.gradient(norm_v,norm_n,edge_order=2)
+    shape = np.ones_like(norm_v)
+    shape[1:] = norm_n[1:]*slope[1:]**2/(norm_v[1:]*slope[0])
+    fit = means < .8*card.full_well
+    weight = 1/(means[fit]+read**2)
+    if fit.sum() < 3:
+        raise ValueError("insufficient linear shot-noise region to fit photon-transfer gain")
+    def estimate(x,y):
+        factor = np.interp(x*ADC_SPAN/(1 << BITS)/signal[-1],norm_v,shape)
+        return 1/np.polyfit((x*factor)[fit], y[fit], 1, w=weight)[0]
+    grouped = np.array(blocks)
+    fits = [estimate(batch.mean(axis=1), batch.var(axis=1, ddof=1)) for batch in grouped.transpose(1,0,2)]
+    return dict(illumination=means, mean=mean, variance=variance, conversion=estimate(mean,variance),
+                standard_error=float(np.std(fits,ddof=1)/np.sqrt(groups)), read_noise=read,
+                straight_line_gain=1/np.polyfit(mean[fit],variance[fit],1,w=weight)[0],
+                electrons=electrons, voltage=signal)
+
+
+def single_pole_check(tau=240e-9, *, temperature=300., steps=2048):
+    """Compare sampled white noise and its covariance with an RC closed form.
+
+    The source is a resistor charging 1 pF. The pixel's two buffered holds
+    acquire its voltage 240 ns apart. Return the source and switch variances
+    separately, both referred to the analogue ADC input.
+    """
+    k = 1.380649e-23
+    cap, aperture, delta = 1e-12, 8e-9, 240e-9
+    c = Circuit(f""".temp {temperature-273.15}
+Rwhite col 0 {tau/cap:.17g}
+Cwhite col 0 {cap}
+{SAMPLE_STAGE}
+.pss 512n tstab=512n steps={int(steps)}""")
+    n = c.sampled_noise("hr", SAMPLE_PHASE, "lin", 129, 1., .5/PERIOD, reference="hs")
+    unit = k*temperature/cap
+    ideal = 2*unit*(-np.expm1(-delta/tau))
+    # Cascade the source RC with the sampling switch's on-state RC.
+    # The 72 ns tracking window spans nine aperture time constants.
+    if np.isclose(tau, aperture, atol=0, rtol=1e-10):
+        correlation = (1+delta/tau)*np.exp(-delta/tau)
+    else:
+        correlation = (tau*np.exp(-delta/tau)-aperture*np.exp(-delta/aperture))/(tau-aperture)
+    expected = 2*unit*tau/(tau+aperture)*(1-correlation)
+    area = lambda key: float(np.trapezoid(n[f"onoise({key}:thermal)"], n.frequency))
+    return dict(instantaneous=ideal, finite_aperture=expected, sampled=area("rwhite"),
+                switches=area("sr")+area("ss"), switches_expected=2*k*temperature/4e-12)
+
+
+def ensemble_noise(card, *, pdk=None, steps=2048, runs=96, cycles=8, seed=5219,
+                   sources=None, converter=True, min_frequency=2e3):
+    """Independent fixed-step noisy reads, returning single and CDS rms with SE.
+
+    The common column pedestal is removed ahead of the ADC. Frames of one
+    realization share slow noise. The error uses independent realizations.
+    """
+    if runs < 2 or cycles < 1 or (steps*SAMPLE_PHASE) % 1:
+        raise ValueError("use at least two runs, one cycle and a grid containing the read phase")
+    circuit = readout(card, pdk=pdk, steps=steps)
+    dt = PERIOD/steps
+    readings = []
+    for start in range(0, runs, 8):
+        count = min(8, runs-start)
+        b = circuit.noise_ensemble(count, dt, (cycles+1)*PERIOD, seed=seed+start,
+                                   tstart=.99*PERIOD, fmin=min_frequency, source=sources,
+                                   signals=["v(hr)", "v(hs)"])
+        if b.failed:
+            raise ValueError(f"noisy pixel transient failed: {b.failed[:3]}")
+        read = np.rint(b.sweep/dt).astype(int) % steps == round(steps*SAMPLE_PHASE)
+        signal = b["v(hs)"][:,read]
+        readings.extend(np.stack([signal, b["v(hr)"][:,read]-signal], axis=-1))
+    x = np.asarray(readings)
+    x -= x.mean(axis=(0, 1))
+    if converter:
+        dither = np.random.default_rng(seed+17001).uniform(-.5,.5,x.shape)
+        x = digitize(x,dither)*ADC_SPAN/(1<<BITS)
+        x -= x.mean(axis=(0, 1))
+    variance = np.mean(x**2, axis=1)
+    rms = np.sqrt(variance.mean(axis=0))
+    se = variance.std(axis=0, ddof=1)/(2*rms*np.sqrt(runs))
+    return dict(single=float(rms[0]), cds=float(rms[1]), single_se=float(se[0]), cds_se=float(se[1]))
