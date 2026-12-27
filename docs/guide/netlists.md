@@ -1,8 +1,13 @@
 # Netlists
 
-electronsim reads the SPICE netlist format. Names are case-insensitive, a
-line that starts with `+` continues the previous one, `*` starts a comment
-line and `;` a trailing comment. Node `0` (or `gnd`) is ground.
+electronsim reads the SPICE netlist format. Names are case-insensitive.
+Node `0` (or `gnd`) is ground. A line that starts with `+` continues the
+line before it, and a line that ends with two backslashes goes on in the
+next one. `*` in the first column makes a line a comment (so does `$`
+there). A comment at the end of a line starts with `;`, with `//`, with `$`
+after a blank or a comma, or with `$` directly after a number
+(`1k$comment`); the `$X=.. $Y=..` annotations a layout extractor writes
+after an element are comments.
 
 ## Numbers and expressions
 
@@ -141,7 +146,7 @@ not UTF-8 are read as Latin-1.
 |---|---|
 | `.param name=value ...` | parameters, in any order |
 | `.func name(a, b) = expression` | a function for formulas |
-| `.include file`, `.lib file section` | another file, or one section of a library |
+| `.include file` (also `.inc`, `.incl`), `.lib file section` | another file, or one section of a library; a file name with blanks goes in quotes |
 | `.if (expression)`, `.elseif (expression)`, `.else`, `.endif` | lines kept or left out by the value of parameters, also inside a subcircuit (where the parameters of the instance decide) |
 | `.osdi file` | load a library of compact models compiled from Verilog-A ([compact models](compact-models.md)) |
 | `.global node ...` | nodes shared by all subcircuits |
@@ -163,7 +168,18 @@ faer's supernodal LU; `program` and `supernodal` ask for one of the two;
 whose recorded pivots keep failing. The results agree to rounding
 ([the linear solver](../features.md)).
 
+The lines of an included file stand in the place of the `.include` line: a
+file of `+` lines continues the statement written before the `.include`,
+and a `.end` line in an included file (a model file that was written as a
+whole netlist) ends nothing. A `.lib` call for a section the file does not
+have is an error that lists the file's sections.
+
 ## Errors
+
+A message about a line of the netlist starts with where the line is:
+`line 12: ...`, or `models/corner.lib, line 40: ...` for a line of an
+included file. Text given to `Circuit(...)` without a title counts its own
+lines.
 
 A netlist that cannot be solved says why. A node with no DC path to ground
 gives

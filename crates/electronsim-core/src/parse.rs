@@ -39,6 +39,34 @@ pub struct ParseOptions {
     /// OSDI libraries (compact models compiled from Verilog-A) to load
     /// besides those the netlist names with `.osdi`.
     pub osdi: Vec<PathBuf>,
+    /// The first line of the text is a title the caller put in front of a
+    /// text that has none: the line numbers of messages count the lines
+    /// after it.
+    pub added_title: bool,
+}
+
+/// A logical line of a netlist (comments removed, continuation lines
+/// joined, lower case) and where it is written.
+#[derive(Clone, Debug)]
+struct Line {
+    text: String,
+    /// The file: an index into the files of the [`Deck`] (0: the netlist itself).
+    file: u32,
+    /// Its first line in that file, counted from 1.
+    no: u32,
+}
+
+impl std::ops::Deref for Line {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::fmt::Display for Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -46,7 +74,7 @@ struct Subckt {
     ports: Vec<String>,
     /// default parameters, in order (name, raw value)
     params: Vec<(String, String)>,
-    lines: Vec<String>,
+    lines: Vec<Line>,
 }
 
 #[derive(Clone, Debug)]
@@ -73,9 +101,24 @@ struct Ctx {
     base: PathBuf,
     /// modules of the loaded OSDI libraries, by lower-case name
     osdi: HashMap<String, osdi::Module>,
+    /// the files of the netlist, for messages (the first is the netlist itself)
+    files: Vec<String>,
+    /// the line being read: (file, line number)
+    here: (u32, u32),
 }
 
 impl Ctx {
+    /// Where the line being read stands: `line 12`, or `models.lib, line 12`.
+    fn place(&self) -> String {
+        place(&self.files, self.here.0, self.here.1)
+    }
+    /// A warning about the line being read, once.
+    fn warn(&mut self, message: impl std::fmt::Display) {
+        let w = format!("{}: {message}", self.place());
+        if !self.circuit.warnings.contains(&w) {
+            self.circuit.warnings.push(w);
+        }
+    }
     /// Load an OSDI library and make its modules known as model types.
     fn load_osdi(&mut self, file: &str) -> Result<()> {
         let file = file.trim().trim_matches(|c| c == '"' || c == '\'');
@@ -91,7 +134,7 @@ impl Ctx {
 /// `.elseif (expr)`, `.else`, `.endif`, nested. The parameters defined
 /// outside the conditions are resolved first (`overrides` replace them),
 /// then those inside the branches that are kept.
-fn active_lines(lines: &[String], scope: &mut Scope, overrides: &HashMap<String, f64>) -> Result<Vec<String>> {
+fn active_lines(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String, f64>) -> Result<Vec<Line>> {
     let cond = |l: &str| l.starts_with(".if") || l.starts_with(".elseif") || l.starts_with(".else") || l.starts_with(".endif");
     if !lines.iter().any(|l| cond(l)) {
         resolve_params(lines, scope, overrides)?;
@@ -390,80 +433,195 @@ fn split_pairs(toks: &[String]) -> (Vec<String>, Vec<(String, String)>) {
     (pos, pairs)
 }
 
-/// Logical lines of a netlist text: comments removed, continuations joined,
-/// lower case. The first line (the title) is returned apart.
-fn logical_lines(text: &str, with_title: bool) -> (String, Vec<String>) {
-    let mut title = String::new();
-    let mut out: Vec<String> = vec![];
-    for (i, raw) in text.lines().enumerate() {
-        if i == 0 && with_title {
-            title = raw.trim().to_string();
-            continue;
-        }
-        let mut line = raw.trim().to_string();
-        if line.is_empty() || line.starts_with('*') {
-            continue;
-        }
-        if let Some(p) = line.find(';') {
-            line.truncate(p);
-        }
-        if let Some(p) = line.find(" $ ") {
-            line.truncate(p);
-        }
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix('+') {
-            if let Some(last) = out.last_mut() {
-                last.push(' ');
-                last.push_str(rest.trim());
-                continue;
-            }
-        }
-        out.push(line.to_string());
+/// A physical line without its comment. `*` in the first column makes the
+/// whole line a comment, and so does `$` there (HSPICE). A comment at the
+/// end of a line starts with `;`, with `//`, with `$` after a blank or a
+/// comma, or with `$` directly after a number (`1k$comment`, as HSPICE has
+/// it). Nothing inside double quotes (a file name) starts a comment.
+fn without_comment(raw: &str) -> &str {
+    let line = raw.trim();
+    if line.starts_with('*') || line.starts_with('$') {
+        return "";
     }
-    (title, out)
+    // (a file name may hold `//`)
+    let head = line.get(..4).unwrap_or("").to_ascii_lowercase();
+    let file_line = head == ".inc" || head == ".lib";
+    let b = line.as_bytes();
+    let mut quoted = false;
+    let mut end = b.len();
+    for i in 0..b.len() {
+        match b[i] {
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b';' => {
+                end = i;
+                break;
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') && !file_line => {
+                end = i;
+                break;
+            }
+            b'$' => {
+                let start = b[..i].iter().rposition(|c| c.is_ascii_whitespace() || matches!(c, b'=' | b',' | b'(' | b')' | b'\'' | b'{')).map_or(0, |k| k + 1);
+                if matches!(b[i - 1], b' ' | b'\t' | b',') || crate::expr::parse_number(&line[start..i]).is_some() {
+                    end = i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    line[..end].trim_end()
 }
 
-/// Expand `.include` and `.lib` into the lines they stand for.
-fn expand_includes(lines: Vec<String>, base: &Path, depth: usize) -> Result<Vec<String>> {
-    if depth > 20 {
-        bail!(".include nesting is deeper than 20 files: a file includes itself");
-    }
-    let mut out = vec![];
-    for line in lines {
-        let low = line.to_ascii_lowercase();
-        if low.starts_with(".include") || low.starts_with(".inc ") || (low.starts_with(".lib") && line.split_whitespace().count() >= 3) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            let file = parts.get(1).ok_or_else(|| anyhow!("{line}: a file name is missing"))?.trim_matches(|c| c == '"' || c == '\'');
-            let path = if Path::new(file).is_absolute() { PathBuf::from(file) } else { base.join(file) };
-            let text = read_text(&path).with_context(|| format!("reading {} (from {line:?})", path.display()))?;
-            let (_, mut inner) = logical_lines(&text, false);
-            if low.starts_with(".lib") {
-                // the section between `.lib name` and `.endl`
-                let section = parts[2].to_ascii_lowercase();
-                let mut keep = vec![];
-                let mut inside = false;
-                for l in inner {
-                    let ll = l.to_ascii_lowercase();
-                    let w: Vec<&str> = ll.split_whitespace().collect();
-                    if w.first() == Some(&".lib") && w.len() == 2 {
-                        inside = w[1] == section;
-                    } else if w.first() == Some(&".endl") {
-                        inside = false;
-                    } else if inside {
-                        keep.push(l);
-                    }
-                }
-                inner = keep;
-            }
-            out.extend(expand_includes(inner, path.parent().unwrap_or(base), depth + 1)?);
-        } else {
-            out.push(line);
+/// The first argument of a line (a file name), which may be in quotes and
+/// then hold blanks, and what follows it.
+fn file_argument(rest: &str) -> (&str, &str) {
+    let rest = rest.trim_start();
+    for q in ['"', '\''] {
+        if let Some(r) = rest.strip_prefix(q) {
+            return match r.find(q) {
+                Some(k) => (&r[..k], &r[k + 1..]),
+                None => (r, ""),
+            };
         }
     }
-    Ok(out)
+    match rest.find(char::is_whitespace) {
+        Some(k) => (&rest[..k], &rest[k..]),
+        None => (rest, ""),
+    }
+}
+
+/// A place in the files of a netlist, for messages: `line 12`, or
+/// `models.lib, line 12` in an included file.
+fn place(files: &[String], file: u32, no: u32) -> String {
+    match file {
+        0 => format!("line {no}"),
+        f => format!("{}, line {no}", files[f as usize]),
+    }
+}
+
+/// The logical lines of a netlist: the lines of included files in the place
+/// of the `.include` or `.lib` line that names them, comments removed,
+/// continuation lines joined.
+struct Deck {
+    /// The first line of the netlist.
+    title: String,
+    /// The files, for messages; the first is the netlist itself.
+    files: Vec<String>,
+    lines: Vec<Line>,
+    /// The `.end` line of the netlist was met: nothing after it is read.
+    ended: bool,
+    /// The line before ended with `\\`: the next one goes on from there.
+    open: bool,
+}
+
+impl Deck {
+    /// Read `text`, which is the file `file` (0: the netlist itself, whose
+    /// first line is its title when `title` says so). Of a library only the
+    /// lines of `section` are kept (between `.lib section` and `.endl`).
+    /// A line that starts with `+` continues the line before it, also when
+    /// that line stands in another file: an included file may hold the rest
+    /// of a statement.
+    #[allow(clippy::too_many_arguments)]
+    fn read(&mut self, text: &str, file: u32, base: &Path, depth: usize, section: Option<&str>, title: bool, offset: u32) -> Result<()> {
+        if depth > 20 {
+            bail!(".include nesting is deeper than 20 files: a file includes itself");
+        }
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut inside = section.is_none();
+        let mut sections: Vec<String> = vec![];
+        for (i, raw) in text.lines().enumerate() {
+            if i == 0 && title {
+                self.title = raw.trim().to_string();
+                continue;
+            }
+            if self.ended {
+                break;
+            }
+            let no = (i as u32 + 1).saturating_sub(offset);
+            let line = without_comment(raw);
+            if line.is_empty() {
+                continue;
+            }
+            let head = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            let rest = line[head.len()..].trim_start();
+            if let Some(wanted) = section {
+                if head == ".lib" && rest.split_whitespace().count() == 1 {
+                    let name = file_argument(rest).0.to_ascii_lowercase();
+                    inside = name == wanted;
+                    sections.push(name);
+                    continue;
+                }
+                if head == ".endl" {
+                    inside = false;
+                    continue;
+                }
+                if !inside {
+                    continue;
+                }
+            }
+            // a line that ends with two backslashes goes on in the next one
+            let (body, more) = match line.strip_suffix("\\\\") {
+                Some(b) => (b, true),
+                None => (line, false),
+            };
+            if std::mem::replace(&mut self.open, more) {
+                if let Some(last) = self.lines.last_mut() {
+                    last.text.push_str(body);
+                    continue;
+                }
+            }
+            if let Some(cont) = body.strip_prefix('+') {
+                let last = self.lines.last_mut().ok_or_else(|| anyhow!("{}: {line}: a continuation line (+) with no line before it", place(&self.files, file, no)))?;
+                last.text.push(' ');
+                last.text.push_str(if more { cont.trim_start() } else { cont.trim() });
+                continue;
+            }
+            if head == ".end" {
+                // the end of the netlist; in an included file (a model file that was written as a whole
+                // netlist) it ends nothing
+                if file == 0 {
+                    self.ended = true;
+                }
+                self.open = false;
+                continue;
+            }
+            // `.include file` (also `.inc`, `.incl`) and `.lib file section`
+            let include = head.len() >= 4 && ".include".starts_with(&head);
+            if include || head == ".lib" {
+                let (name, tail) = file_argument(rest);
+                let wanted = tail.split_whitespace().next().map(|s| s.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase());
+                if include || wanted.is_some() {
+                    let here = place(&self.files, file, no);
+                    if name.is_empty() {
+                        bail!("{here}: {line}: a file name is missing");
+                    }
+                    let path = if Path::new(name).is_absolute() { PathBuf::from(name) } else { base.join(name) };
+                    let inner = read_text(&path).with_context(|| format!("{here}: {line}: reading {}", path.display()))?;
+                    let shown = path.display().to_string();
+                    let index = match self.files.iter().position(|f| *f == shown) {
+                        Some(k) => k,
+                        None => {
+                            self.files.push(shown);
+                            self.files.len() - 1
+                        }
+                    };
+                    let wanted = if include { None } else { wanted };
+                    self.open = false;
+                    self.read(&inner, index as u32, path.parent().unwrap_or(base), depth + 1, wanted.as_deref(), false, 0).with_context(|| format!("{here}: {line}"))?;
+                    continue;
+                }
+            }
+            self.lines.push(Line { text: body.to_string(), file, no });
+        }
+        if let Some(wanted) = section {
+            if !sections.iter().any(|s| s == wanted) {
+                bail!("{} has no section {wanted:?} ({})", self.files[file as usize], if sections.is_empty() { "it has no sections: no `.lib name` lines".to_string() } else { format!("its sections: {}", sections.join(", ")) });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The text of a netlist file. Model files of process kits are not always
@@ -493,10 +651,14 @@ pub fn parse(text: &str) -> Result<Circuit> {
 }
 
 pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
-    let (title, lines) = logical_lines(text, true);
     let base = opts.base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
-    let lines: Vec<String> = expand_includes(lines, &base, 0)?.into_iter().map(|l| lower_outside_quotes(&l)).collect();
-    let mut ctx = Ctx { circuit: Circuit::new(&title), subckts: HashMap::new(), models: HashMap::new(), globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), funcs: Funcs::new(), pending_cur: vec![], base: base.clone(), osdi: HashMap::new() };
+    let mut deck = Deck { title: String::new(), files: vec![String::new()], lines: vec![], ended: false, open: false };
+    deck.read(text, 0, &base, 0, None, true, opts.added_title as u32)?;
+    let Deck { title, files, mut lines, .. } = deck;
+    for l in &mut lines {
+        l.text = lower_outside_quotes(&l.text);
+    }
+    let mut ctx = Ctx { circuit: Circuit::new(&title), subckts: HashMap::new(), models: HashMap::new(), globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), funcs: Funcs::new(), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0) };
     for lib in &opts.osdi {
         ctx.load_osdi(&lib.to_string_lossy())?;
     }
@@ -525,8 +687,6 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
                 ctx.circuit.warnings.push(".control blocks are not executed (besides pre_osdi): use the command line or the Python API".into());
             }
             i += 1;
-        } else if l == ".end" {
-            break;
         } else {
             top.push(l.clone());
             i += 1;
@@ -551,7 +711,9 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
             }
         }
     }
-    instantiate(&top, &mut scope, "", &HashMap::new(), &mut ctx, 0)?;
+    if let Err(e) = instantiate(&top, &mut scope, "", &HashMap::new(), &mut ctx, 0) {
+        return Err(e.context(ctx.place()));
+    }
     // references by name
     for (dev, name, prefix) in std::mem::take(&mut ctx.pending) {
         let target = ctx.circuit.find_device(&format!("{prefix}{name}")).or_else(|| ctx.circuit.find_device(&name)).ok_or_else(|| anyhow!("{} refers to {name:?}, which does not exist", ctx.circuit.devices[dev].name))?;
@@ -607,7 +769,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     Ok(ctx.circuit)
 }
 
-fn read_subckt(lines: &[String], start: usize) -> Result<(String, Subckt, usize)> {
+fn read_subckt(lines: &[Line], start: usize) -> Result<(String, Subckt, usize)> {
     let toks = tokens(&whole_values(&lines[start]));
     let (pos, pairs) = split_pairs(&toks);
     if pos.len() < 2 {
@@ -635,7 +797,7 @@ fn read_subckt(lines: &[String], start: usize) -> Result<(String, Subckt, usize)
 
 /// Evaluate the `.param` lines of a block into the scope. Parameters may
 /// refer to each other in any order.
-fn resolve_params(lines: &[String], scope: &mut Scope, overrides: &HashMap<String, f64>) -> Result<()> {
+fn resolve_params(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String, f64>) -> Result<()> {
     let mut todo: Vec<(String, String)> = vec![];
     for l in lines {
         if l.starts_with(".param") {
@@ -898,11 +1060,12 @@ fn sweep_kind(s: &str) -> Result<SweepKind> {
     })
 }
 
-fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<String, String>, ctx: &mut Ctx, depth: usize) -> Result<()> {
+fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, String>, ctx: &mut Ctx, depth: usize) -> Result<()> {
     if depth > 30 {
         bail!("subcircuits are nested deeper than 30 levels: one contains itself");
     }
     for line in lines {
+        ctx.here = (line.file, line.no);
         let toks = tokens(line);
         if toks.is_empty() {
             continue;
@@ -1810,6 +1973,145 @@ R5 g 0 1k
     fn op_value(netlist: &str, signal: &str) -> f64 {
         let (tables, _) = crate::run::simulate(netlist, &[], &ParseOptions::default()).unwrap();
         tables[0].signal(signal).unwrap_or_else(|| panic!("no signal {signal}"))[0]
+    }
+
+    /// A folder of files for a test, removed at the end.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(tag: &str, files: &[(&str, &str)]) -> Folder {
+            let dir = std::env::temp_dir().join(format!("electronsim-parse-{tag}-{}", std::process::id()));
+            for (name, text) in files {
+                let path = dir.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            Folder(dir)
+        }
+        fn parse(&self, text: &str) -> Result<Circuit> {
+            parse_with(text, &ParseOptions { base_dir: Some(self.0.clone()), ..Default::default() })
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn names(c: &Circuit) -> Vec<&str> {
+        c.devices.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    fn resistance(c: &Circuit, name: &str) -> f64 {
+        match c.devices[c.find_device(name).unwrap()].kind {
+            Kind::Resistor { r, .. } => r,
+            _ => panic!("{name} is not a resistor"),
+        }
+    }
+
+    #[test]
+    fn an_end_line_in_an_included_file_ends_nothing() {
+        // a model file written as a whole netlist ends with .end; its lines stand in the place of the
+        // .include line (ngspice manual 2.8) and the netlist goes on
+        let f = Folder::new("end", &[("vendor.lib", ".model dvendor d (is=1e-14)\n.END\n")]);
+        let c = f.parse("an included model file that ends with .end\nV1 n 0 1\nR1 n 0 1k\n.include vendor.lib\nI1 0 a 1m\nD1 a 0 dvendor\nR2 n 0 1k\n.end\nR3 n 0 1k\n").unwrap();
+        // (R3 stands after the .end of the netlist itself: it is not read)
+        assert_eq!(names(&c), ["v1", "r1", "i1", "d1", "r2"]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        // the include first: the elements after it are in the circuit
+        let c = f.parse("t\n.include vendor.lib\nV1 n 0 1\nD1 n 0 dvendor\n").unwrap();
+        assert_eq!(names(&c), ["v1", "d1"]);
+    }
+
+    #[test]
+    fn continuation_lines_go_on_across_an_include() {
+        // the lines of an included file are put in place before continuation lines are joined: a file of
+        // `+` lines continues the statement written before the .include (HiSIM's default cards are such files)
+        let f = Folder::new("cont", &[("card.txt", "* parameters of the diode\n+ is=1e-14 n=1.5\n"), ("value.inc", "+ 600\n"), ("inst.txt", "+ tc1=0.001\n")]);
+        let c = f.parse("t\nv1 a 0 0.6\n.model dd d\n.include card.txt\n+ rs=2\nd1 a 0 dd\nR1 a 0\n.include value.inc\n.INCLUDE inst.txt\n+ tc2=1e-5\n").unwrap();
+        match &c.devices[c.find_device("d1").unwrap()].kind {
+            Kind::Diode { model, .. } => assert_eq!((model.is, model.n, model.rs), (1e-14, 1.5, 2.0)),
+            _ => panic!(),
+        }
+        assert!(matches!(c.devices[c.find_device("r1").unwrap()].kind, Kind::Resistor { r, tc1, tc2, .. } if r == 600.0 && tc1 == 1e-3 && tc2 == 1e-5));
+        // a continuation line with nothing before it is an error that says so
+        let e = f.parse("t\n.include value.inc\nR1 a 0 1k\n").unwrap_err();
+        assert!(format!("{e:#}").contains("continuation line") && format!("{e:#}").contains("value.inc, line 1"), "{e:#}");
+    }
+
+    #[test]
+    fn file_names_in_quotes_and_short_forms_of_include() {
+        let f = Folder::new("names", &[("dir with space/spaced.inc", ".param rs=800\n"), ("a b.lib", ".lib tt\n.param rt=300\n.endl\n.lib ff\n.param rt=200\n.endl\n"), ("one.inc", "R1 n 0 1k\n"), ("two.inc", "R2 n 0 2k\n"), ("three.inc", "R3 n 0 3k\n")]);
+        // a quoted name is read whole, blanks included (ngspice manual 2.8), with either kind of quote
+        for line in [".INCLUDE \"dir with space/spaced.inc\"", ".include 'dir with space/spaced.inc'"] {
+            let c = f.parse(&format!("t\n{line}\n.lib \"a b.lib\" FF\nV1 n 0 1\nR1 n 0 {{rs}}\nR2 n 0 {{rt}}\n")).unwrap();
+            assert_eq!((resistance(&c, "r1"), resistance(&c, "r2")), (800.0, 200.0));
+        }
+        // .inc, .incl and .include are one directive (ngspice and Xyce read all three)
+        let c = f.parse("t\nV1 n 0 1\n.INC one.inc\n.INCL two.inc\n.INCLUDE three.inc\n").unwrap();
+        assert_eq!(names(&c), ["v1", "r1", "r2", "r3"]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        // a file that does not exist: the message names it and the line
+        let e = f.parse("t\nV1 n 0 1\n.include nothere.inc\n").unwrap_err();
+        assert!(format!("{e:#}").contains("nothere.inc") && format!("{e:#}").contains("line 3"), "{e:#}");
+    }
+
+    #[test]
+    fn a_library_section_that_does_not_exist_is_an_error() {
+        let f = Folder::new("lib", &[("corners.lib", ".lib tt\n.param rd=400\n.endl\n.lib ff\n.param rd=350\n.endl tt\n.lib common\n.param rc=1\n.endl\n")]);
+        let net = |section: &str| format!("t\n.param rd=400\n.lib corners.lib {section}\nI1 0 n4 1m\nR4 n4 0 {{rd}}\n");
+        assert_eq!(resistance(&f.parse(&net("ff")).unwrap(), "r4"), 350.0);
+        assert_eq!(resistance(&f.parse(&net("TT")).unwrap(), "r4"), 400.0);
+        // ngspice stops with "section definition fff not found"; the defaults of the netlist are not a corner
+        let e = format!("{:#}", f.parse(&net("fff")).unwrap_err());
+        assert!(e.contains("corners.lib") && e.contains("no section \"fff\"") && e.contains("tt, ff, common") && e.contains("line 3"), "{e}");
+    }
+
+    #[test]
+    fn comments_and_continuations() {
+        // ngspice manual 2.4.4: a comment at the end of a line begins with `;`, `$ ` or `//` (and ngspice
+        // accepts the single `$`); 2.4.5: a line that ends with two backslashes goes on in the next one
+        let value = |line: &str| -> f64 {
+            let c = parse(&format!("t\n{line}\nR1 n 0 1k\n")).unwrap_or_else(|e| panic!("{line}: {e:#}"));
+            assert!(c.warnings.is_empty(), "{line}: {:?}", c.warnings);
+            match &c.devices[c.find_device("v1").unwrap()].kind {
+                Kind::Vsource { src, .. } => src.dc,
+                _ => panic!(),
+            }
+        };
+        assert_eq!(value("V1 n 0 3.3 // comment"), 3.3);
+        assert_eq!(value("V1 n 0 4.4 $comment"), 4.4);
+        assert_eq!(value("V1 n 0 1.4\t$ comment"), 1.4);
+        assert_eq!(value("V1 n 0 1.2 $"), 1.2);
+        assert_eq!(value("V1 n 0 2.2 ; comment"), 2.2);
+        assert_eq!(value("V1 n 0 \\\\\n4.5"), 4.5);
+        assert_eq!(value("V1 n 0 '1 + \\\\\n2'"), 3.0);
+        assert_eq!(value("V1 n 0\n* a comment line between\n+ 5.5 $ and one at the end"), 5.5);
+        // HSPICE: `$` in the first column is a comment line, and `$` directly after a number a comment
+        assert_eq!(value("$ V1 n 0 9\nV1 n 0 7"), 7.0);
+        assert_eq!(value("V1 n 0 1k$comment"), 1e3);
+        assert_eq!(value(".PARAM pa=1w$comment\nV1 n 0 'pa*2'"), 2.0);
+        // the annotations a layout extractor writes after an element: comments, not parameters
+        let c = parse("t\nV1 a 0 1\nr1 a 0 10.3626 $w=1.39091e-08 $l=4.95e-08 $layer=M1 $X=0.027\n+ $Y=0.234 $X2=0.027\nd1 a 0 dm area=2 $X=0.071 $Y=0.027\n.model dm d is=1e-14 $is=1e-10\n").unwrap();
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert_eq!(resistance(&c, "r1"), 10.3626);
+        assert!(matches!(&c.devices[2].kind, Kind::Diode { model, area, .. } if model.is == 1e-14 && *area == 2.0));
+        // a `$` inside a name is part of the name
+        let c = parse("t\nV1 a$1 0 1\nR1 a$1 0 1k\n").unwrap();
+        assert_eq!(c.nodes, ["0", "a$1"]);
+    }
+
+    #[test]
+    fn messages_name_the_line_and_the_file() {
+        let f = Folder::new("where", &[("sub.inc", "* a comment\n\nR9 a 0 {nosuch}\n")]);
+        let e = format!("{:#}", f.parse("t\nV1 a 0 1\n\n* comment\nR1 a 0 0\n").unwrap_err());
+        assert!(e.starts_with("line 5: r1 a 0 0:"), "{e}");
+        let e = format!("{:#}", f.parse("t\nV1 a 0 1\n.include sub.inc\n").unwrap_err());
+        assert!(e.contains("sub.inc, line 3: r9 a 0 {nosuch}") && e.contains("nosuch"), "{e}");
+        // text that was given a title by the caller counts its own lines
+        let e = format!("{:#}", parse_with("* added\nV1 a 0 1\nR1 a 0 0\n", &ParseOptions { added_title: true, ..Default::default() }).unwrap_err());
+        assert!(e.starts_with("line 2: r1 a 0 0:"), "{e}");
     }
 
     #[test]

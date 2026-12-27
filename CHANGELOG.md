@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The lines of an included file now stand in the place of the `.include` line before continuation lines are joined. A file of `+` lines continues the statement before the `.include`. A `.end` line in an included file no longer ends the netlist; before, every element after such an `.include` was dropped without a message. `.incl` is read as `.include`. A quoted file name may hold blanks. A `.lib` call for a section the file does not have is an error that lists the sections; before, it was accepted and the netlist ran without the section.
+
+- Comments: `//`, `$` after a blank, a tab or a comma, `$` directly after a number, and a line that starts with `$`. A line that ends with two backslashes continues in the next line. The `$X=.. $Y=..` annotations of extracted netlists are comments.
+
+- Messages about a line of a netlist start with its place: `line 12: ...`, or the file and the line for an included file.
+
 - A model card whose parameters are written without `=` (`.model q1 npn bf 20 rb 100`, the SPICE2 form) is read. Before, these parameters were dropped without a message and the device ran with its defaults. A parameter name without a value is an error.
 
 - The pixel converter's range, an ideal gain ahead of it and its zero-signal code are settings of the pixel card and of `camera_record`. The range can be set from the simulated full-well signal with a stated margin. The camera record now includes the zero-signal code as `pedestal`. The defaults give the earlier numbers.
