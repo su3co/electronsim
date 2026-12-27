@@ -2250,6 +2250,28 @@ Rload out 0 5
     }
 
     #[test]
+    fn a_long_step_of_a_compiled_model_is_shortened_on_its_line() {
+        // A base that nothing holds yet lands at 1 MV while the other nodes of the device stay where they are,
+        // one of them a node of the model that only refers to ground. The device is evaluated between the two
+        // points: 1 V across it (twice half a volt), and the nodes that did not move have not moved.
+        use crate::engine::shorten;
+        let last = [0.0, 0.7, 0.1, 0.0, 0.0];
+        let asked = [0.0, 1e6 + 0.7, 0.1, 0.0, 0.0];
+        let mut x = asked;
+        assert!(shorten(&last, &mut x, &[1, 2, 3, 4]));
+        for (got, expected) in x.iter().zip([0.0, 1.7, 0.1, 0.0, 0.0]) {
+            assert!((got - expected).abs() < 1e-12, "{x:?}");
+        }
+        // half of what is across the device already is no long step, and a stack that rises together is none
+        let (last, asked) = ([0.0, 10.0, 0.0], [0.0, 19.9, 0.0]);
+        let mut x = asked;
+        assert!(!shorten(&last, &mut x, &[1, 2]) && x == asked);
+        let (last, asked) = ([0.0, 0.7, 0.1], [0.0, 1000.7, 1000.1]);
+        let mut x = asked;
+        assert!(!shorten(&last, &mut x, &[1, 2]) && x == asked);
+    }
+
+    #[test]
     fn a_current_that_rounding_moves_by_more_than_its_tolerance_ends_the_iteration() {
         // A source feeds a diode and a resistor in series through a conductance of 1 to 1000 kS that the
         // netlist writes as a behavioural source, evaluated anew in every iteration as the series resistances

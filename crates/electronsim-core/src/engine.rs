@@ -240,6 +240,26 @@ const REFINEMENTS: usize = 5;
 /// accepted while a step is shortened.
 const MODEL_STEP: f64 = 0.5;
 
+/// Shorten a long step of the voltages `volts` of a compiled model from `last` to `x`: `x` is moved back on the
+/// line between the two until no voltage across the device changes by more than twice [`MODEL_STEP`], or than the
+/// largest one across it at `last`. Says whether it did.
+pub(crate) fn shorten(last: &[f64], x: &mut [f64], volts: &[usize]) -> bool {
+    let (mut lo, mut hi, mut vlo, mut vhi) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for &l in volts {
+        let d = x[l] - last[l];
+        (lo, hi) = (lo.min(d), hi.max(d));
+        (vlo, vhi) = (vlo.min(last[l]), vhi.max(last[l]));
+    }
+    let (change, allowed) = (0.5 * (hi - lo), MODEL_STEP.max(0.5 * (vhi - vlo)));
+    if change <= allowed {
+        return false;
+    }
+    for &l in volts {
+        x[l] = last[l] + allowed / change * (x[l] - last[l]);
+    }
+    true
+}
+
 /// The threads that evaluate compiled models: a pool of their own, so that
 /// their number does not follow the machine's. `ELECTRONSIM_THREADS` sets
 /// it (1: no threads).
@@ -273,25 +293,7 @@ impl OsdiElem {
         for (l, g) in self.glob.iter().enumerate() {
             st.inst.x[l] = if *g < 0 { 0.0 } else { x[*g as usize] };
         }
-        let mut shortened = false;
-        if damped {
-            // the change of each voltage, the part of it all of them share, and the largest voltage across the device so far
-            let (mut lo, mut hi, mut vlo, mut vhi) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-            for &l in &self.volts {
-                let d = st.inst.x[l] - st.work[l];
-                (lo, hi) = (lo.min(d), hi.max(d));
-                (vlo, vhi) = (vlo.min(st.work[l]), vhi.max(st.work[l]));
-            }
-            let (shared, change) = (0.5 * (hi + lo), 0.5 * (hi - lo));
-            let allowed = MODEL_STEP.max(0.5 * (vhi - vlo));
-            if change > allowed {
-                let part = allowed / change;
-                for &l in &self.volts {
-                    st.inst.x[l] = st.work[l] + shared + part * (st.inst.x[l] - st.work[l] - shared);
-                }
-                shortened = true;
-            }
-        }
+        let shortened = damped && shorten(&st.work, &mut st.inst.x, &self.volts);
         st.evaluated = true;
         if ld.noise_corrector {
             for probe in &mut st.probes {
