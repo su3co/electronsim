@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- An operating point whose node voltages rounding alone can move by more than their tolerance (conductances many orders of magnitude apart at one node) comes with a warning that names the node and the size of the uncertainty: the forward error bound of LAPACK's `xGERFS`, estimated with a few solves by the method of Hager and Higham.
+
 - A DC sweep gives a point that does not converge from the one before the whole search of an operating point before it stops, and the message says at which value it stopped and after how many points. The swept sources have their own values again afterwards: an analysis that follows a `.dc` in the same netlist no longer sees the last value of the sweep.
 
 - The operating point is searched as SPICE searches it, in the order of ngspice: Newton's iteration, gmin stepping on a conductance from every node to ground, gmin stepping on the junction conductance of the devices, source stepping, and last a pseudo-transient in which the sources ramp up with a capacitor on every node. The steps of each follow the iterations the last one took, and a step that fails is repeated from the last solution with a shorter one. New options: `itl2` (50), `gminsteps` and `srcsteps` (1: steps that follow the iterations; 0: the method is left out; more: the fixed schedule of SPICE3). The result names the method (`newton`, `gmin stepping`, `device gmin stepping`, `source stepping`, `pseudo-transient`) and counts the iterations of the whole search; a failure says where each method stopped. A line of 1000 CMOS inverters, a line of 20 TTL gates and a node fed only through a gated table source now have an operating point.

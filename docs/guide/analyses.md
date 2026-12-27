@@ -41,8 +41,9 @@ released, and the iteration ends at the solution next to them. Without it
 a symmetric latch is found at its balance point.
 
 The warnings of an analysis are in `ckt.warnings` after the run: an
-iteration that came to rest, and a solution with a transistor far outside
-the voltages of the
+iteration that came to rest, a node voltage that rounding alone can move by
+more than its tolerance (conductances many orders of magnitude apart at one
+node), and a solution with a transistor far outside the voltages of the
 sources when the other methods end at another one (the equations of a
 compact model can hold at voltages no circuit reaches; the solution the
 continuation reaches is returned).

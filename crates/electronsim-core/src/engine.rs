@@ -561,6 +561,8 @@ pub struct Engine {
     /// Solutions of the linearised equations so far: the iterations of
     /// every Newton solve, counted for what an operating point reports.
     pub(crate) solves: usize,
+    /// The solver holds the factorisation of the matrix of the last load.
+    pub(crate) factored: bool,
     /// The last Newton solve ended with this equation above its tolerance,
     /// the iteration having come to rest (unknown, residual, tolerance).
     pub(crate) rested: Option<(usize, f64, f64)>,
@@ -889,7 +891,7 @@ impl Engine {
         solver.reuse = linear;
         solver.method = ckt.options.solver;
         let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {model,..} if model.vh>0.).then_some(i)).collect();
-        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, rested: None, temp, time: 0.0, bp_req: vec![], fault: None, batch: None })
+        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], fault: None, batch: None })
     }
 
     #[inline]
@@ -959,6 +961,7 @@ impl Engine {
     /// Fill the matrix and the right-hand side for the iterate `x`.
     pub fn load(&mut self, x: &[f64], ld: &Load) {
         self.solver.clear();
+        self.factored = false;
         self.rhs.iter_mut().for_each(|v| *v = 0.0);
         self.flow.iter_mut().for_each(|v| *v = 0.0);
         self.noncon = false;
@@ -1542,6 +1545,94 @@ impl Engine {
         if !self.warnings.iter().any(|w| w.starts_with(&start)) {
             let unit = if self.is_voltage[i] { "A" } else { "V" };
             self.warnings.push(format!("{start} {:.1e} {unit} where the tolerance is {tol:.1e} {unit}: the iteration came to rest there, the solution moving by less than its tolerances (the current of a device has a step at this point, or the tolerance is below what the arithmetic of the models resolves)", r.abs()));
+        }
+    }
+
+    /// How far rounding alone can move a node voltage of the solution `x`
+    /// of the last load, when that is more than its tolerance: the unknown,
+    /// the size of the error and the tolerance. Every equation is known to the
+    /// rounding of its terms, a few units of the machine precision times
+    /// their sizes `w = (|A| |x| + |b|)`; the solution moves by up to
+    /// `|A^-1| w` (the forward error bound of LAPACK's `xGERFS`, after
+    /// Skeel). Its largest component relative to the tolerances is the
+    /// norm of a matrix that is only known through solutions with the
+    /// factorised matrix and its transpose, and is estimated from a few of
+    /// them by the method of Hager and Higham (LAPACK's `xLACON`).
+    ///
+    /// The matrix is the one of the last load (at `x`, or at an iterate
+    /// within the tolerances of it), factorised here unless the solver
+    /// still holds its factors (a linear circuit, solved once).
+    pub(crate) fn rounding_reach(&mut self, x: &[f64]) -> Option<(usize, f64, f64)> {
+        let n = self.n;
+        if n == 0 || (!self.factored && self.solver.factor().is_err()) {
+            return None;
+        }
+        self.residuals(x, &[]);
+        let o = &self.ckt.options;
+        let mut filled = vec![1.0f64; n];
+        for (r, _) in &self.solver.pattern.entries {
+            filled[*r as usize] += 1.0;
+        }
+        let w: Vec<f64> = (0..n).map(|i| filled[i] * 0.5 * f64::EPSILON * self.terms[i]).collect();
+        // (one over the tolerance of each voltage; nothing is asked of a current, see `note_rounding`)
+        let per: Vec<f64> = (0..n).map(|i| if self.is_voltage[i] { 1.0 / (o.reltol * x[i].abs() + o.vntol) } else { 0.0 }).collect();
+        if w.iter().chain(&per).any(|v| !v.is_finite()) {
+            return None;
+        }
+        // the 1-norm of B = W A^-T D^-1 (the infinity norm of D^-1 A^-1 W), D the tolerances
+        let forward = |e: &Engine, v: &[f64]| -> Vec<f64> {
+            let mut y: Vec<f64> = v.iter().zip(&per).map(|(v, d)| v * d).collect();
+            e.solver.solve_transposed(&mut y);
+            y.iter_mut().zip(&w).for_each(|(y, w)| *y *= w);
+            y
+        };
+        let adjoint = |e: &Engine, v: &[f64]| -> Vec<f64> {
+            let mut z: Vec<f64> = v.iter().zip(&w).map(|(v, w)| v * w).collect();
+            e.solver.solve(&mut z);
+            z.iter_mut().zip(&per).for_each(|(z, d)| *z *= d);
+            z
+        };
+        let norm1 = |v: &[f64]| v.iter().map(|v| v.abs()).sum::<f64>();
+        // (each round after the first measures one column: the error of one unknown over its tolerance)
+        let mut v = vec![1.0 / n as f64; n];
+        let (mut est, mut at, mut column) = (0.0f64, 0usize, 0usize);
+        for round in 0..5 {
+            let y = forward(self, &v);
+            let size = norm1(&y);
+            if !size.is_finite() {
+                return None;
+            }
+            if round > 0 {
+                if size <= est {
+                    break;
+                }
+                (est, at) = (size, column);
+            }
+            let sign: Vec<f64> = y.iter().map(|y| if *y < 0.0 { -1.0 } else { 1.0 }).collect();
+            let z = adjoint(self, &sign);
+            let (j, top) = z.iter().enumerate().fold((0, 0.0f64), |m, (i, z)| if z.abs() > m.1 { (i, z.abs()) } else { m });
+            if round > 0 && top <= z.iter().zip(&v).map(|(z, v)| z * v).sum::<f64>() {
+                break;
+            }
+            column = j;
+            v.iter_mut().for_each(|v| *v = 0.0);
+            v[j] = 1.0;
+        }
+        (est > 1.0 && per[at] > 0.0).then(|| (at, est / per[at], 1.0 / per[at]))
+    }
+
+    /// Say so when rounding leaves a node voltage of the accepted solution
+    /// `x` uncertain by more than its tolerance (once per node). Nothing is
+    /// said of the current of a branch: beside a milliohm wire it is known
+    /// to the rounding of the voltages times the conductance of the wire,
+    /// picoamperes in an ordinary circuit, which says nothing about how
+    /// well the equations determine the solution.
+    pub(crate) fn note_rounding(&mut self, x: &[f64]) {
+        if let Some((i, reach, tol)) = self.rounding_reach(x) {
+            let start = format!("{} is uncertain", self.names[i]);
+            if !self.warnings.iter().any(|w| w.starts_with(&start)) {
+                self.warnings.push(format!("{start} by about {reach:.1e} V, more than its tolerance of {tol:.1e} V: the circuit equations determine it through numbers that cancel to the last digits of the arithmetic (conductances many orders of magnitude apart at one node, as a leak behind milliohm wires)"));
+            }
         }
     }
 

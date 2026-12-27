@@ -289,6 +289,7 @@ impl Engine {
                 break;
             }
             self.solver.factor()?;
+            self.factored = true;
             let mut xn = self.rhs.clone();
             for (v,b) in xn.iter_mut().zip(current) { *v+=b; }
             self.solver.solve(&mut xn);
@@ -389,6 +390,7 @@ impl Engine {
         let op = found?;
         self.accept_switches(&op.x);
         self.note_rest();
+        self.note_rounding(&op.x);
         Ok(op)
     }
 
@@ -2113,5 +2115,29 @@ Rload out 0 5
                 assert!((x[k] - vin * 1e3 / (1e3 + 1e-3)).abs() < 1e-3 * vin, "{vin}: {}", x[k]);
             }
         }
+    }
+
+    #[test]
+    fn a_solution_that_rounding_leaves_uncertain_is_said_to_be() {
+        // 1 pA into three nodes tied by resistors of r, with 1 Tohm to ground at one of them: v(c) = 1 V
+        // for any r. The conductance to ground is 1e-15 of the others at r = 1 mohm, and is rounded away
+        // when the matrix is filled: no solver of the nodal equations in double precision has the answer
+        // (ngspice 45.2 gives 1.099512 V). The answer comes with a warning then, or not at all.
+        for (r, sure) in [("1k", true), ("1", false), ("10m", false), ("1m", false), ("10u", false)] {
+            let mut e = engine(&format!("leak\nI1 0 a 1p\nR1 a b {r}\nR2 b c {r}\nR3 c a {r}\nR4 c 0 1T\n"));
+            match e.op() {
+                Ok(op) => {
+                    let vc = v(&e, &op.x, "v(c)");
+                    let right = (vc - 1.0).abs() < 1e-3 * 1.0 + 1e-6;
+                    assert_eq!(e.warnings.is_empty(), sure, "r = {r}: {:?}", e.warnings);
+                    assert!(right || e.warnings.iter().any(|w| w.contains("is uncertain by about")), "r = {r}: {vc} without a warning");
+                }
+                Err(why) => assert!(!sure && why.to_string().contains("singular matrix"), "r = {r}: {why}"),
+            }
+        }
+        // an ordinary circuit with milliohm wires has no such warning
+        let mut e = engine("wires\nV1 in 0 12\nR1 in a 1m\nR2 a b 1m\nC1 b 0 1u\nR3 b 0 1meg\n");
+        e.op().unwrap();
+        assert!(e.warnings.is_empty(), "{:?}", e.warnings);
     }
 }
