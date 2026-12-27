@@ -395,7 +395,7 @@ pub struct Simulation {
     impurity_tables: Vec<Arc<[[f64; 2]]>>,
     ion_slope: Vec<[f64; 3]>,
     rate_slope: Vec<[f64; 2]>,
-    inversion: Vec<mobility::InversionScattering>,
+    hosts: Vec<mobility::Host>,
     ionized: Vec<f64>,
     acoustic: Vec<[f64; 2]>,
     lateral_rate: Vec<[f64; 2]>,
@@ -552,7 +552,7 @@ impl Simulation {
             impurity_tables: vec![Arc::from([]); nn],
             ion_slope: vec![[0.0; 3]; nn],
             rate_slope: vec![[0.0; 2]; nn],
-            inversion: vec![Default::default(); nn],
+            hosts: vec![Default::default(); nn],
             ionized: vec![1.0; nn],
             acoustic: vec![[0.0; 2]; nn],
             lateral_rate: vec![[0.0; 2]; nn],
@@ -642,7 +642,7 @@ impl Simulation {
             if !self.geometry.semi[i] { continue; }
             let key=(m.t.to_bits(),self.device.donors[i].to_bits(),self.device.acceptors[i].to_bits());
             if let Some(&j)=representative.get(&key) {
-                self.inversion[i]=self.inversion[j];
+                self.hosts[i]=self.hosts[j];
                 self.bulk_rate[i]=self.bulk_rate[j];
                 self.acoustic[i]=self.acoustic[j];
                 self.impurity_tables[i]=self.impurity_tables[j].clone();
@@ -652,16 +652,10 @@ impl Simulation {
             let psi = self.neutral[i];
             let eta = [psi / m.vt, (-psi - m.gap) / m.vt];
             let dop = [self.device.donors[i], self.device.acceptors[i]];
-            let mut ion = 0.0;
-            let mut neutral = 0.0;
-            for (c, kind) in [Carrier::Electron, Carrier::Hole].into_iter().enumerate() {
-                if self.level[c][i].is_nan() { ion += dop[c]; } else {
-                    let z = eta[c] + self.level[c][i] + m.ln_degeneracy(kind);
-                    ion += dop[c] * occupation(z).0;
-                    neutral += dop[c] * occupation(-z).0;
-                }
-            }
-            let majority = (0..2).map(|c| (m.ln_states[c] + m.all[c].eval(eta[c]).0).exp()).fold(0.0, f64::max);
+            let kinds = [Carrier::Electron, Carrier::Hole];
+            let ion: f64 = (0..2).map(|c| if self.level[c][i].is_nan() { dop[c] } else {
+                dop[c] * occupation(eta[c] + self.level[c][i] + m.ln_degeneracy(kinds[c])).0
+            }).sum();
             let total = dop[0] + dop[1];
             // No diffusive mobility can represent a mean free path longer
             // than a finite specimen in the zero-temperature, impurity-free
@@ -670,22 +664,19 @@ impl Simulation {
             // the physical section depth for the finite-size ceiling.
             let length = self.device.y.last().unwrap() - self.device.y[0];
             let floor = std::f64::consts::PI * mobility::HBAR / (Q * length * length);
-            let minority = usize::from(dop[0] > dop[1]);
-            self.inversion[i] = mobility::InversionScattering::new(minority, m.t, m.eps, total, majority, floor);
-            let rates = |ion, neutral| [0, 1].map(|c| mobility::bulk_rate(c, m.t, m.eps, ion, neutral, majority).max(floor));
+            let host = mobility::Host::new(m.t, m.eps, dop, [0, 1].map(|c| m.isolated(kinds[c], dop[c])), floor);
+            let among = [0, 1].map(|c| mobility::Scattering::new(c, m.t, m.eps));
+            self.hosts[i] = host;
             self.bulk_rate[i] = match m.physics.mobility_model {
                 MobilityModel::Constant => m.mobility.map(|mu| 1.0 / mu),
-                _ => rates(ion, neutral),
+                _ => host.neutral_rates(&among, if total > 0.0 { ion / total } else { 1.0 }),
             };
             for c in 0..2 { self.acoustic[i][c] = mobility::acoustic_coefficient(c, total, m.t); }
             if m.physics.mobility_model != MobilityModel::Constant && total > 0.0 && (0..2).any(|c| !self.level[c][i].is_nan()) {
                 // Only the ionised fraction varies with bias. Tabulating its
-                // scattering rate avoids powers and Coulomb logarithms on
-                // every edge of every line-search trial.
-                self.impurity_tables[i] = (0..=128).map(|k| {
-                    let f = k as f64 / 128.0;
-                    rates(total * f, total * (1.0 - f))
-                }).collect();
+                // scattering rate avoids its powers on every edge of every
+                // line-search trial.
+                self.impurity_tables[i] = (0..=128).map(|k| host.neutral_rates(&among, k as f64 / 128.0)).collect();
             }
         }
         self.lateral_rate.clone_from(&self.bulk_rate);
@@ -733,7 +724,7 @@ impl Simulation {
             let Some((surface, a, b, inv)) = *normal else { continue };
             let field = (self.state.psi[a] - self.state.psi[b]) * inv;
             let c = usize::from(self.device.donors[i] > self.device.acceptors[i]);
-            self.lateral_rate[i][c] = self.inversion[i].rate(self.ionized[i], self.screening(i,c,0.0));
+            self.lateral_rate[i][c] = self.hosts[i].inversion_rate(self.ionized[i], self.density(i,c,0.0));
             for c in 0..2 {
                 let f = if c == 0 { field } else { -field };
                 self.lateral_rate[i][c] += self.interface_rate(i, surface, c, f);
@@ -741,11 +732,10 @@ impl Simulation {
         }
     }
 
-    fn screening(&self, i: usize, c: usize, energy_step: f64) -> f64 {
+    fn density(&self, i: usize, c: usize, energy_step: f64) -> f64 {
         let m = self.local.get(i).unwrap_or(&self.material);
         let energy = if c == 0 { self.state.psi[i]-self.state.phi[c][i] } else { self.state.phi[c][i]-self.state.psi[i]-m.gap };
-        let (log, slope, _) = m.mobile[c].eval((energy + energy_step - self.shift[i][c]) / m.vt);
-        Q * (log + m.ln_states[c]).exp() * slope / (m.eps * m.vt)
+        (m.mobile[c].eval((energy + energy_step - self.shift[i][c]) / m.vt).0 + m.ln_states[c]).exp()
     }
 
     fn interface_rate(&self, i: usize, surface: usize, c: usize, field: f64) -> f64 {
@@ -1302,18 +1292,18 @@ impl Simulation {
     fn mobility_gradient(&self, i:usize, c:usize, lateral:bool) -> [f64;4] {
         let m = &self.material;
         let mut ion = self.rate_slope[i][c];
-        let mut screening = 0.0;
+        let mut crowd = 0.0;
         let mut field = 0.0;
         let sign = if c==0 {1.} else {-1.};
         if let Some((surface,a,b,inv)) = self.geometry.normal[i].filter(|_| lateral && m.physics.mobility_model==MobilityModel::Surface) {
             if c == usize::from(self.device.donors[i] > self.device.acceptors[i]) {
                 let f = self.ionized[i];
-                let model = self.inversion[i];
-                let screening_sq = self.screening(i,c,0.);
+                let host = self.hosts[i];
+                let density = self.density(i,c,0.);
                 let (lo,hi) = ((f-1e-5).max(0.),(f+1e-5).min(1.));
-                ion = (model.rate(hi,screening_sq)-model.rate(lo,screening_sq))/(hi-lo);
+                ion = (host.inversion_rate(hi,density)-host.inversion_rate(lo,density))/(hi-lo);
                 let h = 1e-4*m.vt;
-                screening = sign*(model.rate(f,self.screening(i,c,h))-model.rate(f,self.screening(i,c,-h)))/(2.*h);
+                crowd = sign*(host.inversion_rate(f,self.density(i,c,h))-host.inversion_rate(f,self.density(i,c,-h)))/(2.*h);
             }
             let f = sign*inv*(self.state.psi[a]-self.state.psi[b]);
             if f>0. {
@@ -1322,8 +1312,8 @@ impl Simulation {
             }
         }
         let mut d = self.ion_slope[i].map(|s| s*ion);
-        d[0] += screening;
-        d[c+1] -= screening;
+        d[0] += crowd;
+        d[c+1] -= crowd;
         [d[0],d[1],d[2],field]
     }
 

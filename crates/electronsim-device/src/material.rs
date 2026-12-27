@@ -242,6 +242,13 @@ impl Material {
         (e > 0.0).then_some(e / self.vt)
     }
 
+    /// How much of the level of a lone dopant is left at the doping `n` of
+    /// its kind: 1 for a lone dopant, 0 from the metal-insulator transition on.
+    pub fn isolated(&self, carrier: Carrier, n: f64) -> f64 {
+        let mott = [self.physics.donor_mott, self.physics.acceptor_mott][carrier as usize];
+        (1.0 - (n / mott).cbrt()).max(0.0)
+    }
+
     /// The logarithm of the degeneracy of a dopant level.
     pub fn ln_degeneracy(&self, carrier: Carrier) -> f64 {
         match carrier {

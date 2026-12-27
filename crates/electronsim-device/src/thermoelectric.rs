@@ -903,12 +903,11 @@ pub fn silicon(d: &Doped) -> Result<Transport> {
             if free[1] + ionised[0] > free[0] + ionised[1] { lo = mid } else { hi = mid }
         }
         let (eta, free, ionised) = at(0.5 * (lo + hi));
-        let majority = free[0].max(free[1]);
-        let ion = ionised[0] + ionised[1];
-        let neutral = (total[0] - ionised[0]) + (total[1] - ionised[1]);
+        let neutral: f64 = [Carrier::Electron, Carrier::Hole].into_iter().enumerate()
+            .map(|(c, kind)| m.isolated(kind, total[c]) * (total[c] - ionised[c])).sum();
         let mobility = match d.physics.mobility_model {
             crate::mobility::MobilityModel::Constant => m.mobility,
-            _ => [0, 1].map(|c| 1. / crate::mobility::bulk_rate(c, t, m.eps, ion, neutral, majority)),
+            _ => [0, 1].map(|c| 1. / crate::mobility::Scattering::new(c, t, m.eps).rate(ionised, neutral, free)),
         };
         // S/cm of each band, and the thermopower of each weighted by it
         let sigma = [0, 1].map(|c| Q * free[c] * mobility[c]);

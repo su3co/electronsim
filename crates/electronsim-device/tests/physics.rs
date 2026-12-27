@@ -433,10 +433,11 @@ fn a_narrow_edge_band_holds_the_local_swing_as_the_device_cools() {
     use electronsim_device::traps::{InterfaceTraps, TrapBand};
     // A fixed sheet population (5e11/cm²), concentrated within 1 micro-eV
     // of Ec. Through partial trap filling, dQit/dpsi rises as T falls.
+    // One mobility at every density: the swing is that of the charge.
     let trap = TrapBand { edge: 5e17, width: 1e-6, ..Default::default() };
     let mut swings = vec![];
     for t in [77.0, 4.2, 1.0, 0.1] {
-        let spec = Spec { temperature: t, physics: Physics { interface_traps: Some(InterfaceTraps { acceptor: trap, ..Default::default() }), ..Default::default() },
+        let spec = Spec { temperature: t, physics: Physics { interface_traps: Some(InterfaceTraps { acceptor: trap, ..Default::default() }), mobility_model: electronsim_device::mobility::MobilityModel::Constant, ..Default::default() },
             structure: Structure::Mosfet(Mosfet::default()), controls: Controls::default(), bias: vec![] };
         let mut sim = simulation(&spec).unwrap();
         sim.solve(&[0.0, 0.001, 0.340, 0.0]).unwrap();
@@ -501,6 +502,93 @@ fn a_single_reservoir_keeps_a_frozen_capacitor_in_equilibrium_at_each_gate_bias(
         let c = sim.capacitance().unwrap();
         assert!(c[0][0] > 0.0 && (c[0][0] + c[0][1]).abs() < 1e-10 * c[0][0]);
         assert!(sim.terminals().iter().all(|terminal| terminal.current == 0.0));
+    }
+}
+
+/// Resistivity in ohm cm of donor- or acceptor-doped silicon.
+fn resistivity(kind: &str, doping: f64, t: f64) -> f64 {
+    let out = electronsim_device::thermoelectric::silicon_json(&serde_json::json!({kind: doping, "temperature": [t]}).to_string()).unwrap();
+    100.0 / serde_json::from_str::<serde_json::Value>(&out).unwrap()["electrical"][0].as_f64().unwrap()
+}
+
+#[test]
+fn bulk_resistivity_follows_the_measurements_from_light_doping_to_the_metal() {
+    // Thurber, Mattis, Liu and Filliben (1981), NBS Special Publication
+    // 400-64, 300 K: phosphorus and boron at 1e14, 1e15 ... 1e20 cm^-3.
+    let measured = [("donors", [44.23, 4.616, 0.5372, 0.0854, 0.02356, 0.005796, 0.0007743]),
+        ("acceptors", [134.7, 13.69, 1.485, 0.2066, 0.04374, 0.00888, 0.001179])];
+    for (kind, values) in measured {
+        for (k, reference) in values.into_iter().enumerate() {
+            let n = 10f64.powi(14 + k as i32);
+            let error = resistivity(kind, n, 300.0) / reference - 1.0;
+            println!("{kind} {n:e}: {:.1}%", 100.0 * error);
+            assert!(error.abs() < 0.10, "{kind} {n:e}: {error}");
+        }
+    }
+}
+
+#[test]
+fn bulk_resistivity_follows_the_measurements_on_cooling() {
+    // Read from Fig. 8 of Li (1977), NBS Special Publication 400-33
+    // (phosphorus), and Fig. 6 of Li (1979), 400-47 (boron).
+    let measured: [(&str, f64, &[(f64, f64)]); 7] = [
+        ("donors", 9e15, &[(100.8, 0.1597), (203.8, 0.276), (299.9, 0.567), (400.7, 1.021)]),
+        ("donors", 2e17, &[(102.6, 0.05143), (179.7, 0.04002), (300.8, 0.05199), (400.3, 0.07281)]),
+        ("donors", 1e18, &[(100.8, 0.0451), (201.8, 0.02356), (300.0, 0.02162), (383.4, 0.02541)]),
+        ("donors", 2.5e18, &[(100.6, 0.02443), (188.1, 0.01608), (300.3, 0.01388), (400.5, 0.01441)]),
+        ("acceptors", 5.6e16, &[(98.8, 0.1627), (200.6, 0.1873), (251.5, 0.2519), (398.5, 0.5226)]),
+        ("acceptors", 7e17, &[(99.6, 0.07142), (200.3, 0.04728), (300.3, 0.05716), (398.8, 0.06744)]),
+        ("acceptors", 3.2e18, &[(98.2, 0.03491), (199.8, 0.02212), (325.7, 0.02112), (398.9, 0.02386)]),
+    ];
+    let mut squares = vec![];
+    for (kind, n, points) in measured {
+        for (t, reference) in points {
+            let error = (resistivity(kind, n, *t) / reference).ln();
+            println!("{kind} {n:e} {t} K: {:.1}%", 100.0 * error.exp_m1());
+            assert!(error.abs() < if *t > 250.0 { 0.18 } else { 0.55 }, "{kind} {n:e} {t} K: {error}");
+            squares.push(error * error);
+        }
+    }
+    let rms = (squares.iter().sum::<f64>() / squares.len() as f64).sqrt();
+    println!("rms {:.1}%", 100.0 * rms);
+    assert!(rms < 0.20);
+}
+
+#[test]
+fn a_metal_keeps_its_resistivity_down_to_zero_temperature() {
+    // Prunnila et al. (2005), arXiv:cond-mat/0506045v2, Table I: silicon
+    // heavily doped with phosphorus at 1.5 K, mOhm cm.
+    for (n, reference) in [(3.5e19, 1.04), (6.7e19, 0.63), (1.2e20, 0.51), (1.6e20, 0.44)] {
+        let cold = 1e3 * resistivity("donors", n, 1.5);
+        println!("{n:e}: {cold:.2} against {reference}");
+        assert!((cold / reference).ln().abs() < 0.40);
+        assert!((1e3 * resistivity("donors", n, 4.2) / cold - 1.0).abs() < 0.01);
+    }
+}
+
+#[test]
+fn a_doped_channel_follows_the_measured_mobility_once_it_is_screened() {
+    // Takagi et al. (1994) on 3e17 cm^-3 at 300 K, read from the vector
+    // paths of Fig. 1 of arXiv:cond-mat/0411340. Below 400 kV/cm the
+    // measured mobility falls off faster than the calculated one.
+    let measured = [(416., 447.9), (480.6, 443.9), (572.2, 430.5), (698.1, 369.6), (801.9, 338.4), (907.8, 302.3), (1018.3, 270.1)];
+    let m = Material::silicon(300.0, &Physics::default()).unwrap();
+    let mut si = layer("silicon", 4e-5, 0.0, 3e17);
+    si.spacing = Some(5e-9);
+    si.max_spacing = Some(5e-7);
+    let d = stack(vec![layer("oxide", 5e-7, 0.0, 0.0), si], "gate", "body").build().unwrap();
+    let mut sim = Simulation::new(d, m, Controls { carriers: Some("none".into()), ..Default::default() }).unwrap();
+    let mut curve = vec![];
+    for k in 0..=76 {
+        sim.solve(&[0.05 * k as f64, 0.0]).unwrap();
+        let (mu, field) = sim.effective_mobility();
+        curve.push((field[0] * 1e-3, mu[0]));
+    }
+    for (field, reference) in measured {
+        let w = curve.windows(2).find(|w| w[0].0 <= field && w[1].0 >= field).unwrap();
+        let mu = w[0].1 + (w[1].1 - w[0].1) * (field - w[0].0) / (w[1].0 - w[0].0);
+        println!("3e17, {field:.0} kV/cm: measured {reference:.0}, calculated {mu:.1}, error {:.1}%", 100.0 * (mu / reference - 1.0));
+        assert!((mu / reference - 1.0).abs() < 0.16);
     }
 }
 
@@ -720,7 +808,7 @@ fn the_heated_soi_channel_has_a_measured_scale_of_temperature_rise() {
     let spec = Spec {temperature:4.2,structure:Structure::Soi(film),physics:Physics::default(),bias:vec![],
         controls:Controls { thermal:Some(ThermalControls {contacts,thin_film:true,interface_resistivity:0.}),..Default::default() }};
     let mut sim = simulation(&spec).unwrap();
-    sim.solve(&[0.,0.18927,1.3,0.]).unwrap();
+    sim.solve(&[0.,0.16468,1.3,0.]).unwrap();
     let heat = sim.heat.as_ref().unwrap();
     let p = heat.terminal_power*1e3;
     let rise = heat.channel_temperature.unwrap()-spec.temperature;
