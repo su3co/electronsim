@@ -25,15 +25,19 @@ def main():
     parser.add_argument("--dark-exposure", type=float, help="measure dark collection over an exposure in seconds")
     parser.add_argument("--device", default="cpu", help="backend for the transfer transient")
     parser.add_argument("--no-adjustment", action="store_true", help="omit the channel threshold implant")
-    parser.add_argument("--photosite", choices=["reference", "cmv4000-green"], default="reference",
-                        help="device extraction used by extract, record and the column examples")
+    parser.add_argument("--photosite", choices=["reference", "cmv4000-green", "pelamatti-2015"], default="reference",
+                        help="geometry for the device solve or saved extraction for the column")
     parser.add_argument("--card", type=Path, help="JSON from the extract case, default the saved nominal extraction")
     parser.add_argument("--pdk", default=os.environ.get("IHP_PDK"), help="3.3 V kit root, default IHP_PDK")
     parser.add_argument("--steps", type=int, default=2048, help="readout time steps per period")
     parser.add_argument("--runs", type=int, default=96, help="independent noise transients of eight frames each")
     parser.add_argument("--frames", type=int, default=131072, help="exposures per photon-transfer point")
     args = parser.parse_args()
-    geometry = dict(refine=args.refine, threshold_implant=not args.no_adjustment)
+    layout = {"reference": pixel.REFERENCE, "cmv4000-green": pixel.CMV4000,
+              "pelamatti-2015": pixel.PELAMATTI_2015}[args.photosite]
+    if args.photosite == "pelamatti-2015" and args.case in {"extract", "readout", "ensemble", "photon-transfer", "record"}:
+        parser.error("the Pelamatti study supplies a device cross-section; select reference or cmv4000-green for a column")
+    geometry = dict(refine=args.refine, threshold_implant=not args.no_adjustment, layout=layout)
     t = args.temperature
     if args.case == "extract":
         card = (pixel.cmv4000_card(args.refine) if args.photosite == "cmv4000-green" else
@@ -67,10 +71,10 @@ def main():
     elif args.case == "well":
         empty = pixel.empty_well(t, low=args.low, **geometry)
         occupied = pixel.simulate(t, [dict(tg=args.low, fd=0.)], fields=True, **geometry)
-        u, barrier = pixel.escape_barrier(empty)
+        u, barrier = pixel.escape_barrier(empty, layout=layout)
         full = pixel.well_capacity(t, low=args.low, photon_flux=args.flux, **geometry)
-        print("pinning voltage (V), off barrier (eV)", u-pixel.escape_barrier(occupied)[0], barrier)
-        print("well (electrons), electrons per µm", full, full/(pixel.WIDTH/pixel.UM))
+        print("pinning voltage (V), off barrier (eV)", u-pixel.escape_barrier(occupied, layout=layout)[0], barrier)
+        print("well (electrons), electrons per µm", full, full/layout.storage)
     elif args.case == "dark":
         for temp in [250, 270, 290, 300, 310, 330]:
             if args.dark_exposure is None:
@@ -93,7 +97,7 @@ def main():
     else:
         light = None
         if args.flux is not None:
-            light = dict(illumination=dict(face="y-", aperture=[[.30*pixel.UM, 2.80*pixel.UM]],
+            light = dict(illumination=dict(face="y-", aperture=[layout.opening],
                                            spectrum=[dict(wavelength_nm=650., photon_flux=args.flux)]))
         result = pixel.transfer(args.high, args.width, low=args.low, temperature=t, generation=light,
                                 settling=args.settling, device_name=args.device, **geometry)

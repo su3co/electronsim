@@ -49,7 +49,8 @@ the diffusion side includes electrons under the gate and the charge that
 reaches the ohmic metal. Comparing this total with the loss on the storage
 side checks conservation while retaining gate feedthrough in the voltage
 trace. `python examples/pixel.py capacitance` gives the independent small-signal
-gain from the terminal admittance.
+gain from the terminal admittance. [Pixel geometry, transfer and sampled readout](pixel.md)
+
 The same fields, capacitance, optical modulation, noise and transient controls
 apply to a region-built device.
 

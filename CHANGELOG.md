@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The pixel example includes a 10-bit green CMV4000 reconstruction and comparisons with published full-well and spectral measurements. Pixel layouts can specify the pitch, storage and transfer-gate dimensions.
+
 - Pinned-photodiode cross-sections expose the storage implant, transfer gate and floating diffusion. Planar carrier integrals, optical apertures and voltage ramps support charge-transfer and two-pixel collection studies.
 - Sampled spectra can use the transient generator’s finite flicker corners. A finite-time noise moment reports each source’s contribution to a differential sample along the transient trajectory.
 

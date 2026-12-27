@@ -239,3 +239,5 @@ negative charge pulses at 16 phases on each of two nodes.
 ## Sun sensors
 
 Run `python examples/sun_sensor.py quadrant` for the square-aperture angle transfer, electrical noise budget and transient ensemble. The `coarse` case uses the cosine response of a single diode. [Detector, circuits and published geometry](sun-sensor.md)
+
+Run `python examples/pixel.py record` for the digital camera record and `python examples/pixel.py photon-transfer` for the variance–mean curve. [Pinned photodiode and column](pixel.md)

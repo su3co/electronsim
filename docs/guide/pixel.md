@@ -1,0 +1,146 @@
+# From a pinned photodiode to a digital number
+
+At 300 K the reference pixel delivers 6,719 electrons after a 100 ns transfer. Its unloaded diffusion swings 85.9 µV per delivered electron. Connecting the readout lowers the small-signal gain to 16.79 µV/e⁻ at the column with the IHP transistors. A 14-bit, 1 V converter then gives 3.636 e⁻/DN. These quantities refer to different points in the signal path.
+
+```python
+from electronsim import pixel
+
+record = pixel.camera_record()                 # Uses IHP_PDK if set
+wavelength_m, electrons_per_photon = record["qe"]
+print(record["gain"], record["read_noise"])    # e⁻/DN, e⁻ rms
+```
+
+## Cross-section and operating conditions
+
+`pixel.section()` describes one cross-section using the general region builder. The buried n implant occupies 2.5 × 2.5 µm² in plan. Its charge integral includes 2.5 µm perpendicular to the cross-section. The reference takes the square implant and 80 nm spacer from Marcelot et al. and the 4.5 µm pitch from the earlier Pelamatti array. It combines dimensions from different devices. [Marcelot et al., §§II–III, pp. 455–458](https://doi.org/10.1109/TED.2016.2634601) · [Pelamatti et al. 2013, Fig. 1 and §I, p. 900](https://hal.science/hal-00854018/document)
+
+The remaining reference masks and process values are assumptions. Coordinates below are in µm, measured from the left pixel boundary and downwards from the silicon surface. Densities are in cm⁻³. Rectangular implants replace the underlying doping. The final Gaussian adds donors.
+
+| Region or boundary | Lateral interval | Depth interval | Doping or boundary condition |
+|---|---:|---:|---|
+| Epitaxial silicon | 0–4.50 | 0–4.00 | p, 3 × 10¹⁵ |
+| Substrate contact layer | 0–4.50 | 4.00–4.25 | p⁺, 10¹⁸, ohmic back contact |
+| Channel well and deeper field implant | 2.80–4.36 and 2.80–3.20 | 0–0.70 and 0.15–0.50 | p, 8 × 10¹⁶ and 2 × 10¹⁷ |
+| Storage implant | 0.30–2.80 | 0.06–0.30 | n, 4 × 10¹⁶ |
+| Pinning implant | 0.30–2.70 | 0–0.06 | p⁺, 3 × 10¹⁸ |
+| Transfer gate | 2.70–3.12 | −0.007–0 | 7 nm oxide, gate barrier 0.15 V |
+| Floating diffusion | 3.12–3.74 | 0–0.15 | n⁺, 3 × 10¹⁸, ohmic contact from 3.20 to 3.74 |
+| Isolation oxide | 0–0.14 and 4.36–4.50 | 0–0.32 | Insulating sides |
+| Threshold adjustment | window 2.78–2.92 | peak at 0.12 | n, 10¹⁷ peak, Gaussian depth 0.09 and lateral straggle 0.11 |
+| Front interface over well | 0.30–2.70 | 0 | Midgap surface generation velocity 5 cm/s, zero fixed charge |
+
+The rectangular reference storage and pinning implants correspond to sheet doses of 9.6 × 10¹¹ and 1.8 × 10¹³ cm⁻² before the additive threshold implant. The calculation uses Boltzmann statistics, full dopant ionization, low-field electron/hole mobilities of 1000/350 cm²/(V·s), velocity saturation and 100 µs bulk SRH lifetimes for both carriers. The substrate is at 0 V. The diffusion resets to 2.5 V. The transfer gate goes from −0.5 to 3.3 V on a 100 ps edge. The local threshold implant lowers the exit barrier while leaving a barrier under the closed gate. Use `--no-adjustment` to examine its contribution. [General region and contact inputs](device-simulation.md#rectangular-cross-sections)
+
+![Empty pinned well and the potential along its transfer path](../img/pixel-potential.png)
+
+## Charge storage and transfer
+
+Pinning voltage here is the difference between the midwell potentials at full depletion and thermal equilibrium. Full depletion references electrons to the reset drain and holes to the body. The escape barrier is the smallest drop in electrostatic potential along any silicon path between the midwell and diffusion. The table shows spatial refinement at 300 K. The illuminated entries use stationary 650 nm flux at the clear aperture.
+
+| Quantity | 1× | 2× | 3× | 4× |
+|---|---:|---:|---:|---:|
+| Pinning voltage, V | 0.370 | 0.325 | 0.314 | 0.311 |
+| Escape barrier with closed gate, eV | 0.837 | 0.812 | 0.809 | 0.808 |
+| Escape barrier with gate at 3.3 V, eV | 0.0386 | 0.0294 | 0.0246 | 0.0241 |
+| Equilibrium well, e⁻ | 10,358 | 8,973 | 8,638 | 8,513 |
+| Well at 10¹² photons/(cm²·s), e⁻ | 7,515 | 6,719 | 6,543 | 6,507 |
+| Well at 10¹⁶ photons/(cm²·s), e⁻ | 16,993 | 15,955 | 15,721 | 15,660 |
+
+The 4× equilibrium well is 3,405 e⁻ per µm of width. An abrupt-junction depletion calculation gives 7,726 electrons and 0.271 V, or 9% and 13% below the 4× results. It omits the lateral threshold implant. Balancing optical generation against thermionic escape, with the two junctions' depletion capacitance, predicts 8,384 and 14,361 e⁻ at the two fluxes. At low flux that is 28% above the 3× result. The well capacitance and the width of the conducting escape path both change as the well fills.
+
+![Equilibrium and illuminated capacities, and dark charge accumulation versus temperature](../img/pixel-capacity-dark.png)
+
+The transfer transient ends illumination, releases the reset contact and pulses the gate. The reported residual is measured after the gate returns low. Independent integrals on each side of the low-gate saddle count electrons leaving storage and arriving on the sense side, including conduction into its metal. Counting the metal alone misses charge under the transfer gate.
+
+| Pulse and initial packet, 2× grid | Arrived, e⁻ | Left in storage, e⁻ | FD swing per collected e⁻ |
+|---|---:|---:|---:|
+| 2.5 V, 2 ns, dark initial state | 658 | 1,571 | 89.0 µV |
+| 3.3 V, 2 ns, 10¹² photons/(cm²·s) | 4,848 | 1,871 | 86.7 µV |
+| 3.3 V, 100 ns, same light | 6,719 | 0.000015 | 85.9 µV |
+| 3.3 V, 100 ns, 10¹⁶ photons/(cm²·s) | 15,959 | 0.0092 | 82.1 µV |
+
+The nominal packet balances to 0.00027 e⁻. Integrating the biased diffusion capacitance predicts the isolated diffusion voltage swing for the three 100 ns packets within 0.13%. The 100 kHz AC gain at reset is 88.59 µV/e⁻ on the 2× grid and 92.62 on the 4× grid. A bottom-plus-sidewall depletion estimate predicts 160 µV/e⁻ at 2.5 V. It omits the gate and the fringing fields around the diffusion.
+
+Short-pulse lag is mesh-sensitive. At 2.5 V for 2 ns with dark initial conditions the residual fraction is 97.5%, 86.8%, 78.8%, 70.5% and 61.0% on 0.5× through 3× grids. The last change is 9.5 percentage points. For the nominal illuminated 100 ns pulse, 0.5×, 1×, 1.5× and 2× deliver 6,298, 7,515, 6,587 and 6,719 e⁻. The saved camera card uses the 97 × 75 grid where voltage, charge, optical response and dark rate were extracted together.
+
+![Gate pulse, diffusion voltage and transferred charge over time](../img/pixel-transfer.png)
+
+## Dark charge and quantum efficiency
+
+A dark exposure closes the transfer gate, allows 100 ns for settling and differences the carrier population over 10 µs. At 300 K the pinned and unpinned wells collect 156.9 and 234.6 e⁻/s on the 2× grid, and 155.2 and 225.3 on the 3× grid. Between 250 and 330 K the 2× rates increase from 0.955 to 2,550 and from 1.507 to 3,317 e⁻/s. The apparent Arrhenius activation energies are 0.692 and 0.677 eV. The 290–310 K slopes give local doubling intervals of 7.645 and 7.857 K. An empty-well generation-width estimate at 300 K gives 148 e⁻/s pinned and 335 unpinned, including 73 e⁻/s from the exposed interface. Surface occupancy and the probability of collection both vary across the pixel.
+
+For QE, two adjacent pixels share the epilayer. Illuminate one opening, subtract each drain's dark current and divide by the incident photon rate. The assumed front transmission is 0.74, 0.90, 0.88 and 0.82 at 400, 550, 800 and 1000 nm, linearly interpolated between points. Of the collected electrons, the neighbour receives 0.0019% at 400 nm, 4.43% at 500 nm and 14.55% at 1000 nm (3× values 0.0019%, 4.47% and 14.66%). Beer–Lambert absorption over 4 µm predicts the sum to 1.13% across these wavelengths. An analytic lateral diffusion estimate overstates blue sharing by a factor of 40, where junction fields and isolation dominate. The unfiltered flat-field camera record includes the clear area fraction (2.5/4.5)² and charge exchanged with a like neighbour.
+
+![External QE and the neighbouring pixel's fraction of the collected charge](../img/pixel-spectrum.png)
+
+## Sampled readout
+
+The transfer transistor is represented by the device-measured packet. Its integral drives the nonlinear diffusion charge, obtained by integrating the AC capacitance piecewise in voltage. A reset MOSFET, source follower and row-select MOSFET drive the column. The assumed circuit has a 2 MΩ reset-path resistance, 5 fF of extra diffusion loading, a 4 µA current mirror and 25 fF column load. Buffered 2 kΩ sampling switches charge two 4 pF hold capacitors 240 ns apart in a 512 ns frame. The converter digitizes their difference. All converter results assume independent subtractive dither and a 1 V span. Set `IHP_PDK` for the foundry's 3.3 V transistors, or leave it unset for the Level-1 circuit.
+
+| Equivalent input noise, e⁻ rms | IHP single | IHP CDS | Level-1 single | Level-1 CDS |
+|---|---:|---:|---:|---:|
+| Reset path | 36.13 | 1.59 | 34.98 | 0.30 |
+| Source follower, thermal | 4.78 | 6.74 | 4.59 | 6.43 |
+| Source follower, flicker | 4.15 | 4.19 | 0.39 | 0.40 |
+| Column and sampling | 6.29 | 8.77 | 6.16 | 8.66 |
+| 14-bit quantization | 1.05 | 1.05 | 0.96 | 0.96 |
+| **Quadrature total** | **37.23** | **11.98** | **35.83** | **10.84** |
+| Digitized transient ensemble ± standard error | 37.21 ± 0.76 | 12.02 ± 0.30 | 35.22 ± 0.68 | 10.66 ± 0.22 |
+
+The single-sample reset estimate √(kTC)/q is 36.04 e⁻ with the kit and 34.66 e⁻ with Level-1. Double sampling removes most reset noise. Independent high-frequency noise in the two samples adds in variance. The single-pole white-noise check uses 2σ²[1 − exp(−Δt/τ)] for instantaneous samples and integrates the actual switch aperture for the held samples. For τ of 20 ns, 240 ns and 1 µs, the finite-aperture result agrees with periodic sampled noise within 0.021%. In the IHP column-only check, halving the timestep gives 147.2580 µV CDS from periodic analysis against 147.2585 ± 0.0006 µV in paired nonlinear transients at fixed flicker bandwidth.
+
+The photon-transfer curve uses Poisson photocharge, clipping at the measured full well, the nonlinear sampled circuit transfer, read noise and quantization. With 131,072 exposures per level the IHP slope yields 3.6353 ± 0.0057 e⁻/DN against 3.6356 from the circuit. For Level-1 the corresponding values are 3.3365 ± 0.0050 and 3.3373. The IHP read floor is 10.86 DN², the shot/read crossover is near 143 e⁻, and saturation returns the variance to the read floor. At full well the column falls 0.126% below its small-signal line with IHP and 0.289% with Level-1.
+
+![Digitized variance against mean DN through the read-noise, shot-noise and saturation regimes](../img/pixel-photon-transfer.png)
+
+## Laboratory full-well measurements
+
+Pelamatti et al. measured the saturation output at two incident fluxes while sweeping the low transfer-gate voltage at room temperature. The 2013 paper gives a 4.5 µm pitch and a conversion factor of about 70 µV/e⁻. The simulation uses the reference section at 300 K and counts the stationary population under the storage implant. The paper measures the charge after readout. On the reference device the 100 ns transfer delivers the nominal stationary packet to within one electron. Illumination wavelength and optical stack for these measurements are unspecified. The comparison assumes 650 nm and unit incident transmission. The table reads Fig. 6 to about 0.15 ke⁻. [2013 device and method, Fig. 1 and §I, p. 900; gate sweep, Fig. 6, p. 902](https://hal.science/hal-00854018/document)
+
+| Gate off voltage | Measured at 2.27 × 10¹² | Simulated | Measured at 1.72 × 10¹³ | Simulated |
+|---:|---:|---:|---:|---:|
+| −0.5 V | 9,420 | 7,416 | 10,400 | 9,239 |
+| 0 V | 8,920 | 66 | 10,060 | 310 |
+| +0.5 V | 4,680 | <0.01 | 5,780 | <0.01 |
+
+Flux is in photons/(cm²·s), capacity in electrons. The model reproduces the increase in capacity with flux, but its gate opens too early. At 0 V it loses 99.3% and 96.9% of the respective measured capacities. This points to the assumed gate work function and lateral channel implants, which determine electron escape.
+
+A second comparison uses the 2015 array's 7 µm pitch, 2.5 µm square storage area and 0.7 µm long, 2.5 µm wide gate. Its storage slab is 280 nm thick with 3.4 × 10¹⁶ donors/cm³ and 10¹⁸ acceptors/cm³ above it. Those concentrations and thickness are the authors' parameters fitted to equilibrium full well. Their separate pinning-voltage fit used 2.4 × 10¹⁶ donors/cm³. Here every condition uses the same 3.4 × 10¹⁶ value. A control keeps the original 0.42 µm gate. All other process, optical and electrical assumptions carry over. [2015 geometry, Fig. 1b and §II, pp. 1200–1201; pinning and equilibrium fits, Figs. 4 and 6, pp. 1202–1203](https://hal.science/hal-01275212/document)
+
+At 323 K the 0.7 µm model holds 13.35 ke⁻ in equilibrium, compared with about 21.65 ke⁻ measured. At 353 K the corresponding values are 15.18 and 22.60 ke⁻. The rise with temperature is in the measured direction. The pinning potential rises from 0.473 V at 293 K to 0.569 V at 353 K, versus approximately 0.63 to 0.70 V from the experimental curve. The authors extract pinning from an electrical injection characteristic. The simulated number uses the midwell electrostatic potential difference. These extraction methods and the assumed implant profiles both affect the comparison. [Equilibrium and pinning measurements, Figs. 4 and 6, pp. 1202–1203](https://hal.science/hal-01275212/document)
+
+## A green photosite from a flown camera
+
+The Aalto-1 spectral imager used a colour CMOSIS CMV4000. Its first on-orbit image was acquired in 2017. The commercial data sheet provides the following sensor-level checks. The published flight description identifies the detector family. The epitaxial option, transfer implants and analog bias settings of the flight unit remain unspecified. [Näsilä, §4.1, p. 15](https://aaltodoc.aalto.fi/bitstreams/ec343c8f-62b3-46a0-9926-6fe5d6f6f8af/download#page=25) · [Praks et al., in-orbit demonstration, abstract](https://research.aalto.fi/en/publications/miniature-spectral-imager-in-orbit-demonstration-results-from-aal/)
+
+The surrogate interprets the 42% fill factor without microlenses as a square 3.564 µm storage opening on a 5.5 µm pitch. It takes E5 to mean 5 µm of epi. The manufacturer identifies the standard E5 and thick-epi E12 variants. The assumed optics send 90% of incoming light to the opening. A Gaussian green filter peaks at 80% transmission at 540 nm with a 100 nm full width at half maximum. The front-surface table and silicon absorption then act on the transmitted flux. The flat-field calculation treats adjacent filters as alike. A real Bayer array also exchanges charge among different colours. [CMV4000 DS000728 v8-01, Table 7, p. 16 and Figs. 6–7, pp. 19–20](https://look.ams-osram.com/m/5ddf0ec561bcbdcc/original/CMV4000-Global-shutter-CMOS-image-sensor-for-machine-vision.pdf)
+
+The 10-bit reconstruction uses the reference pixel's 1 V ADC span and unity post-column gain. Its transfer is the same 100 ns pulse after stationary illumination at 10¹² photons/(cm²·s) at the aperture. The commercial circuit uses pipelined global-shutter storage. Its extra memory node, proprietary column gain and spectral coating are outside this reconstruction. Dark and noise comparisons use a 298.15 K die temperature. The manufacturer's 13 e⁻ noise figure is in the analog domain. Compare it with the simulated CDS before quantization. [Architecture and electro-optical conditions, Table 7, p. 16](https://look.ams-osram.com/m/5ddf0ec561bcbdcc/original/CMV4000-Global-shutter-CMOS-image-sensor-for-machine-vision.pdf)
+
+## Running the example
+
+```sh
+python examples/pixel.py well --refine 2 --flux 1e12
+python examples/pixel.py well --photosite pelamatti-2015 --temperature 323 --refine 2
+python examples/pixel.py transfer --refine 2 --high 3.3 --width 1e-7 --flux 1e12
+python examples/pixel.py dark --refine 2 --dark-exposure 1e-5
+python examples/pixel.py optics --refine 2
+python examples/pixel.py readout
+python examples/pixel.py ensemble --runs 128
+python examples/pixel.py photon-transfer
+python examples/pixel.py record --photosite cmv4000-green
+```
+
+`record` reads the bundled device extraction and solves the column. To regenerate the capacitance, dark exposures, spectrum and pulse from silicon, use `python examples/pixel.py extract --photosite cmv4000-green --refine 2 > green.json`, then `python examples/pixel.py record --card green.json`. A fresh extraction includes several transport transients. [Runnable example](../../examples/pixel.py)
+
+| Camera field | Meaning |
+|---|---|
+| `qe` | Two lists. Ascending wavelength in metres and electrons collected per incident flat-field photon |
+| `pitch` | Pixel pitch in metres |
+| `full_well` | Electrons delivered by the specified illuminated saturation and transfer protocol |
+| `read_noise` | Digitized CDS noise in equivalent input electrons rms |
+| `dark`, `reference_temperature` | Collected dark electrons per second per pixel, and die temperature in K |
+| `doubling_temperature` | Local doubling interval in K from dark exposures 10 K either side of the reference |
+| `gain`, `bits` | Small-signal electrons per DN, and ADC resolution |
+
+To form a mean signal for one exposure, multiply integrated incident photons per wavelength bin by the corresponding QE, sum, add dark rate times exposure, and clip at full well. Convert the resulting electrons to DN with the record's gain. The detailed column example also resolves curvature, noise and converter clipping.
