@@ -257,7 +257,7 @@ def osdi_library():
 def test_compact_models_from_an_osdi_library():
     lib = osdi_library()
     info = es.osdi_modules(lib)
-    assert [m["name"] for m in info["modules"]] == ["es_diode", "es_mos"]
+    assert [m["name"] for m in info["modules"]] == ["es_diode", "es_mos", "es_rc", "es_rc_m"]
     diode = info["modules"][0]
     assert diode["terminals"] == ["A", "C"] and diode["internal_nodes"] == ["CI"]
     assert {p["name"]: p["of"] for p in diode["parameters"]}["rs"] == "model"
