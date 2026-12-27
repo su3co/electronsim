@@ -1490,3 +1490,15 @@ def test_a_photodiode_card_reproduces_biased_stack_terminals():
             elec = Circuit(deck, params={"elec": 1, "opt": 0})
             cap = -elec.ac("lin", 1, 1e3, 1e3)["i(vd)"][0].imag/(2*np.pi*1e3)
             assert cap == pytest.approx(diode.capacitance[i], rel=1e-8, abs=0)
+
+
+def test_a_blocked_wavelength_has_only_dark_noise():
+    waves = [650., 850.]
+    freq = [1e3, 1e6]
+    args = dict(bias=[-.5], frequencies=freq, wavelength_nm=waves)
+    filtered = device.photodiode(**args, transmission=zip(waves, [0., 1.]))
+    opaque = device.photodiode(**args, transmission=zip(waves, [0., 0.]))
+    assert np.all(filtered.responsivity[:,0] == 0.) and np.all(filtered.ac_responsivity[:,0] == 0.)
+    assert np.all(np.isnan(filtered.bandwidth[:,0])) and np.all(filtered.responsivity[:,1] > 0.)
+    np.testing.assert_array_equal(filtered.noise[:,0], opaque.noise[:,1])
+    assert np.all(filtered.noise[:,1] > filtered.noise[:,0])

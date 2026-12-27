@@ -87,12 +87,17 @@ def photodiode(temperature=300., layers=None, bias=(-0.1, -0.5, -1.), *, wavelen
     dark = stack(temperature, layers, points, physics=params, controls={"frequencies": [freq[0]]})
     dark_current = dark.current(anode)*area_cm2
     response, ac, noise = [], [], []
+    surface = list(transmission)
     for wave in waves:
-        light = dict(face=face, spectrum=[dict(wavelength_nm=wave, irradiance=irradiance)], transmission=list(transmission))
+        light = dict(face=face, spectrum=[dict(wavelength_nm=wave, irradiance=irradiance)], transmission=surface)
         result = stack(temperature, layers, points, physics=dict(params, generation={"illumination": light}),
                        controls={"frequencies": freq.tolist(), "noise": {}})
         response.append((dark.current(anode)-result.current(anode))/irradiance)
-        ac.append(-result.optical_response(anode)/irradiance)
+        # The stack omits its optical derivative when no pairs are generated.
+        if "optical_response" in result.points[0]["spectrum"][0]:
+            ac.append(-result.optical_response(anode)/irradiance)
+        else:
+            ac.append(np.zeros((len(bias), len(freq)), dtype=complex))
         noise.append(result.noise(anode).real*area_cm2)
     response, ac, noise = (np.stack(items, axis=1) for items in (response, ac, noise))
     # Locate the first downward crossing in log frequency and log amplitude.
