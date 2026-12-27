@@ -33,11 +33,13 @@ keeps the search from ending far from a solution where a high gain makes
 every step short. Where no iterate meets it (the current of a model has a
 step there, or `abstol` is below what the model's arithmetic resolves) the
 iteration comes to rest: the point is returned, and a warning names the node
-and the current that is left. A warning also names a branch current that
-goes on changing by more than its tolerance with every voltage at rest,
-because rounding moves it by as much: the difference of two currents through
-large conductances (the wires and the inner resistances of a compact model)
-has no more digits than they leave.
+and the current that is left. Some unknowns never stand still, because
+rounding alone moves them by more than their tolerance: a current that is
+the difference of two currents through large conductances (the wires and the
+inner resistances of a compact model), or the voltage of the node between
+two transistors that are off. The point is returned when their changes have
+stopped becoming smaller and are no larger than the rounding of the
+equations explains, and a warning names the unknown and how uncertain it is.
 
 `.nodeset v(node)=value` picks among several operating points (a latch, a
 flip-flop): its nodes are held at their voltages in a first pass and then

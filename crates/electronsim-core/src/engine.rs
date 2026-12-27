@@ -1559,14 +1559,22 @@ impl Engine {
     }
 
     /// Say so when the last Newton solve was accepted at rest above a
-    /// tolerance (once per unknown).
-    pub(crate) fn note_rest(&mut self) {
+    /// tolerance (once per unknown). `uncertain`: [`Engine::note_rounding`]
+    /// has already said that rounding leaves voltages of this solution
+    /// uncertain, which is why they did not stand still.
+    pub(crate) fn note_rest(&mut self, uncertain: bool) {
         let (i, r, tol) = match self.rested.take() {
             Some(Stall::Balance(off)) => off,
+            Some(Stall::Change(i, ..)) if uncertain && self.is_voltage[i] => return,
             Some(Stall::Change(i, d, tol)) => {
                 let start = format!("{} is uncertain", self.names[i]);
                 if !self.warnings.iter().any(|w| w.starts_with(&start)) {
-                    self.warnings.push(format!("{start} by about {d:.1e} A where the tolerance is {tol:.1e} A: it is the difference of currents that rounding leaves uncertain by as much (the conductances of a wire or inside a compact model beside it are large)"));
+                    let (unit, why) = if self.is_voltage[i] {
+                        ("V", "rounding alone moves it, and it does not come to rest (conductances many orders of magnitude apart at one node, as between two transistors that are off)")
+                    } else {
+                        ("A", "it is the difference of currents that rounding leaves uncertain by as much (the conductances of a wire or inside a compact model beside it are large)")
+                    };
+                    self.warnings.push(format!("{start} by about {d:.1e} {unit} where the tolerance is {tol:.1e} {unit}: {why}"));
                 }
                 return;
             }
@@ -1674,14 +1682,14 @@ impl Engine {
     /// said of the current of a branch: beside a milliohm wire it is known
     /// to the rounding of the voltages times the conductance of the wire,
     /// picoamperes in an ordinary circuit, which says nothing about how
-    /// well the equations determine the solution.
-    pub(crate) fn note_rounding(&mut self, x: &[f64]) {
-        if let Some((i, reach, tol)) = self.rounding_reach(x) {
-            let start = format!("{} is uncertain", self.names[i]);
-            if !self.warnings.iter().any(|w| w.starts_with(&start)) {
-                self.warnings.push(format!("{start} by about {reach:.1e} V, more than its tolerance of {tol:.1e} V: the circuit equations determine it through numbers that cancel to the last digits of the arithmetic (conductances many orders of magnitude apart at one node, as a leak behind milliohm wires)"));
-            }
+    /// well the equations determine the solution. Returns whether it is so.
+    pub(crate) fn note_rounding(&mut self, x: &[f64]) -> bool {
+        let Some((i, reach, tol)) = self.rounding_reach(x) else { return false };
+        let start = format!("{} is uncertain", self.names[i]);
+        if !self.warnings.iter().any(|w| w.starts_with(&start)) {
+            self.warnings.push(format!("{start} by about {reach:.1e} V, more than its tolerance of {tol:.1e} V: the circuit equations determine it through numbers that cancel to the last digits of the arithmetic (conductances many orders of magnitude apart at one node, as a leak behind milliohm wires)"));
         }
+        true
     }
 
     /// A transistor or a diode with a terminal outside the voltages of the

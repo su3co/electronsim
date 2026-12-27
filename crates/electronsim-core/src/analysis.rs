@@ -236,9 +236,10 @@ impl Engine {
     /// iteration comes to rest: a second solution in a row passes the first
     /// test with the equations no nearer to holding. It is accepted then,
     /// and [`Engine::rested`] says with what left. The same goes for the
-    /// first test where every voltage passes it and a branch current goes on
-    /// changing, twice in a row no less than before, within what the
-    /// rounding of the equations moves it by ([`Engine::rounding_of`]).
+    /// first test where the unknowns that fail it go on changing, twice in a
+    /// row no less than before, by what the rounding of the equations moves
+    /// them ([`Engine::rounding_of`]): a current that is the difference of two
+    /// large ones, the node between two transistors that are off.
     ///
     /// Each solution of the linearised equations of a DC solve is refined
     /// (see [`Engine::refine`]).
@@ -253,8 +254,7 @@ impl Engine {
         let mut candidate = false;
         // (how far the equations were from holding there, for the next solution to be compared with)
         let mut rest: Option<f64> = None;
-        // (how much the currents still changed, relative to their tolerances, in a solution in which every voltage passed,
-        // and how many times in a row that has not become less)
+        // (the largest change of the solution before, relative to its tolerance, and how many times in a row it has not become less)
         let mut flicker: Option<(f64, usize)> = None;
         let mut stall = Stall::Start;
         self.rested = None;
@@ -319,32 +319,32 @@ impl Engine {
             let mut settled = !exact;
             let before = flicker.take();
             if conv && !exact {
-                // (the current that changed the most, against its tolerance, while every voltage passes)
-                let mut current: Option<(usize, f64, f64)> = None;
+                // (the unknowns that changed by more than their tolerance, and which of them by the most)
+                let mut moved: Vec<(usize, f64, f64)> = Vec::new();
+                let mut most = 0;
                 for i in 0..self.n {
                     let tol = o.reltol * xn[i].abs().max(x[i].abs()) + if self.is_voltage[i] { o.vntol } else { o.abstol };
                     let d = (xn[i] - x[i]).abs();
                     if d > tol {
                         conv = false;
-                        if balance && !self.is_voltage[i] {
-                            if current.is_none_or(|(_, most, of)| d * of > most * tol) {
-                                current = Some((i, d, tol));
-                            }
-                            continue;
+                        moved.push((i, d, tol));
+                        if !balance {
+                            break;
                         }
-                        current = None;
-                        stall = Stall::Change(i, d, tol);
-                        break;
+                        if d * moved[most].2 > moved[most].1 * tol {
+                            most = moved.len() - 1;
+                        }
                     }
                     settled &= d <= 0.1 * tol;
                 }
-                if let Some((i, d, tol)) = current {
+                if !moved.is_empty() {
+                    moved.swap(0, most);
+                    let (i, d, tol) = moved[0];
                     stall = Stall::Change(i, d, tol);
                     let times = before.map_or(0, |(before, times)| if d / tol >= before { times + 1 } else { 0 });
-                    if times >= 2 && d <= tol + 2.0 * self.rounding_of(i) {
-                        self.rested = Some(stall);
+                    if balance && times >= 2 && moved.iter().all(|(i, d, tol)| *d <= tol + 2.0 * self.rounding_of(*i)) {
+                        self.rested = Some(Stall::Change(i, if self.is_voltage[i] { d.max(self.rounding_of(i)) } else { d }, tol));
                         conv = true;
-                        settled = false;
                     }
                     flicker = Some((d / tol, times));
                 }
@@ -419,8 +419,8 @@ impl Engine {
         self.anchor = None;
         let op = found?;
         self.accept_switches(&op.x);
-        self.note_rest();
-        self.note_rounding(&op.x);
+        let uncertain = self.note_rounding(&op.x);
+        self.note_rest(uncertain);
         Ok(op)
     }
 
@@ -795,7 +795,7 @@ impl Engine {
                     (self.outside(&x).is_none() || self.outside(&before).is_some()).then_some(x)
                 });
                 if near.is_some() {
-                    self.note_rest();
+                    self.note_rest(false);
                 }
                 let x = match near {
                     Some(x) => x,
@@ -2262,6 +2262,56 @@ Rload out 0 5
             }
         }
         assert!((1..200).contains(&uncertain), "{uncertain}");
+    }
+
+    #[test]
+    fn a_node_that_rounding_never_lets_rest_ends_the_iteration() {
+        // Four transistors in series, all off, each a subthreshold current is (exp(-vs/u) - exp(-vd/u))
+        // between inner nodes behind the conductances of its two ends (10 to 1000 S), as inside a compact
+        // model. The nodes between them hold on to 1e-11 S or less, and the currents into them are known to
+        // the last digit of 1000 S times their voltage: they move by more than their tolerance from one
+        // iteration to the next and never stop. The exact voltages follow from the one current through all
+        // four, I = (1 - exp(-v1/u)) / sum(1/is) and exp(-v_j/u) = 1 - I sum(1/is, the transistors below j).
+        const U: f64 = 0.035;
+        let mut seed = 7u64;
+        let mut uniform = |lo: f64, hi: f64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lo + (hi - lo) * ((seed >> 11) as f64 / (1u64 << 53) as f64)
+        };
+        let (mut found, mut beyond) = (0, 0);
+        for _ in 0..1000 {
+            let v1 = uniform(0.3, 3.0);
+            let mut net = format!("stack\nV1 n0 0 {v1:e}\nV2 n4 0 0\n");
+            let mut each = vec![];
+            for k in 0..4 {
+                let (is, gd, gs) = (10f64.powf(uniform(-13.0, -10.0)), 10f64.powf(uniform(1.0, 3.0)), 10f64.powf(uniform(1.0, 3.0)));
+                let (d, s) = (format!("n{k}"), format!("n{}", k + 1));
+                net += &format!("Bd{k} {d} d{k} I = {gd:e}*(v({d}) - v(d{k}))\nBs{k} s{k} {s} I = {gs:e}*(v(s{k}) - v({s}))\n");
+                net += &format!("Bc{k} d{k} s{k} I = {is:e}*(exp(-v(s{k})/{U}) - exp(-v(d{k})/{U}))\n");
+                each.push(1.0 / is);
+            }
+            let through = (1.0 - (-v1 / U).exp()) / each.iter().sum::<f64>();
+            let mut e = engine(&net);
+            // (the matrix can also be singular to rounding, and the message says so)
+            let op = match e.op() {
+                Ok(op) => op,
+                Err(why) => {
+                    assert!(why.to_string().contains("singular matrix"), "{net}{why}");
+                    continue;
+                }
+            };
+            found += 1;
+            let says = |w: &String| w.split("is uncertain by about ").nth(1).and_then(|t| t.split_once(" V")).and_then(|(d, _)| d.parse::<f64>().ok()).unwrap_or(0.0);
+            let uncertain = e.warnings.iter().map(says).fold(0.0, f64::max);
+            let far = (1..4).any(|j| {
+                let exact = -U * (1.0 - through * each[j..].iter().sum::<f64>()).ln();
+                (v(&e, &op.x, &format!("v(n{j})")) - exact).abs() > 1e-3 * exact + 1e-6 + uncertain
+            });
+            assert!(!far || uncertain > 0.0, "a wrong voltage without a warning\n{net}");
+            beyond += far as usize;
+        }
+        // (the size of the uncertainty is an estimate, and close to a bound)
+        assert!(found >= 990 && beyond <= 10, "{found} found, {beyond} further off than said");
     }
 
     #[test]
