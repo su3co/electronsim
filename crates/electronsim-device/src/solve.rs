@@ -43,8 +43,8 @@ use std::{collections::HashMap, sync::Arc};
 use electronsim_core::sparse::{General, Pattern};
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature="vulkan")]
-use electronsim_wgpu::volume::{VolumeBudget,VolumeDevice,VolumeMatrix};
+#[cfg(feature="gpu")]
+use crate::gpu::{VolumeBudget,VolumeDevice,VolumeMatrix};
 
 pub mod dot;
 pub mod fields;
@@ -136,27 +136,27 @@ struct Stamps {
     lu: Option<General<f64>>,
     groups:Option<Vec<usize>>,
     gmres:Option<krylov::Krylov>,
-    #[cfg(feature="vulkan")]
+    #[cfg(feature="gpu")]
     adapter:Option<Arc<VolumeDevice>>,
-    #[cfg(feature="vulkan")]
+    #[cfg(feature="gpu")]
     budget:Option<Arc<VolumeBudget>>,
-    #[cfg(feature="vulkan")]
+    #[cfg(feature="gpu")]
     gpu:Option<VolumeMatrix>,
-    #[cfg(feature="vulkan")]
+    #[cfg(feature="gpu")]
     rhs_capacity:usize,
-    #[cfg(all(test,feature="vulkan"))]
+    #[cfg(all(test,feature="gpu"))]
     allocation_failure:bool,
-    #[cfg(feature="vulkan")]
+    #[cfg(feature="gpu")]
     grid_coordinates:Option<Arc<[[u32;3]]>>,
     profile:LinearProfile,
 }
 
 impl Stamps {
     fn new(n:usize,volume:bool) -> Stamps {
-        Stamps { #[cfg(feature="vulkan")] adapter:None, #[cfg(feature="vulkan")] budget:None, #[cfg(feature="vulkan")] gpu:None, #[cfg(feature="vulkan")] rhs_capacity:1, #[cfg(all(test,feature="vulkan"))] allocation_failure:false, #[cfg(feature="vulkan")] grid_coordinates:None, pattern:if volume {Pattern::stencil(n)} else {Pattern::new(n)}, plan: vec![], values: vec![], cursor: 0, lu: None, groups:None,gmres:None,profile:LinearProfile::default() }
+        Stamps { #[cfg(feature="gpu")] adapter:None, #[cfg(feature="gpu")] budget:None, #[cfg(feature="gpu")] gpu:None, #[cfg(feature="gpu")] rhs_capacity:1, #[cfg(all(test,feature="gpu"))] allocation_failure:false, #[cfg(feature="gpu")] grid_coordinates:None, pattern:if volume {Pattern::stencil(n)} else {Pattern::new(n)}, plan: vec![], values: vec![], cursor: 0, lu: None, groups:None,gmres:None,profile:LinearProfile::default() }
     }
     fn recording(&self) -> bool {
-        #[cfg(feature="vulkan")]
+        #[cfg(feature="gpu")]
         if self.gpu.is_some() {return false;}
         self.gmres.is_none() && self.lu.is_none()
     }
@@ -183,7 +183,7 @@ impl Stamps {
         if matrix && self.recording() {self.profile.first_assembly_seconds+=elapsed;}
     }
 
-    #[cfg(feature="vulkan")]
+    #[cfg(feature="gpu")]
     fn reset_to_cpu(&mut self) {
         let mut cpu=Stamps::new(self.pattern.n,true);
         cpu.groups=self.groups.take();
@@ -196,7 +196,7 @@ impl Stamps {
         *self=cpu;
     }
 
-    #[cfg(feature="vulkan")]
+    #[cfg(feature="gpu")]
     fn prepare_gpu(&mut self) -> Result<()> {
         if self.gpu.is_none() {
             let start=std::time::Instant::now();
@@ -211,7 +211,7 @@ impl Stamps {
 
     fn factor(&mut self) -> Result<()> {
         let start=std::time::Instant::now();
-        #[cfg(feature="vulkan")]
+        #[cfg(feature="gpu")]
         if self.adapter.is_some() {
             self.prepare_gpu()?;
             let start=std::time::Instant::now();
@@ -240,9 +240,9 @@ impl Stamps {
         if let Some(solver)=&self.gmres {self.profile.krylov_iterations+=solver.solve(rhs)?;}
         else if let Some(lu)=&self.lu {lu.solve(rhs,false);}
         else {
-            #[cfg(feature="vulkan")]
+            #[cfg(feature="gpu")]
             {self.profile.krylov_iterations+=self.gpu.as_ref().expect("factored matrix").solve(rhs)?;}
-            #[cfg(not(feature="vulkan"))]
+            #[cfg(not(feature="gpu"))]
             unreachable!("factored matrix");
         }
         self.profile.solve_seconds+=start.elapsed().as_secs_f64();
@@ -252,7 +252,7 @@ impl Stamps {
     }
 
     fn solve(&mut self,rhs:&mut [f64]) -> Result<()> {
-        #[cfg(feature="vulkan")]
+        #[cfg(feature="gpu")]
         if self.adapter.is_some() && self.groups.is_none() {
             self.prepare_gpu()?;
             let start=std::time::Instant::now();
@@ -421,9 +421,8 @@ impl Simulation {
     pub(crate) fn build(device: Device, material: Material, mut controls: Controls, dynamic: bool, surfaces:Option<Arc<crate::device::regions::Surfaces>>) -> Result<Simulation> {
         if !device.z.is_empty() { controls.check_volume(material.physics.quantum)?; }
         if controls.device!="auto" && controls.device!="cpu" {
+            crate::gpu::check(&controls.device)?;
             anyhow::ensure!(!device.z.is_empty() || surfaces.is_some(),"device {} requires a volume grid or region mesh",controls.device);
-            #[cfg(not(feature="vulkan"))]
-            bail!("this build has no Vulkan volume support, build with --features vulkan");
         }
         let geometry = device.geometry(material.eps);
         let log_pairs=if let Some(g)=&material.physics.generation {g.log_pairs(&device,&geometry,material.t)?} else {Vec::new()};
@@ -512,13 +511,13 @@ impl Simulation {
         if automatic {
             controls.device="cpu".into();
             if volume && nn>=48_000 && controls.linear_solver!=LinearSolver::Lu {
-                #[cfg(feature="vulkan")]
+                #[cfg(feature="gpu")]
                 match VolumeDevice::automatic_candidate(n) {
                     Ok(id)=>controls.device=id,
                     Err(e)=>device_reason=Some(e.to_string()),
                 }
-                #[cfg(not(feature="vulkan"))]
-                {device_reason=Some("this build has no Vulkan volume support".into());}
+                #[cfg(not(feature="gpu"))]
+                {device_reason=Some("this build has no GPU volume solve".into());}
             }
         }
         let mut sim = Simulation {
@@ -559,14 +558,14 @@ impl Simulation {
             psi_index,
             phi_index,
         };
-        #[cfg(feature="vulkan")]
+        #[cfg(feature="gpu")]
         if sim.controls.device!="cpu" {
             let name=sim.controls.device.clone();
             sim.attach_volume(&name,automatic,VolumeDevice::automatic_budget)?;
         }
         let iterative=sim.controls.linear_solver==LinearSolver::Gmres ||
             sim.controls.linear_solver==LinearSolver::Auto && volume && nn>=KRYLOV_VOLUME_POINTS;
-        #[cfg(feature="vulkan")]
+        #[cfg(feature="gpu")]
         if !iterative && sim.coupled.adapter.is_some() && n>np && (128..=20000).contains(&n) {
             let (nx,ny)=(sim.device.nx(),sim.device.ny());
             let mut xyz=vec![[0;3];n];
@@ -613,7 +612,7 @@ impl Simulation {
         Ok(sim)
     }
 
-    #[cfg(feature="vulkan")]
+    #[cfg(feature="gpu")]
     fn attach_volume(&mut self,name:&str,automatic:bool,budget:impl FnOnce(&VolumeDevice)->Arc<VolumeBudget>) -> Result<()> {
         let adapter=match VolumeDevice::open(name) {
             Ok(dev)=>dev,
@@ -1732,7 +1731,7 @@ impl Simulation {
             p.newton_iterations+=m.profile.newton_iterations;
             p.device_submissions+=m.profile.device_submissions;
             p.device_host_waits+=m.profile.device_host_waits;
-            #[cfg(feature="vulkan")]
+            #[cfg(feature="gpu")]
             if let Some(matrix)=&m.gpu {
                 let count=matrix.fenced_submissions();
                 p.device_submissions+=count;
@@ -1742,7 +1741,7 @@ impl Simulation {
         p
     }
 
-    #[cfg(feature="vulkan")]
+    #[cfg(feature="gpu")]
     pub(crate) fn planned_device_bytes(&mut self) -> Result<u64> {
         let adapter=self.poisson.adapter.clone().ok_or_else(||anyhow::anyhow!("memory planning needs a volume adapter"))?;
         self.poisson_equation(&self.state.psi.clone(),true);
@@ -1760,11 +1759,11 @@ impl Simulation {
     pub(crate) fn device_buffers(&self) -> std::collections::BTreeMap<String,u64> {
         #[allow(unused_mut)]
         let mut sizes=std::collections::BTreeMap::new();
-        #[cfg(feature="vulkan")]
+        #[cfg(feature="gpu")]
         for (name,m) in [("poisson",&self.poisson),("coupled",&self.coupled),("electron",&self.continuity[0]),("hole",&self.continuity[1])] {
             if let Some(gpu)=&m.gpu {for (k,v) in gpu.memory() {sizes.insert(format!("{name}.{k}"),v);}}
         }
-        #[cfg(feature="vulkan")]
+        #[cfg(feature="gpu")]
         if let Some((_,_,m))=&self.capacitance_stamps {
             if let Some(gpu)=&m.gpu {for (k,v) in gpu.memory() {sizes.insert(format!("capacitance.{k}"),v);}}
         }
@@ -1839,7 +1838,7 @@ impl Simulation {
         let p=self.linear_profile();
         for m in [&mut self.poisson,&mut self.coupled].into_iter().chain(self.continuity.iter_mut()) {
             m.profile=LinearProfile::default();
-            #[cfg(feature="vulkan")]
+            #[cfg(feature="gpu")]
             if let Some(matrix)=&m.gpu {matrix.take_fenced_submissions();}
         }
         p
@@ -1847,7 +1846,7 @@ impl Simulation {
 
     // Return to the last accepted bias on the CPU. Discard the GPU stamp
     // plans as a failed allocation may have interrupted their first use.
-    #[cfg(feature="vulkan")]
+    #[cfg(feature="gpu")]
     fn continue_on_cpu(&mut self,reason:String) {
         self.device_reason=Some(reason);
         self.selected_device="cpu".into();
@@ -1857,7 +1856,7 @@ impl Simulation {
     }
 
     fn fallback(&mut self,error:&anyhow::Error) -> bool {
-        #[cfg(feature="vulkan")]
+        #[cfg(feature="gpu")]
         if self.poisson.budget.is_some() {
             self.continue_on_cpu(format!("{}: {error:#}",self.selected_device));
             return true;
@@ -2155,7 +2154,7 @@ impl Simulation {
         }
         lift.extend(0..count);
         let matrix=Stamps::new(n,!self.device.z.is_empty());
-        #[cfg(feature="vulkan")]
+        #[cfg(feature="gpu")]
         let matrix={let mut m=matrix;m.adapter=self.coupled.adapter.clone();m.budget=self.coupled.budget.clone();m.rhs_capacity=count;m.grid_coordinates=self.coupled.grid_coordinates.clone();m};
         SmallSignal { lift, matrix, rhs: vec![vec![0.0; n]; count] }
     }
@@ -2189,12 +2188,12 @@ impl Simulation {
             ac.matrix.groups=self.coupled.groups.clone();
             ac.matrix.factor()?;
             let original=ac.matrix.groups.is_none().then(||ac.rhs.clone());
-            #[cfg(feature="vulkan")]
+            #[cfg(feature="gpu")]
             let on_gpu=ac.matrix.gpu.is_some();
-            #[cfg(not(feature="vulkan"))]
+            #[cfg(not(feature="gpu"))]
             let on_gpu=false;
             if on_gpu {
-                #[cfg(feature="vulkan")]
+                #[cfg(feature="gpu")]
                 {
                     let start=std::time::Instant::now();
                     let gpu=ac.matrix.gpu.as_ref().unwrap();
@@ -2240,7 +2239,7 @@ impl Simulation {
             self.coupled.profile.solve_seconds+=ac.matrix.profile.solve_seconds;
             self.coupled.profile.krylov_iterations+=ac.matrix.profile.krylov_iterations;
             self.coupled.profile.linear_solves+=ac.matrix.profile.linear_solves;
-            #[cfg(feature="vulkan")]
+            #[cfg(feature="gpu")]
             if let Some(matrix)=&ac.matrix.gpu {
                 let count=matrix.take_fenced_submissions();
                 self.coupled.profile.device_submissions+=count;
@@ -2320,7 +2319,7 @@ impl Simulation {
 }
 
 
-#[cfg(all(test,feature="vulkan"))]
+#[cfg(all(test,feature="gpu"))]
 mod selection_tests {
     use super::*;
     use crate::device::Wire;
