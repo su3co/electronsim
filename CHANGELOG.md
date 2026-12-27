@@ -6,6 +6,8 @@
 
 - Level-1 MOSFETs include linear-region channel noise, series-resistor thermal noise and selectable flicker equations. PAC and PTF solve on the time-domain orbit. Positive switch hysteresis retains the last accepted state between thresholds.
 
+- Changed defaults. A Level-1 MOSFET without `nlev` now has the channel thermal noise that stays finite at zero drain bias and the flicker law `kf gm²/(f^af Cox W L)`, which is the ngspice default; `nlev=0` restores the earlier `(2/3) gm` and `kf |Id|^af/(f Cox L²)`. A switch model with a positive `vh` now has hysteresis; the earlier smooth transition is `vh=0` (1 mV half-width) or a negative `vh`.
+
 - Vertical silicon photodiodes export spectral responsivity, quantum efficiency, dark I–V, terminal C–V, bandwidth and current noise. Their circuit cards accept optical power waveforms and include independent photocurrent shot noise.
 
 - Device bias points can export spatial potentials, carrier concentrations, electric field, rates and charge on the finite-volume grid. Separate electron and hole terminal currents accompany requested fields.
