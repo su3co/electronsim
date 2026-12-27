@@ -310,6 +310,13 @@ Each bin supplies integrated incident photons/(cm² s) or W/cm². A face is `x-`
 | `bandwidth` | First −3 dB crossing relative to the first frequency, in Hz. Choose a frequency grid spanning the passband and roll-off. A missing crossing gives NaN. |
 | `model(name)` | SPICE diode card for this area and temperature, using the sampled DC and capacitance curves |
 
+The built-in silicon absorption data span 300–1100 nm and 10–300 K. In a
+voltage-clamped dark-current check, the circuit solver's junction conductance
+`gmin` adds `gmin × V` to the terminal current. At −0.5 V, a 1 pS conductance
+adds −0.5 pA, which can dominate the simulated cryogenic leakage. Use
+`.options gmin=0` for a direct comparison of a voltage-clamped diode
+with its extracted dark-current table.
+
 ## Terminal noise
 
 | Control or result | Meaning |
