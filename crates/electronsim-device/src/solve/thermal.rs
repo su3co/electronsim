@@ -39,7 +39,7 @@ fn interpolate(t:f64, knots:&[(f64,f64)]) -> f64 {
 // W/(cm K). Bulk Si: Ho, Powell & Liley, JPCRD 1 (1972), p. 394;
 // their high-purity 1 K entry is an extrapolation. Film: Ghibaudo,
 // Cassé & Balestra, arXiv:2309.04199, Eq. (6), calibrated for 6 nm Si.
-fn silicon(t:f64, film:bool) -> f64 {
+pub(crate) fn silicon(t:f64, film:bool) -> f64 {
     if film { return 1.0/(1.06e4*t.powf(-1.7)+0.026*t); }
     interpolate(t,&[(1.,0.0693),(2.,0.454),(3.,1.38),(4.,2.97),(5.,5.27),(6.,8.23),
         (8.,15.5),(10.,23.3),(15.,41.6),(20.,49.8),(25.,51.3),(30.,48.1),(50.,26.8),
@@ -50,7 +50,7 @@ fn silicon(t:f64, film:bool) -> f64 {
 // Vitreous SiO2: Zeller & Pohl, Phys. Rev. B 4 (1971) 2029, low-T
 // measurements tabulated in Handbook of Glass Properties, Table 2.14.
 // The same table gives room-temperature and warm values in W/(m K).
-fn oxide(t:f64) -> f64 {
+pub(crate) fn oxide(t:f64) -> f64 {
     0.01*interpolate(t,&[(1.,0.015),(2.,0.047),(5.,0.10),(10.,0.13),(20.,0.17),(100.,0.67),
         (123.,0.84),(173.,1.05),(273.,1.32),(298.,1.37),(373.,1.48),(473.,1.59),(573.,1.71)])
 }

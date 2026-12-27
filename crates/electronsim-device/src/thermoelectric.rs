@@ -804,6 +804,131 @@ pub fn run_json(network: &str) -> Result<String> {
     Ok(serde_json::to_string(&run(&net)?)?)
 }
 
+/// Doped crystalline silicon as a thermoelectric material: what the device
+/// solver's own carrier statistics and bulk mobility give, against
+/// temperature. Densities in cm⁻³ as in the device solver; the results in SI.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Doped {
+    #[serde(default)]
+    pub donors: f64,
+    #[serde(default)]
+    pub acceptors: f64,
+    /// K.
+    pub temperature: Vec<f64>,
+    /// The exponent `r` of the relaxation time against carrier energy,
+    /// `tau ~ E^r`: -1/2 for acoustic phonons (the default), 3/2 for ionised
+    /// impurities.
+    #[serde(default = "acoustic")]
+    pub scattering: f64,
+    #[serde(default)]
+    pub physics: crate::material::Physics,
+}
+
+fn acoustic() -> f64 { -0.5 }
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Transport {
+    pub temperature: Vec<f64>,
+    /// cm⁻³.
+    pub electrons: Vec<f64>,
+    pub holes: Vec<f64>,
+    /// The Fermi level above the conduction band edge and below the valence
+    /// band edge, in `kT`.
+    pub eta: Vec<[f64; 2]>,
+    /// cm²/(V s), electrons then holes.
+    pub mobility: Vec<[f64; 2]>,
+    /// S/m.
+    pub electrical: Vec<f64>,
+    /// The diffusive Seebeck coefficient, V/K: the part that follows from
+    /// the carriers' own energy. Phonon drag is not in it.
+    pub seebeck: Vec<f64>,
+    /// The thermal conductivity of the pure crystal, W/(m K).
+    pub conductivity: Vec<f64>,
+}
+
+/// `int_0^inf x^j / (1 + exp(x - eta)) dx` for `j > -1/2`.
+fn fermi_integral(j: f64, eta: f64) -> f64 {
+    static RULE: std::sync::OnceLock<Vec<(f64, f64)>> = std::sync::OnceLock::new();
+    let rule = RULE.get_or_init(|| crate::stats::gauss_legendre(12));
+    // in t = sqrt(x) the integrand is smooth at zero; panels narrower than the Fermi edge
+    let top = (eta.max(0.) + 50.).sqrt();
+    let panels = ((64. + 4. * eta.max(0.)) as usize).min(40_000);
+    let h = top / panels as f64;
+    let mut sum = 0.;
+    for p in 0..panels {
+        let mid = (p as f64 + 0.5) * h;
+        for (x, w) in rule {
+            let t = mid + 0.5 * h * x;
+            sum += w * 2. * t.powf(2. * j + 1.) * crate::stats::occupation(t * t - eta).0;
+        }
+    }
+    0.5 * h * sum
+}
+
+/// The diffusive thermopower of one parabolic band in units of `k/q`,
+/// positive: `(r + 5/2) F_(r+3/2) / ((r + 3/2) F_(r+1/2)) - eta`.
+fn thermopower(eta: f64, r: f64) -> f64 {
+    (r + 2.5) * fermi_integral(r + 1.5, eta) / ((r + 1.5) * fermi_integral(r + 0.5, eta)) - eta
+}
+
+pub fn silicon(d: &Doped) -> Result<Transport> {
+    use crate::material::{Carrier, Material, Q};
+    ensure!(d.donors >= 0. && d.acceptors >= 0. && d.donors.is_finite() && d.acceptors.is_finite(), "dopant densities must be finite and not negative");
+    ensure!(d.scattering > -1.5 && d.scattering.is_finite(), "the scattering exponent must be above -3/2");
+    let mut out = Transport { temperature: d.temperature.clone(), electrons: vec![], holes: vec![], eta: vec![], mobility: vec![], electrical: vec![], seebeck: vec![], conductivity: vec![] };
+    for &t in &d.temperature {
+        ensure!((1.0..=1000.).contains(&t), "silicon at {t} K: the conductivity data cover 1 to 1000 K");
+        let m = Material::silicon(t, &d.physics)?;
+        let level = [m.level(Carrier::Electron, d.donors), m.level(Carrier::Hole, d.acceptors)];
+        let degeneracy = [m.ln_degeneracy(Carrier::Electron), m.ln_degeneracy(Carrier::Hole)];
+        let total = [d.donors, d.acceptors];
+        // the densities at a Fermi level `psi` (V) above the conduction band edge: free carriers and ionised dopants
+        let at = |psi: f64| {
+            let eta = [psi / m.vt, (-psi - m.gap) / m.vt];
+            let free = [0, 1].map(|c| (m.all[c].eval(eta[c]).0 + m.ln_states[c]).exp());
+            let ionised = [0, 1].map(|c| match level[c] {
+                None => total[c],
+                Some(e) => total[c] / (1. + (eta[c] + e + degeneracy[c]).exp()),
+            });
+            (eta, free, ionised)
+        };
+        let (mut lo, mut hi) = (-m.gap - 1.5, 1.5);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if mid == lo || mid == hi { break; }
+            let (_, free, ionised) = at(mid);
+            // too few negative charges: the level lies higher
+            if free[1] + ionised[0] > free[0] + ionised[1] { lo = mid } else { hi = mid }
+        }
+        let (eta, free, ionised) = at(0.5 * (lo + hi));
+        let majority = free[0].max(free[1]);
+        let ion = ionised[0] + ionised[1];
+        let neutral = (total[0] - ionised[0]) + (total[1] - ionised[1]);
+        let mobility = match d.physics.mobility_model {
+            crate::mobility::MobilityModel::Constant => m.mobility,
+            _ => [0, 1].map(|c| 1. / crate::mobility::bulk_rate(c, t, m.eps, ion, neutral, majority)),
+        };
+        // S/cm of each band, and the thermopower of each weighted by it
+        let sigma = [0, 1].map(|c| Q * free[c] * mobility[c]);
+        let s = [0, 1].map(|c| [-1., 1.][c] * BOLTZMANN / Q * thermopower(eta[c], d.scattering));
+        out.electrons.push(free[0]);
+        out.holes.push(free[1]);
+        out.eta.push(eta);
+        out.mobility.push(mobility);
+        out.electrical.push(100. * (sigma[0] + sigma[1]));
+        out.seebeck.push((sigma[0] * s[0] + sigma[1] * s[1]) / (sigma[0] + sigma[1]));
+        out.conductivity.push(100. * crate::solve::thermal::silicon(t, false));
+    }
+    Ok(out)
+}
+
+/// [`silicon`] from JSON to JSON.
+pub fn silicon_json(doped: &str) -> Result<String> {
+    let d: Doped = serde_json::from_str(doped).context("the doped silicon")?;
+    Ok(serde_json::to_string(&silicon(&d)?)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,6 +949,41 @@ mod tests {
     /// A bar of `cells` links of one material and the factor of each link.
     fn bar(net: &mut Network, first: usize, cells: usize, material: usize, area: f64, length: f64) {
         for k in 0..cells { net.links.push((first + k, first + k + 1, material, area * cells as f64 / length)); }
+    }
+
+    #[test]
+    fn the_thermopower_has_its_two_limits() {
+        // far below the band edge: r + 5/2 - eta; deep in the band: pi²/3 (r + 3/2) / eta
+        for r in [-0.5, 0., 1.5] {
+            assert!((thermopower(-12., r) - (r + 2.5 + 12.)).abs() < 1e-5, "{r}");
+            let deep = thermopower(200., r) / (std::f64::consts::PI.powi(2) / 3. * (r + 1.5) / 200.);
+            assert!((deep - 1.).abs() < 2e-3, "{r} {deep}");
+        }
+        // F_0 has a closed form, ln(1 + e^eta); F_1/2 is the device solver's own
+        for eta in [-5., 0., 3., 40.] {
+            assert!((fermi_integral(0., eta) / (eta as f64).exp().ln_1p() - 1.).abs() < 1e-10);
+            let half = crate::stats::fermi_half(eta).0 * std::f64::consts::PI.sqrt() / 2.;
+            assert!((fermi_integral(0.5, eta) / half - 1.).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn doped_silicon_is_neutral_and_carries_the_sign_of_its_carriers() {
+        let doped = |donors: f64, acceptors: f64| Doped { donors, acceptors, temperature: vec![300.], scattering: -0.5, physics: Default::default() };
+        let n = silicon(&doped(1e16, 0.)).unwrap();
+        // every donor ionised at this density and temperature to a few per cent, the holes negligible
+        assert!((n.electrons[0] / 1e16 - 1.).abs() < 0.05 && n.holes[0] < 1e6, "{} {}", n.electrons[0], n.holes[0]);
+        // non-degenerate: (k/q)(2 + ln(Nc/n)) with the solver's density of states
+        let m = crate::material::Material::silicon(300., &Default::default()).unwrap();
+        let expected = -BOLTZMANN / crate::material::Q * (2. + m.ln_states[0] - n.electrons[0].ln());
+        assert!((n.seebeck[0] / expected - 1.).abs() < 2e-3, "{} {expected}", n.seebeck[0]);
+        // 86.17 µV/K times (2 + ln 2800)
+        assert!(n.seebeck[0] < -830e-6 && n.seebeck[0] > -880e-6, "{}", n.seebeck[0]);
+        let p = silicon(&doped(0., 1e19)).unwrap();
+        assert!(p.seebeck[0] > 150e-6 && p.seebeck[0] < 400e-6, "{}", p.seebeck[0]);
+        // the conductivity is q n mu, in S/m
+        assert!((n.electrical[0] / (100. * crate::material::Q * n.electrons[0] * n.mobility[0][0]) - 1.).abs() < 1e-9);
+        assert!((n.conductivity[0] - 148.).abs() < 1.);
     }
 
     #[test]

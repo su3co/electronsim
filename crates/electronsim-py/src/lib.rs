@@ -259,9 +259,17 @@ fn thermoelectric_run(py: Python<'_>, network_json: &str) -> PyResult<String> {
     py.detach(|| electronsim_device::thermoelectric::run_json(network_json)).map_err(err)
 }
 
+/// Doped silicon as a thermoelectric material: carrier densities, mobility,
+/// conductivity and the diffusive Seebeck coefficient against temperature.
+#[pyfunction]
+fn thermoelectric_silicon(py: Python<'_>, doped_json: &str) -> PyResult<String> {
+    py.detach(|| electronsim_device::thermoelectric::silicon_json(doped_json)).map_err(err)
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(thermoelectric_run, m)?)?;
+    m.add_function(wrap_pyfunction!(thermoelectric_silicon, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(characterize_batch, m)?)?;
     m.add_function(wrap_pyfunction!(simulate, m)?)?;
