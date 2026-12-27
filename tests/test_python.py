@@ -630,6 +630,88 @@ def test_a_switch_with_hysteresis_begins_the_period_in_the_state_it_ends_it_in(d
     assert np.mean(v[:-1]) == pytest.approx(off+(on-off)*.501/1.001, abs=2e-3)
 
 
+@pytest.mark.parametrize("method", ["gear", "trap"])
+def test_shooting_finds_a_relaxation_oscillation_of_a_switch_with_hysteresis(method):
+    # The switch discharges the capacitor from 7 V to 3 V through 50 ohm: two
+    # exponentials between known levels.
+    r, c, ron, high, low = 10e3, 10e-9, 50., 7., 3.
+    g = 1/r+1/ron
+    level = 10/r/g
+    period = r*c*np.log((10-low)/(10-high))+c/g*np.log((high-level)/(low-level))
+    net = f"V1 a 0 10\nR1 a x {r}\nC1 x 0 {c} ic=0\nS1 x 0 x 0 sw\n.model sw sw(ron={ron} roff=1e12 vt=5 vh=2)"
+    for steps, tolerance in ((32, 1e-3), (128, 2e-4), (512, 1e-4)):
+        orbit = es.Circuit(net).pss(.95*period, steps=steps, tstab=20*period, oscillator=True, method=method)
+        assert orbit.period == pytest.approx(period, rel=tolerance, abs=0)
+        assert np.max(orbit["v(x)"]) <= high*(1+1e-6) and np.min(orbit["v(x)"]) >= low*(1-1e-6)
+        assert orbit.meta["iterations"] <= 10
+    fine = es.Circuit(net+"\n.options reltol=1e-6").pss(period, steps=1024, tstab=20*period, oscillator=True, method=method)
+    assert fine.period == pytest.approx(period, rel=2e-6, abs=0)
+
+
+def test_shooting_finds_the_cycle_of_a_hysteretic_buck_converter():
+    # The switch closes while the output is low and opens while it is high.
+    # Between two changes the circuit is linear: the cycle solves for the two
+    # inductor currents and the two times, with matrix exponentials.
+    vin, l, rl, c, load, ron, vt, vh = 12., 10e-6, .02, 22e-6, 2., .03, 5., .05
+    a = np.array([[-(rl+ron)/l, -1/l], [1/c, -1/(load*c)]])
+    values, vectors = np.linalg.eig(a)
+    rest = -np.linalg.solve(a, [vin/l, 0.])
+
+    def flow(x, t, u):
+        w = np.linalg.solve(vectors, x-u*rest)
+        return (vectors @ (np.exp(values*t)*w)).real+u*rest
+    net = (f"Vin in 0 {vin}\nVt ref 0 {vt}\nS1 in sw ref out s\nS2 0 sw out ref s\n"
+           f"L1 sw m {l} ic=2.5\nRl m out {rl}\nC1 out 0 {c} ic={vt}\nRo out 0 {load}\n"
+           f".model s sw(ron={ron} roff=1e9 vt=0 vh={vh})\n.options reltol=1e-6")
+    # the exact cycle, from an event-by-event run to its steady state
+    x, u, times = np.array([2.5, vt]), 1., []
+    for _ in range(400):
+        target, t, h = (vt+vh if u else vt-vh), 0., 2e-8
+        while (flow(x, t+h, u)[1]-target)*(1 if u else -1) < 0:
+            t += h
+        low, high = t, t+h
+        for _ in range(60):
+            mid = .5*(low+high)
+            low, high = (mid, high) if (flow(x, mid, u)[1]-target)*(1 if u else -1) < 0 else (low, mid)
+        x, u = flow(x, high, u), 1.-u
+        times.append(high)
+    period = times[-1]+times[-2]
+    orbit = es.Circuit(net).pss(period, steps=1000, tstab=40*period, oscillator=True, phase="out")
+    assert orbit.period == pytest.approx(period, rel=1e-5, abs=0)
+    # the mean over the cycle: of each phase, the integral of its exponentials
+    mean = 0.
+    for time in times[-2:]:
+        w = np.linalg.solve(vectors, x-u*rest)
+        mean += ((vectors @ ((np.exp(values*time)-1)/values*w)).real+u*rest*time)[1]
+        x, u = flow(x, time, u), 1.-u
+    assert np.mean(orbit["v(out)"][:-1]) == pytest.approx(mean/period, rel=1e-5, abs=0)
+
+
+def test_periodic_small_signal_analyses_refuse_switching_instants_that_move():
+    # A pulse-width modulator: the mean of the output is 5 V times the part of
+    # the period during which the input is above the ramp.
+    net = ("Vdd d 0 5\nVin c 0 dc 1.1 ac 1\nVr r 0 pulse(0 2 0 9.8u .1u .1u 10u)\n"
+           "S1 d o {} sw\nR1 o 0 1k\n.model sw sw(ron=.01 roff=1e9 vt=0 vh={})")
+    orbit = dict(period=1e-5, steps=500)
+    smooth = es.Circuit(net.format("c r", 0)).pac("vin", "lin", 1, 100., 100., 0, orbit=orbit)
+    assert smooth["v(o)@0"][0].real == pytest.approx(5*(9.8+.1)/2/10, rel=2e-3, abs=0)
+    sudden = es.Circuit(net.format("c r", "1m"))
+    with pytest.raises(Exception, match="s1.*vh = 0"):
+        sudden.pac("vin", "lin", 1, 100., 100., 0, orbit=orbit)
+    # nothing moves the instants that voltage sources set: a clock, also through a controlled source
+    clocked = net.format("k r", "1m")+"\nBk k 0 v=2-v(q)\nVq q 0 .9\nVs s 0 0\nR2 s o 1k"
+    clean = es.Circuit(clocked).pac("vs", "lin", 1, 100., 100., 0, orbit=orbit)
+    # (half of the signal gets through while the switch is open)
+    assert abs(clean["v(o)@0"][0]) == pytest.approx(.5*(1-1.1/2*(9.8+.1)/10), rel=2e-3, abs=0)
+    # the noise of a resistor in the control moves them
+    noisy = es.Circuit(net.format("g r", "1m")+"\nRg c g 1k\nCg g 0 1p")
+    with pytest.raises(Exception, match="s1.*vh = 0"):
+        noisy.pnoise("o", "vin", "lin", 1, 100., 100., orbit=orbit)
+    with pytest.raises(Exception, match="s1.*vh = 0"):
+        es.Circuit("V1 a 0 10\nR1 a x 10k\nC1 x 0 10n ic=0\nS1 x 0 x 0 sw\n.model sw sw(ron=50 roff=1e12 vt=5 vh=2)").phase_noise(
+            [1e3], orbit=dict(period=8.5e-5, oscillator=True, steps=256, tstab=2e-3))
+
+
 def test_the_trapezoidal_rule_keeps_the_amplitude_of_a_high_q_oscillator():
     # Lindstedt's series of the van der Pol oscillator at small mu: the
     # frequency is 1 - mu^2/16 and the fundamental 2 (1 + mu^2/128). The

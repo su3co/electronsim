@@ -562,6 +562,7 @@ impl Engine {
         if !(tstop > 0.0) || !(tstep > 0.0) {
             bail!("a transient analysis needs positive tstep and tstop");
         }
+        self.landing = 1.0;
         let o = self.ckt.options.clone();
         // (the waveform parameters that the netlist leaves out take their defaults from tstep and tstop)
         self.source_defaults(Some((tstep, tstop)));

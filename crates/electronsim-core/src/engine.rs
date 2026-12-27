@@ -492,6 +492,11 @@ pub struct Engine {
     bp_req: Vec<(f64, bool)>,
     /// Those of the second kind that the analysis has taken.
     crossings: Vec<f64>,
+    /// How near the threshold, relative to it, the control of a switch with
+    /// a state must come for the end of a step to count as the crossing:
+    /// this part of `reltol`. A transient takes 1; shooting, which needs the
+    /// end of a period as a smooth function of its start, less.
+    pub(crate) landing: f64,
     /// A model stopped the evaluation (`$fatal`, `$finish`): the message.
     pub fault: Option<String>,
     /// What solves the systems of a frequency sweep as a batch (a GPU),
@@ -852,7 +857,7 @@ impl Engine {
         solver.reuse = linear;
         solver.method = ckt.options.solver;
         let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:None,..}).then_some(i)).collect();
-        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, jumps: (false, false), linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, a0: 0.0, bp_req: vec![], crossings: vec![], fault: None, batch: None })
+        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, jumps: (false, false), linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, a0: 0.0, bp_req: vec![], crossings: vec![], landing: 1.0, fault: None, batch: None })
     }
 
     #[inline]
@@ -1424,7 +1429,7 @@ impl Engine {
         self.jumps=(false,false);
         let v=|i:i32| if i<0 {0.} else {x[i as usize]};
         let due=self.at_crossing();
-        let reltol=self.ckt.options.reltol;
+        let reltol=self.landing*self.ckt.options.reltol;
         for &i in &self.hysteretic {
             if let Elem::Switch {br,model,on,at,now,flips,during,..}=&mut self.elems[i] {
                 let vc=v(br.ctrl[1].cp)-v(br.ctrl[1].cn);
@@ -1438,7 +1443,7 @@ impl Engine {
                 // there. (Steps to what is left would be shorter by orders of magnitude each time, until the
                 // rounding of C/h hides the conductances that hold an island of capacitors.)
                 let threshold=if *now {model.vt-model.vh} else {model.vt+model.vh};
-                if due && *on==*now && (threshold-vc)*(vc-*at)>0. && (threshold-vc).abs()<reltol*threshold.abs().max(at.abs()) && switch_on(model,vc,!*now)!=*now {
+                if due && *on==*now && (threshold-vc)*(vc-*at)>=0. && (threshold-vc).abs()<reltol*threshold.abs().max(at.abs()) && switch_on(model,vc,!*now)!=*now {
                     *on = !*now;
                 }
                 *at=vc;
@@ -1619,11 +1624,33 @@ impl Engine {
         self.crossings.iter().any(|t| (t - self.time).abs() <= 1e-12 * self.time)
     }
 
+    /// Take the end of the last load for the crossing of a switch.
+    pub(crate) fn expect_crossing(&mut self) { self.crossings.push(self.time); }
+
+    /// Of the switches with a state whose control heads for the threshold
+    /// in the last step, the one that ends the step nearest to it: the two
+    /// unknowns of the control, what it has left to go, and how little of
+    /// that counts as the crossing.
+    pub(crate) fn nearest_crossing(&self, x: &[f64]) -> Option<(i32, i32, f64, f64)> {
+        let reltol = self.landing * self.ckt.options.reltol;
+        let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
+        self.hysteretic.iter().filter_map(|&i| {
+            let Elem::Switch { br, model, on, now, at, .. } = &self.elems[i] else { return None };
+            let c = &br.ctrl[1];
+            let (vc, threshold) = (v(c.cp) - v(c.cn), if *on { model.vt - model.vh } else { model.vt + model.vh });
+            (now == on && (threshold - at) * (vc - at) > 0.0).then(|| ((c.cp, c.cn, threshold - vc, reltol * threshold.abs().max(at.abs())), ((threshold - vc) / (vc - at)).abs()))
+        }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|c| c.0)
+    }
+
     /// The time points elements asked for since the last call.
-    pub fn take_breakpoints(&mut self) -> Vec<f64> {
+    pub fn take_breakpoints(&mut self) -> Vec<f64> { self.take_requests().into_iter().map(|r| r.0).collect() }
+
+    /// The time points elements asked for since the last call, each with
+    /// whether it is the crossing of a switch.
+    pub(crate) fn take_requests(&mut self) -> Vec<(f64, bool)> {
         self.crossings.retain(|t| *t > self.time);
         self.crossings.extend(self.bp_req.iter().filter(|b| b.1).map(|b| b.0));
-        self.bp_req.drain(..).map(|b| b.0).collect()
+        std::mem::take(&mut self.bp_req)
     }
 
     /// At an imposed voltage a junction limiter may take several loads to
@@ -1675,6 +1702,54 @@ impl Engine {
                 _ => continue,
             };
             anyhow::bail!("{analysis} does not support {}: {why}", device.name);
+        }
+        Ok(())
+    }
+
+    /// Which of the switches with a state change it along a periodic orbit.
+    pub(crate) fn switching_along(&self, orbit: &[Vec<f64>]) -> Vec<bool> {
+        self.hysteretic.iter().map(|&i| {
+            let Elem::Switch { br, model, .. } = &self.elems[i] else { return false };
+            let c = &br.ctrl[1];
+            let v = |x: &[f64], i: i32| if i < 0 { 0.0 } else { x[i as usize] };
+            // A periodic control that reaches both thresholds changes the switch twice. (The point on
+            // a crossing meets the threshold within a small part of `reltol`, from either side.)
+            let near = (self.ckt.options.reltol * model.vt.abs().max(model.vh)).min(0.1 * model.vh);
+            let from_middle = || orbit.iter().map(|x| v(x, c.cp) - v(x, c.cn) - model.vt);
+            from_middle().any(|d| d >= model.vh - near) && from_middle().any(|d| d <= near - model.vh)
+        }).collect()
+    }
+
+    /// Refuse a linearisation about a waveform where a switch with a state
+    /// changes it at an instant that the signal or the noise moves: the
+    /// linearisation holds the instants fixed, and what their motion does to
+    /// the output, all of the gain of a pulse-width modulator, would be
+    /// missing from the result without a word. Where voltage sources set the
+    /// control (a clock), nothing moves the instants. `changes` tells which
+    /// of the switches with a state change it, `signal` the source that
+    /// carries the signal.
+    pub(crate) fn check_switching_instants(&self, analysis: &str, changes: &[bool], signal: Option<&str>) -> Result<()> {
+        if !changes.contains(&true) { return Ok(()); }
+        // the nodes whose voltages independent sources set, directly or through controlled ones
+        let mut set = vec![false; self.ckt.nodes.len()];
+        set[0] = true;
+        loop {
+            let mut more = false;
+            for d in &self.ckt.devices {
+                let (p, n, follows) = match &d.kind {
+                    Kind::Vsource { p, n, .. } => (*p, *n, signal.is_none_or(|s| !d.name.eq_ignore_ascii_case(s))),
+                    Kind::Vcvs { p, n, cp, cn, .. } => (*p, *n, set[*cp] && set[*cn]),
+                    Kind::Behav { p, n, mode: crate::circuit::BMode::Voltage, prog } => (*p, *n, prog.vars.iter().all(|v| matches!(v, crate::behav::BVar::V(a, b) if set[*a] && set[*b]))),
+                    _ => continue,
+                };
+                if follows && set[p] != set[n] { (set[p], set[n], more) = (true, true, true); }
+            }
+            if !more { break; }
+        }
+        let devices: Vec<_> = self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).collect();
+        for (&i, _) in self.hysteretic.iter().zip(changes).filter(|c| *c.1) {
+            if matches!(&devices[i].kind, Kind::Switch { cp, cn, .. } if set[*cp] && set[*cn]) { continue; }
+            anyhow::bail!("{analysis} does not support {}: with hysteresis (vh > 0) it switches at instants that move with the signal, which the linearisation leaves out; without (vh = 0) it changes along a smooth step, and its instants are included", devices[i].name);
         }
         Ok(())
     }

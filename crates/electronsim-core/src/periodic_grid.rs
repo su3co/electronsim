@@ -58,8 +58,11 @@ impl Engine {
                 if a==b {continue;}
                 // Resolve both hysteresis thresholds or the smooth transition
                 // in log conductance, including crossings at an output sample.
-                for k in -8i32..=8 {
-                    let level=model.vt+width*(k as f64/8.);
+                // (32 levels on each side: the small-signal gain through the
+                // transition is an integral over the few of them where the
+                // switch conducts as its load does)
+                for k in (-32i32..=32).step_by(if model.vh>0. {64} else {1}) {
+                    let level=model.vt+width*(k as f64/32.);
                     if level<a.min(b) || level>a.max(b) {continue;}
                     let mut left=lo;
                     let mut right=hi;
@@ -69,7 +72,7 @@ impl Engine {
                     }
                     let t=0.5*(left+right);
                     events.push(t);
-                    if k.abs()==8 || k==0 {
+                    if k.abs()==32 || k==0 {
                         // Graded shoulders also resolve discontinuous edges.
                         for scale in [1./512.,1./256.,1./128.,1./64.,1./32.,1./16.,0.125,0.25,0.5] {
                             for dt in [-scale*h,scale*h] {events.push((t+dt).rem_euclid(period));}

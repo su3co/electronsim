@@ -274,6 +274,35 @@ struct Leg {
     fresh: bool,
     // The step ends on a corner of a source.
     corner: bool,
+    // The step ends where a switch with hysteresis changes.
+    crossing: Option<Crossing>,
+    // The step ends between a crossing and the next fixed time point, and
+    // keeps its length when the crossing moves.
+    follows: bool,
+    // Forcing for a unit move in time of the point before the step and of
+    // the one before that, where such a point moves.
+    before: [Vec<f64>;2],
+}
+
+impl Leg {
+    fn moves(&self) -> bool { self.follows || self.crossing.is_some() }
+}
+
+/// A time point of the sweep where the control of a switch with hysteresis
+/// meets its threshold. The point moves with the state: a change of the
+/// control moves it by what brings the control back to the threshold.
+struct Crossing {
+    /// The two unknowns of the control.
+    control: (i32,i32),
+    /// The change of the solution for a unit move of the point in time.
+    velocity: Vec<f64>,
+}
+
+impl Crossing {
+    fn of(&self, x: &[f64]) -> f64 {
+        let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
+        v(self.control.0)-v(self.control.1)
+    }
 }
 
 /// One period integrated from a start with the step control of the
@@ -304,9 +333,12 @@ impl Period {
         let mut next = vec![0.0; n];
         let [mut c2,mut c1] = self.start_charge.each_ref().map(Vec::as_slice);
         let mut g1: &[f64] = &[];
+        // how far the last point, and the one before it, move in time
+        let mut moved = [0.0;2];
         for leg in &self.legs {
             next.fill(0.0);
             if dp != 0.0 { for (r,b) in next.iter_mut().zip(&leg.period_rhs) { *r = dp*b; } }
+            for (by,forcing) in moved.iter().zip(&leg.before) { for (r,b) in next.iter_mut().zip(forcing) { *r += by*b; } }
             for (k,&(r,c)) in entries.iter().enumerate() {
                 let mut a = leg.alpha*c1[k];
                 if leg.rule == Rule::Trap { a -= g1[k]; }
@@ -315,6 +347,11 @@ impl Period {
                 next[r as usize] += y;
             }
             leg.factor.solve(&mut next);
+            moved = [leg.crossing.as_ref().map_or(if leg.follows { moved[0] } else { 0.0 },|c| {
+                let by = -c.of(&next)/c.of(&c.velocity);
+                for (x,v) in next.iter_mut().zip(&c.velocity) { *x += by*v; }
+                by
+            }),moved[0]];
             std::mem::swap(&mut older,&mut last);
             std::mem::swap(&mut last,&mut next);
             c2 = c1;
@@ -537,6 +574,7 @@ impl Engine {
         let use_trap = setup.method == PssMethod::Trap;
         let hmax = 1.0/steps as f64;
         let hmin = 1e-13*(base+period)/period;
+        self.landing = STEADY;
         // (output intervals of full length share one step length to the last bit)
         let seconds = |width: f64| if (width-hmax).abs() <= 1e-9*hmax { period/steps as f64 } else { width*period };
         let mut ac = self.complex_solver_for_batch();
@@ -576,6 +614,10 @@ impl Engine {
         let mut last_static: Vec<f64> = vec![];
         // a linear circuit has one matrix for each step length
         let mut factors: Vec<(u64,Arc<StepFactor>)> = vec![];
+        // the marks a switch with hysteresis asked for: where its control would cross the threshold
+        let mut crossings: Vec<f64> = vec![];
+        // how far the last point lies from where the plan had it
+        let mut drift = 0.0;
         while t < 1.0-1e-12 {
             while next_mark < marks.len() && marks[next_mark].0 <= t*(1.0+1e-12)+1e-300 { next_mark += 1; }
             if std::mem::take(&mut afresh) {
@@ -588,12 +630,18 @@ impl Engine {
                 }.max(hmin*10.0);
             }
             let done = run.legs.len();
-            let (width,tn,rule,corner) = if let Some(p) = plan.filter(|p| done < p.legs.len()) {
+            // A step up to a fixed time point takes up what the crossing before it has moved.
+            plan = plan.filter(|p| p.legs.get(done).is_some_and(|leg| {
+                let planned = p.phase[done+1]-p.phase[done];
+                leg.moves() || (0.3..1.7).contains(&((p.phase[done+1]-t)/planned))
+            }));
+            let after_crossing = run.legs.last().is_some_and(Leg::moves);
+            let (mut width,mut tn,rule,corner,crosses,follows) = if let Some(p) = plan {
                 let leg = &p.legs[done];
                 if leg.fresh { (xprev,older) = (None,None); }
-                (p.phase[done+1]-t,p.phase[done+1],leg.rule,leg.corner)
+                let planned = p.phase[done+1]+if leg.moves() { drift } else { 0.0 };
+                (planned-t,planned,leg.rule,leg.corner,leg.crossing.is_some(),leg.follows)
             } else {
-                plan = None;
                 h = h.min(hmax);
                 let (target,corner) = marks.get(next_mark).copied().unwrap_or((1.0,false));
                 let rule = if xprev.is_none() || use_trap && !trap { Rule::Euler } else if use_trap { Rule::Trap } else { Rule::Gear };
@@ -604,17 +652,20 @@ impl Engine {
                 // (the two-step formula is stable up to a ratio of 2.414).
                 let mut pieces = ((target-t)/h-0.5).ceil();
                 if let Some((_,before)) = &xprev { pieces = pieces.max(((target-t)*period/(2.0*before)-0.15).ceil()); }
-                if pieces <= 1.0 { (target-t,target,rule,corner) } else { ((target-t)/pieces,t+(target-t)/pieces,rule,false) }
+                if pieces <= 1.0 { (target-t,target,rule,corner,crossings.contains(&target),false) } else { ((target-t)/pieces,t+(target-t)/pieces,rule,false,false,after_crossing) }
             };
-            let dt = seconds(width);
-            let time = base+tn*period;
+            let mut dt = seconds(width);
+            let mut time = base+tn*period;
             let fresh = xprev.is_none();
             let xp: Option<Vec<f64>> = xprev.as_ref().map(|(xo,ho)| (0..n).map(|i| x[i]+(x[i]-xo[i])*dt/ho).collect());
             let mut xn = xp.clone().unwrap_or_else(|| x.clone());
-            let ld = match (rule,&xprev) {
-                (Rule::Gear,Some((_,ho))) => Load::gear(dt,*ho,time,gmin),
+            let behind = xprev.as_ref().map(|(_,ho)| *ho);
+            let formula = |dt: f64, ho: f64, time: f64| match rule {
+                Rule::Gear if behind.is_some() => Load::gear(dt,ho,time,gmin),
                 _ => Load { dc: false, a0: if rule == Rule::Trap { 2.0/dt } else { 1.0/dt }, trap: rule == Rule::Trap, time, ..Load::dc(gmin) },
             };
+            let ho = behind.unwrap_or(dt);
+            let mut ld = formula(dt,ho,time);
             if let Err(e) = self.newton(&mut xn,ld,o.itl4.max(30)) {
                 plan = None;
                 trap = false;
@@ -653,9 +704,52 @@ impl Engine {
                 if edge { afresh = true; } else { h = width*fit.clamp(0.2,0.7); }
                 continue;
             }
+            // Where the step ends on the crossing of a switch, its end is moved to
+            // the time at which the control meets the threshold. The next time to
+            // step onto stays beyond it.
+            let mut crossing = None;
+            if crosses {
+                let beyond = match plan { Some(p) => (done+1..p.legs.len()).find(|&i| !p.legs[i].moves()).map(|i| p.phase[i+1]), None => marks[next_mark..].iter().map(|m| m.0).find(|f| *f > tn && !crossings.contains(f)) }.unwrap_or(1.0);
+                for _ in 0..12 {
+                    let Some((p,q,left,near)) = self.nearest_crossing(&xn) else { break };
+                    let mut velocity = self.forcing(&xn,&formula,[dt,ho,time],[1.0,0.0,1.0]);
+                    self.load(&xn,&ld);
+                    self.solver.factor()?;
+                    self.solver.save_factor().solve(&mut velocity);
+                    let found = Crossing { control: (p,q), velocity };
+                    let shift = left/found.of(&found.velocity);
+                    if !shift.is_finite() || shift <= -0.9*dt || tn+shift/period >= beyond-10.0*hmin { break; }
+                    if left.abs() < 0.1*near || shift.abs() <= 4.0*f64::EPSILON*time {
+                        self.expect_crossing();
+                        crossing = Some(found);
+                        break;
+                    }
+                    let mut moved = xn.clone();
+                    for (x,v) in moved.iter_mut().zip(&found.velocity) { *x += shift*v; }
+                    let to = (dt+shift,tn+shift/period);
+                    let shifted = formula(to.0,ho,base+to.1*period);
+                    if self.newton(&mut moved,shifted,o.itl4.max(30)).is_err() { break; }
+                    (xn,ld,dt,tn,time,width) = (moved,shifted,to.0,to.1,base+to.1*period,width+shift/period);
+                }
+            }
+            let mut period_rhs = vec![];
+            if setup.autonomous {
+                // minus the static residual: the charge derivative of the step, which scales with 1/period
+                self.load(&xn,&Load { a0: 0.0, a2: 0.0, trap: false, ..ld });
+                let mut now = self.rhs.clone();
+                for (&(r,c),g) in self.solver.pattern.entries.iter().zip(&self.solver.values) { now[r as usize] -= g*xn[c as usize]; }
+                period_rhs.clone_from(&now);
+                if rule == Rule::Trap { for (a,b) in period_rhs.iter_mut().zip(&last_static) { *a += b; } }
+                last_static = now;
+            }
+            let mut before = [vec![],vec![]];
+            if after_crossing { before[0] = self.forcing(&xn,&formula,[dt,ho,time],if follows { [0.0,1.0,1.0] } else { [-1.0,1.0,0.0] }); }
+            if done > 1 && !fresh && run.legs[done-2].moves() { before[1] = self.forcing(&xn,&formula,[dt,ho,time],[0.0,-1.0,0.0]); }
             self.load(&xn,&ld);
             if check_time { self.check_formula_period(period)?; }
             self.accept(&xn);
+            if !self.jumps.1 { crossing = None; }
+            if crosses && crossing.is_none() { plan = None; }
             let key = ld.a0.to_bits();
             let factor = if let Some((_,f)) = factors.iter().find(|(k,_)| self.linear && *k == key) {
                 f.clone()
@@ -668,19 +762,10 @@ impl Engine {
             self.load_ac(&xn,1.0,&mut ac);
             let charge = ac.values.iter().map(|z| z.im).collect();
             let conductance = if use_trap { ac.values.iter().map(|z| z.re).collect() } else { vec![] };
-            let mut period_rhs = vec![];
-            if setup.autonomous {
-                // minus the static residual: the charge derivative of the step, which scales with 1/period
-                self.load(&xn,&Load { a0: 0.0, a2: 0.0, trap: false, ..ld });
-                let mut now = self.rhs.clone();
-                for (&(r,c),g) in self.solver.pattern.entries.iter().zip(&self.solver.values) { now[r as usize] -= g*xn[c as usize]; }
-                period_rhs.clone_from(&now);
-                if rule == Rule::Trap { for (a,b) in period_rhs.iter_mut().zip(&last_static) { *a += b; } }
-                last_static = now;
-            }
             let (alpha,beta) = match rule { Rule::Euler => (1.0/dt,0.0), Rule::Trap => (2.0/dt,0.0), Rule::Gear => (ld.a0+ld.a2,ld.a2) };
             if done == 0 { run.history = !fresh; }
-            run.legs.push(Leg { factor, rule, alpha, beta, charge, conductance, period_rhs, fresh, corner });
+            run.legs.push(Leg { factor, rule, alpha, beta, charge, conductance, period_rhs, fresh, corner, crossing, follows, before });
+            if let Some(p) = plan { drift = tn-p.phase[done+1]; }
             for i in 0..n {
                 run.peak[i] = run.peak[i].max(xn[i].abs());
                 if self.is_voltage[i] && xn[i].abs() > vmax[i] {
@@ -694,21 +779,49 @@ impl Engine {
             older = xprev.take();
             xprev = Some((std::mem::replace(&mut x,xn),dt));
             h = width*fit.clamp(0.3,2.0);
-            // (a switch that has just changed is a corner of its own)
-            edge = corner || self.jumps.1;
-            if edge && use_trap { afresh = true; } else { trap = use_trap; }
+            edge = corner;
+            // Behind a switch that has just changed the integration starts afresh:
+            // the slopes of before would be carried on, in a curve as smooth as
+            // the error estimate expects.
+            if corner && use_trap || self.jumps.1 { afresh = true; } else { trap = use_trap; }
             // Time points asked for by elements come before the next one of the plan.
-            for wanted in self.take_breakpoints() {
+            let requests = self.take_requests();
+            // (a new prediction of a crossing takes the place of the one before)
+            if run.legs[done].crossing.is_some() || requests.iter().any(|r| r.1) {
+                marks.retain(|m| m.0 <= t || m.1 || !crossings.contains(&m.0));
+                next_mark = next_mark.min(marks.len());
+                crossings.clear();
+            }
+            for (wanted,crosses) in requests {
                 let f = (wanted-base)/period;
+                // (the plan has this crossing, and will find where it is now)
+                if crosses && plan.is_some_and(|p| (done+1..p.legs.len().min(done+5)).any(|i| p.legs[i].crossing.is_some() && (p.phase[i+1]+drift-f).abs() < width)) { continue; }
                 let i = marks.partition_point(|m| m.0 < f);
                 let near = |m: Option<&(f64,bool)>| m.is_some_and(|m| (m.0-f).abs() <= 1e-9*hmax);
                 if f <= t+10.0*hmin || f >= 1.0 || near(marks.get(i)) || i > 0 && near(marks.get(i-1)) { continue; }
                 marks.insert(i,(f,false));
+                if crosses { crossings.push(f); }
                 if plan.is_some_and(|p| p.phase.get(done+2).is_some_and(|next| *next > f)) { plan = None; }
             }
         }
         run.memory[1] = self.switch_memory();
         Ok(run)
+    }
+
+    /// What a unit move of the points of a step in time adds to the right side
+    /// of its linearised equations at the solution `x`. `at` holds the step,
+    /// the step before it and the time, `rate` how each of them changes.
+    fn forcing(&mut self, x: &[f64], formula: &impl Fn(f64,f64,f64) -> Load, at: [f64;3], rate: [f64;3]) -> Vec<f64> {
+        let by = 1e-5*at[0].min(at[1]);
+        let mut side = |by: f64| {
+            let [dt,ho,time] = std::array::from_fn(|i| at[i]+by*rate[i]);
+            self.load(x,&formula(dt,ho,time));
+            let mut r = self.rhs.clone();
+            for (&(i,j),g) in self.solver.pattern.entries.iter().zip(&self.solver.values) { r[i as usize] -= g*x[j as usize]; }
+            r
+        };
+        let (ahead,back) = (side(by),side(-by));
+        ahead.iter().zip(&back).map(|(a,b)| (a-b)/(2.0*by)).collect()
     }
 
     /// One period on time steps of its own choice. Its history is kept only
@@ -1067,6 +1180,44 @@ mod tests {
     }
 
     #[test]
+    fn a_period_with_moving_switching_instants_has_the_sensitivity_of_its_differences() {
+        // A relaxation oscillation: the switch discharges the capacitor from
+        // 7 V to 3 V, at instants that depend on the start and the period.
+        let mut e = Engine::new(parse("t\nv1 a 0 10\nr1 a x 10k\nc1 x 0 10n\ns1 x 0 x 0 sw\n.model sw sw(ron=50 roff=1e12 vt=5 vh=2)\n.options reltol=1e-5\n").unwrap()).unwrap();
+        let n = e.n;
+        let k = e.unknown("v(x)").unwrap();
+        let entries = e.solver.pattern.entries.clone();
+        for method in [PssMethod::Gear,PssMethod::Trap] {
+            let setup = Setup { base: 0.0, steps: 128, method, autonomous: true, marks: sweep_marks(128,&[],&[]) };
+            let mut state = vec![0.0;n];
+            state[e.unknown("v(a)").unwrap()] = 10.0;
+            state[k] = 5.0;
+            state[e.unknown("i(v1)").unwrap()] = -5e-4;
+            let start = Start { state, prior: None, behind: None, memory: vec![false], peak: vec![0.0;n] };
+            let period = 8.5e-5;
+            let run = e.sweep(&setup,&start,period,None).unwrap();
+            assert_eq!(run.legs.iter().filter(|l| l.crossing.is_some()).count(),2);
+            let mut end = |dv: f64, dp: f64| {
+                let mut from = start.clone();
+                from.state[k] += dv;
+                let moved = e.sweep(&setup,&from,period*dp.exp(),Some(&run)).unwrap();
+                assert_eq!(moved.legs.len(),run.legs.len());
+                moved.wave.last().unwrap()[k]
+            };
+            let by = 1e-4;
+            let mut unit = vec![0.0;n];
+            unit[k] = 1.0;
+            for (differences,tangent) in [
+                ((end(by,0.0)-end(-by,0.0))/(2.0*by),run.tangent(&entries,&unit,0.0)[k]),
+                ((end(0.0,by)-end(0.0,-by))/(2.0*by),run.tangent(&entries,&vec![0.0;n],1.0)[k]),
+            ] {
+                // (the instants are found to some 1e-8 V, and the differences are of 1e-4 V)
+                assert!((differences/tangent-1.0).abs() < 1e-4,"{differences} {tangent}");
+            }
+        }
+    }
+
+    #[test]
     fn an_autonomous_cubic_conductance_sustains_the_van_der_pol_cycle() {
         let mut e = Engine::new(parse("van der Pol\nL1 x 0 1\nC1 x 0 1\nB1 x 0 i=0.1*(v(x)**3/3-v(x))\n.ic v(x)=1\n").unwrap()).unwrap();
         let r = e.pss(&PssOptions { oscillator:true, period:Some(6.3), steps:512, ..Default::default() }).unwrap();
@@ -1134,6 +1285,8 @@ impl Engine {
     pub(crate) fn phase_noise_at(&mut self, orbit:&PssResult, offsets:&[f64], method:PhaseMethod) -> Result<crate::run::Table> {
         ensure!(!offsets.is_empty() && offsets.iter().all(|f| f.is_finite() && *f>0.),"phase-noise offsets must be positive");
         let steps = orbit.x.len()-1;
+        let changes = self.switching_along(orbit.resolved.as_ref().map_or(&orbit.x,|(_,x)| x));
+        self.check_switching_instants("phase noise",&changes,None)?;
         let (sweep,period) = self.even_orbit(orbit)?;
         let wave = &sweep.wave;
         let n = self.n;

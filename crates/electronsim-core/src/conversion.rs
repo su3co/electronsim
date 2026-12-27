@@ -70,6 +70,13 @@ impl Engine {
     }
 
     pub(crate) fn conversion_at(&mut self, orbit:&PssResult, s:&Conversion) -> Result<Table> {
+        let changes=self.switching_along(orbit.resolved.as_ref().map_or(&orbit.x,|(_,x)| x));
+        let (analysis,signal)=match &s.probe {
+            Probe::Ac(name)=>("PAC",Some(name.as_str())),
+            Probe::Transfer {..}=>("PTF",None),
+            Probe::Noise {..}=>("periodic noise",None),
+        };
+        self.check_switching_instants(analysis,&changes,signal)?;
         if let Probe::Noise {out,reference,input,method,sample,flicker_band} = &s.probe && *method!=NoiseMethod::Fourier {
             return self.time_noise(orbit,s,*out,*reference,input,*sample,*method,*flicker_band);
         }
