@@ -55,10 +55,17 @@ const UNDERFLOW: f64 = 1e-290;
 /// next correction would be the square of it, below a rounding.
 const CONVERGED: f64 = 1.0 / (1u64 << 27) as f64;
 /// Solutions of a system on the device (the first, then corrections) before
-/// it is left to the CPU. Two are the rule.
-const SOLVES: usize = 16;
-/// Bytes of work space one chunk may take.
+/// it is left to the CPU. Two or three are the rule; a line that attenuates
+/// by 280 decades takes up to 17.
+const SOLVES: usize = 32;
+/// Solves in a row without progress before that. (One may bring none: an
+/// equation accepted before is pushed back over the rounding level by its
+/// neighbours, and hides from the device what is far smaller.)
+const STALLED: usize = 3;
+/// Bytes of work space one chunk may take, and systems it may have: enough
+/// to fill a GPU, and no more (the first use of the memory costs time).
 const WORK_BYTES: u64 = 1 << 29;
+const SYSTEMS: u64 = 1 << 16;
 
 /// What became of a batch's systems, for tests and for the note to the user.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -168,6 +175,8 @@ struct Progress {
     open: usize,
     worst: f64,
     largest: f64,
+    /// Solves in a row that brought none of these down.
+    stalled: usize,
     settled: bool,
     given_up: bool,
 }
@@ -192,20 +201,20 @@ impl Progress {
         for (((r, d), level), k) in r.iter_mut().zip(d.iter()).zip(level).zip(rows) {
             let ratio = if *d <= UNDERFLOW { 0.0 } else { size(*r) / d };
             // (a NaN is above every level)
-            if ratio.is_nan() || ratio > 2.0 * level {
+            if ratio.is_nan() || ratio > *level {
                 self.open += 1;
                 self.worst = if ratio.is_nan() { f64::INFINITY } else { self.worst.max(ratio) };
-            }
-            // what is left of an equation at the rounding level is noise, and would keep the
-            // residuals of others that are far smaller out of the range of the next solve
-            if converged && ratio <= *level {
+            } else if converged {
+                // what is left of an equation at the rounding level is noise, and would keep the
+                // residuals of others that are far smaller out of the range of the next solve
                 *r = Complex64::default();
             }
             self.largest = self.largest.max(size(*r) * k);
         }
         self.settled = converged && self.open == 0;
         let better = moved <= 0.5 * before.moved || self.open < before.open || self.worst <= 0.5 * before.worst || self.largest <= 0.5 * before.largest;
-        self.given_up = !self.settled && !(better && self.worst.is_finite() && self.largest.is_finite());
+        self.stalled = if better { 0 } else { before.stalled + 1 };
+        self.given_up = !self.settled && (self.stalled >= STALLED || !self.worst.is_finite() || !self.largest.is_finite());
     }
 }
 
@@ -227,10 +236,10 @@ impl Gpu {
             bail!("the factorisation ({} updates) or the batch ({systems} systems) is more than {} holds", lu.tslot.len(), self.info.name);
         }
         let scaling = Scaling::new(n, pattern, &samples[0], omegas);
-        // what rounding leaves of the residual of an equation, relative to the size of its terms
-        let mut level = vec![3.0 * ROUNDING; n];
+        // the residual at which an equation is satisfied, relative to the size of its terms
+        let mut level = vec![6.0 * ROUNDING; n];
         for (row, _) in &pattern.entries {
-            level[*row as usize] += ROUNDING;
+            level[*row as usize] += 2.0 * ROUNDING;
         }
         let gc: Vec<[f32; 4]> = samples
             .par_iter()
@@ -251,7 +260,7 @@ impl Gpu {
         if per_work > self.info.max_buffer {
             bail!("one system of {nslots} slots is more than {} holds", self.info.name);
         }
-        let most = (WORK_BYTES.min(self.info.max_buffer) / per_work).max(1).min(systems as u64) as usize;
+        let most = (WORK_BYTES.min(self.info.max_buffer) / per_work).clamp(1, SYSTEMS).min(systems as u64) as usize;
         // the CPU reads and writes the right-hand sides, the solutions and the marks where the GPU
         // has them: an Apple GPU shares its memory with the CPU
         let shared = |bytes: u64, map: wgpu::BufferUsages| self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | map, mapped_at_creation: false });

@@ -165,6 +165,43 @@ fn a_sweep_over_a_sharp_resonance_keeps_its_digits_on_the_gpu() {
     }
 }
 
+/// A line of 2000 RC sections attenuates by up to 270 decades, far beyond
+/// the range of single precision: every node voltage above 1e-280 holds the
+/// closed form, `V(k) = (exp(-g k) + exp(-g (2 n + 1 - k))) / (1 + exp(-g (2 n + 1)))`
+/// with `2 cosh g = 2 + j w R C`, and no system is left to the CPU.
+#[test]
+fn the_far_end_of_an_attenuating_line_is_solved_on_the_gpu() {
+    let n = 2000;
+    let mut net = String::from("line\nV1 n0 0 dc 0 ac 1\n");
+    for k in 1..=n {
+        net += &format!("R{k} n{} n{k} 100\nC{k} n{k} 0 1p\n", k - 1);
+    }
+    let (e, ss) = equations(&net);
+    let omegas: Vec<f64> = (0..500).map(|k| 4e6 * (k + 1) as f64).collect();
+    let pattern = e.solver.pattern.clone();
+    let (lu, _) = Lu::analyze(&pattern, &ss.values(omegas[250]), &|i| format!("x{i}")).unwrap();
+    let nodes: Vec<usize> = (0..=n).map(|k| e.unknown(&format!("v(n{k})")).unwrap()).collect();
+    for (arithmetic, dev) in gpus() {
+        let got = dev.solve(&lu, &pattern, std::slice::from_ref(&ss), &omegas, &nodes).unwrap();
+        let (mut worst, mut least) = (0.0f64, 1.0f64);
+        for (w, x) in omegas.iter().zip(&got[0]) {
+            let x = x.as_ref().unwrap_or_else(|| panic!("{arithmetic}: the system at {w:e} rad/s was left to the CPU"));
+            let zy = Complex64::new(0.0, w * 1e-10);
+            let u = zy / 2.0 + (zy * (1.0 + zy / 4.0)).sqrt();
+            let g = Complex64::new(0.5 * (u.norm_sqr() + 2.0 * u.re).ln_1p(), u.im.atan2(1.0 + u.re));
+            let whole = (2 * n + 1) as f64;
+            for (k, x) in x.iter().enumerate() {
+                let v = ((-g * k as f64).exp() + (-g * (whole - k as f64)).exp()) / (1.0 + (-g * whole).exp());
+                if v.norm() > 1e-280 {
+                    (worst, least) = (worst.max((x - v).norm() / v.norm()), least.min(v.norm()));
+                }
+            }
+        }
+        eprintln!("{arithmetic}: line of {n} sections down to {least:.0e} V: the GPU is {worst:.1e} of each voltage from the closed form");
+        assert!(worst < 1e-10 && least < 1e-250, "{arithmetic}: {worst:.1e}, {least:.0e} V");
+    }
+}
+
 #[test]
 fn a_batch_of_samples_equals_the_cpu_and_reports_failed_pivots() {
     for (arithmetic, dev) in gpus() {
