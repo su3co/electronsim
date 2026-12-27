@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Formulas of B, E and G sources follow ngspice 45.2 and its manual (5.1) in four places where they did not. `pwr(x, y)` is `|x| ** y` with the sign of `x` (it was `|x| ** y`: for a negative `x` the sign changes). `pwl(x, ...)` continues its first and its last segment outside its points (it kept the end values, which `table` still does). `u(0)` is 0.5 (it was 0). `hertz` gives a warning: it is read as 0, also in an AC analysis.
+
+- New in formulas: `u2`, `asinh`, `acosh`, `atanh`, and `tc1 = ` and `tc2 = ` after the formula of a B source. A capacitor may be given by its charge, `C1 a b q = '...'`. A capacitance or an inductance that is a formula of voltages or currents is refused with a message that says what to write; before, the message was "unknown parameter" with the name of a node.
+
+- The message for parameters that are defined by each other calls it a circular definition.
+
 - A line of the Spectre netlist language (`simulator lang=spectre`, `parameters ...`, `R1 (in out) resistor r=1k`, `tran1 tran stop=10n`) is refused with a message that names the language and what shows it; before, the message was that of a SPICE element with something missing ("too few fields", "element type 'p' is not supported"). `simulator lang=spice` is passed over, so that the SPICE part of a file written for Spectre is read.
 
 - `.temp`, `.options temp=` and `.options tnom=` at or below absolute zero (-273.15 C) are refused. Before, `.temp -300` was taken and a resistor with a temperature coefficient was computed at -26.85 K.
@@ -30,7 +36,7 @@
 
 - Two elements of one name are an error that names both lines; before, both were put in the circuit without a message. Of two `.model` cards or two `.subckt` definitions of one name, the first is now used, as in ngspice, with a warning that names both lines; before, the last one was used without a message.
 
-- Expressions are evaluated as ngspice evaluates them in three places where they were not. A chain of powers goes from the left: `2**3**2` is 64 in values, parameters and formulas (it was 512). `pwr(x, y)` is `|x| ** y` in a value or a parameter as it was in a formula (it was `x ** y` there). `x ** y` with a negative `x` and a `y` that is not a whole number is `|x| ** y` in a value (it had no value). `db(x)` now carries the sign of `x`, as HSPICE defines it; for a positive `x` nothing changes.
+- Expressions are evaluated as ngspice evaluates them in three places where they were not. A chain of powers goes from the left: `2**3**2` is 64 in values, parameters and formulas (it was 512). `pwr(x, y)` is `|x| ** y` in a value or a parameter (it was `x ** y`). `x ** y` with a negative `x` and a `y` that is not a whole number is `|x| ** y` in a value (it had no value). `db(x)` now carries the sign of `x`, as HSPICE defines it; for a positive `x` nothing changes.
 
 - New in expressions: the integer division `\`, `<>`, `nint`, `asinh`, `acosh`, `atanh`, `sign(x, y)`, `def(name)`, `ternary_fcn`, `limit(nominal, variation)`, an exponent written with `d` (`1d3`, `2.5D-1`), and the micro sign (`1µ`).
 

@@ -76,7 +76,7 @@ struct NotesKept {
 }
 
 impl Notes {
-    fn add(&self, kind: &'static str, text: impl FnOnce() -> String) {
+    pub(crate) fn add(&self, kind: &'static str, text: impl FnOnce() -> String) {
         let mut n = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if !n.kinds.contains(&kind) {
             n.kinds.push(kind);

@@ -1140,7 +1140,7 @@ fn resolve_params(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String,
             }
             let l = rest.iter().find(|(k, ..)| *k == chain[0]).unwrap().2;
             *here = (l.file, l.no);
-            bail!(".param {}: the parameters are defined by each other ({})", chain[0], chain.join(" needs "));
+            bail!(".param {}: a circular definition, the parameters are defined by each other ({})", chain[0], chain.join(" needs "));
         }
         todo = rest;
     }
@@ -1675,6 +1675,20 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     ignored.extend(pos.iter().skip(4).cloned());
                     break 'element;
                 }
+                // a capacitor given by its charge (`C1 a b q = '1n * v(a, b)'`): the charge of a behavioural source
+                if let Some(q) = pair("q").filter(|_| kind == 'c' && pos.len() == 3) {
+                    let m = mult * match pair("m") {
+                        Some(x) => value(&x, scope).with_context(|| line.to_string())?,
+                        None => 1.0,
+                    };
+                    let q = q.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).or_else(|| q.strip_prefix('{').and_then(|t| t.strip_suffix('}'))).unwrap_or(&q);
+                    let prog = formula(&times_formula(m, q), scope, prefix, map, ctx, line)?;
+                    let d = ctx.circuit.add(&name, Kind::Behav { p: a, n: b, mode: BMode::Charge, prog });
+                    if mult != 1.0 {
+                        ctx.multiplied.push((d, mult));
+                    }
+                    break 'element;
+                }
                 let raw = pos.get(3).cloned().or_else(|| pair(&key)).or_else(|| pair("value")).ok_or_else(|| anyhow!("{line}: value missing"))?;
                 // a resistance that is a formula of voltages or currents of the circuit (`r = '1k * (1 + v(a, b))'`):
                 // the current v / r of a behavioural source
@@ -1696,6 +1710,12 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     }
                     ignored.extend(pos.iter().skip(4).cloned());
                     break 'element;
+                }
+                if probes(inner) {
+                    if kind == 'c' {
+                        bail!("{line}: a capacitance that is a formula of voltages or currents is not read; give the charge instead (the integral of the capacitance over the voltage): {head} {} {} q = '...', or a B source with Q = ...", pos[1], pos[2]);
+                    }
+                    bail!("{line}: an inductance that is a formula of voltages or currents is not read (a formula can give a voltage, a current or a charge, not a flux)");
                 }
                 let v = value(&raw, scope).with_context(|| line.to_string())?;
                 ignored.extend(pos.iter().skip(4).cloned());
@@ -1805,6 +1825,25 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     "q" => BMode::Charge,
                     other => bail!("{line}: a B source takes V = ..., I = ... or Q = ..., not {other:?} = ..."),
                 };
+                // `tc1 = ` and `tc2 = ` after the formula: its value times 1 + tc1 (T - Tnom) + tc2 (T - Tnom)^2
+                let mut text = text.trim().to_string();
+                let mut tc = [None, None];
+                while let Some(eq) = text.rfind('=') {
+                    let before = text[..eq].trim_end();
+                    let at = before.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |k| k + 1);
+                    let which = match &before[at..] {
+                        "tc1" => 0,
+                        "tc2" => 1,
+                        _ => break,
+                    };
+                    tc[which] = Some(value(text[eq + 1..].trim(), scope).with_context(|| line.to_string())?);
+                    text.truncate(at);
+                }
+                if tc.iter().any(|t| t.is_some()) {
+                    let (tc1, tc2, tnom) = (tc[0].unwrap_or(0.0), tc[1].unwrap_or(0.0), ctx.circuit.options.tnom);
+                    text = format!("({text})*(1+({tc1:e})*(temper-({tnom:e}))+({tc2:e})*(temper-({tnom:e}))*(temper-({tnom:e})))");
+                }
+                let text = text.as_str();
                 // (a current or a charge is taken as many times as the block stands in parallel)
                 let prog = match mode {
                     BMode::Voltage => formula(text, scope, prefix, map, ctx, line)?,
@@ -3065,10 +3104,11 @@ S10 d2 0 ctl 0 swx
         assert!(e.starts_with("line 3: ") && e.ends_with("the parameter q is NaN"), "{e}");
         // a parameter without a value that nothing uses does no harm (ngspice 45.2 runs such a netlist)
         assert!(parse("t\n.param unused='sqrt(-4)'\nV1 b 0 1\nR1 b 0 1k\n").is_ok());
-        // pwr is |x| ** y in a value as in a formula (ngspice 45.2: pwr(-8, 1) = 8 in both)
+        // ngspice 45.2: pwr(-8, 1) is 8 in a value or a parameter (|x| ** y) and -8 in the formula of a B source
+        // (the power of the magnitude with the sign of x: `B1 c 0 v=100+pwr(v(a),1)` gives 92)
         let c = parse("t\n.param m8=-8\nI1 0 b 1\nR1 b 0 '100+pwr(m8,1)'\n").unwrap();
         assert_eq!(resistance(&c, "r1"), 108.0);
-        assert!((op_value("t\nV1 a 0 -8\nB1 c 0 v=100+pwr(v(a),1)\nR1 c 0 1k\n", "v(c)") - 108.0).abs() < 1e-9);
+        assert!((op_value("t\nV1 a 0 -8\nB1 c 0 v=100+pwr(v(a),1)\nR1 c 0 1k\n", "v(c)") - 92.0).abs() < 1e-9);
     }
 
     #[test]
@@ -3086,7 +3126,7 @@ S10 d2 0 ctl 0 swx
         assert!(e.starts_with("line 3: .param b: unknown parameter \"nosuch\""), "{e}");
         // parameters defined by each other
         let e = msg("t\n.param a=b+1\n.param b=c*2\n.param c=a\nV1 1 0 {a}\nR1 1 0 1k\n");
-        assert!(e.starts_with("line 2: .param a: the parameters are defined by each other (a needs b needs c needs a)"), "{e}");
+        assert!(e.starts_with("line 2: .param a: a circular definition, the parameters are defined by each other (a needs b needs c needs a)"), "{e}");
         // in an included file
         let f = Folder::new("param-error", &[("p.inc", "* parameters\n.param ok=1\n.param bad='2*(ok'\n")]);
         let e = f.parse("t\n.include p.inc\nV1 1 0 {ok}\nR1 1 0 1k\n").unwrap_err().to_string();
@@ -3132,6 +3172,54 @@ S10 d2 0 ctl 0 swx
             assert!(e.starts_with("line 4: ") && e.contains("absolute zero (-273.15 C)"), "{e}");
         }
         assert_eq!(parse("t\nI1 0 a 1m\nR1 a 0 1k\n.temp -272.15\n").unwrap().options.temp, -272.15);
+    }
+
+    #[test]
+    fn formulas_of_behavioural_sources_as_ngspice_evaluates_them() {
+        // ngspice 45.2 (`ngspice -b`, `op`, `print v(n)`) at 127 C with Vin = 1.975 V, Vm = -1.975 V, Vz = 0 V.
+        // Its manual: 5.1.4, pwl has "no limits outside of the tabulated x values"; 5.1.1, pwr(x, y) is
+        // -pow(-x, y) for x < 0, u(0) is 0.5, u2 is x between 0 and 1; 5.1, tc1 and tc2 scale the value
+        let head = "t\nVin in 0 1.975\nVm m 0 -1.975\nVz z 0 0\nR1 n 0 1k\n.options temp=127\n";
+        for (formula, ngspice) in [
+            ("pwl(v(in), -1,-1, 0,0, 0.5,1, 1,3)", 6.9),
+            ("pwl(v(m), -1,-1, 0,0, 0.5,1, 1,3)", -1.975),
+            ("pwl(v(in)/4, -1,-1, 0,0, 0.5,1, 1,3)", 0.9875),
+            ("pwr(v(m), 1.5)", -2.77556),
+            ("pwr(v(in), 1.5)", 2.77556),
+            ("u2(v(in)) + 10*u2(v(m)) + 100*u2(v(in)/4)", 50.375),
+            ("asinh(v(in)) + atanh(v(in)/3) + acosh(2 + v(in)*v(in))", 4.683212),
+            ("u(v(z)) + 10*u(v(in)) + 100*u(v(m))", 10.5),
+            ("v(in) tc1=0.01 tc2=1e-4", 5.925),
+            ("v(in) tc2=1e-4", 3.95),
+        ] {
+            let v = op_value(&format!("{head}B1 n 0 v = {formula}\n"), "v(n)");
+            assert!((v - ngspice).abs() <= 5e-6 * ngspice.abs(), "{formula}: {v}, ngspice {ngspice}");
+        }
+        // `table` keeps its end values outside its points (the TABLE of PSpice and of an E source)
+        assert_eq!(op_value(&format!("{head}B1 n 0 v = table(v(in), -1,-1, 0,0, 0.5,1, 1,3)\n"), "v(n)"), 3.0);
+        // the frequency of an AC analysis is not given to a formula: a warning says so
+        let c = parse(&format!("{head}B1 n 0 v = v(in)*hertz/1k\n")).unwrap();
+        assert!(c.warnings.len() == 1 && c.warnings[0].starts_with("line 7: hertz is read as 0 in a formula"), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn a_capacitor_given_by_its_charge() {
+        // ngspice manual 3.3.9: `Cxxx n+ n- q = 'expression'`. With q = C v it is the capacitor C: 1 kOhm and
+        // 1 uF charge to 1 - exp(-t / 1 ms) of a 1 V step
+        let net = |c: &str| format!("t\nV1 in 0 pulse(0 1 0 1n 1n 1 2)\nR1 in x 1k\n{c}\n.tran 10u 3m\n");
+        let at = [0.5e-3, 1e-3, 2e-3];
+        let v = tran_values(&net("C1 x 0 q='1u*v(x)'"), "v(x)", &at);
+        for (v, t) in v.iter().zip(at) {
+            assert!((v - (1.0 - (-t / 1e-3f64).exp())).abs() < 2e-3, "{v} at {t}");
+        }
+        // two in parallel by `m`
+        let v2 = tran_values(&net("C1 x 0 q='0.5u*v(x)' m=2"), "v(x)", &at);
+        assert!(v.iter().zip(&v2).all(|(a, b)| (a - b).abs() < 1e-9), "{v:?} {v2:?}");
+        // a capacitance or an inductance that depends on the circuit is not read, and the message says what to write
+        let e = parse("t\nV1 in 0 1\nR1 in x 1k\nC1 x 0 C='1n*(1 + v(x)*v(x))'\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 4: ") && e.contains("a capacitance that is a formula of voltages or currents is not read; give the charge instead") && e.contains("c1 x 0 q = '...'"), "{e}");
+        let e = parse("t\nVs in 0 1\nL1 in x L='1m*(1 + i(Vs)*i(Vs))'\nR1 x 0 1k\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 3: ") && e.contains("an inductance that is a formula of voltages or currents is not read"), "{e}");
     }
 
     #[test]

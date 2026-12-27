@@ -33,7 +33,8 @@ integer division (`7\2` is 3), `log` the natural logarithm, and `nint`
 rounds a half to the even number. `x ** y` is the power of the signed `x`
 when `y` is a whole number and `|x| ** y` otherwise (ngspice takes `|x|`
 in both cases, so `(-2)**3` is -8 here and 8 there); `pow(x, y)` is the
-power function of the C library and `pwr(x, y)` is `|x| ** y`. Three
+power function of the C library and `pwr(x, y)` is `|x| ** y` (in the
+formula of a source it has the sign of `x`: ngspice has both). Three
 functions are HSPICE's: `sign(x, y)` is `|x|` with the sign of `y`, `db(x)`
 is 20 log10 `|x|` with the sign of `x`, and `def(name)` is 1 when a
 parameter of that name is defined. Where HSPICE gives a function another
@@ -131,17 +132,30 @@ B3 n 0 Q = 1p*v(n) + 0.2p*v(n)**3
 Operators: `+ - * / %`, `\` (integer division), `**` or `^`, comparisons,
 `&&`, `||`, `!` and `c ? a : b`; a chain of powers goes from the left, as
 everywhere (`2**3**2` is 64). Functions: `abs sqrt exp ln log log10 sin cos
-tan asin acos atan atan2 sinh cosh tanh floor ceil int nint sgn sign u uramp
-db pow pwr pwrs min max limit if table def`. `ln` and `log` are the natural
-logarithm. `x ** y` with an integer `y` is the power of the signed `x`;
-`pwr(x, y)` is `|x| ** y` and `pwrs` keeps the sign of `x`. `sign(x, y)` is
-`|x|` with the sign of `y`, and `db(x)` carries the sign of `x`. The derivatives Newton needs are exact (each formula
-is differentiated when it is read), and `exp` continues linearly above an
-argument of 100 so that a poor iterate cannot overflow.
+tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh floor ceil int
+nint sgn sign u u2 stp uramp db pow pwr pwrs min max limit if table pwl
+def`. `ln` and `log` are the natural logarithm. `x ** y` with an integer `y`
+is the power of the signed `x`. The functions have the values ngspice gives
+them in a B source: `pwr(x, y)` is `|x| ** y` with the sign of `x` (as
+`pwrs`), `u(x)` is 1 above zero, 0 below and 0.5 at zero (`stp` is 0 there),
+`u2(x)` is `x` kept between 0 and 1, and `pwl(x, x1, y1, x2, y2, ...)`
+continues its first and its last segment outside its points, while `table`
+with the same arguments keeps the end values. `sign(x, y)` is `|x|` with the
+sign of `y`, and `db(x)` carries the sign of `x`. The derivatives Newton
+needs are exact (each formula is differentiated when it is read), and `exp`
+continues linearly above an argument of 100 so that a poor iterate cannot
+overflow.
+
+`tc1 = ` and `tc2 = ` after the formula of a B source multiply its value by
+1 + tc1 (T - Tnom) + tc2 (T - Tnom)^2. `hertz` is read as 0, with a warning:
+the frequency of an AC analysis is not given to formulas.
 
 `Q = ...` gives the charge of a nonlinear capacitor; the simulator takes its
-time derivative. Time derivatives and integrals inside a formula (`ddt`,
-`idt`) are not supported.
+time derivative. A capacitor may be written the same way, `C1 a b q =
+'1p*v(a, b) + 0.2p*v(a, b)**3'`. A capacitance or an inductance that is
+itself a formula of voltages or currents (`C1 a b c = '...v(a, b)...'`) is
+not read: give the charge. Time derivatives and integrals inside a formula
+(`ddt`, `idt`) are not supported.
 
 ### Transmission lines and S-parameter blocks
 
@@ -296,7 +310,7 @@ included file. Text given to `Circuit(...)` without a title counts its own
 lines.
 
 An error in a `.param` line is reported at that line, also when another
-parameter uses it; parameters that are defined by each other are named.
+parameter uses it; parameters that are defined by each other (a circular definition) are named.
 
 A netlist that cannot be solved says why. A node with no DC path to ground
 gives

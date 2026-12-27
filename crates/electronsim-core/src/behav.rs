@@ -97,6 +97,13 @@ enum Un {
     Db,
     /// the nearest whole number, a half to the even one
     Nint,
+    Asinh,
+    Acosh,
+    Atanh,
+    /// `u(x)` of ngspice: 1 for a positive argument, 0 for a negative one, a half at zero
+    Unit,
+    /// `u2(x)` of ngspice: the argument kept between 0 and 1
+    Unit2,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -113,6 +120,8 @@ enum Op {
     Limit(u32, u32, u32),
     /// Piecewise-linear table of `x`, constant outside its range.
     Table(u32, Vec<(f64, f64)>),
+    /// Piecewise-linear function of `x`: its first and last segments go on outside its range.
+    Pwl(u32, Vec<(f64, f64)>),
 }
 
 /// A compiled expression.
@@ -178,6 +187,7 @@ impl Program {
                     val[*a as usize].clamp(l, h)
                 }
                 Op::Table(a, pts) => table(pts, val[*a as usize]).0,
+                Op::Pwl(a, pts) => pwl(pts, val[*a as usize]).0,
             };
         }
         grad.iter_mut().for_each(|g| *g = 0.0);
@@ -214,6 +224,7 @@ impl Program {
                     adj[j as usize] += a;
                 }
                 Op::Table(v, pts) => adj[*v as usize] += a * table(pts, val[*v as usize]).1,
+                Op::Pwl(v, pts) => adj[*v as usize] += a * pwl(pts, val[*v as usize]).1,
             }
         }
         val[n - 1]
@@ -268,8 +279,24 @@ fn un_value(u: Un, x: f64) -> f64 {
         // (with the sign of the argument, as HSPICE defines it)
         Un::Db => 20.0 * x.abs().max(TINY).log10() * if x < 0.0 { -1.0 } else { 1.0 },
         Un::Nint => x.round_ties_even(),
+        Un::Asinh => x.asinh(),
+        Un::Acosh => x.max(1.0).acosh(),
+        Un::Atanh => x.clamp(-ATANH_MAX, ATANH_MAX).atanh(),
+        Un::Unit => {
+            if x > 0.0 {
+                1.0
+            } else if x < 0.0 {
+                0.0
+            } else {
+                0.5
+            }
+        }
+        Un::Unit2 => x.clamp(0.0, 1.0),
     }
 }
+
+/// The largest argument of `atanh` (the function has no value at 1).
+const ATANH_MAX: f64 = 1.0 - 1e-15;
 
 /// Derivative of a unary operation at `x`, whose value is `y`.
 fn un_slope(u: Un, x: f64, y: f64) -> f64 {
@@ -315,7 +342,23 @@ fn un_slope(u: Un, x: f64, y: f64) -> f64 {
         Un::Tanh => 1.0 - y * y,
         Un::Ramp => (x > 0.0) as u8 as f64,
         Un::Db => 20.0 / (nonzero(x).abs() * std::f64::consts::LN_10),
-        Un::Not | Un::Floor | Un::Ceil | Un::Trunc | Un::Sgn | Un::Step | Un::Nint => 0.0,
+        Un::Asinh => 1.0 / (1.0 + x * x).sqrt(),
+        Un::Acosh => {
+            if x > 1.0 {
+                1.0 / (x * x - 1.0).sqrt()
+            } else {
+                0.0
+            }
+        }
+        Un::Atanh => {
+            if x.abs() < ATANH_MAX {
+                1.0 / (1.0 - x * x)
+            } else {
+                0.0
+            }
+        }
+        Un::Unit2 => (x > 0.0 && x < 1.0) as u8 as f64,
+        Un::Not | Un::Floor | Un::Ceil | Un::Trunc | Un::Sgn | Un::Step | Un::Nint | Un::Unit => 0.0,
     }
 }
 
@@ -416,6 +459,23 @@ fn table(pts: &[(f64, f64)], x: f64) -> (f64, f64) {
         }
     }
     (pts[pts.len() - 1].1, 0.0)
+}
+
+/// A piecewise-linear function and its slope: as [`table`] between the first and the last point, and
+/// the first and the last segment continued outside.
+fn pwl(pts: &[(f64, f64)], x: f64) -> (f64, f64) {
+    if pts.len() < 2 {
+        return table(pts, x);
+    }
+    let (a, b) = if x <= pts[0].0 {
+        (pts[0], pts[1])
+    } else if x >= pts[pts.len() - 1].0 {
+        (pts[pts.len() - 2], pts[pts.len() - 1])
+    } else {
+        return table(pts, x);
+    };
+    let s = (b.1 - a.1) / (b.0 - a.0);
+    (a.1 + s * (x - a.0), s)
 }
 
 /// Replace every `v(...)` and `i(...)` of `src` by a placeholder name and
@@ -713,7 +773,10 @@ impl Compiler<'_> {
                 Ok(match name.as_str() {
                     "time" => self.push(Op::Time),
                     "temper" | "temp" => self.push(Op::Temp),
-                    "hertz" => self.push(Op::Const(0.0)),
+                    "hertz" => {
+                        self.scope.notes.add("hertz", || "hertz is read as 0 in a formula: the frequency of an AC analysis is not given to formulas, which have their value of the operating point at every frequency".into());
+                        self.push(Op::Const(0.0))
+                    }
                     "pi" => self.push(Op::Const(std::f64::consts::PI)),
                     "e" => self.push(Op::Const(std::f64::consts::E)),
                     "boltz" => self.push(Op::Const(1.380649e-23)),
@@ -774,8 +837,13 @@ impl Compiler<'_> {
             "int" => un(Un::Trunc),
             "nint" => un(Un::Nint),
             "sgn" | "sign" => un(Un::Sgn),
-            "u" | "stp" => un(Un::Step),
+            "stp" => un(Un::Step),
+            "u" => un(Un::Unit),
+            "u2" => un(Un::Unit2),
             "uramp" => un(Un::Ramp),
+            "asinh" => un(Un::Asinh),
+            "acosh" => un(Un::Acosh),
+            "atanh" => un(Un::Atanh),
             "db" => un(Un::Db),
             _ => None,
         };
@@ -785,8 +853,8 @@ impl Compiler<'_> {
         }
         let two = match name {
             "pow" => Some(Bin::Pow),
-            "pwr" => Some(Bin::Pwr),
-            "pwrs" => Some(Bin::Pwrs),
+            // (of ngspice in a formula: the power of the magnitude with the sign of the base)
+            "pwr" | "pwrs" => Some(Bin::Pwrs),
             "atan2" => Some(Bin::Atan2),
             _ => None,
         };
@@ -825,7 +893,8 @@ impl Compiler<'_> {
                 if pts.windows(2).any(|w| w[1].0 <= w[0].0) {
                     bail!("the abscissae of {name}() must increase in {src:?}");
                 }
-                Ok(self.push(Op::Table(a[0], pts)))
+                // (`pwl` of ngspice is not limited outside its points; `table` is)
+                Ok(self.push(if name == "pwl" { Op::Pwl(a[0], pts) } else { Op::Table(a[0], pts) }))
             }
             "ddt" | "idt" | "sdt" => bail!("{name}() is not supported in a formula: a charge is written `Q = ...` on a B source and integrated by the simulator ({src:?})"),
             _ => bail!("unknown function {name}() in expression {src:?}"),
@@ -958,7 +1027,7 @@ mod tests {
         assert!((check("v(a) > 1 ? v(a)*v(a) : 2*v(a) - 1", &[1.5]) - 2.25).abs() < 1e-12);
         assert!((check("limit(v(a), -1, 1) + min(v(b), 3) + max(v(b), v(a))", &[0.4, 2.0]) - (0.4 + 2.0 + 2.0)).abs() < 1e-12);
         assert!((check("table(v(a), 0, 0, 1, 2, 3, 3)", &[2.0]) - 2.5).abs() < 1e-12);
-        assert!((check("pwr(v(a), 1.5) + pwrs(v(a), 2) + sqrt(v(b)) + ln(v(b)) + atan2(v(a), v(b))", &[-2.0, 4.0]) - (2f64.powf(1.5) - 4.0 + 2.0 + 4f64.ln() + (-2f64).atan2(4.0))).abs() < 1e-12);
+        assert!((check("pwr(v(a), 1.5) + pwrs(v(a), 2) + sqrt(v(b)) + ln(v(b)) + atan2(v(a), v(b))", &[-2.0, 4.0]) - (-(2f64.powf(1.5)) - 4.0 + 2.0 + 4f64.ln() + (-2f64).atan2(4.0))).abs() < 1e-12);
         assert!((check("sin(6.283185307179586*1k*time)*v(a)", &[2.0]) - (6.283185307179586e3 * 0.3f64).sin() * 2.0).abs() < 1e-9);
         check("tanh(v(a)) + cosh(v(a)) - sinh(v(a)) + tan(v(a)) + asin(v(a)) + acos(v(a)) + atan(v(a)) + abs(v(a)) + uramp(v(a)) + db(v(a))", &[0.4]);
     }
