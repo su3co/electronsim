@@ -129,6 +129,17 @@ def test_a_bar_with_one_end_free_warms_and_cools_with_its_time_constant():
     assert .6 < abs(slow.probe_response["tip"][1])/slow.rise[0, -1] < .8
 
 
+def test_a_run_from_given_temperatures_starts_with_their_voltage():
+    s = -200e-6
+    b = bar(te.Material("warm", 30., 1.66e6, 1e5, s), length=100e-6, cells=20)
+    b.terminal("minus", (0., 0., 0., 2e-6), voltage=0.).terminal("plus", (100e-6, 100e-6, 0., 2e-6)).probe("tip", 100e-6, 0.)
+    start = np.full(b.solve().rise.shape, 310.)
+    start[:, 0] = 300.
+    out = b.solve(times=np.linspace(0., 1e-5, 6), scale=np.zeros(6), substeps=20, initial=start)
+    assert out.probes["tip"][0] == pytest.approx(10., rel=1e-6)
+    assert out.voltage["plus"] == pytest.approx(-s*out.probes["tip"], rel=1e-8)
+
+
 def test_exchange_and_radiation_carry_the_heat_of_a_floating_film():
     s = te.Sheet([0., 1e-4], [0., 1e-4])
     s.film(GLASS, 1e-6).absorb(power=1e-6).exchange(40.).radiate(1.6)

@@ -355,9 +355,9 @@ impl<'a> Problem<'a> {
         }
         let mut referenced = vec![false; ne];
         let mut fed = vec![0.; ne];
-        for k in 0..ne {
+        for (k, d) in drive.iter().enumerate() {
             let r = find(&mut root, k);
-            match drive[k] {
+            match *d {
                 Drive::Voltage(_) | Drive::Load(_) => referenced[r] = true,
                 Drive::Current(i) => fed[r] += i,
                 Drive::Gauge => {}
@@ -685,13 +685,14 @@ pub fn run(net: &Network) -> Result<Solution> {
                 for (p, &node) in history.probes.iter_mut().zip(&net.probes) { p.push(state.rise[node].unwrap()); }
                 history.balance.push(state.balance.clone());
             };
-            // the potentials that belong to the first temperatures: a step of no length would do, the steady
-            // equations without storage do not; so the first record is the steady state or the given start
-            let mut first = steady.clone();
-            if net.initial.is_some() {
-                for i in 0..net.nodes { if let Some(r) = first.rise[i].as_mut() { *r = problem.rise(&x, i); } }
-                first.temperature = first.rise.iter().map(|r| r.map(|r| r + net.bath)).collect();
-            }
+            // given temperatures come with potentials and flows of their own: those of a step so short that no heat moves
+            let first = if net.initial.is_some() {
+                let a0 = 1e7 * t.substeps as f64 / (t.times[1] - t.times[0]);
+                let rest: Vec<f64> = x[..nt].iter().map(|r| -r * a0).collect();
+                let mut start = x.clone();
+                let (e, iterations) = problem.solve(&mut start, scale, Some(&Step { a0, rest: &rest }), false).context("the potentials at the initial temperatures")?;
+                problem.state(&start, &e, iterations)?
+            } else { steady.clone() };
             record(&mut history, &first);
             let mut previous: Option<(Vec<f64>, f64)> = None;
             let mut rest = vec![0.; nt];
@@ -961,7 +962,7 @@ mod tests {
         }
         // F_0 has a closed form, ln(1 + e^eta); F_1/2 is the device solver's own
         for eta in [-5., 0., 3., 40.] {
-            assert!((fermi_integral(0., eta) / (eta as f64).exp().ln_1p() - 1.).abs() < 1e-10);
+            assert!((fermi_integral(0., eta) / f64::exp(eta).ln_1p() - 1.).abs() < 1e-10);
             let half = crate::stats::fermi_half(eta).0 * std::f64::consts::PI.sqrt() / 2.;
             assert!((fermi_integral(0.5, eta) / half - 1.).abs() < 1e-8);
         }
@@ -1117,6 +1118,28 @@ mod tests {
         let grid = tau * (1. + (std::f64::consts::PI / cells as f64).powi(2) / 12.);
         assert!((fitted / grid - 1.).abs() < 2e-4, "{fitted} {grid} {tau}");
         assert!((out.probes[0][20] / (-1f64).exp() - 1.).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_first_record_belongs_to_the_given_temperatures() {
+        // a bar that starts with a linear profile: its open voltage is -S times the rise of the free
+        // end at once, and the heat that leaves it at the start comes out of its own capacity
+        let (cells, s, kappa, area, length) = (20, -2e-4, 30., 1e-10, 1e-4);
+        let mut net = network(vec![constant(kappa, 1.66e6, 1e5, s)], cells + 1);
+        bar(&mut net, 0, cells, 0, area, length);
+        let dx = length / cells as f64;
+        for k in 0..=cells { net.capacity.push((k, 0, area * dx * if k == 0 || k == cells { 0.5 } else { 1. })); }
+        net.fixed = vec![(0, 300.)];
+        net.terminals = vec![terminal("cold", 0, Some(0.), None), terminal("free", cells, None, None)];
+        net.initial = Some((0..=cells).map(|k| 300. + 10. * k as f64 / cells as f64).collect());
+        net.transient = Some(Transient { times: vec![0., 1e-7, 2e-7], scale: vec![0.; 3], substeps: 4 });
+        net.probes = vec![cells];
+        let out = run(&net).unwrap().transient.unwrap();
+        assert!((out.probes[0][0] / 10. - 1.).abs() < 1e-6, "{}", out.probes[0][0]);
+        for (v, r) in out.voltage["free"].iter().zip(&out.probes[0]) { assert!((v / (-s * r) - 1.).abs() < 1e-9, "{v} {r}"); }
+        let flow = kappa * area * 10. / length;
+        let b = &out.balance[0];
+        assert!((b.fixed / flow - 1.).abs() < 1e-5 && (b.stored / -flow - 1.).abs() < 1e-5, "{b:?} {flow}");
     }
 
     #[test]
