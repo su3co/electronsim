@@ -54,11 +54,11 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Resistor | `Rname n1 n2 value [tc1=..] [tc2=..]`; the value may be a formula of voltages and currents of the circuit (`r = '1k * (1 + 0.1 * v(a, b))'`) |
 | Capacitor | `Cname n1 n2 value [ic=..] [tc1=..] [tc2=..]`, or from its geometry and a model: `Cname n1 n2 model l=.. w=.. [m=..]` with `.model name c (cj=.. cjsw=..)` (area times `cj`, perimeter times `cjsw`) |
 | Inductor | `Lname n1 n2 value [ic=..]` |
-| Coupling | `Kname L1 L2 k` |
+| Coupling | `Kname L1 L2 k` (two inductors, linear: a line that names a core model is refused) |
 | Voltage source | `Vname n+ n- [dc] value [ac mag [phase]] [waveform] [portnum N [z0 R]]` (with `portnum`: an RF port, the source behind `z0`) |
 | Current source | `Iname n+ n- ... [m=..]` (current flows from n+ through the source to n-) |
-| Voltage-controlled voltage source | `Ename n+ n- nc+ nc- gain` |
-| Voltage-controlled current source | `Gname n+ n- nc+ nc- gm` |
+| Voltage-controlled voltage source | `Ename n+ n- nc+ nc- gain [min=..] [max=..]` (the output kept between two values; the word `vcvs` may stand before the controlling nodes, as HSPICE writes it) |
+| Voltage-controlled current source | `Gname n+ n- nc+ nc- gm [min=..] [max=..]` (also with the word `vccs`) |
 | Current-controlled current source | `Fname n+ n- Vname gain` |
 | Current-controlled voltage source | `Hname n+ n- Vname r` |
 | Diode | `Dname anode cathode model [area] [pj=..] [m=..] [off]` (`pj`: the perimeter of the junction, for the side-wall terms; `off`: the search for the operating point starts with no voltage across it) |
@@ -73,6 +73,10 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | S-parameter block | `YLINname p1+ p1- p2+ p2- ... file="network.s2p"` (or a model: `.model name lin tstonefile="..."`) |
 | Subcircuit instance | `Xname n1 n2 ... subckt [param=value ...]` |
 | Compiled model | `Nname n1 n2 ... model [param=value ...]`: a device of a model whose type is a module of an OSDI library ([compact models](compact-models.md)) |
+
+A `name=value` or a word on an element line that the element does not take
+(`T1 ... r=5`, a misspelt `ix=` for `ic=`) is not used, and a warning names
+the element, the word and the first line that has it.
 
 Waveforms, with the parameters and the defaults of SPICE:
 

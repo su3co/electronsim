@@ -131,6 +131,9 @@ struct Ctx {
     here: (u32, u32),
     /// the elements and subcircuit instances read so far, by their full name, with their line
     names: HashMap<String, (u32, u32)>,
+    /// parameters and words that an element does not take: (first letter of the element, the word, the
+    /// warning about its first line, how many more lines have it)
+    unused: Vec<(char, String, usize, usize)>,
     /// how many times the block being read stands in parallel: the product
     /// of the `m` of the subcircuit instances around it
     mult: f64,
@@ -188,6 +191,31 @@ impl Ctx {
                 self.blocks[block].subckts.insert(name, std::rc::Rc::new(sub));
             }
         }
+    }
+    /// A parameter (`is_pair`) or a word of the line of the element `name`
+    /// that this kind of element does not take: a warning at the first line
+    /// that has it, which says at the end how many more lines have it.
+    fn not_used(&mut self, kind: char, word: &str, name: &str, is_pair: bool) {
+        if let Some(u) = self.unused.iter_mut().find(|u| u.0 == kind && u.1 == word) {
+            u.3 += 1;
+            return;
+        }
+        let element = match kind {
+            'r' => "a resistor",
+            'c' => "a capacitor",
+            'l' => "an inductor",
+            't' => "a transmission line",
+            'd' => "a diode",
+            'q' => "a bipolar transistor",
+            'm' => "a MOSFET",
+            's' => "a switch",
+            'e' | 'g' | 'f' | 'h' => "a controlled source",
+            'y' => "an S-parameter block",
+            _ => "this element",
+        };
+        let what = if is_pair { format!("the parameter {word}") } else { format!("the word {word:?}") };
+        self.circuit.warnings.push(format!("{}: {name}: {what} is not known for {element} and is not used", self.place()));
+        self.unused.push((kind, word.to_string(), self.circuit.warnings.len() - 1, 0));
     }
     /// The remarks of the expression evaluator (a number that another
     /// dialect reads otherwise) as warnings; those without a place are about
@@ -875,7 +903,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         l.text = lower_outside_quotes(&l.text);
         full_directive(&mut l.text);
     }
-    let mut ctx = Ctx { circuit: Circuit::new(&title), blocks: vec![Block::default()], block: 0, globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0), names: HashMap::new(), mult: 1.0, multiplied: vec![] };
+    let mut ctx = Ctx { circuit: Circuit::new(&title), blocks: vec![Block::default()], block: 0, globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0), names: HashMap::new(), unused: vec![], mult: 1.0, multiplied: vec![] };
     for lib in &opts.osdi {
         ctx.load_osdi(&lib.to_string_lossy())?;
     }
@@ -1010,6 +1038,11 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     }
     if ctx.circuit.devices.is_empty() {
         bail!("the netlist has no element (the first line of a netlist is its title)");
+    }
+    for (_, _, warning, more) in &ctx.unused {
+        if *more > 0 {
+            ctx.circuit.warnings[*warning].push_str(&format!(" (the same on {more} more line{})", if *more == 1 { "" } else { "s" }));
+        }
     }
     Ok(ctx.circuit)
 }
@@ -1484,11 +1517,21 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
         }
         // the block stands `mult` times in parallel: every element of it does
         let mult = ctx.mult;
-        let pair = |k: &str| pairs.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+        // the `name = value` pairs that the element asks for; the others are reported below
+        let asked = std::cell::RefCell::new(vec![false; pairs.len()]);
+        let pair = |k: &str| {
+            pairs.iter().position(|(a, _)| a == k).map(|i| {
+                asked.borrow_mut()[i] = true;
+                pairs[i].1.clone()
+            })
+        };
+        // words after the last one the element takes
+        let mut ignored: Vec<String> = vec![];
         let need = |n: usize| -> Result<()> {
             if pos.len() < n { bail!("{line}: too few fields") } else { Ok(()) }
         };
         let kind = head.chars().next().unwrap();
+        'element: {
         match kind {
             'r' | 'c' | 'l' => {
                 need(3)?;
@@ -1516,7 +1559,8 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     }
                     let ic = num("ic")?;
                     ctx.circuit.add(&name, Kind::Capacitor { a, b, c, ic, tc1: of("tc1", 0.0), tc2: of("tc2", 0.0) });
-                    continue;
+                    ignored.extend(pos.iter().skip(4).cloned());
+                    break 'element;
                 }
                 let raw = pos.get(3).cloned().or_else(|| pair(&key)).or_else(|| pair("value")).ok_or_else(|| anyhow!("{line}: value missing"))?;
                 // a resistance that is a formula of voltages or currents of the circuit (`r = '1k * (1 + v(a, b))'`):
@@ -1537,9 +1581,11 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     if mult != 1.0 {
                         ctx.multiplied.push((d, mult));
                     }
-                    continue;
+                    ignored.extend(pos.iter().skip(4).cloned());
+                    break 'element;
                 }
                 let v = value(&raw, scope).with_context(|| line.to_string())?;
+                ignored.extend(pos.iter().skip(4).cloned());
                 let opt = |k: &str, scope: &mut Scope| -> Result<Option<f64>> {
                     match pair(k) {
                         Some(x) => Ok(Some(value(&x, scope)?)),
@@ -1564,6 +1610,13 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
             }
             'k' => {
                 need(4)?;
+                // (the coefficient is the first word after the inductors)
+                if pos[3].starts_with('l') && scope.get(&pos[3]).is_none() && crate::expr::parse_number(&pos[3]).is_none() {
+                    bail!("{line}: a coupling of more than two inductors is not supported: write one K line for each pair");
+                }
+                if let Some(core) = pos.get(4) {
+                    bail!("{line}: the coupling names {core:?} after its coefficient, in other simulators the model of a magnetic core (saturation and hysteresis), which is not supported; without that word the coupling is linear");
+                }
                 let k = value(&pos[3], scope)?;
                 if !(k.abs() <= 1.0) {
                     bail!("{line}: the coupling coefficient must lie between -1 and 1");
@@ -1606,6 +1659,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                         words.drain(at..(at + 2).min(words.len()));
                     }
                 }
+                asked.borrow_mut().fill(true);
                 let mut src = read_source(&words, scope, line)?;
                 if kind == 'i' {
                     src.scale(times);
@@ -1628,6 +1682,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
             }
             'b' => {
                 need(3)?;
+                asked.borrow_mut().fill(true);
                 let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
                 let rest = rest_after(line, 3);
                 let (key, text) = rest.split_once('=').ok_or_else(|| anyhow!("{line}: a B source takes V = ..., I = ... or Q = ..."))?;
@@ -1670,6 +1725,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     bail!("{line}: z0 and the delay of a transmission line must be positive");
                 }
                 ctx.circuit.add(&name, Kind::Tline { p1: n[0], n1: n[1], p2: n[2], n2: n[3], z0: z0 / mult, td });
+                ignored.extend(pos.iter().skip(5).cloned());
             }
             'y' => {
                 // YLIN name p1 n1 p2 n2 ... model      with  .model model LIN TSTONEFILE="file.s2p"
@@ -1737,6 +1793,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 if pos.get(3).map(String::as_str) == Some("poly") {
                     // POLY(n) c1+ c1- ... cn+ cn- p0 p1 ...
                     need(5)?;
+                    asked.borrow_mut().fill(true);
                     let nd = value(&pos[4], scope)? as usize;
                     if nd == 0 || pos.len() < 5 + 2 * nd + 1 {
                         bail!("{line}: POLY(n) takes n pairs of controlling nodes, then the coefficients");
@@ -1750,6 +1807,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     }
                     ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog: behav::poly(vars, &coeffs) });
                 } else if let Some(text) = keyword("value").or_else(|| keyword("vol")).or_else(|| keyword("cur")) {
+                    asked.borrow_mut().fill(true);
                     let prog = if kind == 'g' && mult != 1.0 { formula(&times_formula(mult, text), scope, prefix, map, ctx, line)? } else { formula(text, scope, prefix, map, ctx, line)? };
                     let d = ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog });
                     if mult != 1.0 {
@@ -1757,6 +1815,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     }
                 } else if let Some(r) = rest.strip_prefix("table") {
                     // TABLE {expression} = (x1, y1) (x2, y2) ...
+                    asked.borrow_mut().fill(true);
                     let r = r.trim_start();
                     let close = r.find('}').filter(|_| r.starts_with('{')).ok_or_else(|| anyhow!("{line}: TABLE takes {{expression}} = (x1, y1) (x2, y2) ..."))?;
                     let input = formula(&r[..=close], scope, prefix, map, ctx, line)?;
@@ -1777,10 +1836,39 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                         ctx.multiplied.push((d, mult));
                     }
                 } else {
-                    need(6)?;
-                    let (cp, cn) = (node(ctx, &pos[3], prefix, map), node(ctx, &pos[4], prefix, map));
-                    let v = value(&pos[5], scope).with_context(|| line.to_string())?;
-                    ctx.circuit.add(&name, if kind == 'e' { Kind::Vcvs { p, n, cp, cn, gain: v } } else { Kind::Vccs { p, n, cp, cn, gm: v * mult } });
+                    // HSPICE may name the kind of the source before the controlling nodes: `E1 out 0 VCVS in 0 3`
+                    let at = if pos.get(3).map(String::as_str) == Some(if kind == 'e' { "vcvs" } else { "vccs" }) { 4 } else { 3 };
+                    need(at + 3)?;
+                    let v = value(&pos[at + 2], scope).with_context(|| line.to_string())?;
+                    ignored.extend(pos.iter().skip(at + 3).cloned());
+                    // `min =` and `max =` keep the output between two values (HSPICE)
+                    let mut bound = |k: &str| -> Result<Option<f64>> {
+                        match pair(k) {
+                            Some(x) => Ok(Some(value(&x, scope).with_context(|| line.to_string())?)),
+                            None => Ok(None),
+                        }
+                    };
+                    let (lo, hi) = (bound("min")?, bound("max")?);
+                    if lo.is_some() || hi.is_some() {
+                        let mut text = format!("({v:e})*v({},{})", pos[at], pos[at + 1]);
+                        if let Some(hi) = hi {
+                            text = format!("min({text}, {hi:e})");
+                        }
+                        if let Some(lo) = lo {
+                            text = format!("max({text}, {lo:e})");
+                        }
+                        if kind == 'g' && mult != 1.0 {
+                            text = times_formula(mult, &text);
+                        }
+                        let prog = formula(&text, scope, prefix, map, ctx, line)?;
+                        let d = ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog });
+                        if mult != 1.0 {
+                            ctx.multiplied.push((d, mult));
+                        }
+                    } else {
+                        let (cp, cn) = (node(ctx, &pos[at], prefix, map), node(ctx, &pos[at + 1], prefix, map));
+                        ctx.circuit.add(&name, if kind == 'e' { Kind::Vcvs { p, n, cp, cn, gain: v } } else { Kind::Vccs { p, n, cp, cn, gm: v * mult } });
+                    }
                 }
             }
             'f' | 'h' => {
@@ -1788,6 +1876,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
                 if pos[3] == "poly" {
                     // POLY(n) v1 ... vn p0 p1 ...: the currents of n voltage sources
+                    asked.borrow_mut().fill(true);
                     let nd = value(&pos[4], scope)? as usize;
                     if nd == 0 || pos.len() < 5 + nd + 1 {
                         bail!("{line}: POLY(n) takes n controlling voltage sources, then the coefficients");
@@ -1809,6 +1898,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     }
                 } else {
                     let v = value(&pos[4], scope)?;
+                    ignored.extend(pos.iter().skip(5).cloned());
                     let d = ctx.circuit.add(&name, if kind == 'f' { Kind::Cccs { p, n, ctrl: usize::MAX, gain: v } } else { Kind::Ccvs { p, n, ctrl: usize::MAX, r: v } });
                     ctx.pending.push((d, pos[3].clone(), prefix.to_string(), mult));
                 }
@@ -1881,13 +1971,14 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
                 let m = model(ctx, &pos[5], scope).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?;
                 if let Some(card)=&m.card {
+                    asked.borrow_mut().fill(true);
                     anyhow::ensure!(pos.len()==6,"{line}: unexpected EKV instance fields");
                     let mut kind=cryo_instance(&m,card,&pairs,scope,[n[0],n[1],n[2],n[3]]).map_err(|e| anyhow!("{line}: {e:#}"))?;
                     if let Kind::CryoEkv { scale, .. } = &mut kind {
                         *scale *= mult;
                     }
                     ctx.circuit.add(&name,kind);
-                    continue;
+                    break 'element;
                 }
                 if m.kind != "nmos" && m.kind != "pmos" {
                     bail!("{line}: model {:?} is not a MOSFET model", pos[5]);
@@ -1924,6 +2015,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
             }
             'x' => {
                 need(2)?;
+                asked.borrow_mut().fill(true);
                 let pos: Vec<String> = pos.into_iter().filter(|p| p != "params:").collect();
                 let sub_name = pos.last().unwrap().clone();
                 let (home, sub) = ctx.find_subckt(&sub_name).ok_or_else(|| anyhow!("{line}: subcircuit {sub_name:?} is not defined"))?;
@@ -2009,6 +2101,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
             }
             'n' => {
                 need(3)?;
+                asked.borrow_mut().fill(true);
                 let model_name = pos.last().unwrap().clone();
                 let m = model(ctx, &model_name, scope).ok_or_else(|| anyhow!("{line}: model {model_name:?} is not defined"))?;
                 let module = ctx.osdi.get(&m.kind).cloned().ok_or_else(|| {
@@ -2060,6 +2153,14 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 ctx.circuit.add(&name, Kind::Osdi(osdi::Device { module, nodes, model_params, inst_params }));
             }
             other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q M S X, and N for a model of an OSDI library)"),
+        }
+        }
+        // what the line holds and the element does not take
+        for ((k, _), _) in pairs.iter().zip(asked.borrow().iter()).filter(|(_, asked)| !**asked) {
+            ctx.not_used(kind, k, &name, true);
+        }
+        for word in &ignored {
+            ctx.not_used(kind, word, &name, false);
         }
     }
     ctx.take_notes(scope);
@@ -2946,6 +3047,51 @@ S10 d2 0 ctl 0 swx
         // a parameter named like a short waveform word is a value
         let c = parse("t\n.param am=3 pl=4\nV1 a 0 am\nV2 b 0 dc pl\nR1 a b 1k\n").unwrap();
         assert_eq!((source(&c, "v1", (1.0, 1.0)).dc, source(&c, "v2", (1.0, 1.0)).dc), (3.0, 4.0));
+    }
+
+    #[test]
+    fn what_an_element_does_not_take_is_reported() {
+        // a loss written onto the ideal line, a misspelt parameter, a parameter of another simulator
+        let c = parse("t\nV1 a 0 1\nR1 a b 50\nT1 b 0 c 0 z0=50 td=1n r=5\nR2 c 0 50 foo=3\nC1 c 0 4u AGE=87600\nC2 c 0 1p ix=0\nR3 c 0 50 foo=4\nR4 c 0 50 foo=5 tc1=1m\nL1 c d 1n extra\nR5 d 0 1\n").unwrap();
+        assert_eq!(
+            c.warnings,
+            [
+                "line 4: t1: the parameter r is not known for a transmission line and is not used",
+                "line 5: r2: the parameter foo is not known for a resistor and is not used (the same on 2 more lines)",
+                "line 6: c1: the parameter age is not known for a capacitor and is not used",
+                "line 7: c2: the parameter ix is not known for a capacitor and is not used",
+                "line 10: l1: the word \"extra\" is not known for an inductor and is not used",
+            ]
+        );
+        // what the elements take gives no warning
+        let c = parse("t\nV1 a 0 dc 1 ac 1\nR1 a b r=50 tc1=1m tc2=1u m=2\nC1 b 0 1p ic=0.5 m=2\nL1 b c 1n ic=1m\nT1 c 0 d 0 zo=50 td=1n\nD1 d 0 dm area=2 m=3 off\n\
+                       M1 d a 0 0 nm w=1u l=1u ad=1p as=1p pd=4u ps=4u m=2\nQ1 d a 0 qm area=2 m=2\nS1 d 0 a 0 sm on\nE1 e 0 a 0 2\nG1 0 e a 0 1m\nR2 e 0 1k\n\
+                       .model dm d\n.model nm nmos\n.model qm npn\n.model sm sw\n").unwrap();
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn a_coupling_that_names_a_core_is_refused() {
+        // (the coupling of a magnetic core in Xyce and PSpice: the inductors would saturate)
+        let e = parse("t\nV1 1 0 sin(0 1 60)\nR1 1 2 1k\nL1 2 0 200\nL2 3 0 100\nR2 3 0 1k\nK1 L1 L2 1 nlcore\n.model nlcore core\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 7: k1 l1 l2 1 nlcore: the coupling names \"nlcore\"") && e.contains("magnetic core"), "{e}");
+        let e = parse("t\nV1 1 0 1\nL1 1 0 1\nL2 2 0 1\nL3 3 0 1\nK1 L1 L2 L3 0.9\n").unwrap_err().to_string();
+        assert!(e.contains("more than two inductors"), "{e}");
+        assert!(parse("t\nV1 1 0 1\nR1 1 2 1\nL1 2 0 1\nL2 3 0 1\nR2 3 0 1\nK1 L1 L2 0.9\n").is_ok());
+    }
+
+    #[test]
+    fn controlled_sources_as_hspice_writes_them() {
+        // HSPICE user guide, E and G elements: Exxx n+ n- [VCVS] in+ in- gain [MAX=val] [MIN=val],
+        // Gxxx n+ n- [VCCS] in+ in- transconductance; the output is kept between MIN and MAX
+        assert!((op_value("t\nVa a 0 1\nE1 c 0 VCVS a 0 3\nR1 c 0 1k\n", "v(c)") - 3.0).abs() < 1e-9);
+        assert!((op_value("t\nVa a 0 1\nG1 0 c VCCS a 0 2m\nRl c 0 1k\n", "v(c)") - 2.0).abs() < 1e-9);
+        assert!((op_value("t\nVa a 0 1\nE1 c 0 a 0 2 MAX=1.5\nR1 c 0 1k\n", "v(c)") - 1.5).abs() < 1e-9);
+        assert!((op_value("t\nVa a 0 1\nE1 c 0 a 0 2 MAX=2.5\nR1 c 0 1k\n", "v(c)") - 2.0).abs() < 1e-9);
+        assert!((op_value("t\nVa a 0 1\nE1 c 0 a 0 2 MIN=2.5 MAX=4\nR1 c 0 1k\n", "v(c)") - 2.5).abs() < 1e-9);
+        assert!((op_value("t\nVa a 0 -1\nG1 0 c a 0 2m MIN=-1m\nRl c 0 1k\n", "v(c)") + 1.0).abs() < 1e-9);
+        // inside a subcircuit the controlling nodes are those of the instance
+        assert!((op_value("t\n.subckt amp i o\nE1 o 0 VCVS i 0 4 MAX=3\n.ends\nVa a 0 0.5\nX1 a c amp\nR1 c 0 1k\n", "v(c)") - 2.0).abs() < 1e-9);
     }
 
     #[test]

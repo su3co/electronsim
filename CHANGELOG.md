@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A parameter or a word on an element line that the element does not take (`T1 ... r=5` on the ideal line, `ix=` for `ic=`, a parameter of another simulator) gives a warning that names the element, the word and the line. Before, it was dropped without a message.
+
+- A `K` line that names a core model after its coefficient, or more than two inductors, is refused with a message that says so. Before, the core model was dropped without a message and the coupling was linear.
+
+- `E` and `G` sources take `min=` and `max=` (the output kept between two values) and the words `vcvs` and `vccs` before the controlling nodes, as HSPICE writes them. Before, `max=` was dropped without a message and `vcvs` was taken for a node.
+
 - Source waveforms take the defaults of SPICE from the transient analysis that runs: a pulse edge that is left out or zero is one print step (it was 1 fs), a pulse width or period that is left out is the end of the analysis (it was without end and without repetition), the frequency of `sin` is 1/TSTOP (it was zero), the time constants of `exp` are the print step (they were 1 ns) and its second delay is the first plus one print step (it was never). These are the defaults of the ngspice manual, section 4.1, and what ngspice 45.2 computes; a netlist that writes all its parameters is not affected. An edge shorter than 1 fs is no longer lengthened to 1 fs.
 
 - `pulse` takes its eighth number, the number of pulses; before, it was ignored without a message. More numbers than a waveform has are an error.
