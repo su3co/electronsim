@@ -330,6 +330,9 @@ def test_shooting_period_harmonics_and_netlist_agree():
     assert a.meta["mismatch"] < 1e-10
     with pytest.raises(Exception, match="commensurate"):
         c.pss(.8)
+    # a frequency given as the period, which would hold 6e10 pulses
+    with pytest.raises(Exception, match="not a frequency"):
+        es.Circuit("V1 in 0 pulse(0 1 0 1n 1n 1u 4u)\nR1 in x 1k\nC1 x 0 1n").pss(250e3)
     with pytest.raises(Exception, match="did not start"):
         es.Circuit("R1 x 0 1\nC1 x 0 1").pss(1,oscillator=True)
 

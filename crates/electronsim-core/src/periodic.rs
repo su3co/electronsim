@@ -491,6 +491,8 @@ impl Engine {
         let p = opts.period.or_else(|| (opts.oscillator && opts.tstab>0.0).then_some(opts.tstab/20.0)).or_else(|| (1..=1024).map(|m| m as f64 * longest).find(|p| *p > 0.0 && common(*p)))
             .ok_or_else(|| anyhow!("PSS needs a period or commensurate source waveforms (an oscillator takes a period estimate)"))?;
         ensure!(p.is_finite() && p > 0.0 && common(p), "PSS period must be positive and commensurate with every drive");
+        let shortest = periods.iter().copied().fold(p,f64::min);
+        ensure!(p/shortest <= 1e6, "the PSS period, {p:.3e} s, holds {:.1e} periods of the fastest source, more than the million this analysis takes; the period is in seconds, not a frequency",p/shortest);
         Ok((p,delay))
     }
 
