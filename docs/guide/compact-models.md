@@ -47,6 +47,10 @@ such a value from the model into the instance by itself). ngspice does the
 same, except that it drops `m` on a `.model` line; here `m` on a `.model`
 line names a parameter of the module, if it has one.
 
+A noise density that a model returns with a negative sign counts by its
+magnitude, as in ngspice: the CMC resistor models r2_cmc and r3_cmc give
+their flicker noise the sign of the current through the resistor.
+
 `electronsim models LIBRARY.osdi` lists what a library holds: the modules,
 their terminals, and every parameter with its unit and description
 (`es.osdi_modules(path)` gives the same as a dict).

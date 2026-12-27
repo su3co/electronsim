@@ -369,6 +369,26 @@ fn m_on_a_device_line_is_the_number_of_devices_in_parallel() {
 }
 
 #[test]
+fn a_noise_density_with_a_sign_counts_by_its_magnitude() {
+    // 1 mA through 1 kOhm, either way round. The model gives its flicker noise the sign of the current,
+    // as the CMC resistor models do. A noise power is not negative: the thermal noise 4kT/R and the
+    // flicker noise kf I^2 / f add (ngspice takes the magnitude of each density a model returns).
+    let kt4 = 4.0 * 1.380649e-23 * 300.15;
+    for lib in libraries() {
+        for src in ["I1 0 a dc 1m", "I1 a 0 dc 1m"] {
+            let (t, _) = run_with(&lib, &format!("n\n{src}\nN1 a 0 rc\n.model rc es_rc r=1k kf=1e-12 af=2\n.noise v(a) I1 dec 1 1 100\n"));
+            let (total, flicker) = (signal(&t[0], "onoise"), signal(&t[0], "onoise(n1:flicker)"));
+            assert_eq!(t[0].sweep.len(), 3);
+            for (k, f) in t[0].sweep.iter().enumerate() {
+                let (thermal, one_over_f) = (kt4 / 1e3 * 1e6, 1e-12 * 1e-6 / f * 1e6);
+                assert!((flicker[k] - one_over_f).abs() < 1e-9 * one_over_f, "{src} at {f} Hz: flicker {} against {one_over_f}", flicker[k]);
+                assert!((total[k] - thermal - one_over_f).abs() < 1e-9 * one_over_f, "{src} at {f} Hz: {} against {}", total[k], thermal + one_over_f);
+            }
+        }
+    }
+}
+
+#[test]
 fn an_instance_parameter_on_the_model_line_is_the_default_of_its_devices() {
     // `r` is a parameter of the instance. Given on the model line it holds for every device that does
     // not give its own: 1 V across 500 Ohm draws 2 mA. With the library of version 0.3 the set-up of an

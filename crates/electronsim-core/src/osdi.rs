@@ -994,11 +994,15 @@ impl Instance {
 
     /// After an evaluation with `CALC_NOISE`: the density of each noise
     /// source at a frequency (A^2/Hz), in the order of [`Instance::noise`].
+    /// A density is a power and counts by its magnitude, as in ngspice:
+    /// some models return it with the sign of a current (the CMC resistors
+    /// write `if (I < 0) fn = -fn;` before their `flicker_noise`).
     pub fn noise_density(&mut self, freq: f64) -> Vec<f64> {
         let mut out = vec![0.0; self.noise.len()];
         if !out.is_empty() {
             let (inst, model) = (self.inst_ptr(), self.model_ptr());
             unsafe { (self.d().load_noise)(inst, model, freq, out.as_mut_ptr()) };
+            out.iter_mut().for_each(|d| *d = d.abs());
         }
         out
     }
