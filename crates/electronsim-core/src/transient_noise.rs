@@ -84,9 +84,19 @@ impl Engine {
                     let [a,b,c]=probes.each_ref().map(|v| v.iter().find(|(idx,_)| *idx==e).unwrap().1[k]);
                     let flicker=((a-c)/(1./low-1./high)).max(0.);
                     let white=(c-flicker/high).max(0.);
-                    ensure!((white+flicker/mid-b).abs()<=1e-5*b.abs()+1e-14*a.abs(),
-                        "{} {} spectrum is outside the white plus 1/f transient model",s.device,s.kind);
-                    s.white=white; s.flicker=flicker;
+                    if (white+flicker/mid-b).abs()<=1e-5*b.abs()+1e-14*a.abs() {
+                        s.white=white; s.flicker=flicker;
+                    } else {
+                        // Compiled flicker models can have a non-unit exponent.
+                        // Check the middle probe before using the same OU bank
+                        // as the built-in transistor's power-law generator.
+                        let exponent=(a.ln()-c.ln())/(high/low).ln();
+                        let predicted=a*(mid/low).powf(-exponent);
+                        ensure!(a>0. && c>0. && exponent>0. && exponent<2. &&
+                            (predicted-b).abs()<=1e-5*b.abs(),
+                            "{} {} has no supported transient noise power law across {}..{} Hz",s.device,s.kind,low,high);
+                        s.white=0.; s.flicker=a*low.powf(exponent); s.exponent=exponent;
+                    }
                 }
             }
         }
