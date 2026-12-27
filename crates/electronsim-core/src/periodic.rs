@@ -15,8 +15,9 @@ use crate::engine::{Engine, Load};
 use crate::sparse::StepFactor;
 use crate::periodic_grid::EventGrid;
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use faer::{Mat, MatMut, MatRef, Par, dyn_stack::{MemStack, StackReq}, linalg::solvers::Solve, matrix_free::LinOp};
+use faer::{Mat, MatMut, MatRef, Par, dyn_stack::{MemStack, StackReq}, linalg::solvers::{PartialPivLu, Solve}, matrix_free::LinOp};
 use num_complex::Complex64;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -179,7 +180,7 @@ pub(crate) fn interpolate(tr: &TranResult, time: f64) -> Vec<f64> {
     tr.x[hi-1].iter().zip(&tr.x[hi]).map(|(a,b)| a + f*(b-a)).collect()
 }
 
-fn oscillator_seed(tr: &TranResult, phase: Option<usize>, nodes: usize) -> Result<(usize,f64,f64,Vec<f64>)> {
+fn oscillator_seed(tr: &TranResult, phase: Option<usize>, nodes: usize) -> Result<(usize,f64,f64,f64)> {
     let late = tr.time.partition_point(|t| *t < 0.5*tr.time.last().unwrap());
     let range = |k: usize| tr.x[late..].iter().map(|x| x[k]).fold((f64::INFINITY,f64::NEG_INFINITY),|(l,h),v| (l.min(v),h.max(v)));
     let k = phase.or_else(|| (0..nodes).max_by(|&i,&j| {
@@ -211,7 +212,46 @@ fn oscillator_seed(tr: &TranResult, phase: Option<usize>, nodes: usize) -> Resul
             if (p2/period-1.0).abs() < 0.05 && s2 < slope { (level,t,period,slope) = (other,t2,p2,s2); }
         }
     }
-    Ok((k,level,period,interpolate(tr,t)))
+    Ok((k,level,period,t))
+}
+
+/// What every sweep of one shooting analysis has in common.
+struct Setup {
+    /// Time at which the period starts.
+    base: f64,
+    steps: usize,
+    method: PssMethod,
+    autonomous: bool,
+    /// The times a sweep steps onto, as fractions of the period, each with
+    /// whether a source has a corner there.
+    marks: Vec<(f64,bool)>,
+}
+
+impl Setup {
+    /// Length of the last interval of the period, which the history of its first step spans.
+    fn seam(&self) -> f64 { 1.0-self.marks[self.marks.len()-2].0 }
+
+    /// Whether a sweep took the last interval in one step.
+    fn closes_history(&self, run: &Period) -> bool {
+        (1.0-run.phase[run.phase.len()-2]-self.seam()).abs() <= 1e-9*self.seam()
+    }
+}
+
+/// Where a period starts from.
+#[derive(Clone)]
+struct Start {
+    state: Vec<f64>,
+    /// The orbit one last interval before the start: the history the
+    /// two-step formula takes its first step with. Without it the period
+    /// starts with a short backward-Euler step.
+    prior: Option<Vec<f64>>,
+    /// The point before that one and the interval between the two, for the
+    /// error estimate of the first step.
+    behind: Option<(Vec<f64>,f64)>,
+    /// What the switches with hysteresis remember.
+    memory: Vec<bool>,
+    /// The largest magnitude each unknown has had.
+    peak: Vec<f64>,
 }
 
 /// The integration formula of one step of the period sweep.
@@ -230,17 +270,23 @@ struct Leg {
     conductance: Vec<f64>,
     // Forcing for a unit change of log period (free-running circuits).
     period_rhs: Vec<f64>,
-    // The step ends on a corner of a source: the next one starts afresh.
-    restart: bool,
+    // The step was taken without the points before it.
+    fresh: bool,
+    // The step ends on a corner of a source.
+    corner: bool,
 }
 
-/// One period integrated from a start state with the step control of the
+/// One period integrated from a start with the step control of the
 /// transient analysis. Times are fractions of the period.
-pub(crate) struct Period {
-    pub(crate) phase: Vec<f64>,
-    pub(crate) wave: Vec<Vec<f64>>,
+struct Period {
+    phase: Vec<f64>,
+    wave: Vec<Vec<f64>>,
     legs: Vec<Leg>,
-    start_charge: Vec<f64>,
+    // The first step used the point before the start, which is then an
+    // unknown of the periodic orbit as the start itself is.
+    history: bool,
+    // Charge derivatives at the point before the start and at the start.
+    start_charge: [Vec<f64>;2],
     // Largest magnitude of each unknown over the period.
     peak: Vec<f64>,
     // What the switches with hysteresis remembered before the period and
@@ -249,15 +295,14 @@ pub(crate) struct Period {
 }
 
 impl Period {
-    /// The change of the end state for a change `v` of the start state and
-    /// `dp` of the log period, on the time steps of this sweep.
+    /// The change of the end state for a change `v` of the start and `dp`
+    /// of the log period, on the time steps of this sweep. With `history`
+    /// both hold the point before and then the point itself.
     fn tangent(&self, entries: &[(u32,u32)], v: &[f64], dp: f64) -> Vec<f64> {
-        let n = v.len();
-        let mut older = vec![0.0; n];
-        let mut last = v.to_vec();
+        let n = self.wave[0].len();
+        let (mut older,mut last) = if self.history { (v[..n].to_vec(),v[n..].to_vec()) } else { (vec![0.0; n],v.to_vec()) };
         let mut next = vec![0.0; n];
-        let mut c2: &[f64] = &[];
-        let mut c1: &[f64] = &self.start_charge;
+        let [mut c2,mut c1] = self.start_charge.each_ref().map(Vec::as_slice);
         let mut g1: &[f64] = &[];
         for leg in &self.legs {
             next.fill(0.0);
@@ -276,12 +321,32 @@ impl Period {
             c1 = &leg.charge;
             g1 = &leg.conductance;
         }
-        last
+        if self.history { older.extend(last); older } else { last }
+    }
+
+    /// The start of the period after this one.
+    fn end(&self, setup: &Setup) -> Start {
+        let ns = self.wave.len()-1;
+        let two_step = setup.method == PssMethod::Gear && setup.closes_history(self);
+        Start {
+            state: self.wave[ns].clone(),
+            prior: two_step.then(|| self.wave[ns-1].clone()),
+            behind: Some((self.wave[ns-2].clone(),self.phase[ns-1]-self.phase[ns-2])),
+            memory: self.memory[1].clone(),
+            peak: self.peak.clone(),
+        }
+    }
+
+    /// The orbit at a fraction of the period, on straight lines between the points.
+    fn at(&self, fraction: f64) -> Vec<f64> {
+        let hi = self.phase.partition_point(|p| *p < fraction).clamp(1,self.phase.len()-1);
+        let f = (fraction-self.phase[hi-1])/(self.phase[hi]-self.phase[hi-1]);
+        self.wave[hi-1].iter().zip(&self.wave[hi]).map(|(a,b)| a+f*(b-a)).collect()
     }
 }
 
-/// The Newton equations of shooting on the start state: (I - M) dx, with
-/// the period column and the phase condition of a free-running circuit.
+/// The Newton equations of shooting on the start of the period: (I - M) dx,
+/// with the period column and the phase condition of a free-running circuit.
 struct Closure<'a> {
     run: &'a Period,
     entries: &'a [(u32,u32)],
@@ -292,30 +357,42 @@ struct Closure<'a> {
 impl Closure<'_> {
     fn product(&self, scaled: &[f64]) -> Vec<f64> {
         let v: Vec<_> = scaled.iter().zip(&self.scale).map(|(x,s)| x*s).collect();
-        let n = self.run.wave[0].len();
-        let end = self.run.tangent(self.entries,&v[..n],if self.phase.is_some() { v[n] } else { 0.0 });
+        let m = v.len()-self.phase.is_some() as usize;
+        let end = self.run.tangent(self.entries,&v[..m],if self.phase.is_some() { v[m] } else { 0.0 });
         let mut y: Vec<_> = end.iter().enumerate().map(|(i,x)| (v[i]-x)/self.scale[i]).collect();
-        if let Some(k) = self.phase { y.push(v[k]/self.scale[k]); }
+        if let Some(k) = self.phase {
+            let k = m-self.run.wave[0].len()+k;
+            y.push(v[k]/self.scale[k]);
+        }
         y
     }
 
-    fn correction(&self, rhs: &[f64], large: bool) -> Result<Vec<f64>> {
-        let m = rhs.len();
-        let b = Mat::from_fn(m,1,|i,_| rhs[i]);
-        let solution = if large {
-            let mut x = Mat::zeros(m,1);
-            faer_gmres::restarted_gmres(self,b.as_ref(),x.as_mut(),32.min(m),8,1e-9,1e-14,None,Par::Seq)
-                .map_err(|e| anyhow!("shooting boundary GMRES: {e}"))?;
-            x
-        } else {
-            let mut a = Mat::zeros(m,m);
+    /// The Newton matrix, factored: for the circuits small enough to form it.
+    fn factor(&self) -> PartialPivLu<f64> {
+        let m = self.scale.len();
+        let columns: Vec<_> = (0..m).into_par_iter().map(|k| {
             let mut unit = vec![0.0;m];
-            for k in 0..m {
-                unit[k] = 1.0;
-                for (i,x) in self.product(&unit).into_iter().enumerate() { a[(i,k)] = x; }
-                unit[k] = 0.0;
+            unit[k] = 1.0;
+            self.product(&unit)
+        }).collect();
+        Mat::from_fn(m,m,|i,k| columns[k][i]).partial_piv_lu()
+    }
+
+    /// The Newton correction for a closure error, by the factored matrix
+    /// or, without one, by GMRES on the products.
+    fn correction(&self, error: &[f64], factor: Option<&PartialPivLu<f64>>) -> Result<Vec<f64>> {
+        let m = error.len();
+        // (the phase condition is scaled as the node it holds)
+        let scale = |i: usize| match self.phase { Some(k) if i+1 == m => self.scale[m-1-self.run.wave[0].len()+k], _ => self.scale[i] };
+        let b = Mat::from_fn(m,1,|i,_| error[i]/scale(i));
+        let solution = match factor {
+            Some(lu) => lu.solve(&b),
+            None => {
+                let mut x = Mat::zeros(m,1);
+                faer_gmres::restarted_gmres(self,b.as_ref(),x.as_mut(),32.min(m),8,1e-9,1e-14,None,Par::Seq)
+                    .map_err(|e| anyhow!("shooting boundary GMRES: {e}"))?;
+                x
             }
-            a.partial_piv_lu().solve(&b)
         };
         let dx: Vec<_> = self.scale.iter().enumerate().map(|(i,s)| solution[(i,0)] * s).collect();
         ensure!(dx.iter().all(|v| v.is_finite()), "singular shooting boundary (undetermined periodic state)");
@@ -344,7 +421,7 @@ impl LinOp<f64> for Closure<'_> {
 
 /// The times a sweep must step onto, as fractions of the period: the
 /// evenly spaced output samples, further points to resolve (`soft`) and the
-/// corners of the sources, after which the integration starts afresh.
+/// corners of the sources.
 fn sweep_marks(steps: usize, soft: &[f64], corners: &[f64]) -> Vec<(f64,bool)> {
     let near = 1e-8/steps as f64;
     let mut all: Vec<(f64,bool,bool)> = (1..=steps).map(|j| (j as f64/steps as f64,false,true)).collect();
@@ -367,6 +444,16 @@ fn sweep_marks(steps: usize, soft: &[f64], corners: &[f64]) -> Vec<(f64,bool)> {
 /// of a transient step, reduced by this ratio (the convention of shooting
 /// solvers: `steadyratio` in Spectre's PSS has the same role and size).
 const STEADY: f64 = 1e-3;
+
+/// The first step of a period that starts without history, as a fraction of
+/// the output interval: one less than a power of two, so that doubled steps
+/// end on the first sample. Backward Euler takes (w h)^2/2 of the amplitude
+/// of an oscillation at w; so short, once a period, that is less than one
+/// part in 10^7 at a hundred steps a period.
+const START: usize = 255;
+
+/// The most periods shooting lets a circuit run on where Newton's method does not lead to the orbit.
+const RUN_ON: usize = 256;
 
 impl Engine {
     fn drive_period(&self, opts: &PssOptions) -> Result<(f64,f64)> {
@@ -418,86 +505,120 @@ impl Engine {
         out
     }
 
-    /// Integrate one period from `start` as the transient analysis does: a
-    /// backward-Euler step at the start and after each corner of a source,
-    /// then the method, steps chosen by the local error, and a step that
-    /// does not converge taken again shorter. `marks` are the
-    /// times stepped onto. With `plan`, the time steps of an earlier sweep
-    /// are taken again for as long as the step control accepts them, which
-    /// makes the end state a smooth function of the start state.
-    #[allow(clippy::too_many_arguments)]
-    fn sweep(&mut self, start: &[f64], period: f64, base: f64, marks: &[(f64,bool)], steps: usize, method: PssMethod, autonomous: bool, plan: Option<&Period>, peak: &[f64], memory: &[bool]) -> Result<Period> {
+    /// Integrate one period as the transient analysis does: the method,
+    /// steps chosen by the local error, and a step that does not converge
+    /// taken again shorter. The history of the two-step formula runs across
+    /// the start of the period and across the corners of the sources as
+    /// long as the error of the first step behind them allows it; otherwise,
+    /// and always with the trapezoidal rule, the integration starts afresh
+    /// there with a short backward-Euler step. Where the step control asks
+    /// for no more points the steps are the output intervals, and the sum
+    /// of the charge currents over the closed orbit is exactly zero: no
+    /// charge is lost or invented in a mean current.
+    ///
+    /// With `plan`, the time steps of an earlier sweep are taken again for
+    /// as long as the step control accepts them, which makes the end state a
+    /// smooth function of the start state.
+    fn sweep(&mut self, setup: &Setup, from: &Start, period: f64, plan: Option<&Period>) -> Result<Period> {
         let n = self.n;
         let o = self.ckt.options.clone();
         let gmin = o.gmin;
-        let use_trap = method == PssMethod::Trap;
+        let Setup { base,steps,.. } = *setup;
+        let use_trap = setup.method == PssMethod::Trap;
         let hmax = 1.0/steps as f64;
         let hmin = 1e-13*(base+period)/period;
+        // (output intervals of full length share one step length to the last bit)
+        let seconds = |width: f64| if (width-hmax).abs() <= 1e-9*hmax { period/steps as f64 } else { width*period };
         let mut ac = self.complex_solver_for_batch();
-        // A switch with hysteresis starts the period in the state the period before left it in.
-        self.set_switch_memory(memory);
-        self.load_at_bias(start,&Load { time: base, tran_op: true, ..Load::dc(gmin) })?;
-        self.accept(start);
-        self.load_ac(start,1.0,&mut ac);
-        let start_charge = ac.values.iter().map(|z| z.im).collect();
-        let check_time = self.ckt.devices.iter().any(|d| matches!(&d.kind,Kind::Behav {prog,..} if prog.uses_time()));
-        let mut x = start.to_vec();
-        let mut run = Period { phase: vec![0.0], wave: vec![x.clone()], legs: vec![], start_charge, peak: x.iter().map(|v| v.abs()).collect(), memory: [memory.to_vec(),vec![]] };
-        // the largest magnitude each voltage has had (over the last period, and so far in this one)
-        let mut vmax: Vec<f64> = (0..n).map(|i| if self.is_voltage[i] { x[i].abs().max(peak[i]) } else { 0.0 }).collect();
-        let mut vglob = vmax.iter().copied().fold(0.0f64,f64::max);
-        let mut plan = plan.filter(|p| p.legs.len()+1 == p.phase.len());
-        let mut t = 0.0;
-        // The first step is a backward-Euler step of a fifteenth of the output
-        // interval: steps of 1, 2, 4 and 8 fifteenths end on the first sample.
-        let mut h = (hmax/15.0).max(hmin*10.0);
-        let mut trap = false;
+        let mut start_charge = [vec![],vec![]];
         let mut xprev: Option<(Vec<f64>,f64)> = None;
         let mut older: Option<(Vec<f64>,f64)> = None;
+        if let Some(prior) = &from.prior {
+            self.load_at_bias(prior,&Load { time: base-setup.seam()*period, tran_op: true, ..Load::dc(gmin) })?;
+            self.accept(prior);
+            self.load_ac(prior,1.0,&mut ac);
+            start_charge[0] = ac.values.iter().map(|z| z.im).collect();
+            xprev = Some((prior.clone(),seconds(setup.seam())));
+            older = from.behind.as_ref().map(|(x,width)| (x.clone(),seconds(*width)));
+        }
+        // A switch with hysteresis starts the period in the state the period before left it in.
+        self.set_switch_memory(&from.memory);
+        self.load_at_bias(&from.state,&Load { time: base, tran_op: true, ..Load::dc(gmin) })?;
+        self.accept(&from.state);
+        self.take_breakpoints();
+        self.load_ac(&from.state,1.0,&mut ac);
+        start_charge[1] = ac.values.iter().map(|z| z.im).collect();
+        let check_time = self.ckt.devices.iter().any(|d| matches!(&d.kind,Kind::Behav {prog,..} if prog.uses_time()));
+        let mut x = from.state.clone();
+        let mut run = Period { phase: vec![0.0], wave: vec![x.clone()], legs: vec![], history: false, start_charge, peak: x.iter().map(|v| v.abs()).collect(), memory: [from.memory.clone(),vec![]] };
+        // the largest magnitude each voltage has had (over the last period, and so far in this one)
+        let mut vmax: Vec<f64> = (0..n).map(|i| if self.is_voltage[i] { x[i].abs().max(from.peak[i]) } else { 0.0 }).collect();
+        let mut vglob = vmax.iter().copied().fold(0.0f64,f64::max);
+        let mut marks = setup.marks.clone();
         let mut next_mark = 0usize;
+        let mut plan = plan;
+        let mut t = 0.0;
+        let mut h = hmax;
+        let mut trap = false;
+        // The step starts at the start of the period or on a corner: what lies before may not describe what follows.
+        let mut edge = true;
+        let mut afresh = xprev.is_none();
         let mut last_static: Vec<f64> = vec![];
         // a linear circuit has one matrix for each step length
         let mut factors: Vec<(u64,Arc<StepFactor>)> = vec![];
         while t < 1.0-1e-12 {
             while next_mark < marks.len() && marks[next_mark].0 <= t*(1.0+1e-12)+1e-300 { next_mark += 1; }
-            let (target,corner) = marks.get(next_mark).copied().unwrap_or((1.0,false));
+            if std::mem::take(&mut afresh) {
+                xprev = None;
+                older = None;
+                trap = false;
+                h = if t == 0.0 { hmax/START as f64 } else {
+                    let gap = marks[next_mark..].iter().find(|m| m.1).map_or(1.0,|m| m.0)-t;
+                    h.min(0.05*gap.max(hmin*100.0)).min(hmax/10.0)
+                }.max(hmin*10.0);
+            }
             let done = run.legs.len();
-            let (step,tn,rule,restart) = if let Some(p) = plan.filter(|p| done < p.legs.len()) {
-                (p.phase[done+1]-t,p.phase[done+1],p.legs[done].rule,p.legs[done].restart)
+            let (width,tn,rule,corner) = if let Some(p) = plan.filter(|p| done < p.legs.len()) {
+                let leg = &p.legs[done];
+                if leg.fresh { (xprev,older) = (None,None); }
+                (p.phase[done+1]-t,p.phase[done+1],leg.rule,leg.corner)
             } else {
                 plan = None;
                 h = h.min(hmax);
-                // Equal steps to the next time to step onto, none longer than
-                // the step control allows (but for a tenth).
-                let pieces = ((target-t)/h-0.1).ceil().max(1.0);
-                let rule = if !use_trap && xprev.is_some() { Rule::Gear } else if trap { Rule::Trap } else { Rule::Euler };
-                if pieces == 1.0 { (target-t,target,rule,corner) } else { ((target-t)/pieces,t+(target-t)/pieces,rule,false) }
+                let (target,corner) = marks.get(next_mark).copied().unwrap_or((1.0,false));
+                let rule = if xprev.is_none() || use_trap && !trap { Rule::Euler } else if use_trap { Rule::Trap } else { Rule::Gear };
+                // Equal steps to the next time to step onto: one step where
+                // the step control, which takes a step again only when it
+                // should have been markedly shorter, can be expected to
+                // accept it, and none longer than 2.3 times the step before
+                // (the two-step formula is stable up to a ratio of 2.414).
+                let mut pieces = ((target-t)/h-0.5).ceil();
+                if let Some((_,before)) = &xprev { pieces = pieces.max(((target-t)*period/(2.0*before)-0.15).ceil()); }
+                if pieces <= 1.0 { (target-t,target,rule,corner) } else { ((target-t)/pieces,t+(target-t)/pieces,rule,false) }
             };
-            // (output intervals of full length share one step length to the last bit)
-            let dt = if (step-hmax).abs() <= 1e-9*hmax { period/steps as f64 } else { step*period };
+            let dt = seconds(width);
             let time = base+tn*period;
-            let xp: Option<Vec<f64>> = xprev.as_ref().map(|(xo,ho)| (0..n).map(|i| x[i]+(x[i]-xo[i])*step/ho).collect());
+            let fresh = xprev.is_none();
+            let xp: Option<Vec<f64>> = xprev.as_ref().map(|(xo,ho)| (0..n).map(|i| x[i]+(x[i]-xo[i])*dt/ho).collect());
             let mut xn = xp.clone().unwrap_or_else(|| x.clone());
-            let ld = match rule {
-                Rule::Gear => Load::gear(dt,xprev.as_ref().unwrap().1*period,time,gmin),
+            let ld = match (rule,&xprev) {
+                (Rule::Gear,Some((_,ho))) => Load::gear(dt,*ho,time,gmin),
                 _ => Load { dc: false, a0: if rule == Rule::Trap { 2.0/dt } else { 1.0/dt }, trap: rule == Rule::Trap, time, ..Load::dc(gmin) },
             };
-            // (a solution that is not finite is no solution: the step is cut as for any other failure)
-            let solved = self.newton(&mut xn,ld,o.itl4.max(30)).and_then(|_| { ensure!(xn.iter().all(|v| v.is_finite()),"the solution of the step is not finite"); Ok(()) });
-            if let Err(e) = solved {
+            if let Err(e) = self.newton(&mut xn,ld,o.itl4.max(30)) {
                 plan = None;
-                h = step/8.0;
                 trap = false;
+                if edge && !fresh { afresh = true; continue; }
+                h = width/8.0;
                 ensure!(h >= hmin, "the time step fell below {:.3e} s at {:.6e} s after the start of the period ({e})",hmin*period,t*period);
                 continue;
             }
             // The local error of the step, by the measure of the transient analysis.
-            let third = rule != Rule::Euler && older.is_some() && xprev.is_some();
+            let third = rule != Rule::Euler && older.is_some();
             let floor = 0.01*vglob;
             let mut err = 0.0f64;
             if third {
                 let ((x1,h1),(x2,h2)) = (xprev.as_ref().unwrap(),older.as_ref().unwrap());
-                let (h1,h2) = (h1*period,h2*period);
                 let scale = if rule == Rule::Gear { dt*(dt+h1)/ld.a0 } else { dt*dt*dt/2.0 }/(dt+h1+h2);
                 for i in 0..n {
                     if self.is_voltage[i] {
@@ -517,9 +638,9 @@ impl Engine {
             }
             let ratio = err/o.trtol;
             let fit = if ratio > 0.0 { 0.9/if third { ratio.cbrt() } else { ratio.sqrt() } } else { 2.0 };
-            if fit < if third { 0.6 } else { 0.45 } && step > 32.0*hmin {
+            if fit < if third { 0.6 } else { 0.45 } && width > 32.0*hmin {
                 plan = None;
-                h = step*fit.clamp(0.2,0.7);
+                if edge { afresh = true; } else { h = width*fit.clamp(0.2,0.7); }
                 continue;
             }
             self.load(&xn,&ld);
@@ -538,7 +659,7 @@ impl Engine {
             let charge = ac.values.iter().map(|z| z.im).collect();
             let conductance = if use_trap { ac.values.iter().map(|z| z.re).collect() } else { vec![] };
             let mut period_rhs = vec![];
-            if autonomous {
+            if setup.autonomous {
                 // minus the static residual: the charge derivative of the step, which scales with 1/period
                 self.load(&xn,&Load { a0: 0.0, a2: 0.0, trap: false, ..ld });
                 let mut now = self.rhs.clone();
@@ -548,7 +669,8 @@ impl Engine {
                 last_static = now;
             }
             let (alpha,beta) = match rule { Rule::Euler => (1.0/dt,0.0), Rule::Trap => (2.0/dt,0.0), Rule::Gear => (ld.a0+ld.a2,ld.a2) };
-            run.legs.push(Leg { factor, rule, alpha, beta, charge, conductance, period_rhs, restart });
+            if done == 0 { run.history = !fresh; }
+            run.legs.push(Leg { factor, rule, alpha, beta, charge, conductance, period_rhs, fresh, corner });
             for i in 0..n {
                 run.peak[i] = run.peak[i].max(xn[i].abs());
                 if self.is_voltage[i] && xn[i].abs() > vmax[i] {
@@ -560,20 +682,30 @@ impl Engine {
             run.phase.push(tn);
             run.wave.push(xn.clone());
             older = xprev.take();
-            xprev = Some((std::mem::replace(&mut x,xn),step));
-            h = step*fit.clamp(0.3,2.0);
-            if restart {
-                // a corner of a source: a short backward-Euler step, and no history across the corner
-                trap = false;
-                let gap = marks.iter().find(|m| m.1 && m.0 > tn*(1.0+1e-12)).map_or(1.0,|m| m.0)-tn;
-                h = h.min(0.05*gap.max(hmin*100.0)).min(hmax/10.0).max(hmin*10.0);
-                xprev = None;
-                older = None;
-            } else {
-                trap = use_trap;
+            xprev = Some((std::mem::replace(&mut x,xn),dt));
+            h = width*fit.clamp(0.3,2.0);
+            edge = corner;
+            if corner && use_trap { afresh = true; } else { trap = use_trap; }
+            // Time points asked for by elements come before the next one of the plan.
+            for wanted in self.take_breakpoints() {
+                let f = (wanted-base)/period;
+                let i = marks.partition_point(|m| m.0 < f);
+                let near = |m: Option<&(f64,bool)>| m.is_some_and(|m| (m.0-f).abs() <= 1e-9*hmax);
+                if f <= t+10.0*hmin || f >= 1.0 || near(marks.get(i)) || i > 0 && near(marks.get(i-1)) { continue; }
+                marks.insert(i,(f,false));
+                if plan.is_some_and(|p| p.phase.get(done+2).is_some_and(|next| *next > f)) { plan = None; }
             }
         }
         run.memory[1] = self.switch_memory();
+        Ok(run)
+    }
+
+    /// One period on time steps of its own choice. Its history is kept only
+    /// where the period ends with the interval the history spans, so that
+    /// both points can be closed.
+    fn free_sweep(&mut self, setup: &Setup, from: &Start, period: f64) -> Result<Period> {
+        let run = self.sweep(setup,from,period,None)?;
+        if run.history && !setup.closes_history(&run) { return self.sweep(setup,&Start { prior: None, ..from.clone() },period,None); }
         Ok(run)
     }
 
@@ -642,116 +774,154 @@ impl Engine {
         let n = self.n;
         ensure!(n > 0, "PSS needs at least one circuit unknown");
         let steps = opts.steps;
-        let mut base = 0.0;
+        let corners = if opts.oscillator { vec![] } else { self.corners(period) };
+        let mut setup = Setup { base: 0.0, steps, method: opts.method, autonomous: opts.oscillator, marks: sweep_marks(steps,&[],&corners) };
+        let two_step = opts.method == PssMethod::Gear;
         let mut phase = None;
         let mut level = 0.0;
-        let largest = |tr: &TranResult, from: f64| {
-            let first = tr.time.partition_point(|t| *t < from);
-            (0..n).map(|i| tr.x[first..].iter().map(|x| x[i].abs()).fold(0.0,f64::max)).collect::<Vec<_>>()
+        // The orbit a transient ends on: its state at `time`, the one before it, and the largest values of its last period.
+        let from_transient = |tr: &TranResult, time: f64, period: f64, seam: f64, memory: Vec<bool>| {
+            let first = tr.time.partition_point(|t| *t < time-period);
+            Start {
+                state: interpolate(tr,time),
+                prior: two_step.then(|| interpolate(tr,time-seam*period)),
+                behind: None,
+                memory,
+                peak: (0..n).map(|i| tr.x[first..].iter().map(|x| x[i].abs()).fold(0.0,f64::max)).collect(),
+            }
         };
-        let (mut state,peak) = if opts.oscillator {
+        let mut at = if opts.oscillator {
             let k = opts.phase.as_ref().map(|node| self.ckt.find_node(node).and_then(|k| k.checked_sub(1))
                 .with_context(|| format!("unknown oscillator phase node {node}"))).transpose()?;
             let span = if opts.tstab > 0.0 { opts.tstab } else { 20.0*period };
             let startup_h = period/64.0;
             let tr = self.tran(startup_h,span,0.0,Some(startup_h),true)?;
-            let (k,l,p,x) = oscillator_seed(&tr,k,self.ckt.nodes.len()-1)?;
+            let (k,l,p,t) = oscillator_seed(&tr,k,self.ckt.nodes.len()-1)?;
             phase = Some(k); level = l; period = p;
-            (x,largest(&tr,span-p))
+            from_transient(&tr,t,p,setup.seam(),self.switch_memory())
         } else {
             // The orbit starts on a multiple of the period, after tstab and
             // after every source has started: its time axis is the netlist's
             // time less a whole number of periods.
-            base = (opts.tstab.max(delay)/period*(1.0-1e-12)).ceil()*period;
-            if base > 0.0 {
+            setup.base = (opts.tstab.max(delay)/period*(1.0-1e-12)).ceil()*period;
+            if setup.base > 0.0 {
                 let h = period/steps as f64;
-                let tr = self.tran(h,base,base-period,Some(h),false)?;
-                (tr.x.last().unwrap().clone(),largest(&tr,base-period))
+                let tr = self.tran(h,setup.base,setup.base-period,Some(h),false)?;
+                from_transient(&tr,setup.base,period,setup.seam(),self.switch_memory())
             } else {
                 let x = self.op_for(true)?.x;
-                let peak = x.iter().map(|v| v.abs()).collect();
-                (x,peak)
+                Start { peak: x.iter().map(|v| v.abs()).collect(), prior: two_step.then(|| x.clone()), state: x, behind: None, memory: self.switch_memory() }
             }
         };
-        let corners = if opts.oscillator { vec![] } else { self.corners(period) };
-        let mut marks = sweep_marks(steps,&[],&corners);
         // Switch transitions are located on a first orbit and resolved on a second.
         let mut locate = !opts.oscillator && self.ckt.devices.iter().any(|d| matches!(d.kind,Kind::Switch {..}));
+        // The time steps are chosen once more on the converged orbit, which stands if the new steps do not lead to another.
+        let mut settled = false;
+        let mut found: Option<(Start,f64,Period)> = None;
         let matrix_free = n > 200;
         let entries = self.solver.pattern.entries.clone();
-        let gap = |run: &Period, state: &[f64]| {
-            let mut r: Vec<f64> = run.wave.last().unwrap().iter().zip(state).map(|(a,b)| a-b).collect();
-            if let Some(k) = phase { r.push(level-state[k]); }
+        // The end of a period less its start, with the point before each when `pair`, and the phase condition.
+        let gap = |run: &Period, at: &Start, pair: bool| {
+            let ns = run.wave.len()-1;
+            let mut r = vec![];
+            if let Some(prior) = at.prior.as_ref().filter(|_| pair) { r.extend(run.wave[ns-1].iter().zip(prior).map(|(a,b)| a-b)); }
+            r.extend(run.wave[ns].iter().zip(&at.state).map(|(a,b)| a-b));
+            if let Some(k) = phase { r.push(level-at.state[k]); }
             r
         };
+        let free = phase.is_some() as usize;
         // (the phase condition is judged as its node is)
-        let largest_ratio = |r: &[f64], tol: &[f64]| r.iter().enumerate().map(|(i,v)| v.abs()/tol[if i < n { i } else { phase.unwrap() }]).fold(0.0,f64::max);
+        let largest_ratio = |r: &[f64], tol: &[f64]| r.iter().enumerate().map(|(i,v)| v.abs()/tol[if i+free < r.len() { i%n } else { phase.unwrap_or(i%n) }]).fold(0.0,f64::max);
         // The closure error as the next period carries it. What an unknown
         // without memory holds at the end of a period (the voltage across an
         // inductor a diode has just released) jumps when the orbit changes
         // regime, and has no influence on the period that follows.
         let carried = |run: &Period, error: &[f64]| {
-            let mut r = run.tangent(&entries,&error[..n],0.0);
-            if phase.is_some() { r.push(error[n]); }
+            let m = error.len()-free;
+            let mut r = run.tangent(&entries,&error[..m],0.0);
+            r.extend(&error[m..]);
             r
         };
-        let memory = self.switch_memory();
-        let mut run = self.sweep(&state,period,base,&marks,steps,opts.method,opts.oscillator,None,&peak,&memory).context("PSS, the first period")?;
+        let mut run = self.free_sweep(&setup,&at,period).context("PSS, the first period")?;
         let mut iteration = 0;
         // the last full Newton update reduced the closure error by less than half
         let mut slow = false;
+        // this period starts where a Newton update put it
+        let mut updated = false;
         // Newton updates in a row along which no step brought the orbit nearer to closing
         let mut stuck = 0u32;
+        // periods the circuit ran on in place of a Newton update
+        let mut run_on = 0;
         loop {
-            let end = run.wave.last().unwrap();
-            let error = gap(&run,&state);
+            // (the period was started without the point before it, or could not use it)
+            if !run.history { at.prior = None; }
+            let m = if run.history { 2*n } else { n };
+            let error = gap(&run,&at,run.history);
             let tol = self.step_tolerance(&run.peak);
-            let mut converged = self.linear && iteration > 0 && largest_ratio(&error,&tol) <= STEADY;
-            // the circuit advances one period, as a transient would
+            let mut converged = self.linear && updated && largest_ratio(&error,&tol) <= STEADY;
+            // the circuit runs on for a period, as a transient would
             let mut advance = false;
             if !converged {
-                let mut scale: Vec<_> = (0..n).map(|i| state[i].abs().max(end[i].abs()).max(if self.is_voltage[i] { 1.0 } else { 1e-3 })).collect();
-                let mut rhs: Vec<_> = error.iter().zip(&scale).map(|(a,s)| a/s).collect();
-                if let Some(k) = phase { rhs.push(error[n]/scale[k]); scale.push(1.0); }
-                let correction = Closure { run: &run, entries: &entries, phase, scale }.correction(&rhs,matrix_free)?;
+                let point: Vec<f64> = at.prior.iter().flatten().chain(&at.state).copied().collect();
+                let end: Vec<f64> = run.wave[run.wave.len()-m/n..].concat();
+                let mut scale: Vec<_> = (0..m).map(|i| point[i].abs().max(end[i].abs()).max(if self.is_voltage[i%n] { 1.0 } else { 1e-3 })).collect();
+                if phase.is_some() { scale.push(1.0); }
+                let closure = Closure { run: &run, entries: &entries, phase, scale };
+                let factor = (!matrix_free).then(|| closure.factor());
+                let correction = closure.correction(&error,factor.as_ref())?;
                 // The update is within the tolerance: the orbit is found, and the update is still applied.
                 let reltol = self.ckt.options.reltol;
-                let within = |ratio: f64| (0..n).all(|i| correction[i].abs() <= ratio*tol[i]) && (!opts.oscillator || correction[n].abs() <= ratio*reltol);
+                let within = |ratio: f64| (0..m).all(|i| correction[i].abs() <= ratio*tol[i%n]) && (!opts.oscillator || correction[m].abs() <= ratio*reltol);
                 let small = within(STEADY);
+                // The size of a Newton correction as the next period carries it, and of its change of the period.
+                let moved = |d: &[f64], tol: &[f64]| {
+                    let end = run.tangent(&entries,&d[..m],0.0);
+                    (0..m).map(|i| end[i].abs()/tol[i%n]).fold(0.0,f64::max).max(if opts.oscillator { d[m].abs()/reltol } else { 0.0 })
+                };
                 if slow && within(1.0) {
                     // Rounding in the sweep keeps the closure error where it is.
                     converged = true;
                 } else {
                     let mut damping = 1.0;
                     let accepted = loop {
-                        let trial: Vec<_> = (0..n).map(|i| state[i]+damping*correction[i]).collect();
-                        let trial_period = if opts.oscillator { period*(damping*correction[n]).clamp(-0.5,0.5).exp() } else { period };
+                        let mut prior: Vec<_> = (0..m).map(|i| point[i]+damping*correction[i]).collect();
+                        let state = prior.split_off(m-n);
+                        let trial = Start { state, prior: run.history.then_some(prior), behind: at.behind.clone(), memory: run.memory[1].clone(), peak: run.peak.clone() };
+                        let trial_period = if opts.oscillator { period*(damping*correction[m]).clamp(-0.5,0.5).exp() } else { period };
                         // A trial the sweep cannot integrate, or cannot start from, is a step too long.
-                        let attempt = self.sweep(&trial,trial_period,base,&marks,steps,opts.method,opts.oscillator,Some(&run),&run.peak,&run.memory[1]);
-                        if let Ok(next) = attempt {
+                        if let Ok(next) = self.sweep(&setup,&trial,trial_period,Some(&run)) && (!run.history || setup.closes_history(&next)) {
                             // Both closure errors on the scale of the larger signals of the two orbits.
                             let both: Vec<_> = run.peak.iter().zip(&next.peak).map(|(a,b)| a.max(*b)).collect();
                             let common = self.step_tolerance(&both);
-                            let (now,then) = (largest_ratio(&carried(&run,&error),&common),largest_ratio(&carried(&run,&gap(&next,&trial)),&common));
-                            if then < now || then <= STEADY || (small && damping == 1.0) { break Some((trial,trial_period,next,if now > 0.0 { then/now } else { 1.0 })); }
+                            let after = gap(&next,&trial,run.history);
+                            let (now,then) = (largest_ratio(&carried(&run,&error),&common),largest_ratio(&carried(&run,&after),&common));
+                            // An orbit that closes within the tolerance of a transient step can
+                            // still be far from the periodic one (a resonator of high quality
+                            // factor returns to within the tolerance from far off its steady
+                            // amplitude), and its closure error then no longer measures the
+                            // distance. The step is judged there by the Newton correction it
+                            // leaves on the same linearisation (the natural monotonicity test,
+                            // Deuflhard, Newton Methods for Nonlinear Problems, section 3.3).
+                            let natural = then >= now && now <= 1.0 && closure.correction(&after,factor.as_ref())
+                                .is_ok_and(|left| moved(&left,&common) <= (1.0-0.25*damping)*moved(&correction,&common));
+                            if then < now || then <= STEADY || (small && damping == 1.0) || natural { break Some((trial,trial_period,next,if now > 0.0 { then/now } else { 1.0 },natural)); }
                         }
                         damping *= 0.5;
                         if damping < 1.0/16.0 { break None; }
                     };
                     match accepted {
-                        Some((trial,trial_period,next,reduction)) => {
-                            if small && reduction >= 1.0 {
-                                // (the update did not improve an orbit that already closes to rounding)
-                                converged = true;
-                            } else {
-                                slow = damping == 1.0 && reduction > 0.5;
-                                stuck = 0;
-                                state = trial;
-                                period = trial_period;
-                                run = next;
-                                iteration += 1;
-                                if small { converged = true; }
-                            }
+                        // (the update did not improve an orbit that already closes to rounding)
+                        Some((_,_,_,reduction,_)) if small && reduction >= 1.0 => converged = true,
+                        Some((trial,trial_period,next,reduction,natural)) => {
+                            slow = damping == 1.0 && reduction > 0.5 && !natural;
+                            stuck = 0;
+                            at = trial;
+                            at.behind = run.end(&setup).behind;
+                            period = trial_period;
+                            run = next;
+                            updated = true;
+                            iteration += 1;
+                            converged = small;
                         }
                         None if within(1.0) => converged = true,
                         // No step along the Newton direction brings the orbit nearer to
@@ -759,27 +929,36 @@ impl Engine {
                         None => advance = true,
                     }
                 }
+                // Where the end of the period hangs on its start by a large factor (a
+                // comparator that switches within one time step), a small update does not
+                // make the orbit close.
+                if converged && largest_ratio(&gap(&run,&at,run.history),&self.step_tolerance(&run.peak)) > 1.0 { (converged,advance) = (false,true); }
             }
-            // A switch with hysteresis ends the period of a periodic orbit in the state it began it in.
+            if !converged && (advance || iteration >= 50) && let Some(orbit) = found.take() {
+                (at,period,run) = orbit;
+                (converged,advance) = (true,false);
+            }
             let mut periods = 0;
             if advance {
                 // One period after the first failure, twice as many after each further one in a row.
                 periods = 1 << stuck.min(5);
                 stuck += 1;
             } else if converged && run.memory[0] != run.memory[1] {
+                // A switch with hysteresis ends the period of a periodic orbit in the state it began it in.
                 converged = false;
                 periods = 1;
             }
+            run_on += periods;
+            ensure!(converged || iteration < 50 && run_on <= RUN_ON, "shooting failed after {iteration} updates of the start state and {run_on} periods, closure error {:.3e} times the tolerance of a transient step; start nearer the steady state with a longer tstab, or resolve the fastest transition with more steps or a smaller reltol",
+                largest_ratio(&gap(&run,&at,run.history),&self.step_tolerance(&run.peak)));
             for _ in 0..periods {
-                state.clone_from(run.wave.last().unwrap());
-                let (last,memory) = (run.peak.clone(),run.memory[1].clone());
-                run = self.sweep(&state,period,base,&marks,steps,opts.method,opts.oscillator,None,&last,&memory).with_context(|| format!("PSS, a period after {iteration} updates of the start state"))?;
+                at = run.end(&setup);
+                run = self.free_sweep(&setup,&at,period).with_context(|| format!("PSS, a period after {iteration} updates of the start state"))?;
             }
             if periods > 0 {
-                slow = false;
+                (slow,updated) = (false,false);
                 iteration += 1;
             }
-            ensure!(converged || iteration < 50, "shooting failed after {iteration} updates of the start state, closure error {:.3e} times the tolerance of a transient step; start nearer the steady state with a longer tstab",largest_ratio(&gap(&run,&state),&self.step_tolerance(&run.peak)));
             if !converged { continue; }
             let out: Vec<usize> = (0..=steps).map(|j| {
                 let f = j as f64/steps as f64;
@@ -787,16 +966,32 @@ impl Engine {
             }).collect();
             if std::mem::take(&mut locate) {
                 let uniform: Vec<Vec<f64>> = out.iter().map(|&i| run.wave[i].clone()).collect();
-                if let Some(mesh) = self.event_grid(&uniform,base,period) {
+                if let Some(mesh) = self.event_grid(&uniform,setup.base,period) {
                     let soft: Vec<f64> = mesh.time.iter().map(|t| t/period).collect();
                     let resolved = sweep_marks(steps,&soft,&corners);
-                    if resolved.len() > marks.len() {
-                        marks = resolved;
-                        let memory = run.memory[1].clone();
-                        run = self.sweep(&state,period,base,&marks,steps,opts.method,false,None,&run.peak,&memory).context("PSS, resolving the switch transitions")?;
-                        slow = false;
+                    if resolved.len() > setup.marks.len() {
+                        setup.marks = resolved;
+                        let mut next = run.end(&setup);
+                        (next.prior,next.behind) = (two_step.then(|| run.at(1.0-setup.seam())),None);
+                        at = next;
+                        run = self.free_sweep(&setup,&at,period).context("PSS, resolving the switch transitions")?;
+                        (slow,updated,settled) = (false,false,true);
                         continue;
                     }
+                }
+            }
+            // The step control added points on the way here, for the orbits it met: the orbit
+            // must not depend on that way, so its steps are chosen afresh.
+            let points = run.phase.len()-1;
+            if points > steps && !settled {
+                settled = true;
+                let next = run.end(&setup);
+                let chosen = self.free_sweep(&setup,&next,period).context("PSS, the steps of the converged orbit")?;
+                let same = chosen.history == run.history && chosen.phase.len() == run.phase.len() && chosen.phase.iter().zip(&run.phase).all(|(a,b)| (a-b).abs() <= 1e-9/steps as f64);
+                if !same {
+                    found = Some((std::mem::replace(&mut at,next),period,std::mem::replace(&mut run,chosen)));
+                    (slow,updated) = (false,false);
+                    continue;
                 }
             }
             if let Some(k) = phase {
@@ -805,8 +1000,8 @@ impl Engine {
             }
             // (the last sweep may have been a trial: the engine is left as the orbit leaves it)
             self.set_switch_memory(&run.memory[1]);
-            let end = run.wave.last().unwrap();
-            let mismatch = (0..n).map(|i| (end[i]-state[i]).abs()/state[i].abs().max(end[i].abs()).max(if self.is_voltage[i] { 1.0 } else { 1e-3 })).fold(0.0,f64::max);
+            let size = |i: usize| if self.is_voltage[i] { 1.0 } else { 1e-3 };
+            let mismatch = run.wave[points].iter().zip(&at.state).enumerate().map(|(i,(a,b))| (a-b).abs()/a.abs().max(b.abs()).max(size(i))).fold(0.0,f64::max);
             let mesh = EventGrid { time: run.phase.iter().map(|f| f*period).collect(), output: out };
             let wave: Vec<Vec<f64>> = mesh.output.iter().map(|&i| run.wave[i].clone()).collect();
             let fft = rustfft::FftPlanner::new().plan_fft_forward(steps);
@@ -818,12 +1013,8 @@ impl Engine {
                 z
             }).collect();
             let time = (0..=steps).map(|j| period*j as f64/steps as f64).collect();
-            // The steps that start a period from one state take three points
-            // inside the first output interval. With no other point between
-            // the output samples, the samples are the mesh.
-            let points = run.phase.len()-1;
-            let resolved = (points > steps+3).then_some((mesh,run.wave));
-            return Ok(PssResult { start_time: base, period, time, x: wave, resolved, harmonics, iterations: iteration, mismatch, matrix_free, points });
+            let resolved = (points > steps).then_some((mesh,run.wave));
+            return Ok(PssResult { start_time: setup.base, period, time, x: wave, resolved, harmonics, iterations: iteration, mismatch, matrix_free, points });
         }
     }
 }
@@ -834,7 +1025,7 @@ mod tests {
     use crate::parse::parse;
 
     #[test]
-    fn shooting_resolves_the_rc_phase_to_second_order() {
+    fn shooting_closes_both_gear_history_points_and_resolves_the_rc_phase() {
         let mut e = Engine::new(parse("RC\nV1 in 0 sin(0 1 1)\nR1 in out 1\nC1 out 0 1\n").unwrap()).unwrap();
         let k = e.unknown("v(out)").unwrap();
         let exact = Complex64::new(0.,-0.5)/Complex64::new(1.0,std::f64::consts::TAU);
@@ -842,7 +1033,8 @@ mod tests {
             let r = e.pss(&PssOptions { steps,..Default::default() }).unwrap();
             let err = (r.harmonics[k][1]/exact-1.0).norm();
             assert!(err < 14.0/(steps as f64).powi(2),"{err}");
-            assert_eq!(r.iterations,1);
+            // (one update of the first period, one more of the period that the history runs through)
+            assert!(r.iterations <= 2 && r.points == steps && r.mismatch < 1e-13,"{} updates, {} points, {:e}",r.iterations,r.points,r.mismatch);
         }
     }
 

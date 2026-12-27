@@ -8,6 +8,7 @@ use crate::sparse::Solver;
 use anyhow::{Context,Result,bail,ensure};
 use faer::{Mat,MatRef,MatMut,Par,dyn_stack::{MemStack,StackReq},linalg::solvers::Solve,matrix_free::LinOp};
 use num_complex::Complex64 as Z;
+use rayon::prelude::*;
 use rustfft::{Fft,FftPlanner};
 use serde::{Serialize,Deserialize};
 use std::{f64::consts::TAU,sync::Arc};
@@ -302,12 +303,15 @@ impl Engine {
                 // equations are solved directly.
                 ensure!(m<=DIRECT,"HB GMRES: {stalled}; the {m} unknowns of this grid are more than the {DIRECT} a direct solve of the Newton equations takes");
                 let mut a=Mat::<f64>::zeros(m,m);
-                let mut unit=vec![0.;m];
-                for c in 0..m {
-                    unit[c]=1.;
-                    let v=(0..m).map(|i|grid.unpack(&unit,i)).collect();
-                    for (i,z) in jac.product(v).iter().enumerate() { a[(i,c)]=z.re+z.im; }
-                    unit[c]=0.;
+                for first in (0..m).step_by(64) {
+                    let columns:Vec<_>=(first..m.min(first+64)).into_par_iter().map(|c| {
+                        let mut unit=vec![0.;m];
+                        unit[c]=1.;
+                        jac.product((0..m).map(|i|grid.unpack(&unit,i)).collect())
+                    }).collect();
+                    for (j,column) in columns.iter().enumerate() {
+                        for (i,z) in column.iter().enumerate() { a[(i,first+j)]=z.re+z.im; }
+                    }
                 }
                 dx=a.partial_piv_lu().solve(&b);
                 ensure!((0..m).all(|i| dx[(i,0)].is_finite()),"singular HB Newton equations (an undetermined periodic state)");

@@ -177,10 +177,15 @@ finds the periodic state by shooting: Newton's method on the state at the
 start of the period, which one period of integration must return to
 (Aprille and Trick, Proc. IEEE 60, 1972). The period is integrated as a
 transient is: steps chosen by the local error within `reltol`, `vntol` and
-`trtol`, a step that does not converge taken again shorter, a restart at
+`trtol`, a step that does not converge taken again shorter, a time point on
 every corner of a source. `steps` is the number of evenly spaced output
 samples and the longest step is one output interval; the step control adds
 points where the waveform needs them (`meta["points"]` counts them all).
+Where it adds none, the orbit is a solution on equal steps: its error falls
+as the square of `steps`, and the mean of every capacitor current over the
+samples is zero to the rounding error, so mean supply currents balance. A
+large `trtol` keeps the equal steps whatever `reltol` asks, for an
+extrapolation from two values of `steps`.
 The sensitivity of the end state is carried along the same steps. Above 200
 unknowns GMRES solves the Newton equations with one linearised sweep per
 matrix product.
@@ -190,16 +195,20 @@ thousandth of the tolerance of a transient step (`reltol` times the largest
 value of the unknown over the period, plus `vntol` or `abstol`), the usual
 ratio of shooting methods. Where rounding or the step control keeps the
 update from falling that far, it is accepted within the tolerance itself.
-A Newton update is damped by halving; when no step along it brings the
-orbit nearer to closing, as when the update of one conduction mode points
-into another, the circuit advances by one period, then two, then four, as
-a transient would, and Newton resumes from there. A solution that is not
-finite is refused. Switches with hysteresis end the period in the state
-they began it in.
+In either case the end of the period meets its start within that
+tolerance. A Newton update is damped by halving; when no step along it
+brings the orbit nearer to closing, as when the update of one conduction
+mode points into another, the circuit runs on for one period, then two,
+then four, as a transient would, and Newton resumes from there. After 50
+updates or 256 such periods the analysis stops with the closure error.
+Switches with hysteresis end the period in the state they began it in.
 
 The period is integrated with the two-step backward differentiation
-formula (`method=gear`, after a backward-Euler step at the start and at
-each corner). It damps the ringing the trapezoidal rule leaves on a node
+formula (`method=gear`). Its history runs across the start of the period,
+where the orbit closes at both points of it, and across the corners of the
+sources; where the first step behind a corner misses the tolerance, the
+integration starts afresh there with a short backward-Euler step. The
+formula damps the ringing the trapezoidal rule leaves on a node
 that an ideal switch or diode has just released, which otherwise ends a
 period on either side of its true value. Its own damping acts on a
 resonator as a loss: with N steps a period a resonance loses (π/2)(2π/N)³
