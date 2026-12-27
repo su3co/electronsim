@@ -22,6 +22,7 @@ parameters are ignored with a warning (`ckt.warnings`).
 | `cjp` (or `cjsw`), `php`, `mjsw`, `fcs` | side wall: zero-bias capacitance per metre of perimeter, its potential, grading and forward-bias coefficient | 0, 1, 0.33, 0.5 |
 | `eg`, `xti` | energy gap (eV), temperature exponent of `is` | 1.11, 3 |
 | `kf`, `af` | flicker noise | 0, 1 |
+| `level` | 1 | 1 |
 
 Current: the level-1 equations of ngspice. Bottom of the junction: `is
 (exp(v / (n vt)) - 1)`, plus the recombination current, bent at the knee
@@ -30,6 +31,12 @@ In reverse the breakdown is an exponential with `nbv vt` that starts from
 the voltage at which the current at `-bv` is `ibv`. Charge: the depletion
 charges of bottom and side wall, each linearised beyond `fc vj`, plus `tt`
 times the current.
+
+Level. The built-in diode is the junction diode of SPICE, level 1. A card
+of another level is another model (level 3 with geometry scaling in ngspice
+and HSPICE, JUNCAP200 as level 200 and diode_cmc as level 2002 in Xyce): it
+is refused by its level, not run with the level-1 equations. A model that is
+published as Verilog-A can be compiled and used as an `N` device.
 
 ## Bipolar transistor: `.model name npn|pnp (...)`
 

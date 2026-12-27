@@ -2064,4 +2064,18 @@ mod tests {
         assert!(part(&r, "m1", "thermal rd")[0] < 1e-35);
         assert!(close(r.output[0], 5.4767954942e-24, 1e-5));
     }
+
+    /// A diode card of another level is another model (a diode with geometry scaling, JUNCAP200,
+    /// diode_cmc): it is refused by its level, not run as the junction diode of level 1.
+    #[test]
+    fn diode_cards_of_other_levels_are_refused() {
+        let deck = |level: &str| format!("d\nV1 a 0 0.7\nD1 a 0 dm\n.model dm d ({level} is=1e-14)\n");
+        for level in [2, 3, 9, 200, 2002] {
+            let error = parse(&deck(&format!("level={level}"))).unwrap_err().to_string();
+            assert!(error.contains(&format!("level {level}")) && error.contains("dm"), "{level}: {error}");
+        }
+        for level in ["", "level=1"] {
+            assert!(parse(&deck(level)).unwrap().warnings.is_empty());
+        }
+    }
 }

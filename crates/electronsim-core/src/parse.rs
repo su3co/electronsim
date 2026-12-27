@@ -732,6 +732,20 @@ fn cryo_instance(model:&RawModel, base:&Card, pairs:&[(String,String)], scope:&m
 
 // Like compact-card vectors, diode table entries are separated by colons.
 fn diode_model(raw:&mut RawModel,scope:&mut Scope,wavelength:Option<f64>,name:&str,warnings:&mut Vec<String>) -> Result<DiodeModel> {
+    // the built-in diode is the junction diode of SPICE (level 1): a card of another level would be read as one
+    let mut number=|key:&str,default:f64| -> Result<f64> {
+        raw.params.iter().find(|(k,_)| k==key).map_or(Ok(default),|(_,v)| value(v,scope).with_context(|| format!(".model {name}, parameter {key}")))
+    };
+    let level=number("level",1.)?;
+    if level!=1. {
+        let which=match level as i64 {
+            3 => " (the diode with geometry scaling of ngspice and HSPICE)",
+            200 => " (JUNCAP200)",
+            2002 => " (diode_cmc)",
+            _ => "",
+        };
+        bail!("model {name} is a diode model of level {level}{which}, which is not built in: the built-in diode is the junction diode of SPICE (level 1). A model that is published as Verilog-A can be compiled to OSDI and used as an N device");
+    }
     let mut take=|key:&str| -> Result<Vec<f64>> {
         let Some(i)=raw.params.iter().position(|(k,_)| k==key) else {return Ok(vec![])};
         let entries=raw.params.remove(i).1.split(':').map(|s| value(s,scope)).collect::<Result<Vec<_>>>()?;
