@@ -109,6 +109,22 @@ A second comparison uses the 2015 array's 7 µm pitch, 2.5 µm square storage ar
 
 At 323 K the 0.7 µm model holds 13.35 ke⁻ in equilibrium, compared with about 21.65 ke⁻ measured. At 353 K the corresponding values are 15.18 and 22.60 ke⁻. The rise with temperature is in the measured direction. The pinning potential rises from 0.473 V at 293 K to 0.569 V at 353 K, versus approximately 0.63 to 0.70 V from the experimental curve. The authors extract pinning from an electrical injection characteristic. The simulated number uses the midwell electrostatic potential difference. These extraction methods and the assumed implant profiles both affect the comparison. [Equilibrium and pinning measurements, Figs. 4 and 6, pp. 1202–1203](https://hal.science/hal-01275212/document)
 
+The following pairs are **measured / simulated** well capacities in thousands of electrons. With the gate accumulated, increasing flux raises the well in both measurement and model. At low flux each has a minimum near the middle tested temperature. The measured well exceeds the 0.7 µm model by 9.3–13.7 ke⁻ across the grid. Reading uncertainty is approximately 0.3 ke⁻. [Temperature and incident-flux sweep, Fig. 8, p. 1203](https://hal.science/hal-01275212/document)
+
+| Temperature | 1.3 × 10¹⁰ photons/(cm²·s) | 1 × 10¹¹ | 7.2 × 10¹¹ |
+|---|---:|---:|---:|
+| 293 K | 25.0 / 12.5 | 27.4 / 14.3 | 29.8 / 16.1 |
+| 323 K | 22.0 / 11.7 | 23.3 / 12.9 | 25.4 / 14.7 |
+| 353 K | 22.5 / 13.3 | 22.9 / 13.4 | 23.3 / 13.9 |
+
+At 343 K and the lower flux, using the disclosed 0.7 µm gate raises the 0 V result from 3.51 to 7.76 ke⁻. It still falls 73.7% below the measured 29.47 ke⁻. At +0.5 V the discrepancies exceed 98% in all three conditions. The model's stronger gate leakage and lower equilibrium capacity contribute separately. The measured implants, surface potentials and three-dimensional storage boundaries would help distinguish the causes. [Gate sweeps under illumination, Fig. 11, p. 1204](https://hal.science/hal-01275212/document)
+
+| Temperature and flux in photons/(cm²·s) | −0.5 V | 0 V | +0.5 V |
+|---|---:|---:|---:|
+| 343 K, 3 × 10¹⁴ | 30.6 / 20.5 | 29.5 / 7.76 | 19.5 / 0.13 |
+| 343 K, 1.4 × 10¹⁵ | 32.6 / 22.5 | 31.6 / 9.12 | 21.8 / 0.38 |
+| 363 K, 1.4 × 10¹⁵ | 29.9 / 21.6 | 29.1 / 9.02 | 20.2 / 0.39 |
+
 ## A green photosite from a flown camera
 
 The Aalto-1 spectral imager used a colour CMOSIS CMV4000. Its first on-orbit image was acquired in 2017. The commercial data sheet provides the following sensor-level checks. The published flight description identifies the detector family. The epitaxial option, transfer implants and analog bias settings of the flight unit remain unspecified. [Näsilä, §4.1, p. 15](https://aaltodoc.aalto.fi/bitstreams/ec343c8f-62b3-46a0-9926-6fe5d6f6f8af/download#page=25) · [Praks et al., in-orbit demonstration, abstract](https://research.aalto.fi/en/publications/miniature-spectral-imager-in-orbit-demonstration-results-from-aal/)
