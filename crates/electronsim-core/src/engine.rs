@@ -1761,6 +1761,30 @@ impl Engine {
         Ok(())
     }
 
+    /// The independent source `name` as it stands, to put back with
+    /// [`Engine::put_source`] after an analysis that changes its value.
+    pub fn source(&self, name: &str) -> Result<Source> {
+        let di = self.ckt.find_device(name).ok_or_else(|| anyhow::anyhow!("no source named {name:?}"))?;
+        match &self.ckt.devices[di].kind {
+            Kind::Vsource { src, .. } | Kind::Isource { src, .. } => Ok(src.clone()),
+            _ => bail!("{name} is not an independent source"),
+        }
+    }
+
+    /// Give the independent source `name` the value and waveform `to`.
+    pub fn put_source(&mut self, name: &str, to: &Source) -> Result<()> {
+        let di = self.ckt.find_device(name).ok_or_else(|| anyhow::anyhow!("no source named {name:?}"))?;
+        match &mut self.ckt.devices[di].kind {
+            Kind::Vsource { src, .. } | Kind::Isource { src, .. } => *src = to.clone(),
+            _ => bail!("{name} is not an independent source"),
+        }
+        let pos = self.ckt.devices[..di].iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).count();
+        if let Elem::Vsrc { src, .. } | Elem::Isrc { src, .. } = &mut self.elems[pos] {
+            *src = to.clone();
+        }
+        Ok(())
+    }
+
     /// The time points elements asked for since the last call.
     pub fn take_breakpoints(&mut self) -> Vec<f64> {
         std::mem::take(&mut self.bp_req)

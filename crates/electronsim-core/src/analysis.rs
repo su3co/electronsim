@@ -710,8 +710,24 @@ impl Engine {
         Ok(x)
     }
 
-    /// DC sweep of one or two independent sources.
+    /// DC sweep of one or two independent sources. Each point starts from
+    /// the solution of the one before (`itl2` iterations); a point that
+    /// does not converge from there gets the whole search of an operating
+    /// point before the sweep stops, as in SPICE. The swept sources have
+    /// their own values again afterwards.
     pub fn dc_sweep(&mut self, sweeps: &[DcSweep]) -> Result<DcResult> {
+        let mut own = vec![];
+        for s in sweeps {
+            own.push((s.source.clone(), self.source(&s.source)?));
+        }
+        let result = self.sweep_points(sweeps);
+        for (name, src) in &own {
+            self.put_source(name, src)?;
+        }
+        result
+    }
+
+    fn sweep_points(&mut self, sweeps: &[DcSweep]) -> Result<DcResult> {
         let o = self.ckt.options.clone();
         let points = |s: &DcSweep| -> Result<Vec<f64>> {
             if s.step == 0.0 || (s.stop - s.start) * s.step < 0.0 {
@@ -734,13 +750,21 @@ impl Engine {
             let mut prev: Option<Vec<f64>> = None;
             for v in &iv {
                 self.set_source(&inner.source, *v)?;
-                let x = match prev.clone() {
-                    // continuation from the previous point
-                    Some(mut x) => match self.newton(&mut x, Load::dc(o.gmin), o.itl1) {
-                        Ok(_) => x,
-                        Err(_) => self.op()?.x,
+                // continuation from the previous point
+                let near = prev.take().and_then(|mut x| self.newton(&mut x, Load::dc(o.gmin), o.itl2).ok().map(|_| x));
+                self.note_rest();
+                let x = match near {
+                    Some(x) => x,
+                    None => match self.op() {
+                        Ok(op) => op.x,
+                        Err(e) => {
+                            let at = match sweeps.get(1) {
+                                Some(s) => format!("{} = {v} ({} = {ov})", inner.source, s.source),
+                                None => format!("{} = {v}", inner.source),
+                            };
+                            bail!("the DC sweep stopped at {at}, after {} of {} points: {e}", out.x.len(), iv.len() * outer_vals.len());
+                        }
                     },
-                    None => self.op()?.x,
                 };
                 self.accept_switches(&x);
                 prev = Some(x.clone());
@@ -2007,6 +2031,43 @@ M4 b a vdd vdd p w=4u l=1u
         let op = e.op().unwrap();
         assert!((v(&e, &op.x, "v(die)") - 1.8).abs() < 1e-6, "{}", v(&e, &op.x, "v(die)"));
         assert_eq!(op.method, "pseudo-transient");
+    }
+
+    #[test]
+    fn a_dc_sweep_continues_and_leaves_the_circuit_as_it_was() {
+        // the sources have their own values and waveforms again after a sweep: the transient that
+        // follows sees the pulse (0 V at t = 0, then 1 V) and the RC charging curve
+        let mut e = engine("rc\nV1 in 0 dc 1 pulse(0 1 0 1u 1u 5m 10m)\nR1 in out 1k\nC1 out 0 1u\n");
+        e.dc_sweep(&[DcSweep { source: "v1".into(), start: 0.0, stop: 2.0, step: 0.5 }]).unwrap();
+        let r = e.tran(0.1e-3, 3e-3, 0.0, None, false).unwrap();
+        let (kin, kout) = (e.unknown("v(in)").unwrap(), e.unknown("v(out)").unwrap());
+        assert!(r.x[0][kin].abs() < 1e-12 && (at(&r, kin, 1e-3) - 1.0).abs() < 1e-12, "{} {}", r.x[0][kin], at(&r, kin, 1e-3));
+        for t in [1e-3, 3e-3] {
+            assert!((at(&r, kout, t) - (1.0 - (-t / 1e-3f64).exp())).abs() < 2e-3, "t = {t}: {}", at(&r, kout, t));
+        }
+        // the analyses of a netlist in sequence: the `.op` after a `.dc` is the one of the circuit as written
+        let diode = "diode\nV1 in 0 dc 0.7\nR1 in out 1k\nD1 out 0 dd\n.model dd d (is=1e-14)\n";
+        let alone = engine(&format!("{diode}.op\n")).run_all().unwrap();
+        let after = engine(&format!("{diode}.dc V1 0 2 0.5\n.op\n")).run_all().unwrap();
+        let (Outcome::Op(alone), Outcome::Op(after)) = (&alone[0], &after[1]) else { panic!("two operating points") };
+        assert_eq!(alone.x, after.x);
+        // a sweep that cannot go on says where it stopped, and the source is its own again
+        let mut e = engine("pole\nV1 in 0 0.25\nR1 in 0 1\nB1 out 0 V = 1/(v(in)-1)\nR2 out 0 1\n");
+        let why = e.dc_sweep(&[DcSweep { source: "v1".into(), start: 0.0, stop: 2.0, step: 0.5 }]).unwrap_err().to_string();
+        assert!(why.starts_with("the DC sweep stopped at v1 = 1, after 2 of 5 points: "), "{why}");
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(out)") + 1.0 / 0.75).abs() < 1e-9);
+        // A point that the solution of the one before does not lead to gets the whole search of an
+        // operating point: the input of 400 inverters swept through their threshold, where every node
+        // changes rail between two points. The last node is at the rail of the input.
+        let mut e = engine(&format!("line\nVin n0 0 0\n{}", inverters(400)));
+        let r = e.dc_sweep(&[DcSweep { source: "vin".into(), start: 0.0, stop: 3.3, step: 0.3 }]).unwrap();
+        assert_eq!(r.values.len(), 12);
+        let k = e.unknown("v(n400)").unwrap();
+        for (vin, x) in r.values.iter().zip(&r.x) {
+            let rail = if *vin < 1.65 { 0.0 } else { 3.3 };
+            assert!((x[k] - rail).abs() < 1e-6, "vin = {vin}: {}", x[k]);
+        }
     }
 
     #[test]
