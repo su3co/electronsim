@@ -194,8 +194,9 @@ own files:
   at `version=4.8.0`, and by 14.3 % with the compiled model.) The larger
   difference on gf180mcu is this one too: with `version = 4.8` in a copy of
   the kit's cards (and without `mulu0`, which ngspice's 4.8 does not know),
-  ngspice agrees with the compiled model within 5e-5 of the range and
-  0.0001 decades. A version in three parts (`version = 4.8.0`), as many
+  ngspice agrees with the compiled model within 9e-5 of the range (the
+  6 V transistor 1/0.7 at -40 C; the others within 1e-5) and 0.0001
+  decades. A version in three parts (`version = 4.8.0`), as many
   cards write it, is read as the number the source expects, 4.80.
 - **Noise.** The source has no `lintnoi`, which sky130 cards set: the
   output noise of a common-source stage of that transistor at 1 kHz is
