@@ -44,8 +44,8 @@ pub struct Levels {
 /// `(vgs, vds, vbs)`, the threshold and the saturation voltage.
 pub struct Channel {
     pub id: D,
-    pub von: f64,
-    pub vdsat: f64,
+    pub von: D,
+    pub vdsat: D,
 }
 
 impl Levels {
@@ -108,7 +108,7 @@ impl Levels {
             von = von + xn * self.vt;
             tail = Some(xn * self.vt);
         } else if g.v <= vbin.v {
-            return Channel { id: D::c(0.0), von: von.v, vdsat: 0.0 };
+            return Channel { id: D::c(0.0), von, vdsat: D::c(0.0) };
         }
         // (without a weak inversion the current ends where `vdsat` does: at `von`, or just below it when the bulk
         // is forward biased)
@@ -185,7 +185,7 @@ impl Levels {
         if let Some(tail) = tail && g.v < von.v {
             id = id * ((g - von) / tail).exp();
         }
-        Channel { id, von: von.v, vdsat: vdsat.v }
+        Channel { id, von, vdsat }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -216,7 +216,7 @@ impl Levels {
             von = vth + xn * self.vt;
             tail = Some(xn * self.vt);
         } else if g.v <= von.v {
-            return Channel { id: D::c(0.0), von: von.v, vdsat: 0.0 };
+            return Channel { id: D::c(0.0), von, vdsat: D::c(0.0) };
         }
         let over = if g.v > von.v { g } else { von } - vth;
         // mobility falls with the gate voltage (`theta`); saturation by pinch-off, or by the velocity `vmax`
@@ -264,7 +264,7 @@ impl Levels {
         if let Some(tail) = tail && g.v < von.v {
             id = id * ((g - von) / tail).exp();
         }
-        Channel { id, von: von.v, vdsat: vdsat.v }
+        Channel { id, von, vdsat }
     }
 }
 

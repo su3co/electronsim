@@ -9,6 +9,7 @@ pub mod cryo_ekv;
 pub mod mos_levels;
 
 use crate::dual::Dual;
+use mos_levels::Channel;
 use crate::circuit::{BjtModel, CHARGE, DiodeModel, EPS_OX, FetModel, K_OVER_Q, MosModel, silicon_gap};
 
 /// Largest exponent passed to `exp`.
@@ -645,6 +646,8 @@ pub struct FetEval {
     pub cgs: f64,
     pub qgd: f64,
     pub cgd: f64,
+    /// MESFET: the derivatives of `cgs` and `cgd` in `(vgs, vgd)`.
+    pub slopes: [[f64; 2]; 2],
     /// Conductance of the channel's thermal noise (times `4 k T`).
     pub noise: f64,
 }
@@ -741,7 +744,8 @@ impl FetOp {
             }
         };
         if m.mesfet {
-            (e.cgs, e.cgd) = self.statz(vgs, vgd);
+            let c = self.statz(Dual::var(vgs, 0), Dual::var(vgd, 1));
+            ([e.cgs, e.cgd], e.slopes) = (c.map(|c| c.v), c.map(|c| c.d));
         } else {
             (e.qgs, e.cgs) = depletion(vgs, self.cgs, self.pb, 0.5, m.fc);
             (e.qgd, e.cgd) = depletion(vgd, self.cgd, self.pb, 0.5, m.fc);
@@ -752,15 +756,17 @@ impl FetOp {
     /// Gate-source and gate-drain capacitances of the MESFET (Statz et al.): the derivatives of one gate
     /// charge, a depletion charge on the larger of the two voltages and `cgd` times the smaller one, with
     /// smooth changes of side (over `1 / alpha`) and at the threshold (over 0.2 V).
-    fn statz(&self, vgs: f64, vgd: f64) -> (f64, f64) {
+    fn statz(&self, vgs: Dual<2>, vgd: Dual<2>) -> [Dual<2>; 2] {
         let (width, vmax) = (1.0 / self.m.alpha, 0.5);
         let root = ((vgs - vgd) * (vgs - vgd) + width * width).sqrt();
-        let upper = 0.5 * (vgs + vgd + root);
+        let upper = (vgs + vgd + root) * 0.5;
         let above = ((upper - self.vto) * (upper - self.vto) + 0.04).sqrt();
-        let v = (0.5 * (upper + self.vto + above)).min(vmax);
-        let depletion = self.cgs / (1.0 - v / self.pb).sqrt() * 0.5 * (1.0 + (upper - self.vto) / above);
+        let v = (upper + self.vto + above) * 0.5;
+        let v = if v.v < vmax { v } else { Dual::c(vmax) };
+        let depletion = ((upper - self.vto) / above + 1.0) / (-v / self.pb + 1.0).sqrt() * (0.5 * self.cgs);
         let side = (vgs - vgd) / root;
-        (depletion * 0.5 * (1.0 + side) + self.cgd * 0.5 * (1.0 - side), depletion * 0.5 * (1.0 - side) + self.cgd * 0.5 * (1.0 + side))
+        let (source, drain) = ((side + 1.0) * 0.5, (-side + 1.0) * 0.5);
+        [depletion * source + drain * self.cgd, depletion * drain + source * self.cgd]
     }
 }
 
@@ -820,6 +826,9 @@ pub struct MosEval {
     /// Threshold and saturation voltage of the mode in use.
     pub von: f64,
     pub vdsat: f64,
+    /// Their derivatives in `(vgs, vds, vbs)`.
+    pub dvon: [f64; 3],
+    pub dvdsat: [f64; 3],
     /// Its gate overdrive and its bulk voltage (against the conducting source).
     pub vgst: f64,
     pub vbs: f64,
@@ -911,7 +920,7 @@ impl MosOp {
         let thermal=if self.nlev<3 {2./3.*ev.gm.abs()} else if self.levels.is_some() && !self.nlev_given {
             let gm=ev.gm.abs();
             let gds=if ev.reversed {ev.gds+ev.gm+ev.gmbs} else {ev.gds};
-            let end=self.forward(ev.vgst+ev.von,ev.vdsat,ev.vbs).2;
+            let end=self.forward(ev.vgst+ev.von,ev.vdsat,ev.vbs).id.d[1];
             let g=if vd.abs()<ev.vdsat {(gds-end*vd.abs()/ev.vdsat).max(0.)} else {0.};
             let a=if gm+g>0. {g/(gm+g)} else {0.};
             2./3.*(gm+g*(1.+2.*a)/(1.+a))
@@ -930,12 +939,12 @@ impl MosOp {
         (thermal,flicker,exponent)
     }
 
-    /// Channel current in the normalised frame for `vds >= 0`.
+    /// Channel current, threshold and saturation voltage in the normalised
+    /// frame for `vds >= 0`, with their derivatives in `(vgs, vds, vbs)`.
     #[inline]
-    fn forward(&self, vgs: f64, vds: f64, vbs: f64) -> (f64, f64, f64, f64, f64, f64) {
+    fn forward(&self, vgs: f64, vds: f64, vbs: f64) -> Channel {
         if let Some(levels) = &self.levels {
-            let c = levels.channel(self.beta, self.vbi, self.gamma, self.phi, vgs, vds, vbs);
-            return (c.id.v, c.id.d[0], c.id.d[1], c.id.d[2], c.von, c.vdsat);
+            return levels.channel(self.beta, self.vbi, self.gamma, self.phi, vgs, vds, vbs);
         }
         // sqrt(phi - vbs), continued linearly for a forward-biased bulk
         let (sarg, dsarg) = if vbs <= 0.0 {
@@ -948,21 +957,22 @@ impl MosOp {
         };
         let von = self.vbi + self.gamma * sarg;
         let vgst = vgs - von;
-        let vdsat = vgst.max(0.0);
         // d ids / d vbs = gm * (-d von / d vbs)
         let arg = -self.gamma * dsarg;
+        let von = Dual { v: von, d: [0.0, 0.0, -arg] };
         if vgst <= 0.0 {
-            return (0.0, 0.0, 0.0, 0.0, von, vdsat);
+            return Channel { id: Dual::c(0.0), von, vdsat: Dual::c(0.0) };
         }
+        let vdsat = Dual { v: vgst, d: [1.0, 0.0, arg] };
         let betap = self.beta * (1.0 + self.lambda * vds);
         if vgst <= vds {
             let ids = betap * vgst * vgst * 0.5;
             let gm = betap * vgst;
-            (ids, gm, self.lambda * self.beta * vgst * vgst * 0.5, gm * arg, von, vdsat)
+            Channel { id: Dual { v: ids, d: [gm, self.lambda * self.beta * vgst * vgst * 0.5, gm * arg] }, von, vdsat }
         } else {
             let ids = betap * vds * (vgst - 0.5 * vds);
             let gm = betap * vds;
-            (ids, gm, betap * (vgst - vds) + self.lambda * self.beta * vds * (vgst - 0.5 * vds), gm * arg, von, vdsat)
+            Channel { id: Dual { v: ids, d: [gm, betap * (vgst - vds) + self.lambda * self.beta * vds * (vgst - 0.5 * vds), gm * arg] }, von, vdsat }
         }
     }
 
@@ -970,12 +980,15 @@ impl MosOp {
     /// `(vgs, vds, vbs)` in the normalised frame, for either sign of `vds`.
     pub fn eval(&self, vgs: f64, vds: f64, vbs: f64) -> MosEval {
         if vds >= 0.0 {
-            let (ids, gm, gds, gmbs, von, vdsat) = self.forward(vgs, vds, vbs);
-            MosEval { ids, gm, gds, gmbs, von, vdsat, vgst: vgs - von, vbs, reversed: false }
+            let Channel { id, von, vdsat } = self.forward(vgs, vds, vbs);
+            let [gm, gds, gmbs] = id.d;
+            MosEval { ids: id.v, gm, gds, gmbs, von: von.v, vdsat: vdsat.v, dvon: von.d, dvdsat: vdsat.d, vgst: vgs - von.v, vbs, reversed: false }
         } else {
             // source and drain exchanged: i(d->s) = -f(vgd, -vds, vbd)
-            let (i, gm, gds, gmbs, von, vdsat) = self.forward(vgs - vds, -vds, vbs - vds);
-            MosEval { ids: -i, gm: -gm, gds: gm + gds + gmbs, gmbs: -gmbs, von, vdsat, vgst: vgs - vds - von, vbs: vbs - vds, reversed: true }
+            let Channel { id, von, vdsat } = self.forward(vgs - vds, -vds, vbs - vds);
+            let turn = |[g, d, b]: [f64; 3]| [g, -(g + d + b), b];
+            let [gm, gds, gmbs] = turn(id.d);
+            MosEval { ids: -id.v, gm: -gm, gds: -gds, gmbs: -gmbs, von: von.v, vdsat: vdsat.v, dvon: turn(von.d), dvdsat: turn(vdsat.d), vgst: vgs - vds - von.v, vbs: vbs - vds, reversed: true }
         }
     }
 
@@ -1011,10 +1024,23 @@ impl MosOp {
          -qd*self.cox-qgd,-depletion*self.cox-qgb]
     }
 
-    /// Half the Meyer gate capacitances `(cgs, cgd, cgb)` for the gate
+    /// Half the Meyer gate capacitances `[cgs, cgd, cgb]` at the bias of `ev`
+    /// with their derivatives in `(vgs, vds, vbs)`: the caller sums two of
+    /// them (now and the previous time point) for the trapezoidal average.
+    pub fn gate_capacitances(&self, vgs: f64, vds: f64, ev: &MosEval) -> [Dual<3>; 3] {
+        let (g, d) = (Dual::var(vgs, 0), Dual::var(vds, 1));
+        let (von, vdsat) = (Dual { v: ev.von, d: ev.dvon }, Dual { v: ev.vdsat, d: ev.dvdsat });
+        if !ev.reversed {
+            self.meyer(g - von, d, vdsat)
+        } else {
+            let [s, d, b] = self.meyer(g - d - von, -d, vdsat);
+            [d, s, b]
+        }
+    }
+
+    /// Half the Meyer gate capacitances `[cgs, cgd, cgb]` for the gate
     /// overdrive `vgst = vgs - von`, `vds >= 0` and saturation voltage
-    /// `vdsat` (ngspice's `DEVqmeyer`): the caller sums two of them (now
-    /// and the previous time point) for the trapezoidal average.
+    /// `vdsat` (ngspice's `DEVqmeyer`).
     ///
     /// The gate-channel capacitance (which rises from half the surface
     /// potential below the threshold to `2/3 cox` at it) is divided
@@ -1022,31 +1048,31 @@ impl MosOp {
     /// above it, so that the two are equal at `vds = 0` and continuous at
     /// the threshold; the saturation voltage in the weights is at least
     /// 25 mV.
-    pub fn meyer(&self, vgst: f64, vds: f64, vdsat: f64) -> (f64, f64, f64) {
+    fn meyer(&self, vgst: Dual<3>, vds: Dual<3>, vdsat: Dual<3>) -> [Dual<3>; 3] {
         let cox = self.cox;
         let phi = self.phi;
-        let vdsat = vdsat.max(0.025);
+        let none = Dual::c(0.0);
+        let vdsat = if vdsat.v < 0.025 { Dual::c(0.025) } else { vdsat };
         // half the gate-channel capacitance `c` (of a saturated channel) to the source and to the drain
-        let divide = |c: f64| {
-            if vdsat <= vds {
-                (c, 0.0)
+        let divide = |c: Dual<3>| {
+            if vdsat.v <= vds.v {
+                (c, none)
             } else {
-                let vddif = 2.0 * vdsat - vds;
-                let vddif1 = vdsat - vds;
-                let vddif2 = vddif * vddif;
-                (c * (1.0 - vddif1 * vddif1 / vddif2), c * (1.0 - vdsat * vdsat / vddif2))
+                let vddif = vdsat * 2.0 - vds;
+                let (source, drain) = ((vdsat - vds) / vddif, vdsat / vddif);
+                (c * (-(source * source) + 1.0), c * (-(drain * drain) + 1.0))
             }
         };
-        if vgst <= -phi {
-            (0.0, 0.0, cox / 2.0)
-        } else if vgst <= -phi / 2.0 {
-            (0.0, 0.0, -vgst * cox / (2.0 * phi))
-        } else if vgst <= 0.0 {
-            let (cgs, cgd) = divide(vgst * cox / (1.5 * phi) + cox / 3.0);
-            (cgs, cgd, -vgst * cox / (2.0 * phi))
+        if vgst.v <= -phi {
+            [none, none, Dual::c(cox / 2.0)]
+        } else if vgst.v <= -phi / 2.0 {
+            [none, none, vgst * (-cox / (2.0 * phi))]
+        } else if vgst.v <= 0.0 {
+            let (cgs, cgd) = divide(vgst * (cox / (1.5 * phi)) + cox / 3.0);
+            [cgs, cgd, vgst * (-cox / (2.0 * phi))]
         } else {
-            let (cgs, cgd) = divide(cox / 3.0);
-            (cgs, cgd, 0.0)
+            let (cgs, cgd) = divide(Dual::c(cox / 3.0));
+            [cgs, cgd, none]
         }
     }
 
@@ -1175,9 +1201,10 @@ mod tests {
         assert!((a.ids + b.ids).abs() < 1e-15);
         // Meyer capacitances: 2/3 cox to the source in saturation, split evenly at vds = 0
         let cox = m.cox;
-        let (cgs, cgd, cgb) = m.meyer(0.8, 2.0, 0.8);
+        let meyer = |g, d, s| m.meyer(Dual::c(g), Dual::c(d), Dual::c(s)).map(|c| c.v);
+        let [cgs, cgd, cgb] = meyer(0.8, 2.0, 0.8);
         assert!((2.0 * cgs - 2.0 / 3.0 * cox).abs() < 1e-20 && cgd == 0.0 && cgb == 0.0);
-        let (cgs, cgd, _) = m.meyer(0.8, 0.0, 0.8);
+        let [cgs, cgd, _] = meyer(0.8, 0.0, 0.8);
         assert!((2.0 * cgs - 0.5 * cox).abs() < 1e-20 && (cgs - cgd).abs() < 1e-22);
     }
 
@@ -1323,14 +1350,53 @@ mod tests {
         ];
         for (vgs, vds, total) in reference {
             let e = m.eval(vgs, vds, 0.0);
-            let (cgs, cgd, cgb) = m.meyer(vgs - e.von, vds, e.vdsat);
+            let [cgs, cgd, cgb] = m.gate_capacitances(vgs, vds, &e).map(|c| c.v);
             assert!((2.0 * (cgs + cgd + cgb) / total - 1.0).abs() < 1e-5, "vgs {vgs} vds {vds}: {}", 2.0 * (cgs + cgd + cgb));
             // a device without drain bias is symmetric
             assert!(vds != 0.0 || cgs == cgd, "vgs {vgs}: {cgs} {cgd}");
         }
         // nothing jumps at the threshold
-        let (below, above) = (m.meyer(-1e-9, 0.0, 0.0), m.meyer(1e-9, 0.0, 1e-9));
-        assert!((below.0 - above.0).abs() < 1e-6 * m.cox && (below.1 - above.1).abs() < 1e-6 * m.cox && (below.2 - above.2).abs() < 1e-6 * m.cox);
+        let meyer = |g, s| m.meyer(Dual::c(g), Dual::c(0.0), Dual::c(s)).map(|c| c.v);
+        let (below, above) = (meyer(-1e-9, 0.0), meyer(1e-9, 1e-9));
+        assert!(below.iter().zip(&above).all(|(below, above)| (below - above).abs() < 1e-6 * m.cox));
+    }
+
+    /// The gate capacitances change with every terminal, and Newton's matrix
+    /// needs to know how: their derivatives against differences.
+    #[test]
+    fn gate_capacitance_derivatives() {
+        let card = |level: f64, more: &[(&str, f64)]| MosModel::from_params(&params(&[&[("level", level), ("vto", 0.7), ("kp", 50e-6), ("gamma", 0.5), ("phi", 0.65), ("tox", 20e-9)], more].concat()), true);
+        let short = [("nsub", 1e16), ("uo", 600.0), ("xj", 0.3e-6), ("nfs", 1e11), ("vmax", 1e5), ("eta", 0.05)];
+        for m in [card(1.0, &[]), card(2.0, &short), card(3.0, &short)] {
+            let m = MosOp::new(&m, 10e-6, 2e-6, 0.0, 0.0, 0.0, 0.0, 1.0, 27.0, 27.0);
+            let at = |v: [f64; 3]| m.gate_capacitances(v[0], v[1], &m.eval(v[0], v[1], v[2]));
+            // depletion, below and above the threshold, linear and saturated, in both directions
+            for bias in [[0.1, 0.05, -0.4], [0.8, 0.02, -0.6], [0.75, 1.5, 0.0], [2.0, 0.3, -1.0], [2.5, 3.0, -0.5], [1.2, -0.04, -0.7], [0.3, -0.6, -1.0], [1.5, -2.0, -2.5]] {
+                let now = at(bias);
+                for k in 0..3 {
+                    let h = 1e-6;
+                    let (mut up, mut down) = (bias, bias);
+                    up[k] += h;
+                    down[k] -= h;
+                    let (up, down) = (at(up), at(down));
+                    for c in 0..3 {
+                        let slope = (up[c].v - down[c].v) / (2.0 * h);
+                        assert!((now[c].d[k] - slope).abs() < 1e-5 * m.cox, "{bias:?}: capacitance {c} in voltage {k}: {} and {slope}", now[c].d[k]);
+                    }
+                }
+            }
+        }
+        let m = FetModel::from_params(&params(&[("vto", -1.3), ("beta", 1e-3), ("alpha", 2.3), ("b", 0.3), ("cgs", 1e-12), ("cgd", 0.3e-12), ("pb", 0.7)]), "nmf");
+        let m = FetOp::new(&m, 1.0, 27.0, 27.0);
+        for (vgs, vgd) in [(-0.5, -2.0), (0.1, 0.0), (-1.3, -1.2), (-2.5, 0.2)] {
+            let (now, h) = (m.eval(vgs, vgd, 0.0), 1e-6);
+            for (k, (dgs, dgd)) in [(h, 0.0), (0.0, h)].into_iter().enumerate() {
+                let (up, down) = (m.eval(vgs + dgs, vgd + dgd, 0.0), m.eval(vgs - dgs, vgd - dgd, 0.0));
+                for (c, slope) in [(up.cgs - down.cgs) / (2.0 * h), (up.cgd - down.cgd) / (2.0 * h)].into_iter().enumerate() {
+                    assert!((now.slopes[c][k] - slope).abs() < 1e-5 * m.cgs, "({vgs}, {vgd}): capacitance {c} in voltage {k}: {} and {slope}", now.slopes[c][k]);
+                }
+            }
+        }
     }
 
     #[test]

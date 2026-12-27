@@ -69,8 +69,8 @@ impl Photocurrent {
 /// the bias, integrated with the mean of two time points as in SPICE.
 #[derive(Clone, Debug)]
 struct Meyer {
-    p: i32,
-    n: i32,
+    /// The two nodes, with all voltages the capacitance depends on.
+    br: Branch,
     s: [usize; 4],
     st: usize,
     /// Half capacitance at the previous accepted time point, and now.
@@ -830,7 +830,8 @@ impl Engine {
                         br.push(mk(g, dp, &[(g, dp)], Some(state())));
                     } else if op.cgs != 0.0 || op.cgd != 0.0 {
                         for n in [sp, dp] {
-                            meyer.push(Meyer { p: g, n, s: quad(&mut pat, g, n, g, n), st: state(), half1: 0.0, half0: 0.0, v1: 0.0, overlap: 0.0 });
+                            let st = state();
+                            meyer.push(Meyer { br: mk(g, n, &[(g, sp), (g, dp)], Some(st)), s: mk(g, n, &[(g, n)], None).ctrl[0].s, st, half1: 0.0, half0: 0.0, v1: 0.0, overlap: 0.0 });
                         }
                     }
                     Elem::Fet { vgs: -1.0, vgd: -1.0, op, br, meyer, res }
@@ -878,7 +879,8 @@ impl Engine {
                         }
                     } else {
                         for (p, n, overlap) in [(g, sint, op.cgso), (g, dint, op.cgdo), (g, b, op.cgbo)] {
-                            meyer.push(Meyer { p, n, s: quad(&mut pat, p, n, p, n), st: state(), half1: 0.0, half0: 0.0, v1: 0.0, overlap });
+                            let st = state();
+                            meyer.push(Meyer { br: mk(p, n, &[(g, sint), (dint, sint), (b, sint)], Some(st)), s: mk(p, n, &[(p, n)], None).ctrl[0].s, st, half1: 0.0, half0: 0.0, v1: 0.0, overlap });
                         }
                     }
                     Elem::Mos { vgs: op.vto * op.polarity, vds: 0.0, vbs: -1.0, ev: MosEval::default(), op, br, meyer, res }
@@ -1270,9 +1272,10 @@ impl Engine {
                             continue;
                         }
                         let c = m.half0 + m.half1;
-                        let q = self.q1[m.st] + c * (volts[k] - m.v1);
-                        let br = Branch { p: m.p, n: m.n, ctrl: vec![Ctrl { cp: m.p, cn: m.n, s: m.s }], charge: Some(m.st) };
-                        self.stamp(&br, q, &[c], &[volts[k]], ld);
+                        let since = volts[k] - m.v1;
+                        let mut der = e.slopes[k].map(|d| 0.5 * pol * d * since);
+                        der[k] += c;
+                        self.stamp(&m.br, self.q1[m.st] + c * since, &der, &volts, ld);
                     }
                 }
                 Elem::Cryo(m) => {
@@ -1358,24 +1361,27 @@ impl Engine {
                         continue;
                     }
                     // Meyer capacitances, in the frame of the conducting direction
-                    let (hgs, hgd, hgb) = if !e.reversed {
-                        op.meyer(vg - e.von, vd, e.vdsat)
-                    } else {
-                        let (a, b2, c) = op.meyer(vg - vd - e.von, -vd, e.vdsat);
-                        (b2, a, c)
-                    };
-                    let volts = [pol * vg, pol * (vg - vd), pol * (vg - vb)];
-                    for (k, (m, half)) in meyer.iter_mut().zip([hgs, hgd, hgb]).enumerate() {
-                        m.half0 = half;
+                    let by = [pol * vg, pol * vd, pol * vb];
+                    for (k, (m, half)) in meyer.iter_mut().zip(op.gate_capacitances(vg, vd, &e)).enumerate() {
+                        let volts = if k == 0 { by[0] } else { by[0] - by[k] };
+                        m.half0 = half.v;
                         if ld.dc {
-                            self.q0[m.st] = (2.0 * half + m.overlap) * volts[k];
+                            self.q0[m.st] = (2.0 * half.v + m.overlap) * volts;
                             self.i0[m.st] = 0.0;
                             continue;
                         }
-                        let c = half + m.half1 + m.overlap;
-                        let q = self.q1[m.st] + c * (volts[k] - m.v1);
-                        let br = Branch { p: m.p, n: m.n, ctrl: vec![Ctrl { cp: m.p, cn: m.n, s: m.s }], charge: Some(m.st) };
-                        self.stamp(&br, q, &[c], &[volts[k]], ld);
+                        let c = half.v + m.half1 + m.overlap;
+                        // The current of the capacitance follows its own voltage and, through the capacitance,
+                        // all the others. That part, `dC/dv dv/dt`, does not become small with the time step:
+                        // without it in the matrix the iterations do not converge at a fast edge, however
+                        // short the step.
+                        let since = volts - m.v1;
+                        let mut der = half.d.map(|d| pol * d * since);
+                        der[0] += c;
+                        if k > 0 {
+                            der[k] -= c;
+                        }
+                        self.stamp(&m.br, self.q1[m.st] + c * since, &der, &by, ld);
                     }
                 }
                 Elem::Switch { br, model, on, at, now, flips, during, width, vc, rise, answers, .. } => {
@@ -2069,7 +2075,7 @@ impl Engine {
                 Elem::Mos { meyer, .. } | Elem::Fet { meyer, .. } => {
                     for m in meyer.iter_mut() {
                         m.half1 = m.half0;
-                        m.v1 = v(m.p) - v(m.n);
+                        m.v1 = v(m.br.p) - v(m.br.n);
                     }
                 }
                 Elem::Tline { hist, w, td, .. } => {
@@ -2386,8 +2392,7 @@ impl Engine {
                 Elem::Bjt { br,cs,cx,.. } => br.iter().chain(cs).chain(cx).for_each(branch),
                 Elem::Cryo(m) => m.charges.iter().for_each(branch),
                 Elem::Mos { br,meyer,.. } | Elem::Fet { br,meyer,.. } => {
-                    br.iter().for_each(branch);
-                    for m in meyer { add(m.p,m.n,m.st); }
+                    br.iter().chain(meyer.iter().map(|m| &m.br)).for_each(branch);
                 }
                 Elem::Behav { br,.. } => branch(br),
                 Elem::Osdi(o) => { for &(l,st) in &o.charge { add(o.glob[l],-1,st); } }
@@ -2580,14 +2585,8 @@ impl Engine {
                         for (br,q) in br[5..].iter().zip(op.terminal_charges(vg,vd,vb)) { branch(solver,br,&q.d); }
                         continue;
                     }
-                    let (hgs, hgd, hgb) = if !ev.reversed {
-                        op.meyer(vg - ev.von, vd, ev.vdsat)
-                    } else {
-                        let (a, b2, c) = op.meyer(vg - vd - ev.von, -vd, ev.vdsat);
-                        (b2, a, c)
-                    };
-                    for (m, half) in meyer.iter().zip([hgs, hgd, hgb]) {
-                        quadc(solver, &m.s, j * (2.0 * half + m.overlap));
+                    for (m, half) in meyer.iter().zip(op.gate_capacitances(vg, vd, &ev)) {
+                        quadc(solver, &m.s, j * (2.0 * half.v + m.overlap));
                     }
                 }
                 Elem::Switch { br, model, on, width, .. } => {
@@ -2887,10 +2886,7 @@ impl Engine {
                         let q=op.terminal_charges(vg,vd,vb)[0];
                         (q.d.iter().sum(),-q.d[1],-q.d[2])
                     } else {
-                        let (gs,gd,gb)=if !ev.reversed { op.meyer(vg-ev.von,vd,ev.vdsat) } else {
-                            let (gs,gd,gb)=op.meyer(vg-vd-ev.von,-vd,ev.vdsat);
-                            (gd,gs,gb)
-                        };
+                        let [gs,gd,gb]=op.gate_capacitances(vg,vd,&ev).map(|c| c.v);
                         (2.*gs+op.cgso,2.*gd+op.cgdo,2.*gb+op.cgbo)
                     };
                     out.push((

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A transient converges at a fast edge on the gate of a MOSFET of levels 1 to 3 or of a MESFET. The gate capacitances follow all voltages of the transistor, and Newton's iteration now knows how; before, it left that part out, which no shorter time step makes small, and a source follower driven within 100 ps stopped with "the time step fell below" (ngspice 45.2 stops there too).
+
 - Heat and current in thin films: `electronsim.thermoelectric` solves conduction, the Seebeck voltage, Peltier and Thomson heat, Johnson noise, gas and radiation losses on a plan view, steady, in time and against frequency. It includes doped silicon, polysilicon, aluminium, oxide and nitride with their sources. `electronsim.thermopile` draws a thermopile and gives its responsivity, noise and time constant. Three examples compare silicon with its measured Seebeck coefficient, reproduce a published detector and follow an Earth horizon sensor to the error of its angle.
 
 - Formulas of B, E and G sources follow ngspice 45.2 and its manual (5.1) in four places where they did not. `pwr(x, y)` is `|x| ** y` with the sign of `x` (it was `|x| ** y`: for a negative `x` the sign changes). `pwl(x, ...)` continues its first and its last segment outside its points (it kept the end values, which `table` still does). `u(0)` is 0.5 (it was 0). `hertz` gives a warning: it is read as 0, also in an AC analysis.

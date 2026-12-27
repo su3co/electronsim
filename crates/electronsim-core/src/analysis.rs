@@ -2754,6 +2754,30 @@ Co out 0 20p
         assert!(v(&e, &op.x, "v(a)") > 2.4 && v(&e, &op.x, "v(a)") < 3.5);
     }
 
+    /// A gate that is driven within 100 ps through a source follower. The current of its capacitances follows
+    /// all voltages of the transistor also through the capacitances themselves, `dC/dv dv/dt`, and at such an
+    /// edge that part is larger than the rest: left out of the matrix it keeps the iterations from converging
+    /// with any time step (ngspice 45.2 stops at 1.016 ns, "Timestep too small", as this program did).
+    ///
+    /// The expected voltages are those of the equation of the output,
+    /// `v / R = i_ds + 2 C_gs d(vg - v)/dt`, integrated on its own with backward Euler in 20 000 and 40 000
+    /// steps over the edge and extrapolated to none, and after the edge `v / R = beta/2 (5 - v - von(v))^2`.
+    #[test]
+    fn a_fast_edge_at_the_gate_of_a_follower() {
+        for (options, tol) in [("", 5e-3), (".options reltol=1e-5 vntol=1e-9 abstol=1e-14\n", 3e-4)] {
+            let mut e = engine(&format!(
+                "edge\nVDD vdd 0 5\nVG g 0 pwl(0 0 1n 0 1.05n 2.5 1.1n 5)\nM1 vdd g s 0 mn w=100u l=2u\nRS s 0 1k\n\
+                 .model mn nmos (level=1 vto=1.2 tox=31.5n gamma=1.7 phi=0.8)\n{options}"
+            ));
+            let r = e.tran(0.1e-9, 3e-9, 0.0, None, false).unwrap();
+            let out = e.unknown("v(s)").unwrap();
+            for (t, want) in [(1.05e-9, 0.895715), (1.1e-9, 2.364394), (3e-9, 1.654274)] {
+                let k = r.time.iter().position(|x| (x - t).abs() < 1e-15).unwrap();
+                assert!((r.x[k][out] / want - 1.0).abs() < tol, "{options}v(s) = {} V at {t} s, expected {want} V", r.x[k][out]);
+            }
+        }
+    }
+
     #[test]
     fn mos_inverter_transfer_curve() {
         let mut e = engine(
