@@ -98,8 +98,11 @@ enum Elem {
     Mos { op: MosOp, br: Vec<Branch>, meyer: Vec<Meyer>, res: Vec<([usize; 4], f64)>, vgs: f64, vds: f64, vbs: f64, ev: MosEval },
     /// `on` is the state at the last accepted point; `now` the state of the
     /// last load (the two differ while an iteration is under way) and `vc`
-    /// the control voltage the last load evaluated the switch at.
-    Switch { br: Branch, model: SwitchModel, on: bool, now: bool, vc: f64 },
+    /// the control voltage the last load evaluated the switch at. Of a
+    /// smooth switch, `rise` is the last long step up of its control in the
+    /// solve under way (from, to), and `answers` whether the control has
+    /// been seen to fall back after one.
+    Switch { br: Branch, model: SwitchModel, on: bool, now: bool, vc: f64, rise: Option<(f64, f64)>, answers: bool },
     /// A formula source. `br` holds the terminals and, as its controls, the
     /// variables of the formula. `vs` is set for a voltage: the branch
     /// unknown, the slots of the source and those of the formula's
@@ -522,6 +525,8 @@ pub struct Engine {
     pub is_voltage: Vec<bool>,
     elems: Vec<Elem>,
     hysteretic: Vec<usize>,
+    /// The switches without hysteresis.
+    smooth: Vec<usize>,
     /// Every element is linear: one solution of the equations is the
     /// solution, and the matrix changes with the time step only.
     pub linear: bool,
@@ -810,7 +815,7 @@ impl Engine {
                 Kind::Switch { p, n, cp, cn, model, initially_on } => {
                     let (p, n, cp, cn) = (idx(*p), idx(*n), idx(*cp), idx(*cn));
                     let br = Branch { p, n, ctrl: vec![Ctrl { cp: p, cn: n, s: quad(&mut pat, p, n, p, n) }, Ctrl { cp, cn, s: quad(&mut pat, p, n, cp, cn) }], charge: None };
-                    Elem::Switch { br, model: model.clone(), on:*initially_on, now:*initially_on, vc: f64::NEG_INFINITY }
+                    Elem::Switch { br, model: model.clone(), on:*initially_on, now:*initially_on, vc: f64::NEG_INFINITY, rise: None, answers: false }
                 }
                 Kind::Behav { p, n, mode, prog } => {
                     let (p, n) = (idx(*p), idx(*n));
@@ -891,7 +896,8 @@ impl Engine {
         solver.reuse = linear;
         solver.method = ckt.options.solver;
         let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {model,..} if model.vh>0.).then_some(i)).collect();
-        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], fault: None, batch: None })
+        let smooth=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {model,..} if model.vh<=0.).then_some(i)).collect();
+        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, smooth, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], fault: None, batch: None })
     }
 
     #[inline]
@@ -1227,7 +1233,7 @@ impl Engine {
                         self.stamp(&br, q, &[c], &[volts[k]], ld);
                     }
                 }
-                Elem::Switch { br, model, now, vc, .. } => {
+                Elem::Switch { br, model, now, vc, rise, answers, .. } => {
                     let vsw = v(br.p) - v(br.n);
                     let mut vctl = v(br.ctrl[1].cp) - v(br.ctrl[1].cn);
                     let (g, dg) = if model.vh > 0.0 {
@@ -1243,11 +1249,23 @@ impl Engine {
                         (if state { 1.0 / model.ron } else { 1.0 / model.roff }, 0.0)
                     } else {
                         // The conductance of the smooth switch grows across its transition like the current of a
-                        // junction with voltage: the control is limited on its way up through it as SPICE limits
-                        // a junction voltage.
+                        // junction with voltage. Where the switch is controlled by a voltage it changes itself
+                        // (its own, for an ideal diode), the control is limited on its way up through the
+                        // transition as SPICE limits a junction voltage: without that the iteration turns the
+                        // switch on and off for ever. A control that takes back more than half of a long step up
+                        // within one solve shows that it is such a switch. One that does not answer to the switch
+                        // (a clock) needs no limit, and gets none.
                         let limited = if ld.init { vctl } else { switch_limit(model, vctl, *vc) };
-                        self.noncon |= limited != vctl;
-                        vctl = limited;
+                        if limited != vctl {
+                            if *answers {
+                                self.noncon = true;
+                                vctl = limited;
+                            } else {
+                                *rise = Some((*vc, vctl));
+                            }
+                        } else if let Some((from, to)) = *rise && (to - vctl) / (to - from) > 0.5 {
+                            *answers = true;
+                        }
                         switch_state_g(model, vctl, false)
                     };
                     *vc = vctl;
@@ -1716,11 +1734,16 @@ impl Engine {
     }
 
     /// A Newton solve begins: a switch with hysteresis starts from the
-    /// state of the last accepted point.
+    /// state of the last accepted point, and a smooth one has made no step.
     pub(crate) fn begin_solve(&mut self) {
         for &i in &self.hysteretic {
             if let Elem::Switch { on, now, .. } = &mut self.elems[i] {
                 *now = *on;
+            }
+        }
+        for &i in &self.smooth {
+            if let Elem::Switch { rise, .. } = &mut self.elems[i] {
+                *rise = None;
             }
         }
     }

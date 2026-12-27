@@ -2116,6 +2116,11 @@ Rload out 0 5
                 assert!((x[k] - vin * 1e3 / (1e3 + 1e-3)).abs() < 1e-3 * vin, "{vin}: {}", x[k]);
             }
         }
+        // A switch controlled by a source needs no limit: the first solution gives the control, the second
+        // the rest of a circuit that is linear with the switch closed, and the third confirms it.
+        let mut e = engine("gate\nVc c 0 1\nV1 a 0 2\nR1 a b 1k\nS1 b 0 c 0 sw\n.model sw sw (vt=0.5 ron=1 roff=1e12)\n");
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(b)") - 2.0 / 1001.0).abs() < 1e-9 && op.iterations <= 3, "{} in {}", v(&e, &op.x, "v(b)"), op.iterations);
     }
 
     #[test]

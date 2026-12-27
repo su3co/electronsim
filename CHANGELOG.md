@@ -14,7 +14,7 @@
 
 - A behavioural source whose formula has no finite value at the starting point (`1/v(a)` with every node at zero) no longer stops the operating point: the source stays out of that iteration, the next one has the voltages the rest of the circuit gives, and no solution is accepted where the formula has no value. When it has none at the solution either, the message names the source.
 
-- A switch with hysteresis keeps its state through the iterations of a solve and changes it between two of them, as SPICE does, and a smooth switch (`vh=0`) limits the step of its control voltage across the transition as a junction voltage is limited. A switch controlled by the voltage across itself (an ideal diode) has an operating point and runs through a transient.
+- A switch with hysteresis keeps its state through the iterations of a solve and changes it between two of them, as SPICE does, and a smooth switch (`vh=0`) whose control answers to the switch itself limits the step of that voltage across the transition as a junction voltage is limited. A switch controlled by the voltage across itself (an ideal diode) has an operating point and runs through a transient.
 
 - A compiled model that does not limit its own voltages (`$limit`) has the step of a DC iteration shortened to 0.5 V across it, or half the largest voltage across it so far, on the line between its last voltages and the ones the iteration asks for; the equations solved are unchanged. A solution with a transistor or a diode terminal outside the sources by more than their whole range is compared with the other methods of the search: when they end at another solution that one is returned, with a warning that the equations have a second one.
 
