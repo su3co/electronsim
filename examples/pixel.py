@@ -25,6 +25,8 @@ def main():
     parser.add_argument("--dark-exposure", type=float, help="measure dark collection over an exposure in seconds")
     parser.add_argument("--device", default="cpu", help="backend for the transfer transient")
     parser.add_argument("--no-adjustment", action="store_true", help="omit the channel threshold implant")
+    parser.add_argument("--photosite", choices=["reference", "cmv4000-green"], default="reference",
+                        help="device extraction used by extract, record and the column examples")
     parser.add_argument("--card", type=Path, help="JSON from the extract case, default the saved nominal extraction")
     parser.add_argument("--pdk", default=os.environ.get("IHP_PDK"), help="3.3 V kit root, default IHP_PDK")
     parser.add_argument("--steps", type=int, default=2048, help="readout time steps per period")
@@ -34,18 +36,19 @@ def main():
     geometry = dict(refine=args.refine, threshold_implant=not args.no_adjustment)
     t = args.temperature
     if args.case == "extract":
-        print(json.dumps(asdict(pixel.device_card(refine=args.refine, temperature=t,
-                                                  flux=1e12 if args.flux is None else args.flux)), indent=2))
+        card = (pixel.cmv4000_card(args.refine) if args.photosite == "cmv4000-green" else
+                pixel.device_card(refine=args.refine, temperature=t, flux=1e12 if args.flux is None else args.flux))
+        print(json.dumps(asdict(card), indent=2))
     elif args.case == "white":
         for tau in [20e-9, 240e-9, 1e-6]:
             print("column time constant (s), sampled and closed-form variances (V²)",
                   tau, column.single_pole_check(tau, temperature=t, steps=args.steps))
     elif args.case in {"readout", "ensemble", "photon-transfer", "record"}:
-        card = column.PixelCard(**json.loads(args.card.read_text())) if args.card else pixel.reference_card()
+        card = column.PixelCard(**json.loads(args.card.read_text())) if args.card else pixel.reference_card(args.photosite)
         opts = dict(pdk=args.pdk, steps=args.steps)
         if args.case == "readout":
             budget = column.noise_budget(card, **opts)
-            print("column µV/e, e/DN", budget["gain"]*1e6, column.ADC_SPAN/(1<<column.BITS)/budget["gain"])
+            print("column µV/e, e/DN", budget["gain"]*1e6, column.ADC_SPAN/(1<<card.bits)/budget["gain"])
             for mode, variance in budget["variance"].items():
                 g = budget["gain"] if mode == "cds" else budget["single_gain"]
                 print(mode, "rms electrons", {k: np.sqrt(v)/g for k,v in variance.items()},

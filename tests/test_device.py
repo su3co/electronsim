@@ -1660,3 +1660,27 @@ def test_extracted_pixel_cards_conserve_packet_charge_and_serialize_the_camera_i
     assert json.loads(json.dumps(record, allow_nan=False)) == record
     assert 1 < record["read_noise"] < 25 and 1 < record["gain"] < 5
     assert record["full_well"] == card.full_well and record["bits"] == 14
+
+
+def test_wider_square_pixel_keeps_the_transfer_gate_length_and_exposed_epi():
+    from electronsim import pixel
+    layout = pixel.CMV4000
+    masks = pixel.section(layout=layout, pair=True)
+    contacts = {c["name"]: c for c in masks["contacts"]}
+    assert masks["x"][-1] == pytest.approx(2*5.5*pixel.UM)
+    assert masks["width"]**2/(5.5*pixel.UM)**2 == pytest.approx(.42)
+    assert masks["y"][-1] == pytest.approx(5.25*pixel.UM)
+    for name in ("tg", "tg2"):
+        assert contacts[name]["to"][0]-contacts[name]["from"][0] == pytest.approx(.42*pixel.UM)
+    assert contacts["fd2"]["from"][0]-contacts["fd"]["from"][0] == pytest.approx(5.5*pixel.UM)
+    with pytest.raises(ValueError, match="geometry"):
+        pixel.PixelLayout(pitch=4., storage=3.)
+
+
+def test_ten_bit_camera_uses_its_converter_step_in_the_noise_budget():
+    from dataclasses import replace
+    from electronsim import pixel
+    from electronsim._pixel_readout import noise_budget
+    c = replace(pixel.reference_card(), bits=10)
+    budget = noise_budget(c, pdk=False, steps=256, points=4)
+    assert budget["variance"]["cds"]["adc"] == pytest.approx(1/(12*1024**2))

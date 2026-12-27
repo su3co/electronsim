@@ -35,6 +35,11 @@ class PixelCard:
     dark_temperature: list
     dark_rate: list
     reference_temperature: float = 300.
+    bits: int = BITS
+
+    def __post_init__(self):
+        if not isinstance(self.bits, int) or not 1 <= self.bits <= 32:
+            raise ValueError("ADC resolution must be an integer from 1 to 32 bits")
 
     @property
     def dark(self):
@@ -176,18 +181,18 @@ def noise_budget(card, *, pdk=None, steps=2048, points=48, min_frequency=2e3, tr
             budget["follower_white"] = variance
             sources["follower_white"] = ["msf:channel/white"]
             sources["follower_flicker"] = ["msf:channel/flicker"]
-        budget["adc"] = (ADC_SPAN/(1 << BITS))**2/12
+        budget["adc"] = (ADC_SPAN/(1 << card.bits))**2/12
         results[label] = budget
     return dict(gain=gain, single_gain=single, fd_gain=fd, variance=results, sources=sources)
 
 
-def digitize(voltage, dither):
+def digitize(voltage, dither, bits=BITS):
     """Ideal midrise ADC with half-scale pedestal and known subtractive dither.
 
     Return digital numbers relative to the pedestal. Subtractive dither is in
     LSB, uniformly distributed between −0.5 and +0.5 for a noise measurement.
     """
-    scale = 1 << BITS
+    scale = 1 << bits
     shifted = np.asarray(voltage)*scale/ADC_SPAN + scale/2 + dither
     return np.clip(np.floor(shifted), 0, scale-1) + .5 - dither - scale/2
 
@@ -218,7 +223,7 @@ def photon_transfer(card, *, pdk=None, frames=16384, seed=2731, steps=2048, budg
     for n in means:
         packets = np.minimum(rng.poisson(n, frames), card.full_well)
         v = np.interp(packets, electrons, signal) + rng.normal(0., analog, frames)
-        dn = digitize(v, rng.uniform(-.5, .5, frames))
+        dn = digitize(v, rng.uniform(-.5, .5, frames), card.bits)
         mean.append(dn.mean())
         variance.append(dn.var(ddof=1))
         blocks.append(dn.reshape(groups, -1))
@@ -236,7 +241,7 @@ def photon_transfer(card, *, pdk=None, frames=16384, seed=2731, steps=2048, budg
     if fit.sum() < 3:
         raise ValueError("insufficient linear shot-noise region to fit photon-transfer gain")
     def estimate(x,y):
-        factor = np.interp(x*ADC_SPAN/(1 << BITS)/signal[-1],norm_v,shape)
+        factor = np.interp(x*ADC_SPAN/(1 << card.bits)/signal[-1],norm_v,shape)
         return 1/np.polyfit((x*factor)[fit], y[fit], 1, w=weight)[0]
     grouped = np.array(blocks)
     fits = [estimate(batch.mean(axis=1), batch.var(axis=1, ddof=1)) for batch in grouped.transpose(1,0,2)]
@@ -303,7 +308,7 @@ def ensemble_noise(card, *, pdk=None, steps=2048, runs=96, cycles=8, seed=5219,
     x -= x.mean(axis=0)
     if converter:
         dither = np.random.default_rng(seed+17001).uniform(-.5,.5,x.shape)
-        x = digitize(x,dither)*ADC_SPAN/(1<<BITS)
+        x = digitize(x,dither,card.bits)*ADC_SPAN/(1<<card.bits)
         x -= x.mean(axis=0)
     variance = np.mean(x**2, axis=1)*runs/(runs-1)
     rms = np.sqrt(variance.mean(axis=0))
