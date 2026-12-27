@@ -129,6 +129,11 @@ What then happens to a card and its devices:
   row. One the module does not have is named in a warning and left out (the
   public Verilog-A BSIM4 has no `lintnoi`, VBIC none of ngspice's
   `vbe_max`, `vbc_max`, `vce_max`).
+- A card without `tnom` was extracted at `.options tnom` (27 C), as for a
+  built-in model. Verilog-A sources have defaults of their own: the public
+  BSIM4 takes 25 C, 0.9 % of the current of a bare 2 nm card at 2 V on the
+  gate and 3 V on the drain. A `tnom` of the row or of the card stands over
+  this; an `N` element keeps the default of the source.
 - The parameters of the device line go to the module as those of an `N`
   line do; `m=` is the number of devices in parallel. Here too one the
   module does not have is named in a warning and left out (`mulu0` on the

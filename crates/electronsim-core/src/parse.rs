@@ -1428,6 +1428,19 @@ struct DeviceLine<'a> {
     strict: bool,
 }
 
+/// What a row of the table of levels sets before the parameters of the card,
+/// and the nominal temperature: a card that gives no `tnom` was extracted at
+/// that of the circuit (`.options tnom`, 27 C), as for every built-in model
+/// of a SPICE. Verilog-A sources have defaults of their own (25 C in the
+/// public BSIM4).
+fn row_params(ctx: &Ctx, row: &osdi::Level, module: &osdi::Module) -> Vec<(String, f64)> {
+    let mut params = row.params.clone();
+    if module.param("tnom").is_some_and(|p| !p.instance) && !params.iter().any(|(k, _)| k == "tnom") {
+        params.push(("tnom".into(), ctx.circuit.options.tnom));
+    }
+    params
+}
+
 /// `version = 4.8.0`: the cards of the BSIM models write the version of their
 /// equations in three parts, which Verilog-A sources take as a number whose
 /// decimals are the last two (4.8.0 is 4.80, 4.6.5 is 4.65).
@@ -2469,7 +2482,8 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                         if own && area != 1.0 {
                             pairs.push(("area".into(), format!("{area:e}")));
                         }
-                        let kind = compiled_device(ctx, scope, module, &pos[model_at], &m, DeviceLine { text: line, first: &row.params, used: &["level"], pairs: &pairs, nodes, lengths: &[], areas: &[], unit: 1.0, parallel: mult * if own { 1.0 } else { area }, strict: false })?;
+                        let first = row_params(ctx, &row, &module);
+                        let kind = compiled_device(ctx, scope, module, &pos[model_at], &m, DeviceLine { text: line, first: &first, used: &["level"], pairs: &pairs, nodes, lengths: &[], areas: &[], unit: 1.0, parallel: mult * if own { 1.0 } else { area }, strict: false })?;
                         ctx.circuit.add(&name, kind);
                         break 'element;
                     }
@@ -2586,7 +2600,8 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     // a compiled module stands for the card: the lengths of the line are in the unit of `.options scale`
                     if let Some((row, module)) = level_row(ctx, &m.kind, level, 4) {
                         asked.borrow_mut().fill(true);
-                        let kind = compiled_device(ctx, scope, module, &card_name, &m, DeviceLine { text: line, first: &row.params, used: &["level", "lmin", "lmax", "wmin", "wmax"], pairs: &pairs, nodes: n, lengths: &["l", "w", "pd", "ps", "sa", "sb", "sd", "sc"], areas: &["ad", "as"], unit: ctx.scale, parallel: mult, strict: false })?;
+                        let first = row_params(ctx, &row, &module);
+                        let kind = compiled_device(ctx, scope, module, &card_name, &m, DeviceLine { text: line, first: &first, used: &["level", "lmin", "lmax", "wmin", "wmax"], pairs: &pairs, nodes: n, lengths: &["l", "w", "pd", "ps", "sa", "sb", "sd", "sc"], areas: &["ad", "as"], unit: ctx.scale, parallel: mult, strict: false })?;
                         ctx.circuit.add(&name, kind);
                         break 'element;
                     }

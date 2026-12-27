@@ -475,6 +475,32 @@ fn a_card_of_a_level_that_is_not_built_in_is_a_model_of_the_module_named_for_it(
         assert!(near(-signal(&t[0], "i(vd)")[0], square_law(110e-6, 10.0, 1.0, 0.04, 2.0)) && near(-signal(&t[0], "i(ve)")[0], i_n), "{:?}", t[0].data);
         assert!(warnings.len() == 1 && warnings[0].contains("es_mos has no parameter geomod, which the lines of its devices give"), "{warnings:?}");
     }
+    // the version in three parts is a number of the module; without tnom the card is at that of the circuit, as for a
+    // built-in model, whatever the module would take (25 C here), and a tnom of the row or of the card stands over it
+    let given = |net: &str, name: &str| {
+        let opts = ParseOptions { osdi: vec![library()], ..Default::default() };
+        let c = electronsim_core::parse::parse_with(net, &opts).unwrap_or_else(|e| panic!("{e:#}\n{net}"));
+        let found = c.devices.iter().find_map(|e| match &e.kind {
+            electronsim_core::circuit::Kind::Osdi(dev) => {
+                let id = dev.module.param(name).unwrap().id;
+                Some(dev.model_params.iter().rev().find(|(p, _)| *p == id).map(|(_, v)| match v {
+                    electronsim_core::osdi::Value::Real(x) => *x,
+                    other => panic!("{other:?}"),
+                }))
+            }
+            _ => None,
+        });
+        found.unwrap()
+    };
+    let net = |row: &str, options: &str, card: &str| format!("x\n.osdi_level nmos 77 es_mos type=1 {row}\nVd d 0 1\nM1 d d 0 0 n1 w=1u l=1u\n.model n1 nmos level=77 {card}\n{options}\n.op\n");
+    assert_eq!(given(&net("", "", "version=4.8.0"), "version"), Some(4.8));
+    assert_eq!(given(&net("", "", "version='4.6.5'"), "version"), Some(4.65));
+    assert_eq!(given(&net("", "", "version=4.5"), "version"), Some(4.5));
+    for (row, options, card, t) in [("", "", "", 27.0), ("", ".options tnom=20", "", 20.0), ("", ".options tnom=20", "tnom=25", 25.0), ("tnom=30", ".options tnom=20", "", 30.0), ("tnom=30", "", "tnom=25", 25.0)] {
+        assert_eq!(given(&net(row, options, card), "tnom"), Some(t), "{row}, {options}, {card}");
+    }
+    // the N element is the module as it is written: its default stays its own
+    assert_eq!(given("x\nVd d 0 1\nN1 d d 0 0 n1 w=1u l=1u\n.model n1 es_mos vto=0.5\n.op\n", "tnom"), None);
     // without a row for the level, and with a row whose module is not loaded, the message says what is missing
     let err = |net: &str| format!("{:#}", try_run(net).unwrap_err());
     let e = err(&format!("x\n{cards}{devices}.op\n"));

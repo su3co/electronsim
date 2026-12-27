@@ -548,6 +548,9 @@ pub const LEVEL_KINDS: [&str; 4] = ["nmos", "pmos", "npn", "pnp"];
 ///   `vbic13_4t` (with the substrate) and `vbic13_5t` (with the thermal
 ///   node) of VBIC 1.3; of those loaded, the first with as many terminals
 ///   as the device line has nodes is taken.
+///
+/// The reader adds the nominal temperature of the circuit where neither the
+/// row nor the card gives `tnom`.
 pub fn levels() -> Vec<Level> {
     let mut rows = vec![];
     for (kind, ty) in [("nmos", 1.0), ("pmos", -1.0)] {
