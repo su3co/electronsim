@@ -2758,4 +2758,56 @@ mod tests {
         let e = parse(&net("csw it=1m", "r1")).unwrap_err().to_string();
         assert!(e.contains("must be a voltage source"), "{e}");
     }
+
+    /// `temper` in a parameter expression is the circuit temperature in degrees C (ngspice manual, the
+    /// `.param` line; HSPICE the same), wherever the file sets it. A resistor of
+    /// `1k (1 + 0.001 (temper - 27))` across 1 V, against the closed form and ngspice 45.2:
+    ///
+    /// ```text
+    /// v1 a 0 1
+    /// r1 a 0 r='1k*(1+0.001*(temper-27))'
+    /// .param rr='2k*(1+0.001*(temper-27))'
+    /// v2 b 0 1
+    /// r2 b 0 {rr}
+    /// .temp 127                 i(v1) = -9.09091e-04, i(v2) = -4.54545e-04
+    /// (.options temp=-40        i(v1) = -1.07181e-03)
+    /// (.param tc=85, .temp {tc} i(v1) = -9.45180e-04)
+    /// (.param temper=50 beside .temp 127: i(v1) = -9.09091e-04, the circuit temperature stands)
+    /// ```
+    #[test]
+    fn temper_is_the_circuit_temperature_in_parameter_expressions() {
+        let current = |lines: &str, name: &str| {
+            let mut e = engine(&format!("temper\nV1 a 0 1\nR1 a 0 r='1k*(1+0.001*(temper-27))'\n.param rr='2k*(1+0.001*(temper-27))'\nV2 b 0 1\nR2 b 0 {{rr}}\n{lines}\n"));
+            assert!(e.ckt.warnings.is_empty(), "{lines}: {:?}", e.ckt.warnings);
+            e.op().unwrap().x[e.unknown(name).unwrap()]
+        };
+        for (temp, ngspice) in [(-40.0, Some(-1.07181e-3)), (27.0, None), (125.0, None), (127.0, Some(-9.09091e-4))] {
+            let exact = -1.0 / (1e3 * (1.0 + 1e-3 * (temp - 27.0)));
+            for lines in [format!(".temp {temp}"), format!(".options temp={temp}")] {
+                assert!(close(current(&lines, "i(v1)"), exact, 1e-9), "{lines}: {} against {exact}", current(&lines, "i(v1)"));
+                assert!(close(current(&lines, "i(v2)"), exact / 2.0, 1e-9), "{lines}: {} against {}", current(&lines, "i(v2)"), exact / 2.0);
+            }
+            if let Some(n) = ngspice {
+                assert!(close(exact, n, 2e-6), "{temp}: {exact} against ngspice's {n}");
+            }
+        }
+        assert!(close(current("", "i(v1)"), -1e-3, 1e-9), "without .temp the circuit is at 27 degrees C");
+        assert!(close(current("", "i(v2)"), -0.5e-3, 1e-9));
+        // the temperature may itself be a parameter (ngspice: -9.45180e-04 and -4.72590e-04)
+        assert!(close(current(".param tc=85\n.temp {tc}", "i(v1)"), -9.45180e-4, 2e-6));
+        assert!(close(current(".param tc=85\n.temp {tc}", "i(v2)"), -4.72590e-4, 2e-6));
+        // inside a subcircuit, and in a model card (the transit time of a kit's transistor)
+        let mut e = engine("temper\nV1 a 0 1\nX1 a 0 rt\n.subckt rt p n\nR1 p n r='1k*(1+0.001*(temper-27))'\n.ends\nVb b 0 0.7\nQ1 b b 0 qn\n.model qn npn (tf='2p*((temper+273)/300)**0.7')\n.temp 125\n");
+        assert!(close(e.op().unwrap().x[e.unknown("i(v1)").unwrap()], -1.0 / 1098.0, 1e-9));
+        let Kind::Bjt { model, .. } = &e.ckt.devices[e.ckt.find_device("q1").unwrap()].kind else { panic!() };
+        assert!(close(model.tf, 2e-12 * (398.0f64 / 300.0).powf(0.7), 1e-12), "{}", model.tf);
+        // a parameter of the netlist does not replace it (ngspice: -9.09091e-04), and the netlist is told
+        let c = parse("temper\n.param temper=50\nV1 a 0 1\nR1 a 0 r='1k*(1+0.001*(temper-27))'\n.temp 127\n").unwrap();
+        assert!(c.warnings.iter().any(|w| w.contains("temper")), "{:?}", c.warnings);
+        let mut e = Engine::new(c).unwrap();
+        assert!(close(e.op().unwrap().x[e.unknown("i(v1)").unwrap()], -9.09091e-4, 2e-6));
+        // a temperature written in terms of itself has no value
+        let stop = parse("temper\nV1 a 0 1\nR1 a 0 1k\n.temp {temper+1}\n").unwrap_err();
+        assert!(format!("{stop:#}").contains("temper"), "{stop:#}");
+    }
 }

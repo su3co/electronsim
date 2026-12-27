@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `temper`, the circuit temperature in degrees C, is known in parameter expressions (`.param`, element values, model cards, subcircuits), as in ngspice and HSPICE. It is the temperature of `.temp` or `.options temp=`, wherever the file sets it. Model files of foundry kits that write a parameter as a formula of `temper` (a transit time, a resistor's temperature factor) stopped at "unknown parameter". A `.param temper=..` of a netlist does not replace it and gives a warning.
+
 - Changed results. The bipolar transistor's `xcjc`, `xtf`, `vtf` and `itf` act as in SPICE. `xcjc` below 1 puts that part of the base-collector capacitance between the base terminal and the internal collector, outside the base resistance; it was all at the internal base whatever the card said. `xtf`, `vtf` and `itf` make the forward transit time rise with the current and with the base-collector voltage, `tf (1 + xtf (If / (If + itf))^2 exp(vbc / (1.44 vtf)))`, so that the transit frequency falls above its peak; they were read with a warning and did nothing (the collector current of one test transistor at 1 GHz was 1.6 times ngspice's). Cards that set none of them give the same numbers. `ptf` is still not modelled and still gives its warning. See the [bipolar transistor](docs/reference/models.md#bipolar-transistor-model-name-npnpnp-).
 
 - The current-controlled switch is read: `Wname n+ n- Vname model [on]` with `.model name csw (it=.. ih=.. ron=.. roff=..)`, which follows the current through the voltage source `Vname`. See the [switch](docs/reference/models.md#switch-model-name-sw-).

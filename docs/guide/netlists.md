@@ -11,7 +11,11 @@ after the suffix are ignored (`10pF`, `5V`). An expression goes in braces or
 quotes and may use parameters, `+ - * / ** ^`, comparisons, `? :`, and the
 functions `abs sqrt exp ln log log10 sin cos tan asin acos atan atan2 sinh
 cosh tanh pow min max floor ceil int sgn limit if`, with the constants `pi`
-and `e`.
+and `e`. `temper` is the circuit temperature in degrees C, the one that
+`.temp` or `.options temp=` sets anywhere in the file (27 without them), as in
+ngspice and HSPICE: a model card of a foundry kit may write
+`tf='2.08e-13*((temper+273)/300)**0.7'`. A `.param temper=..` does not
+replace it (the netlist gets a warning).
 
 ```text
 .param w=2u ratio=2.5

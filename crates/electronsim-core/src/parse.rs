@@ -532,9 +532,31 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
             i += 1;
         }
     }
-    // global parameters, models and globals first: they may be used above their definition
-    let mut scope = Scope { params: HashMap::new(), rng: ctx.rng.take() };
-    let top = active_lines(&top, &mut scope, &opts.overrides)?;
+    // global parameters, models and globals first: they may be used above their definition.
+    // `temper` in an expression is the circuit temperature of `.temp` or `.options temp=`, wherever the
+    // file sets it: the parameters are read with it, and read again when the temperature that the file
+    // asks for is itself an expression of them and comes out as another one.
+    let blank = Scope { params: HashMap::new(), rng: ctx.rng.take() };
+    let default = ctx.circuit.options.temp;
+    let mut temper = asked_temperature(&top, &blank.params).ok().flatten().unwrap_or(default);
+    let mut passes = 0;
+    let (mut scope, top) = loop {
+        let mut scope = blank.clone();
+        scope.params.insert("temper".into(), temper);
+        let kept = active_lines(&top, &mut scope, &opts.overrides)?;
+        let asked = asked_temperature(&kept, &scope.params)?.unwrap_or(default);
+        if asked == temper {
+            break (scope, kept);
+        }
+        passes += 1;
+        if passes > 3 {
+            bail!("the circuit temperature (.temp, .options temp=) is written as an expression of temper, the circuit temperature");
+        }
+        temper = asked;
+    };
+    if top.iter().any(|l| l.starts_with(".param") && l.contains("temper") && split_pairs(&tokens(&whole_values(l))).1.iter().any(|(k, _)| k == "temper")) {
+        ctx.circuit.warnings.push(format!(".param temper is not used: temper is the circuit temperature ({temper} degrees C; set it with .temp)"));
+    }
     for l in &top {
         if let Some(file) = l.strip_prefix(".osdi ") {
             ctx.load_osdi(file)?;
@@ -646,7 +668,8 @@ fn resolve_params(lines: &[String], scope: &mut Scope, overrides: &HashMap<Strin
     for (k, v) in overrides {
         scope.params.insert(k.to_ascii_lowercase(), *v);
     }
-    todo.retain(|(k, _)| !overrides.contains_key(k));
+    // (`temper` is the circuit temperature: a parameter of that name does not replace it)
+    todo.retain(|(k, _)| !overrides.contains_key(k) && !(k == "temper" && scope.params.contains_key("temper")));
     while !todo.is_empty() {
         let before = todo.len();
         let mut rest = vec![];
@@ -668,6 +691,27 @@ fn resolve_params(lines: &[String], scope: &mut Scope, overrides: &HashMap<Strin
         todo = rest;
     }
     Ok(())
+}
+
+/// The circuit temperature that the lines ask for (`.temp`, `.options temp=`; the last one counts).
+fn asked_temperature(lines: &[String], params: &HashMap<String, f64>) -> Result<Option<f64>> {
+    let mut asked = None;
+    let mut scope: Option<Scope> = None;
+    for l in lines {
+        let text = if l.starts_with(".temp") {
+            let toks = tokens(l);
+            if toks[0] == ".temp" { toks.get(1).cloned() } else { None }
+        } else if l.starts_with(".option") {
+            split_pairs(&tokens(l)).1.into_iter().find(|(k, _)| k == "temp").map(|(_, v)| v)
+        } else {
+            None
+        };
+        if let Some(text) = text {
+            let scope = scope.get_or_insert_with(|| Scope { params: params.clone(), rng: None });
+            asked = Some(value(&text, scope).with_context(|| l.to_string())?);
+        }
+    }
+    Ok(asked)
 }
 
 fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
