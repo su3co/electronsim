@@ -907,6 +907,55 @@ C1 out 0 50p
         assert abs(result[f"v(out)@{k}"][0]*period/(during+after)-1) < 1e-4
 
 
+def test_conversion_gains_of_a_switching_mixer_do_not_depend_on_the_sidebands_requested():
+    # A switch that conducts for a fraction D of the period into a resistor
+    # multiplies the input by a rectangular wave: the gain to the sideband
+    # k is R/(R + ron) sin(pi k D)/(pi k), and D for k = 0.
+    period, edge, high, ron, load = 1e-6, 1e-9, 249e-9, 1., 1e3
+    duty = (high+edge)/period
+    c = es.Circuit(f"""V1 in 0 ac 1
+Vlo lo 0 pulse(0 1 100n {edge} {edge} {high} {period})
+S1 in out lo 0 sw
+.model sw sw (ron={ron} roff=1e12 vt=.5 vh=.1)
+R1 out 0 {load}
+.pss {period} steps=400""")
+    exact = lambda k: load/(load+ron)*(duty if k == 0 else abs(np.sin(np.pi*k*duty)/(np.pi*k)))
+    wide = c.pac("v1", "lin", 1, 130e3, 130e3, 9)
+    # (the projection onto a sideband sums over the 400 samples of the period:
+    # its error grows as (pi k/400)^2/6, 8e-4 at k = 9)
+    for k in range(-9, 10):
+        assert abs(wide[f"v(out)@{k}"][0]) == pytest.approx(exact(k), rel=1e-4 if abs(k) <= 3 else 1e-3, abs=1e-5)
+    for bands in (0, 1, 3):
+        narrow = c.pac("v1", "lin", 1, 130e3, 130e3, bands)
+        for k in range(-bands, bands+1):
+            assert narrow[f"v(out)@{k}"][0] == pytest.approx(wide[f"v(out)@{k}"][0], rel=1e-12)
+
+
+@pytest.mark.parametrize("bands", [0, 1, 12])
+def test_the_baseband_gain_of_a_track_and_hold_is_exact_for_any_sideband_count(bands):
+    # While the switch conducts the capacitor follows the input through
+    # ron C; while it is open the capacitor holds. For exp(j w t) at the
+    # input the output is exp(j w t) times a periodic envelope whose mean
+    # is the gain at the input frequency: the tracking and the holding
+    # segment are integrated in closed form.
+    period, edge, high, tau, w = 1e-6, 1e-9, 299e-9, 5e-9, 2*np.pi*90e3
+    on, off = 100e-9+.6*edge, 100e-9+edge+high+.6*edge
+    track = off-on
+    h = 1/(1+1j*w*tau)
+    decay = np.exp(-track/tau)
+    start = h*(np.exp(1j*w*off)-decay*np.exp(1j*w*on))/(np.exp(1j*w*period)-decay)
+    following = h*track+(start-h*np.exp(1j*w*on))*np.exp(-1j*w*on)*np.expm1((-1j*w-1/tau)*track)/(-1j*w-1/tau)
+    holding = start*np.exp(1j*w*period)*np.exp(-1j*w*off)*np.expm1(-1j*w*(period-track))/(-1j*w)
+    c = es.Circuit(f"""V1 in 0 ac 1
+Vclock clk 0 pulse(0 1 100n {edge} {edge} {high} {period})
+S1 in out clk 0 sw
+.model sw sw (ron=100 roff=1e15 vt=.5 vh=.1)
+C1 out 0 {tau/100}
+.pss {period} steps=1000""")
+    gain = c.pac("v1", "lin", 1, w/(2*np.pi), w/(2*np.pi), bands)["v(out)@0"][0]
+    assert gain == pytest.approx((following+holding)/period, rel=2e-4)
+
+
 def test_noise_draws_can_select_several_generators_and_separate_a_white_component():
     c = es.Circuit("R1 a 0 1k\nR2 b 0 1k\nR3 c 0 1k")
     r = c.transient_noise(1e-9, 80e-9, source=["r1:thermal/white", "r3:thermal"])
