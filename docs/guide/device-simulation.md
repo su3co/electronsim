@@ -39,6 +39,17 @@ out-of-plane width are in cm. Currents and charges include that width.
 | `controls.floating` | One list per DC bias and corresponding transient plateau. An empty list drives all terminals. A named ohmic terminal finds its open-circuit voltage in DC and draws zero total current during the transient. Leave at least one ohmic reference driven. Read the solved voltages with `voltage(name)` or `transient()["bias"]`. |
 
 See `examples/cryo_mosfet.py --bipolar` for a three-contact Gummel sweep.
+
+`python examples/pixel.py transfer --high 3.3 --width 1e-7` releases the
+floating diffusion of a pinned photodiode and reports charge at the end of
+the high gate pulse and again after the gate returns low. The buried implant,
+channel and n+ diffusion have separate carrier integrals. A second pair of
+integrals divides the silicon at the low-gate potential saddle. Charge on
+the diffusion side includes electrons under the gate and the charge that
+reaches the ohmic metal. Comparing this total with the loss on the storage
+side checks conservation while retaining gate feedthrough in the voltage
+trace. `python examples/pixel.py capacitance` gives the independent small-signal
+gain from the terminal admittance.
 The same fields, capacitance, optical modulation, noise and transient controls
 apply to a region-built device.
 
