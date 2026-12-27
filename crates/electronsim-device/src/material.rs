@@ -65,6 +65,7 @@ pub struct Physics {
     /// Recombination through traps at mid-gap (Shockley-Read-Hall), when
     /// both carriers are solved.
     pub recombination: bool,
+    #[serde(skip_serializing_if="Option::is_none")]
     pub generation: Option<crate::generation::Generation>,
     pub electron_lifetime: f64,
     pub hole_lifetime: f64,

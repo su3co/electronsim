@@ -563,6 +563,7 @@ def test_joint_calibration_uses_a_separate_grid_at_each_drawn_length():
     data=section,300.,biases*2,currents,knobs
     result=device.calibrate_mosfet(*data,length_offsets_cm=[0.,0.,3.7e-5,3.7e-5])
     assert result["converged"] and result["section"]["barrier_shift"]==pytest.approx(.02,abs=1e-5)
+    assert "generation" not in result["section"]["physics"]
     with pytest.raises(RuntimeError,match="length offsets"):
         device.calibrate_mosfet(*data,length_offsets_cm=[0.])
 
