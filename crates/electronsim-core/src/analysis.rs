@@ -41,6 +41,8 @@ pub struct TranResult {
     pub time: Vec<f64>,
     /// One solution vector per time point.
     pub x: Vec<Vec<f64>>,
+    /// The unknowns in its entries, where it does not hold all of them.
+    pub kept: Option<Vec<usize>>,
     pub accepted: usize,
     pub rejected: usize,
     /// Newton iterations in total.
@@ -1160,6 +1162,46 @@ impl Engine {
     /// Transient analysis from the operating point (or, with `uic`, from
     /// the initial conditions), with adaptive time steps.
     pub fn tran(&mut self, tstep: f64, tstop: f64, tstart: f64, tmax: Option<f64>, uic: bool) -> Result<TranResult> {
+        self.tran_keeping(tstep, tstop, tstart, tmax, uic, None)
+    }
+
+    /// The unknowns that the `.save` lines of the netlist name, for a
+    /// transient to keep: `v(node)`, or the node alone, and `v(a,b)` for both
+    /// nodes, `i(name)` or `name#branch` for the current of an element that
+    /// has one of its own. `None`, for all of them, without a `.save` line,
+    /// with `.save all`, and where no line names one.
+    fn saved(&mut self) -> Option<Vec<usize>> {
+        let saves = self.ckt.saves.clone();
+        if saves.is_empty() || saves.iter().any(|s| s == "all") {
+            return None;
+        }
+        let (mut kept, mut missing) = (vec![], vec![]);
+        for item in &saves {
+            let within = |start: &str| item.strip_prefix(start).and_then(|s| s.strip_suffix(')'));
+            let names: Vec<String> = match (within("v("), item.strip_suffix("#branch")) {
+                (Some(nodes), _) => nodes.split(',').filter(|n| self.ckt.find_node(n) != Some(0)).map(|n| format!("v({n})")).collect(),
+                (_, Some(name)) => vec![format!("i({name})")],
+                _ if within("i(").is_some() => vec![item.clone()],
+                _ => vec![format!("v({item})")],
+            };
+            for name in names {
+                match self.unknown(&name) {
+                    Some(i) => kept.push(i),
+                    None => missing.push(item.clone()),
+                }
+            }
+        }
+        kept.sort_unstable();
+        kept.dedup();
+        if !missing.is_empty() {
+            let all = if kept.is_empty() { "; every signal is kept" } else { "" };
+            self.warnings.push(format!(".save: a transient has the voltages of the nodes and the currents of voltage sources and inductors; {} is not among them{all}", missing.join(", ")));
+        }
+        (!kept.is_empty()).then_some(kept)
+    }
+
+    /// [`Engine::tran`] that keeps the unknowns `kept` only.
+    fn tran_keeping(&mut self, tstep: f64, tstop: f64, tstart: f64, tmax: Option<f64>, uic: bool, kept: Option<Vec<usize>>) -> Result<TranResult> {
         if !(tstop > 0.0) || !(tstep > 0.0) {
             bail!("a transient analysis needs positive tstep and tstop");
         }
@@ -1179,7 +1221,7 @@ impl Engine {
             }
             op.x
         };
-        let r = self.integrate(tstep,tstop,tstart,tmax,x);
+        let r = self.integrate(tstep,tstop,tstart,tmax,x,kept);
         self.source_defaults(None);
         r
     }
@@ -1194,23 +1236,24 @@ impl Engine {
             self.load(bias,&ld);
             if !self.noncon {
                 self.start_transient(bias,ld.gmin);
-                return self.integrate(step,stop,0.,Some(step),bias.to_vec());
+                return self.integrate(step,stop,0.,Some(step),bias.to_vec(),None);
             }
         }
         bail!("device voltage limiting did not settle at the cached operating point")
     }
 
-    fn integrate(&mut self, tstep:f64, tstop:f64, tstart:f64, tmax:Option<f64>, mut x:Vec<f64>) -> Result<TranResult> {
+    fn integrate(&mut self, tstep:f64, tstop:f64, tstart:f64, tmax:Option<f64>, mut x:Vec<f64>, kept:Option<Vec<usize>>) -> Result<TranResult> {
         let o = self.ckt.options.clone();
         let hmax = tmax.unwrap_or_else(|| tstep.min((tstop - tstart) / 50.0)).min(tstop);
         let hmin = 1e-13 * tstop;
         let mut bps = self.breakpoints(tstop);
         bps.push(tstop);
         let mut next_bp = 0usize;
-        let mut res = TranResult { time: vec![], x: vec![], accepted: 0, rejected: 0, iterations: 0 };
+        let row = |x: &[f64]| kept.as_ref().map_or_else(|| x.to_vec(), |kept| kept.iter().map(|i| x[*i]).collect());
+        let mut res = TranResult { time: vec![], x: vec![], kept: kept.clone(), accepted: 0, rejected: 0, iterations: 0 };
         if tstart <= 0.0 {
             res.time.push(0.0);
-            res.x.push(x.clone());
+            res.x.push(row(&x));
         }
         let mut t = 0.0;
         let mut h = (hmax / 10.0).min(tstep / 10.0).max(hmin * 10.0);
@@ -1313,7 +1356,7 @@ impl Engine {
                     }
                     if t >= tstart {
                         res.time.push(t);
-                        res.x.push(xn.clone());
+                        res.x.push(row(&xn));
                     }
                     xprev = Some((std::mem::replace(&mut x, xn), h));
                     let grow = fit;
@@ -2261,7 +2304,10 @@ impl Engine {
                 Analysis::Ac { kind, points, fstart, fstop } => Outcome::Ac(self.ac(kind, points, fstart, fstop)?),
                 Analysis::TranNoiseMoment { step,stop,low,high,out,reference,seeds,source,common_draws } => Outcome::Conversion(self.transient_noise_moment(step,stop,low,high,out,reference,&seeds,source.as_deref(),common_draws)?),
                 Analysis::TranNoise(options) => Outcome::Tran(self.transient_noise(&options)?),
-                Analysis::Tran { tstep, tstop, tstart, tmax, uic } => Outcome::Tran(self.tran(tstep, tstop, tstart, tmax, uic)?),
+                Analysis::Tran { tstep, tstop, tstart, tmax, uic } => {
+                    let kept = self.saved();
+                    Outcome::Tran(self.tran_keeping(tstep, tstop, tstart, tmax, uic, kept)?)
+                }
                 Analysis::Noise { out: o, reference, input, kind, points, fstart, fstop } => Outcome::Noise(self.noise(o, reference, &input, kind, points, fstart, fstop)?),
                 Analysis::Tf { out: o, reference, input } => Outcome::Tf(self.tf(o, reference, &input)?),
                 Analysis::TfCurrent { branch, input } => Outcome::Tf(self.tf_current(&branch, &input)?),

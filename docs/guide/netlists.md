@@ -285,7 +285,8 @@ not UTF-8 are read as Latin-1.
 | `.temp celsius`, `.options key=value ...` (also `.option`, `.opt`, `.opts`) | temperature; `gmin reltol abstol vntol trtol itl1 itl2 itl4 gminsteps srcsteps tnom`, `solver`, and `scale` |
 | `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient (held in its operating point, or with `uic` the voltages its capacitances start from); nodes held in a first pass of the operating point, to choose among several |
 | `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf`, `.sens`, `.pz`, `.sp` | [analyses](analyses.md) |
-| `.print`, `.plot`, `.save`, `.probe` | accepted; every signal is kept |
+| `.save v(node) i(source) ...` | what a transient (`.tran`, `ckt.tran`) keeps, instead of every signal at every time point: the memory of a large netlist and the size of its `tran.csv` follow from it. `v(a,b)` keeps both nodes, a name alone is a node, `v1#branch` is `i(v1)`; `.save all` keeps everything. A quantity that is no unknown of the circuit (`@m1[id]`, the current of a resistor) gives a warning. The other analyses keep every signal |
+| `.print`, `.plot`, `.probe` | accepted; every signal is kept |
 | `.end` | end of the netlist |
 
 The lines of a netlist stand in any order: a `.ic`, `.nodeset`, `.noise`,

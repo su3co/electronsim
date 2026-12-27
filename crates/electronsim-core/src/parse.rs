@@ -3078,6 +3078,16 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                     ctx.circuit.outputs.push(item.to_string());
                 }
             }
+            if head == ".save" {
+                // (`v(a, b)` is one signal, whatever stands between its parentheses)
+                let mut open = 0;
+                let items = body.split(|c: char| {
+                    open += (c == '(') as i32 - (c == ')') as i32;
+                    open <= 0 && c.is_whitespace()
+                });
+                let analysis = |i: &String| ["dc", "ac", "tran", "noise", "op"].contains(&i.as_str());
+                ctx.circuit.saves.extend(items.map(|i| i.split_whitespace().collect::<String>().to_ascii_lowercase()).filter(|i| !i.is_empty() && !analysis(i)));
+            }
         }
         ".measure" | ".meas" | ".four" | ".step" | ".width" | ".csparam" => ctx.circuit.warnings.push(format!("{head} is not supported and was skipped: {line}")),
         _ => ctx.circuit.warnings.push(format!("unknown directive skipped: {line}")),

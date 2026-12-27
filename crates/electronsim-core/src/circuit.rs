@@ -1179,6 +1179,10 @@ pub struct Circuit {
     pub nodesets: Vec<(Node, f64)>,
     /// Outputs asked for by `.print`, `.plot`, `.save`, `.probe`.
     pub outputs: Vec<String>,
+    /// The signals of the `.save` lines: what a transient keeps, instead of
+    /// everything.
+    #[serde(default)]
+    pub saves: Vec<String>,
     /// RF ports (voltage sources with `portnum`), for `.sp`.
     pub ports: Vec<Port>,
     /// `nodes` and `devices` by name (a netlist of a hundred thousand nodes

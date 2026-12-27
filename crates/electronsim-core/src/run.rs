@@ -253,7 +253,7 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
             imag: Some((0..n).map(|s| r.x.iter().map(|row| row[s].im).collect()).collect()),
             meta: json!({}),
         },
-        Outcome::Tran(r) => Table { kind: "tran".into(), sweep_name: "time".into(), sweep: r.time.clone(), names, data: columns(&r.x, n), imag: None, meta: json!({"accepted": r.accepted, "rejected": r.rejected, "iterations": r.iterations}) },
+        Outcome::Tran(r) => Table { kind: "tran".into(), sweep_name: "time".into(), sweep: r.time.clone(), names: r.kept.as_ref().map_or(names, |kept| kept.iter().map(|i| e.names[*i].clone()).collect()), data: columns(&r.x, r.kept.as_ref().map_or(n, Vec::len)), imag: None, meta: json!({"accepted": r.accepted, "rejected": r.rejected, "iterations": r.iterations}) },
         Outcome::Noise(r) => {
             let mut names = vec!["onoise".to_string(), "inoise".to_string(), "gain2".to_string()];
             let mut data = vec![r.output.clone(), r.input.clone(), r.gain2.clone()];
@@ -471,7 +471,7 @@ pub fn monte_carlo_on(netlist: &str, request: &Request, runs: usize, seed: u64, 
         let missing: Vec<String> = wanted.iter().zip(&idx).filter(|(_, i)| i.is_none()).map(|(w, _)| w.clone()).collect();
         let pick = |rows: &[Vec<f64>], n: usize| -> Vec<Vec<f64>> { idx.iter().map(|s| s.map_or_else(|| vec![f64::NAN; n], |s| rows[s].clone())).collect() };
         if let (Request::Tran { tstep, tstop, .. }, "tran") = (request, t.kind.as_str()) {
-            let r = TranResult { time: t.sweep.clone(), x: (0..t.sweep.len()).map(|p| idx.iter().map(|s| s.map_or(f64::NAN, |s| t.data[s][p])).collect()).collect(), accepted: 0, rejected: 0, iterations: 0 };
+            let r = TranResult { time: t.sweep.clone(), x: (0..t.sweep.len()).map(|p| idx.iter().map(|s| s.map_or(f64::NAN, |s| t.data[s][p])).collect()).collect(), kept: None, accepted: 0, rejected: 0, iterations: 0 };
             let (g, d) = resample(&r, *tstep, *tstop);
             (g, d, None, missing)
         } else {
@@ -645,6 +645,38 @@ mod tests {
         let (p, _) = simulate(line, std::slice::from_ref(&ac), &o).unwrap();
         let (q, _) = simulate_on(line, std::slice::from_ref(&ac), &o, Some(dev)).unwrap();
         assert_eq!(p[0].data, q[0].data);
+    }
+
+    #[test]
+    fn a_transient_keeps_the_saved_signals() {
+        let net = "saved\nV1 in 0 pulse(0 1 0 1n)\nR1 in out 1k\nC1 out 0 1n\nL1 out end 1u\nR2 end 0 1k\n";
+        let run = |save: &str| {
+            let (t, w) = simulate(&format!("{net}{save}.op\n.tran 0.1u 5u\n"), &[], &ParseOptions::default()).unwrap();
+            assert_eq!(t[0].names.len(), 5, "the operating point has every signal");
+            (t.into_iter().nth(1).unwrap(), w)
+        };
+        let (all, _) = run("");
+        assert_eq!(all.names, ["v(in)", "v(out)", "v(end)", "i(v1)", "i(l1)"]);
+        for (save, names) in [
+            (".save v(OUT)\n", vec!["v(out)"]),
+            (".save tran v(out, 0) i(L1)\n", vec!["v(out)", "i(l1)"]),
+            (".save v(end,in)\n.save v1#branch end\n", vec!["v(in)", "v(end)", "i(v1)"]),
+            (".save v(out)\n.save all\n", vec!["v(in)", "v(out)", "v(end)", "i(v1)", "i(l1)"]),
+            (".print tran v(out)\n", vec!["v(in)", "v(out)", "v(end)", "i(v1)", "i(l1)"]),
+        ] {
+            let (t, w) = run(save);
+            assert!(w.is_empty(), "{save}{w:?}");
+            assert_eq!(t.names, names, "{save}");
+            assert_eq!(t.sweep, all.sweep, "{save}");
+            for (name, column) in t.names.iter().zip(&t.data) {
+                assert_eq!(column, &all.data[all.names.iter().position(|n| n == name).unwrap()], "{save}{name}");
+            }
+        }
+        // what is no signal of a transient is said
+        let (t, w) = run(".save v(out) @r1[i] v(nowhere)\n");
+        assert!(t.names == ["v(out)"] && w.len() == 1 && w[0].contains("@r1[i], v(nowhere) is not among them"), "{w:?}");
+        let (t, w) = run(".save i(r1)\n");
+        assert!(t.names == all.names && w.len() == 1 && w[0].contains("i(r1)") && w[0].contains("every signal is kept"), "{w:?}");
     }
 
     #[test]

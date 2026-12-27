@@ -165,7 +165,7 @@ impl Engine {
         let selected=select_sources(&sources,o.source.as_deref())?;
         let mut noise=Generator::new(o.seed,h,low,high,sources.len());
         let mut rhs=vec![0.;self.n];
-        let mut tr=TranResult {time:vec![],x:vec![],accepted:0,rejected:0,iterations:0};
+        let mut tr=TranResult {time:vec![],x:vec![],kept:None,accepted:0,rejected:0,iterations:0};
         if o.tstart==0. {tr.time.push(0.);tr.x.push(x.clone());}
         for j in 1..=count as usize {
             let time=j as f64*h;

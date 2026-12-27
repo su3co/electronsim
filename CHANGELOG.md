@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `.save` restricts what a transient keeps to the signals it names, in Python and on the command line; before, every signal was kept at every time point (54265 of them for 20 in a power grid, 0.6 GB in memory and 1.7 GB in `tran.csv`).
+
 - The time step of a transient follows the error of what is integrated, the charge at every node and the flux of every inductor, as in SPICE. Before, it followed the node voltages. That stopped runs whose voltages move without a charge behind them (capacitors between open switches, "v(b) cannot be determined"), took femtosecond steps in a circuit at rest with 10 A at a node of 48 V, left out the currents of inductors, and gave a signal of 1 mV beside a 5 V supply five times the error of the same signal alone. A tank is 0.02 % slow at `reltol=1e-6` (0.04 % before) and a pulse on a ladder of 50 sections 0.4 % off (1 %). Signals at nodes without a capacitance are no longer tested on their own.
 
 - The first step of a transient, and the first after every corner of a source, are checked. Before, they were always accepted: a tank could lose 9 % of its energy in the first step at any `reltol`, and a ramp that ended within the first step was integrated in one.
