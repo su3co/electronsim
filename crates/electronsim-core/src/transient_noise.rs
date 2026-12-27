@@ -23,6 +23,8 @@ pub struct TransientNoise {
     pub source:Option<String>,
     /// Keep drawing the selected innovations through zero-density intervals.
     #[serde(default)] pub common_draws:bool,
+    /// Negate every innovation of a seed for antithetic sampling.
+    #[serde(default)] pub antithetic:bool,
 }
 
 fn first_seed() -> u64 {1}
@@ -186,6 +188,7 @@ impl Engine {
                     "{} {} has invalid transient noise density",s.device,s.kind);
                 ensure!(s.flicker==0. || s.exponent>0. && s.exponent<2.,"transient flicker requires a frequency exponent between zero and two");
                 let v=noise.current(i,if white {s.white} else {0.},if colored {s.flicker} else {0.},s.exponent,h,(o.common_draws && white,o.common_draws && colored));
+                let v=if o.antithetic {-v} else {v};
                 if s.p>=0 {rhs[s.p as usize]-=v;}
                 if s.n>=0 {rhs[s.n as usize]+=v;}
             }

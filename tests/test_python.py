@@ -763,5 +763,7 @@ def test_common_noise_draws_keep_a_quiet_generator_from_shifting_the_other_sourc
     a, b = [c.transient_noise(1e-10, 2e-8, common_draws=True, **args) for c in (on, off)]
     assert np.array_equal(a["v(b)"], b["v(b)"])
     assert np.std(a["i(vbias)"]) > np.std(b["i(vbias)"])
+    inverse = on.transient_noise(1e-10, 2e-8, common_draws=True, antithetic=True, **args)
+    assert np.allclose(inverse["v(b)"], -a["v(b)"], rtol=1e-12, atol=1e-18)
     a, b = [c.transient_noise(1e-10, 2e-8, **args) for c in (on, off)]
     assert not np.array_equal(a["v(b)"], b["v(b)"])

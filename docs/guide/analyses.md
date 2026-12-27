@@ -337,7 +337,9 @@ The initial capacitor voltages are deterministic and the initial flicker
 states have stationary variance. Set `common_draws=True` in both calls
 to keep each selected Gaussian innovation at the same step even if a
 density crosses zero in only one of the trajectories. A `/white` or
-`/flicker` selection limits which innovations the pair needs to draw.
+`/flicker` selection limits which innovations the pair needs to draw. With the same seed,
+`antithetic=True` reverses every injected noise current. The pair
+then measures the even and odd parts of the nonlinear noise response.
 
 `examples/transient_noise.py` compares ensembles with closed forms and with
 the periodic analyses. Each figure is a mean over runs with its standard

@@ -361,12 +361,12 @@ class Circuit:
         return self._run(dict(type="pnoise", method=method, input="", output=output, reference=reference, sweep=sweep,
                               points=points, fstart=fstart, fstop=fstop, sample={edge:threshold}, orbit=orbit))
 
-    def transient_noise(self, tstep, tstop, seed=1, tstart=0., uic=False, fmin=None, fmax=None, source=None, common_draws=False):
+    def transient_noise(self, tstep, tstop, seed=1, tstart=0., uic=False, fmin=None, fmax=None, source=None, common_draws=False, antithetic=False):
         """Fixed-step noise transient. source selects one or more device:kind labels."""
         if isinstance(source, (list, tuple)):
             source = ",".join(source)
         return self._run(dict(type="tran_noise", tstep=tstep, tstop=tstop, seed=seed, tstart=tstart,
-                              uic=uic, fmin=fmin, fmax=fmax, source=source, common_draws=common_draws))
+                              uic=uic, fmin=fmin, fmax=fmax, source=source, common_draws=common_draws, antithetic=antithetic))
 
     def transient_noise_moment(self, output, tstep, tstop, *, fmin, fmax=None, reference=None, seeds=(), source=None, common_draws=False):
         """Source variances at the final sample of a fixed-step transient.
