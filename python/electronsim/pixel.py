@@ -406,9 +406,7 @@ def reference_card(name="reference"):
     from importlib.resources import files
     from ._pixel_readout import PixelCard
 
-    if name == "cmv4000-green":
-        return cmv4000_card()
-    names = {"reference": "pinned_pixel.json"}
+    names = {"reference": "pinned_pixel.json", "cmv4000-green": "cmv4000_green.json"}
     if name not in names:
         raise ValueError("select reference or cmv4000-green")
     return PixelCard(**json.loads(files(__package__).joinpath(names[name]).read_text()))

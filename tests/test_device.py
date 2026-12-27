@@ -1682,9 +1682,12 @@ def test_wider_square_pixel_keeps_the_transfer_gate_length_and_exposed_epi():
 
 
 def test_ten_bit_camera_uses_its_converter_step_in_the_noise_budget():
-    from dataclasses import replace
     from electronsim import pixel
     from electronsim._pixel_readout import noise_budget
-    c = replace(pixel.reference_card(), bits=10)
+    c = pixel.reference_card("cmv4000-green")
+    assert c.bits == 10 and c.pitch == pytest.approx(5.5e-6)
+    assert c.reference_temperature == 298.15 and c.full_well > 0
+    assert np.all(np.diff(c.wavelength) > 0) and len(c.qe) == len(c.wavelength)
+    assert c.qe[np.argmax(c.qe)] > c.qe[-1]
     budget = noise_budget(c, pdk=False, steps=256, points=4)
     assert budget["variance"]["cds"]["adc"] == pytest.approx(1/(12*1024**2))
