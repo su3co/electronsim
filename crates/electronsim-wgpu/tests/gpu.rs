@@ -36,6 +36,30 @@ fn gpu() -> Option<Gpu> {
     Some(dev)
 }
 
+/// A device is opened once and shared by the batches that follow it; let
+/// go of, it is opened again, and the batch gives the same numbers.
+#[test]
+fn a_device_is_opened_once_and_shared_by_the_batches_that_follow() {
+    let Some(dev) = gpu() else { return };
+    let (api, index) = Api::parse(&dev.info().id()).unwrap();
+    drop(dev);
+    let (e, ss) = equations(&amplifier(4, 1.0));
+    let omegas: Vec<f64> = (0..9).map(|k| 1e3 * 10f64.powi(k)).collect();
+    let pattern = e.solver.pattern.clone();
+    let (lu, _) = Lu::analyze(&pattern, &ss.values(omegas[4]), &|i| format!("x{i}")).unwrap();
+    let select: Vec<usize> = (0..e.n).collect();
+    let first = Gpu::shared(api, index).unwrap();
+    let again = Gpu::shared(api, index).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &again), "the second request opened the device again");
+    let a = first.solve(&lu, &pattern, std::slice::from_ref(&ss), &omegas, &select).unwrap();
+    drop((first, again));
+    assert!(electronsim_wgpu::release_devices() >= 1);
+    let fresh = Gpu::shared(api, index).unwrap();
+    let b = fresh.solve(&lu, &pattern, std::slice::from_ref(&ss), &omegas, &select).unwrap();
+    assert!(a[0].iter().all(|x| x.is_some()));
+    assert_eq!(a, b);
+}
+
 /// An amplifier with a tuned load, and a ladder of `stages` RC sections behind it.
 fn amplifier(stages: usize, spread: f64) -> String {
     let mut s = format!("amplifier\nVcc vcc 0 12\nVin in 0 dc 0 ac 1\nCin in b 10u\nR1 vcc b {}\nR2 b 0 22k\nRc vcc c 4.7k\nRe e 0 1k\nCe e 0 100u\nQ1 c b e qn\nL1 c n0 10u\nCl n0 0 1n\n.model qn npn (is=2e-15 bf={} vaf=80 rb=120 cje=2p cjc=1p tf=0.4n)\n", 100e3 * spread, 150.0 * spread);

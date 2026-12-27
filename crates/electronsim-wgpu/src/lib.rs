@@ -182,6 +182,20 @@ pub struct Gpu {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     error: Arc<Mutex<Option<String>>>,
+    /// One batch at a time: the error slot is the device's.
+    busy: Mutex<()>,
+    /// The device has reported an error: it is not handed out again.
+    spoiled: std::sync::atomic::AtomicBool,
+}
+
+type Shared = (Api, usize, Arc<Gpu>);
+static SHARED: Mutex<Vec<Shared>> = Mutex::new(Vec::new());
+
+/// Let go of the devices this process keeps between batches (see
+/// [`Gpu::shared`]) and between volume solves; the next one opens its
+/// device again. Returns how many were let go of.
+pub fn release_devices() -> usize {
+    std::mem::take(&mut *SHARED.lock().unwrap_or_else(|e| e.into_inner())).len() + volume::release()
 }
 
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
@@ -194,6 +208,23 @@ impl Gpu {
         Self::open(api,index,false)
     }
 
+    /// Device `index` of `api`, opened once per process and shared by the
+    /// batches on it: opening a device and building the kernel takes a
+    /// fifth of a second, which a sequence of short sweeps would pay each
+    /// time. The batches of a shared device run one after another. A
+    /// device that has reported an error is opened afresh.
+    pub fn shared(api: Api, index: usize) -> Result<Arc<Gpu>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        shared.retain(|e| !e.2.spoiled.load(Relaxed));
+        if let Some(e) = shared.iter().find(|e| e.0 == api && e.1 == index) {
+            return Ok(e.2.clone());
+        }
+        let gpu = Arc::new(Gpu::new(api, index)?);
+        shared.push((api, index, gpu.clone()));
+        Ok(gpu)
+    }
+
     fn open(api:Api,index:usize,timestamps:bool) -> Result<Gpu> {
         let list = adapters(api);
         let found = list.len();
@@ -202,10 +233,10 @@ impl Gpu {
         };
         let info = info_of(api, index, &adapter);
         if !info.double {
-            bail!("{} ({}) has no shader double precision, required for this solver", info.name, api.name());
+            bail!("{}:{index} ({}) has no double precision in shaders, which the kernels need: it is listed and not used", api.name(), info.name);
         }
         if !adapter.features().contains(wgpu::Features::IMMEDIATES) || info.max_storage_buffers < 8 || info.max_immediates < 32 {
-            bail!("{} ({}) lacks what the kernel uses (immediates, eight storage buffers)", info.name, api.name());
+            bail!("{}:{index} ({}) lacks what the kernel uses (immediates, eight storage buffers)", api.name(), info.name);
         }
         let mut required_features=wgpu::Features::IMMEDIATES | wgpu::Features::SHADER_F64;
         if timestamps { required_features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY; }
@@ -241,7 +272,7 @@ impl Gpu {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 32 });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("small-signal batch"), layout: Some(&pl), module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
-        let gpu = Gpu { info, device, queue, pipeline, layout, error };
+        let gpu = Gpu { info, device, queue, pipeline, layout, error, busy: Mutex::new(()), spoiled: false.into() };
         gpu.check().context("building the kernel")?;
         Ok(gpu)
     }
@@ -253,6 +284,7 @@ impl Gpu {
 
     fn check(&self) -> Result<()> {
         if let Some(e) = self.error.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            self.spoiled.store(true, std::sync::atomic::Ordering::Relaxed);
             bail!("{} ({}): {e}", self.info.name, self.info.api.name());
         }
         Ok(())
@@ -347,6 +379,18 @@ impl Device for Gpu {
     }
 
     fn solve(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<Vec<Vec<Option<Vec<Complex64>>>>> {
+        let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let solved = self.solve_batch(lu, pattern, samples, omegas, select);
+        if solved.is_err() {
+            // whatever went wrong, the next batch opens its device afresh
+            self.spoiled.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        solved
+    }
+}
+
+impl Gpu {
+    fn solve_batch(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<Vec<Vec<Option<Vec<Complex64>>>>> {
         check(lu, pattern, samples)?;
         let (n, nnz, nslots, nfreq, nsel) = (lu.n, pattern.len(), lu.nslots, omegas.len(), select.len());
         let systems = samples.len() * nfreq;
