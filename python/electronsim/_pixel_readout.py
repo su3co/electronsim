@@ -130,12 +130,13 @@ def column_gain(card, *, pdk=None, steps=2048):
             (empty["fd_signal"]-filled["fd_signal"])/n, (empty["signal"]-filled["signal"])/n)
 
 
-def noise_budget(card, *, pdk=None, steps=2048, points=12, min_frequency=2e3, transient_band=False):
+def noise_budget(card, *, pdk=None, steps=2048, points=48, min_frequency=2e3, transient_band=True):
     """One-sided sampled source variance in V² at the input to an ideal ADC.
 
     Integrate to the readout Nyquist frequency. Independent subtractive dither
     gives one uniform quantization error after analogue subtraction. The
-    observation bandwidth sets the low-frequency limit for raw flicker noise.
+    low flicker corner sets the slowest pole of the sampled noise generator.
+    Set transient_band=False for an ideal power law with a sharp observation cutoff.
     """
     c = readout(card, pdk=pdk, steps=steps)
     def spectra(circuit, double):
@@ -144,6 +145,10 @@ def noise_budget(card, *, pdk=None, steps=2048, points=12, min_frequency=2e3, tr
         return circuit.sampled_noise("hr" if double else "hs", SAMPLE_PHASE, "dec",
                                      points, lower, .5/PERIOD,
                                      reference="hs" if double else None, flicker_band=band)
+    def integrated(result, name):
+        f, density = result.frequency, result[name]
+        # Far below the slowest pole the finite-bank spectrum is flat.
+        return float(np.trapezoid(density, f) + (f[0]*density[0] if transient_band else 0.))
     gain, fd, single = column_gain(card, pdk=pdk, steps=steps)
     results, sources = {}, {}
     for double, label in [(False, "single"), (True, "cds")]:
@@ -161,12 +166,12 @@ def noise_budget(card, *, pdk=None, steps=2048, points=12, min_frequency=2e3, tr
                 group = "column"
             if not double:
                 sources.setdefault(group, []).append(source)
-            budget[group] += float(np.trapezoid(spectrum[name], spectrum.frequency))
+            budget[group] += integrated(spectrum, name)
         if not pdk:
             # Level 1 exposes the channel's thermal and flicker densities as
             # one generator. Removing KF leaves its operating point unchanged.
             white = spectra(Circuit(c.netlist.replace("kf=2e-26", "kf=0"), title=False), double)
-            variance = float(np.trapezoid(white["onoise(msf:channel)"], white.frequency))
+            variance = integrated(white, "onoise(msf:channel)")
             budget["follower_flicker"] = max(0., budget["follower_white"]-variance)
             budget["follower_white"] = variance
             sources["follower_white"] = ["msf:channel/white"]

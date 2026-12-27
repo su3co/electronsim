@@ -51,7 +51,7 @@ struct Step {
 }
 
 pub(crate) struct Sweep {
-    wave: Vec<Vec<f64>>,
+    pub(crate) wave: Vec<Vec<f64>>,
     initial_c: [Vec<f64>; 2],
     steps: Vec<Step>,
     h: f64,

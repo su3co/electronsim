@@ -156,13 +156,13 @@ fn observation(orbit:&PssResult, out:usize, reference:usize, sample:Sample) -> R
 }
 
 impl Engine {
-    fn orbit_spectra(&mut self, orbit:&PssResult, low:f64, high:f64) -> Result<Vec<Spectrum>> {
-        let steps=orbit.time.len()-1;
-        let mut spectra:Vec<_>=self.noise_sources(&orbit.x[1]).into_iter().map(|source| Spectrum {
+    fn orbit_spectra(&mut self, wave:&[Vec<f64>], low:f64, high:f64) -> Result<Vec<Spectrum>> {
+        let steps=wave.len()-1;
+        let mut spectra:Vec<_>=self.noise_sources(&wave[1]).into_iter().map(|source| Spectrum {
             source,white:Vec::with_capacity(steps),colored:Vec::with_capacity(steps),exponent:None,direct:false,
         }).collect();
         let has_model=spectra.iter().any(|s| s.source.model.is_some());
-        for x in &orbit.x[1..] {
+        for x in &wave[1..] {
             self.accept_switches(x);
             let local=self.noise_sources(x);
             let probes=if has_model {[low,(low*high).sqrt(),high].map(|f| self.model_noise(f))} else {Default::default()};
@@ -217,7 +217,11 @@ impl Engine {
         let iterative=method==NoiseMethod::Gmres || method==NoiseMethod::Time && n>200;
         let matrix=(!stationary && !iterative).then(|| adj.monodromy());
         let lowest=freqs.iter().map(|f| ((f/f0).round()*f0-f).abs()).filter(|f| *f>0.).fold(f0,f64::min);
-        let spectra=self.orbit_spectra(orbit,lowest,fs)?;
+        // Compare the finite generator on the same uniform Gear trajectory
+        // as its transfer matrix, including the bias at each switch edge.
+        let spectra=if let Some([low,high])=flicker_band {
+            self.orbit_spectra(&sweep.wave,low,high)?
+        } else {self.orbit_spectra(&orbit.x,lowest,fs)?};
         let names:Vec<_>=["onoise","inoise","gain2"].map(String::from).into_iter()
             .chain(spectra.iter().map(|s| format!("onoise({}:{})",s.source.device,s.source.kind))).collect();
         let mut data=vec![vec![];names.len()];
