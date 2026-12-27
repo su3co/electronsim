@@ -8,7 +8,7 @@
 pub mod cryo_ekv;
 
 use crate::dual::Dual;
-use crate::circuit::{BjtModel, CHARGE, DiodeModel, EPS_OX, K_OVER_Q, MosModel};
+use crate::circuit::{BjtModel, CHARGE, DiodeModel, EPS_OX, K_OVER_Q, MosModel, silicon_gap};
 
 /// Largest exponent passed to `exp`.
 pub const MAX_EXP: f64 = 709.0;
@@ -109,6 +109,41 @@ pub fn is_at(is: f64, temp_c: f64, tnom_c: f64, eg: f64, xti: f64, n: f64) -> f6
     }
     let ratio = t / tn;
     is * (ratio.powf(xti / n) * ((ratio - 1.0) * eg / (n * K_OVER_Q * t)).exp())
+}
+
+/// The temperature (K) at which SPICE's junction formulas are anchored.
+const REFTEMP: f64 = 300.15;
+
+/// The term `pbfact = -2 vt (1.5 ln(T / 300.15) + q arg)` of SPICE's
+/// built-in potentials at `t` kelvin, with `q arg = -eg(T) / (2 vt) +
+/// 1.1150877 / (2 vt(300.15))`.
+fn pbfact(t: f64) -> f64 {
+    let vt = K_OVER_Q * t;
+    -2.0 * vt * (1.5 * (t / REFTEMP).ln() - silicon_gap(t) / (2.0 * vt) + 1.1150877 / (2.0 * K_OVER_Q * REFTEMP))
+}
+
+/// A potential that follows the energy gap (a junction's built-in
+/// potential, the surface potential of a MOSFET) at `t` kelvin, from its
+/// value at `tnom`: `pb(T) = (T / Tnom) (pb - pbfact(Tnom)) + pbfact(T)`.
+pub fn potential_at(pb: f64, t: f64, tnom: f64) -> f64 {
+    if (t - tnom).abs() < 1e-9 {
+        return pb;
+    }
+    t / tnom * (pb - pbfact(tnom)) + pbfact(t)
+}
+
+/// Built-in potential of a junction at `t` kelvin and the factor on its
+/// zero-bias capacitance, from the potential `pb` and the grading `mj` at
+/// `tnom` (SPICE: the capacitance carries `1 + mj (4e-4 (T - 300.15) -
+/// (pb(T) - pb0) / pb0)`, with `pb0` the potential referred to 300.15 K).
+pub fn junction_at(pb: f64, mj: f64, t: f64, tnom: f64) -> (f64, f64) {
+    if (t - tnom).abs() < 1e-9 {
+        return (pb, 1.0);
+    }
+    let pbo = (pb - pbfact(tnom)) * REFTEMP / tnom;
+    let pbt = t / REFTEMP * pbo + pbfact(t);
+    let factor = |temp: f64, p: f64| 1.0 + mj * (4e-4 * (temp - REFTEMP) - (p - pbo) / pbo);
+    (pbt, factor(t, pbt) / factor(tnom, pb))
 }
 
 /// Current and conductance of a p-n junction with saturation current `is`
@@ -542,6 +577,10 @@ pub struct MosOp {
     pub af: f64,
     pub leff: f64,
     pub coxa: f64,
+    /// Factor on the channel thermal noise of `nlev=3`.
+    pub gdsnoi: f64,
+    /// The card names its noise selector.
+    pub nlev_given: bool,
 }
 
 /// Drain current of the channel (normalised frame, drain to source) and its
@@ -564,19 +603,31 @@ impl MosOp {
     pub fn new(m: &MosModel, w: f64, l: f64, ad: f64, as_: f64, pd: f64, ps: f64, mult: f64, temp: f64, tnom: f64) -> MosOp {
         let tn = if m.tnom.is_nan() { tnom } else { m.tnom };
         let vt = thermal_voltage(temp);
-        let ratio = (temp + 273.15) / (tn + 273.15);
+        let (tk, tnk) = (temp + 273.15, tn + 273.15);
+        let ratio = tk / tnk;
         let leff = (l - 2.0 * m.ld).max(1e-12);
-        let kp = m.kp / (ratio * ratio.sqrt());
+        let (vto, kp, gamma, phi) = m.electrical(tn);
+        let kp = kp / (ratio * ratio.sqrt());
         let coxa = if m.tox > 0.0 { EPS_OX / m.tox } else { 0.0 };
-        let sat = |area: f64| if m.js > 0.0 && area > 0.0 { m.js * area } else { m.is };
+        // SPICE level 1 over temperature (ngspice, `mos1temp.c`): the surface potential follows the
+        // energy gap as a junction potential does, and the threshold moves with half the change of
+        // the gap (signed with the channel type) and half that of the surface potential
+        let tphi = potential_at(phi, tk, tnk);
+        let shift = if (tk - tnk).abs() < 1e-9 { 0.0 } else { m.polarity * 0.5 * (silicon_gap(tnk) - silicon_gap(tk)) + 0.5 * (tphi - phi) };
+        let vbi = vto * m.polarity - gamma * phi.sqrt() + shift;
+        // the junctions: saturation current with the gap, potential and capacitances as SPICE's junctions
+        let leak = if (tk - tnk).abs() < 1e-9 { 1.0 } else { (-silicon_gap(tk) / vt + silicon_gap(tnk) / (K_OVER_Q * tnk)).exp() };
+        let sat = |area: f64| if m.js > 0.0 && area > 0.0 { m.js * area } else { m.is } * leak;
+        let (pb, cfac) = junction_at(m.pb, m.mj, tk, tnk);
+        let cfacsw = junction_at(m.pb, m.mjsw, tk, tnk).1;
         MosOp {
             polarity: m.polarity,
             beta: kp * w / leff * mult, nlev:m.nlev, width:w, mult,
-            vto: m.vto,
-            gamma: m.gamma,
-            phi: m.phi,
+            vto: (vbi + gamma * tphi.sqrt()) * m.polarity,
+            gamma,
+            phi: tphi,
             lambda: m.lambda,
-            vbi: m.vto * m.polarity - m.gamma * m.phi.sqrt(),
+            vbi,
             vt,
             conserved_charge: m.conserved_charge,
             cox: coxa * w * leff * mult,
@@ -585,11 +636,11 @@ impl MosOp {
             cgbo: m.cgbo * leff * mult,
             isd: sat(ad) * mult,
             iss: sat(as_) * mult,
-            cbd: if m.cbd > 0.0 { m.cbd } else { m.cj * ad } * mult,
-            cbs: if m.cbs > 0.0 { m.cbs } else { m.cj * as_ } * mult,
-            cbdsw: m.cjsw * pd * mult,
-            cbssw: m.cjsw * ps * mult,
-            pb: m.pb,
+            cbd: if m.cbd > 0.0 { m.cbd } else { m.cj * ad } * mult * cfac,
+            cbs: if m.cbs > 0.0 { m.cbs } else { m.cj * as_ } * mult * cfac,
+            cbdsw: m.cjsw * pd * mult * cfacsw,
+            cbssw: m.cjsw * ps * mult * cfacsw,
+            pb,
             mj: m.mj,
             mjsw: m.mjsw,
             fc: m.fc,
@@ -599,6 +650,8 @@ impl MosOp {
             af: m.af,
             leff,
             coxa,
+            gdsnoi: m.gdsnoi,
+            nlev_given: m.nlev_given,
         }
     }
 
@@ -847,6 +900,116 @@ mod tests {
         assert!((2.0 * cgs - 2.0 / 3.0 * cox).abs() < 1e-20 && cgd == 0.0 && cgb == 0.0);
         let (cgs, cgd, _) = m.meyer(0.8, 0.0, 0.8);
         assert!((2.0 * cgs - 0.5 * cox).abs() < 1e-20 && (cgs - cgd).abs() < 1e-22);
+    }
+
+    fn params(list: &[(&str, f64)]) -> HashMap<String, f64> {
+        list.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    /// The level-1 MOSFET over temperature against ngspice 45.2 (`ngspice -b` on the deck below with
+    /// `.temp` -40, 27 and 125; `print i(vd) @m1[von] i(vdp) @m2[von]`):
+    ///
+    /// ```text
+    /// Vd d 0 3
+    /// Vg g 0 2
+    /// Vb b 0 -1
+    /// M1 d g 0 b nch w=10u l=1u
+    /// Vdp dp 0 -3
+    /// Vgp gp 0 -2
+    /// M2 dp gp 0 0 pch w=10u l=1u
+    /// .model nch nmos (level=1 vto=0.7 kp=110u gamma=0.45 phi=0.7 lambda=0.04)
+    /// .model pch pmos (level=1 vto=-0.8 kp=40u gamma=0.5 phi=0.65 lambda=0.05)
+    /// ```
+    #[test]
+    fn mos_threshold_and_gain_follow_spice_over_temperature() {
+        let n = MosModel::from_params(&params(&[("vto", 0.7), ("kp", 110e-6), ("gamma", 0.45), ("phi", 0.7), ("lambda", 0.04)]), true);
+        let p = MosModel::from_params(&params(&[("vto", -0.8), ("kp", 40e-6), ("gamma", 0.5), ("phi", 0.65), ("lambda", 0.05)]), false);
+        // temperature, von and id of the n-channel device at vbs = -1 V, von and |id| of the p-channel one
+        let reference = [
+            (-40.0, 9.852506338593e-01, 9.26515487478e-04, -9.16010404025e-01, 3.947593807045e-04),
+            (27.0, 9.102312045279e-01, 7.31559157002e-04, -8.00000000000e-01, 3.312000030100e-04),
+            (125.0, 7.935106661996e-01, 5.86902323948e-04, -6.09142561444e-01, 2.912271939777e-04),
+        ];
+        let close = |got: f64, want: f64| (got - want).abs() <= 2e-7 * want.abs();
+        for (temp, von_n, id_n, von_p, id_p) in reference {
+            // the current of the drain supply: the channel's and the reverse current of the drain
+            // junction (the default `is` of 1e-14 A grows to a nanoampere at 125 C; gmin is 1e-12 S)
+            let op = MosOp::new(&n, 10e-6, 1e-6, 0.0, 0.0, 0.0, 0.0, 1.0, temp, 27.0);
+            let e = op.eval(2.0, 3.0, -1.0);
+            let id = e.ids - op.bulk_diode(-4.0, op.isd, 1e-12).0;
+            assert!(close(e.von, von_n) && close(id, id_n), "nmos at {temp} C: von {} id {id}", e.von);
+            // (the p-channel device in its own frame: the signs of its voltages and of the threshold reversed)
+            let op = MosOp::new(&p, 10e-6, 1e-6, 0.0, 0.0, 0.0, 0.0, 1.0, temp, 27.0);
+            let e = op.eval(2.0, 3.0, 0.0);
+            let id = e.ids - op.bulk_diode(-3.0, op.isd, 1e-12).0;
+            assert!(close(-e.von, von_p) && close(id, id_p) && close(op.vto, von_p), "pmos at {temp} C: von {} id {id}", -e.von);
+        }
+        // the nominal temperature of the card decides, not that of the circuit, and at it nothing moves
+        let hot = MosModel::from_params(&params(&[("vto", 0.7), ("kp", 110e-6), ("gamma", 0.45), ("phi", 0.7), ("tnom", 125.0)]), true);
+        let op = MosOp::new(&hot, 10e-6, 1e-6, 0.0, 0.0, 0.0, 0.0, 1.0, 125.0, 27.0);
+        assert!((op.vto - 0.7).abs() < 1e-15 && op.phi == 0.7 && (op.beta - 110e-6 * 10.0).abs() < 1e-18);
+    }
+
+    /// A level-1 card that gives the process instead of the electrical parameters, against ngspice
+    /// 45.2 (`.temp` -40, 27, 125; `print i(vd) @m2[von] i(vdq) @m3[von]`):
+    ///
+    /// ```text
+    /// Vd d 0 3
+    /// Vg g 0 2
+    /// M2 d g 0 0 nproc w=10u l=1u
+    /// Vdq dq 0 -3
+    /// Vgq gq 0 -2
+    /// M3 dq gq 0 0 pproc w=10u l=1u
+    /// .model nproc nmos (level=1 tox=20n nsub=5e16 u0=600 tpg=1 nss=1e10 lambda=0.04)
+    /// .model pproc pmos (level=1 tox=20n nsub=2e16 u0=250 tpg=-1 nss=2e10 lambda=0.04)
+    /// ```
+    ///
+    /// ngspice's vacuum permittivity is 3e-6 above the CODATA value used here, which moves the oxide
+    /// capacitance, and with it the threshold by a microvolt and the current by a few parts in a million.
+    #[test]
+    fn mos_threshold_from_the_process_parameters() {
+        let n = MosModel::from_params(&params(&[("tox", 20e-9), ("nsub", 5e16), ("u0", 600.0), ("tpg", 1.0), ("nss", 1e10), ("lambda", 0.04)]), true);
+        let p = MosModel::from_params(&params(&[("tox", 20e-9), ("nsub", 2e16), ("u0", 250.0), ("tpg", -1.0), ("nss", 2e10), ("lambda", 0.04)]), false);
+        let reference = [
+            (-40.0, 5.698341480107e-01, 1.73320984330e-03, -1.44340933114e+00, 1.093802597236e-04),
+            (27.0, 4.809861740455e-01, 1.33858945796e-03, -1.34532789689e+00, 1.036001506783e-04),
+            (125.0, 3.362474437636e-01, 1.05108841733e-03, -1.18492222563e+00, 1.051119668933e-04),
+        ];
+        for (temp, von_n, id_n, von_p, id_p) in reference {
+            let e = MosOp::new(&n, 10e-6, 1e-6, 0.0, 0.0, 0.0, 0.0, 1.0, temp, 27.0).eval(2.0, 3.0, 0.0);
+            assert!((e.von - von_n).abs() < 5e-6 && (e.ids / id_n - 1.0).abs() < 2e-5, "nmos at {temp} C: von {} id {}", e.von, e.ids);
+            let e = MosOp::new(&p, 10e-6, 1e-6, 0.0, 0.0, 0.0, 0.0, 1.0, temp, 27.0).eval(2.0, 3.0, 0.0);
+            assert!((-e.von - von_p).abs() < 5e-6 && (e.ids / id_p - 1.0).abs() < 2e-5, "pmos at {temp} C: von {} id {}", -e.von, e.ids);
+        }
+        // what the card gives is kept: only the threshold is derived here
+        let m = MosModel::from_params(&params(&[("tox", 20e-9), ("nsub", 5e16), ("kp", 50e-6), ("gamma", 0.3), ("phi", 0.7)]), true);
+        assert!(m.kp == 50e-6 && m.gamma == 0.3 && m.phi == 0.7 && m.vto != 0.0);
+        // and without an oxide thickness nothing is derived
+        let m = MosModel::from_params(&params(&[("nsub", 5e16)]), true);
+        assert_eq!((m.vto, m.kp, m.gamma, m.phi), (0.0, 2e-5, 0.0, 0.6));
+    }
+
+    /// The bulk junctions of the level-1 MOSFET over temperature against ngspice 45.2: all four
+    /// terminals but the bulk grounded, the bulk at -2 V (`op`, `print i(vb)`; `ac lin 1 1e6 1e6`,
+    /// `print imag(i(vb))/(2*pi*1e6)`), `.temp` -40, 27, 125:
+    ///
+    /// ```text
+    /// Vb b 0 dc -2 ac 1
+    /// M1 0 0 0 b nch w=10u l=1u ad=20p as=30p pd=14u ps=16u
+    /// .model nch nmos (level=1 vto=0.7 kp=110u cj=4e-4 mj=0.45 cjsw=3e-10 mjsw=0.3 pb=0.85 js=1e-4)
+    /// ```
+    #[test]
+    fn mos_bulk_junctions_follow_spice_over_temperature() {
+        let m = MosModel::from_params(&params(&[("vto", 0.7), ("kp", 110e-6), ("cj", 4e-4), ("mj", 0.45), ("cjsw", 3e-10), ("mjsw", 0.3), ("pb", 0.85), ("js", 1e-4)]), true);
+        // temperature, capacitance of the two junctions at -2 V (F), their reverse current less ngspice's gmin (A)
+        let reference = [(-40.0, 1.73926079295e-14, 9.177e-21), (27.0, 1.78640640970e-14, 5.0e-15), (125.0, 1.83420891456e-14, 4.763254131154e-10 - 4e-12)];
+        for (temp, cap, leak) in reference {
+            let op = MosOp::new(&m, 10e-6, 1e-6, 20e-12, 30e-12, 14e-6, 16e-6, 1.0, temp, 27.0);
+            let c = op.bulk_charge(-2.0, op.cbd, op.cbdsw).1 + op.bulk_charge(-2.0, op.cbs, op.cbssw).1;
+            assert!((c / cap - 1.0).abs() < 1e-7, "capacitance at {temp} C: {c}");
+            // (the current to four digits: it carries exp(eg / vt), and ngspice's constants differ in the ninth digit)
+            assert!(((op.isd + op.iss) / leak - 1.0).abs() < 2e-4, "leakage at {temp} C: {}", op.isd + op.iss);
+        }
     }
 
     #[test]

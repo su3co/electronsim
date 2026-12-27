@@ -59,7 +59,7 @@ diffusion charge `tf i_be / q_b`. Read but not modelled: `irb`, `rbm`, `xtf`,
 
 | Parameter | Meaning | Default |
 |---|---|---|
-| `vto` | zero-bias threshold voltage (V) | 0 |
+| `vto` | zero-bias threshold voltage (V) | 0, or from the process parameters |
 | `kp` | transconductance parameter (A/V^2) | 2e-5, or `u0 cox` |
 | `gamma` | body-effect parameter (V^0.5) | 0, or from `nsub` |
 | `phi` | surface potential (V) | 0.6, or from `nsub` |
@@ -68,15 +68,42 @@ diffusion charge `tf i_be / q_b`. Read but not modelled: `irb`, `rbm`, `xtf`,
 | `capmod` | 0 for Meyer capacitances, 1 for conserved terminal charges | 0 |
 | `tox` | oxide thickness (m); enables the gate capacitances | none |
 | `u0`, `nsub` | mobility (cm^2/V/s), substrate doping (1/cm^3) | 600, none |
+| `tpg`, `nss` | gate material (1: doped opposite to the substrate, -1: as the substrate, 0: aluminium), surface-state density (1/cm^2) | 1, 0 |
 | `ld` | lateral diffusion (m): `leff = l - 2 ld` | 0 |
 | `cgso`, `cgdo`, `cgbo` | overlap capacitances (F/m) | 0 |
 | `cj`, `mj`, `cjsw`, `mjsw`, `pb` | junction capacitances per area and perimeter | 0, 0.5, 0, 0.5, 0.8 |
 | `cbd`, `cbs` | zero-bias junction capacitances (F), instead of `cj` | 0 |
 | `is`, `js` | bulk junction saturation current (A), density (A/m^2) | 1e-14, 0 |
 | `rd`, `rs` | series resistances (ohm) | 0 |
+| `rsh` | sheet resistance of drain and source (ohm per square): the series resistances are `rsh nrd` and `rsh nrs` when `rd`, `rs` are not given | 0 |
+| `tnom` | temperature at which the parameters were measured (C) | that of the circuit |
 | `fc`, `kf`, `af` | as for the diode | 0.5, 0, 1 |
 
-Instance parameters: `w`, `l`, `ad`, `as`, `pd`, `ps`, `m`.
+Instance parameters: `w`, `l`, `ad`, `as`, `pd`, `ps`, `m`, and the squares
+`nrd`, `nrs` (1) of the sheet resistance.
+
+Process parameters. With `tox`, a card may leave out electrical parameters
+and give the process instead, as in SPICE: `kp = u0 cox`, and with `nsub`,
+`phi = 2 vt ln(nsub / ni)` (`ni` = 1.45e10 /cm^3), `gamma = sqrt(2 eps_si q
+nsub) / cox` and `vto = vfb + gamma sqrt(phi) + phi` (signed with the channel
+type), where the flat-band voltage `vfb` is the work-function difference of
+the gate (`tpg`) and the substrate less `q nss / cox`. They are derived at
+the nominal temperature. Parameters of the other levels (`xj`, `delta`,
+`nfs`, `vmax`, `theta`, `eta`, `kappa`, ...) do nothing in level 1: a card
+that sets them gets a warning.
+
+Temperature (the equations of ngspice's level 1, with `T` and `Tnom` in
+kelvin and `eg(T) = 1.16 - 7.02e-4 T^2 / (T + 1108)`):
+
+- `kp(T) = kp (Tnom / T)^1.5`
+- `phi(T) = (T / Tnom) (phi - f(Tnom)) + f(T)`, with `f(T) = -2 vt (1.5
+  ln(T / 300.15) - eg(T) / (2 vt) + 1.1150877 / (2 vt(300.15)))`
+- `vto(T) = vto + (eg(Tnom) - eg(T)) / 2 ± (phi(T) - phi) / 2 ± gamma
+  (sqrt(phi(T)) - sqrt(phi))` (+ for an n-channel device)
+- the bulk junctions: `is(T) = is exp(eg(Tnom) / vt(Tnom) - eg(T) / vt(T))`
+  (and `js`), `pb(T)` as `phi(T)`, and the capacitances `cbd`, `cbs`, `cj`,
+  `cjsw` with the factor `1 + mj (4e-4 (T - 300.15) - (pb(T) - pb0) / pb0)`
+  of the diode, referred to `Tnom`.
 
 The Shichman-Hodges equations: with `vgst = vgs - vto - gamma (sqrt(phi -
 vbs) - sqrt(phi))` and `beta = kp w / leff`,

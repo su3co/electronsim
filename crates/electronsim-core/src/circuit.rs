@@ -400,43 +400,62 @@ pub struct MosModel {
     pub kf: f64,
     pub af: f64,
     pub tnom: f64,
+    /// Process parameters, from which level 1 derives those of `vto`, `kp`,
+    /// `gamma` and `phi` that the card does not give: substrate doping
+    /// (1/cm^3; 0: not given), gate material `tpg` (1: doped opposite to the
+    /// substrate, -1: as the substrate, 0: aluminium), surface-state density
+    /// (1/cm^2) and surface mobility (cm^2/V/s).
+    #[serde(default)]
+    pub nsub: f64,
+    #[serde(default = "one")]
+    pub tpg: f64,
+    #[serde(default)]
+    pub nss: f64,
+    #[serde(default = "default_u0")]
+    pub u0: f64,
+    /// Which of `vto`, `kp`, `gamma`, `phi` the card gives (the fields of
+    /// the others hold what the process parameters give at 27 C; a device
+    /// derives them again at its nominal temperature, [`MosModel::electrical`]).
+    #[serde(default = "all_given")]
+    pub given: [bool; 4],
+    /// Factor on the channel thermal noise of `nlev=3`.
+    #[serde(default = "one")]
+    pub gdsnoi: f64,
+    /// The card names a noise selector `nlev` (without one, the channel
+    /// thermal noise is that of selector 3 with the channel-length
+    /// modulation of the drain current in it).
+    #[serde(default)]
+    pub nlev_given: bool,
 }
 
 fn default_nlev() -> u8 {3}
+fn default_u0() -> f64 {
+    600.0
+}
+fn all_given() -> [bool; 4] {
+    [true; 4]
+}
 
-pub const MOS_KEYS: &[&str] = &["level", "vto", "vt0", "kp", "gamma", "phi", "lambda", "rd", "rs", "cbd", "cbs", "is", "pb", "cgso", "cgdo", "cgbo", "cj", "mj", "cjsw", "mjsw", "js", "tox", "ld", "fc", "kf", "af", "tnom", "u0", "uo", "nsub", "tpg", "nss", "rsh", "xj", "delta", "nfs", "capmod", "nlev"];
+/// Energy gap of silicon (eV) at `t` kelvin, as SPICE has it.
+pub fn silicon_gap(t: f64) -> f64 {
+    1.16 - 7.02e-4 * t * t / (t + 1108.0)
+}
+
+pub const MOS_KEYS: &[&str] = &["level", "vto", "vt0", "kp", "gamma", "phi", "lambda", "rd", "rs", "cbd", "cbs", "is", "pb", "cgso", "cgdo", "cgbo", "cj", "mj", "cjsw", "mjsw", "js", "tox", "ld", "fc", "kf", "af", "tnom", "u0", "uo", "nsub", "tpg", "nss", "rsh", "capmod", "nlev", "gdsnoi"];
+/// Parameters of the other levels: a level-1 card that sets them is told
+/// that they do nothing.
+pub const MOS_UNMODELLED: &[&str] = &["xj", "delta", "nfs", "vmax", "neff", "ucrit", "uexp", "utra", "theta", "eta", "kappa", "xd"];
 
 impl MosModel {
     pub fn from_params(p: &HashMap<String, f64>, nmos: bool) -> MosModel {
-        let tox = get(p, "tox", 0.0);
-        let cox = if tox > 0.0 { EPS_OX / tox } else { 0.0 };
-        // process parameters stand in for the electrical ones when those are absent
-        let u0 = get(p, "u0", get(p, "uo", 600.0)) * 1e-4;
-        let kp = match p.get("kp") {
-            Some(v) => *v,
-            None if cox > 0.0 => u0 * cox,
-            None => 2e-5,
-        };
-        let nsub = p.get("nsub").map(|v| v * 1e6);
-        let vt = K_OVER_Q * 300.15;
-        let phi = match (p.get("phi"), nsub) {
-            (Some(v), _) => *v,
-            (None, Some(n)) => (2.0 * vt * (n / 1.45e16).ln()).max(0.1),
-            _ => 0.6,
-        };
-        let gamma = match (p.get("gamma"), nsub) {
-            (Some(v), _) => *v,
-            (None, Some(n)) if cox > 0.0 => (2.0 * EPS_SI * CHARGE * n).sqrt() / cox,
-            _ => 0.0,
-        };
-        MosModel {
+        let mut m = MosModel {
             nlev: get(p,"nlev",3.) as u8,
             polarity: if nmos { 1.0 } else { -1.0 },
             level: get(p, "level", 1.0),
             vto: get(p, "vto", get(p, "vt0", 0.0)),
-            kp,
-            gamma,
-            phi,
+            kp: get(p, "kp", 2e-5),
+            gamma: get(p, "gamma", 0.0),
+            phi: get(p, "phi", 0.6),
             lambda: get(p, "lambda", 0.0),
             rd: get(p, "rd", 0.0),
             rs: get(p, "rs", 0.0),
@@ -452,14 +471,71 @@ impl MosModel {
             cjsw: get(p, "cjsw", 0.0),
             mjsw: get(p, "mjsw", 0.5),
             js: get(p, "js", 0.0),
-            tox,
+            tox: get(p, "tox", 0.0),
             conserved_charge: get(p, "capmod", 0.) == 1.,
             ld: get(p, "ld", 0.0),
             fc: get(p, "fc", 0.5),
             kf: get(p, "kf", 0.0),
             af: get(p, "af", 1.0),
             tnom: get(p, "tnom", f64::NAN),
+            nsub: get(p, "nsub", 0.0),
+            tpg: get(p, "tpg", 1.0),
+            nss: get(p, "nss", 0.0),
+            u0: get(p, "u0", get(p, "uo", 600.0)),
+            given: [p.contains_key("vto") || p.contains_key("vt0"), p.contains_key("kp"), p.contains_key("gamma"), p.contains_key("phi")],
+            gdsnoi: get(p, "gdsnoi", 1.0),
+            nlev_given: p.contains_key("nlev"),
+        };
+        // a sheet resistance stands in for a series resistance the card does not give (one square;
+        // a device with `nrd`, `nrs` scales it)
+        let rsh = get(p, "rsh", 0.0);
+        if !p.contains_key("rd") {
+            m.rd = rsh;
         }
+        if !p.contains_key("rs") {
+            m.rs = rsh;
+        }
+        (m.vto, m.kp, m.gamma, m.phi) = m.electrical(if m.tnom.is_nan() { 27.0 } else { m.tnom });
+        m
+    }
+
+    /// `(vto, kp, gamma, phi)` at the nominal temperature `tnom` (Celsius):
+    /// the card's values, and for those it does not give the ones SPICE
+    /// level 1 derives from `tox`, `u0`, `nsub`, `tpg` and `nss` (ngspice,
+    /// `mos1temp.c`): `kp = u0 cox`, `phi = 2 vt ln(nsub / ni)`, `gamma =
+    /// sqrt(2 eps_si q nsub) / cox` and `vto = vfb + gamma sqrt(phi) + phi`
+    /// (signed with the channel type), where the flat-band voltage `vfb`
+    /// is the work-function difference of gate and substrate less `q nss /
+    /// cox`. Without `tox` nothing is derived.
+    pub fn electrical(&self, tnom: f64) -> (f64, f64, f64, f64) {
+        let (mut vto, mut kp, mut gamma, mut phi) = (self.vto, self.kp, self.gamma, self.phi);
+        let [has_vto, has_kp, has_gamma, has_phi] = self.given;
+        if self.tox <= 0.0 {
+            return (if has_vto { vto } else { 0.0 }, if has_kp { kp } else { 2e-5 }, if has_gamma { gamma } else { 0.0 }, if has_phi { phi } else { 0.6 });
+        }
+        let cox = EPS_OX / self.tox;
+        if !has_kp {
+            kp = self.u0 * 1e-4 * cox;
+        }
+        if self.nsub <= 0.0 {
+            return (if has_vto { vto } else { 0.0 }, kp, if has_gamma { gamma } else { 0.0 }, if has_phi { phi } else { 0.6 });
+        }
+        let tk = tnom + 273.15;
+        let n = self.nsub * 1e6;
+        if !has_phi {
+            phi = (2.0 * K_OVER_Q * tk * (n / 1.45e16).ln()).max(0.1);
+        }
+        if !has_gamma {
+            gamma = (2.0 * EPS_SI * CHARGE * n).sqrt() / cox;
+        }
+        if !has_vto {
+            let eg = silicon_gap(tk);
+            let fermis = self.polarity * 0.5 * phi;
+            let wkfng = if self.tpg != 0.0 { 3.25 + 0.5 * eg - self.polarity * self.tpg * 0.5 * eg } else { 3.2 };
+            let vfb = wkfng - (3.25 + 0.5 * eg + fermis) - self.nss * 1e4 * CHARGE / cox;
+            vto = vfb + self.polarity * (gamma * phi.sqrt() + phi);
+        }
+        (vto, kp, gamma, phi)
     }
 }
 

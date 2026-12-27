@@ -656,6 +656,8 @@ impl Engine {
                 }
                 Kind::Mosfet { d: dn, g, s, b, model, w, l, ad, as_, pd, ps, m } => {
                     let op = MosOp::new(model, *w, *l, *ad, *as_, *pd, *ps, *m, temp, tnom);
+                    // (the surface potential falls with temperature, as the energy gap does)
+                    anyhow::ensure!(op.phi > 0.0, "{}: the surface potential of its model is {:.3} V at {temp} C; the level-1 equations need a positive one", d.name, op.phi);
                     let (dn, g, s, b) = (idx(*dn), idx(*g), idx(*s), idx(*b));
                     let pick = |k: usize, ext: i32| if extra[di][k] >= 0 { extra[di][k] } else { ext };
                     let (dint, sint) = (pick(0, dn), pick(1, s));
@@ -1916,4 +1918,52 @@ fn switch_state_g(m:&SwitchModel,vc:f64,on:bool) -> (f64,f64) {
     let (lon, loff) = ((1.0 / m.ron).ln(), (1.0 / m.roff).ln());
     let g = (loff + (lon - loff) * s).exp();
     (g, g * (lon - loff) * ds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse;
+
+    fn engine(netlist: &str) -> Engine {
+        Engine::new(parse(netlist).unwrap()).unwrap()
+    }
+
+    fn close(got: f64, want: f64, tol: f64) -> bool {
+        (got - want).abs() <= tol * want.abs()
+    }
+
+    /// A level-1 card that gives the process, with nominal temperatures of the circuit and of the
+    /// card, a sheet resistance and its squares, against ngspice 45.2 (`op`, `print i(vd) i(vdq)`):
+    ///
+    /// ```text
+    /// Vd d 0 3
+    /// Vg g 0 2
+    /// M2 d g 0 0 nproc w=10u l=1u
+    /// Vdq dq 0 3
+    /// Vgq gq 0 2
+    /// M3 dq gq 0 0 nproc2 w=10u l=1u nrd=3 nrs=2
+    /// .model nproc nmos (level=1 tox=20n nsub=5e16 u0=600 tpg=0 nss=1e10 lambda=0.04)
+    /// .model nproc2 nmos (level=1 tox=20n nsub=5e16 u0=600 tpg=-1 lambda=0.04 tnom=75 rsh=50)
+    /// .options tnom=50
+    /// .temp 90
+    /// ```
+    ///
+    /// (ngspice's vacuum permittivity is 3e-6 above the CODATA value: the currents agree to a few parts in a million.)
+    #[test]
+    fn mos_process_card_at_other_nominal_temperatures() {
+        let net = "process\nVd d 0 3\nVg g 0 2\nM2 d g 0 0 nproc w=10u l=1u\nVdq dq 0 3\nVgq gq 0 2\nM3 dq gq 0 0 nproc2 w=10u l=1u nrd=3 nrs=2\n.model nproc nmos (level=1 tox=20n nsub=5e16 u0=600 tpg=0 nss=1e10 lambda=0.04)\n.model nproc2 nmos (level=1 tox=20n nsub=5e16 u0=600 tpg=-1 lambda=0.04 tnom=75 rsh=50)\n.options tnom=50\n.temp 90\n";
+        let mut e = engine(net);
+        assert!(e.ckt.warnings.is_empty(), "{:?}", e.ckt.warnings);
+        let x = e.op().unwrap().x;
+        let i = |name: &str| x[e.unknown(name).unwrap()];
+        assert!(close(i("i(vd)"), -1.18014224280e-03, 2e-5) && close(i("i(vdq)"), -4.73055007009e-05, 2e-5), "{} {}", i("i(vd)"), i("i(vdq)"));
+        // parameters of the other levels do nothing here, and the card is told so
+        let c = parse("other levels\nVd d 0 3\nM1 d d 0 0 n w=10u l=1u\n.model n nmos (level=1 vto=0.7 kp=110u xj=0.2u nfs=1e11 theta=0.1)\n").unwrap();
+        for name in ["xj", "nfs", "theta"] {
+            assert!(c.warnings.iter().any(|w| w.contains(&format!("parameter {name} "))), "{name}: {:?}", c.warnings);
+        }
+        // a substrate lighter than intrinsic silicon has no surface potential
+        assert!(parse("light\nVd d 0 3\nM1 d d 0 0 n w=10u l=1u\n.model n nmos (level=1 tox=20n nsub=1e9)\n").unwrap_err().to_string().contains("nsub"));
+    }
 }

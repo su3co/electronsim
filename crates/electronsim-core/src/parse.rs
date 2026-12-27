@@ -1268,7 +1268,9 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 if m.kind != "nmos" && m.kind != "pmos" {
                     bail!("{line}: model {:?} is not a MOSFET model", pos[5]);
                 }
-                let p = model_params(&m, scope, MOS_KEYS, &[], &pos[5], &mut ctx.circuit.warnings)?;
+                let p = model_params(&m, scope, MOS_KEYS, MOS_UNMODELLED, &pos[5], &mut ctx.circuit.warnings)?;
+                // (as SPICE: a substrate lighter than intrinsic silicon has no surface potential)
+                anyhow::ensure!(p.get("nsub").is_none_or(|n| n * 1e6 > 1.45e16) || !p.contains_key("tox"), "{line}: model {}: nsub is below the intrinsic concentration of silicon (1.45e10 /cm^3)", pos[5]);
                 anyhow::ensure!(matches!(p.get("capmod").copied().unwrap_or(0.),0. | 1.),"{line}: level 1 capmod must be 0 (Meyer) or 1 (terminal charges)");
                 anyhow::ensure!(matches!(p.get("nlev").copied().unwrap_or(3.),0.|1.|2.|3.),"{line}: MOS nlev must be 0, 1, 2 or 3");
                 let level = p.get("level").copied().unwrap_or(1.0);
@@ -1282,7 +1284,17 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                     }
                 };
                 let (w, l) = (geom("w", 1e-4)?, geom("l", 1e-4)?);
-                let kind = Kind::Mosfet { d: n[0], g: n[1], s: n[2], b: n[3], model: MosModel::from_params(&p, m.kind == "nmos"), w, l, ad: geom("ad", 0.0)?, as_: geom("as", 0.0)?, pd: geom("pd", 0.0)?, ps: geom("ps", 0.0)?, m: geom("m", 1.0)? };
+                let mut model = MosModel::from_params(&p, m.kind == "nmos");
+                // squares of the sheet resistance in series with drain and source
+                if let Some(rsh) = p.get("rsh") {
+                    if !p.contains_key("rd") {
+                        model.rd = rsh * geom("nrd", 1.0)?;
+                    }
+                    if !p.contains_key("rs") {
+                        model.rs = rsh * geom("nrs", 1.0)?;
+                    }
+                }
+                let kind = Kind::Mosfet { d: n[0], g: n[1], s: n[2], b: n[3], model, w, l, ad: geom("ad", 0.0)?, as_: geom("as", 0.0)?, pd: geom("pd", 0.0)?, ps: geom("ps", 0.0)?, m: geom("m", 1.0)? };
                 ctx.circuit.add(&name, kind);
             }
             's' => {
