@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A Monte Carlo sample that lacks a signal of the nominal circuit (an `.if` on a statistical parameter removed its node) keeps its other signals, holds NaN for the missing one and is listed in `batch.failed` with the name of that signal. The run used to end in a panic.
+
 - The pixel converter's range, an ideal gain ahead of it and its zero-signal code are settings of the pixel card and of `camera_record`. The range can be set from the simulated full-well signal with a stated margin. The camera record now includes the zero-signal code as `pedestal`. The defaults give the earlier numbers.
 
 - The pixel example includes a 10-bit green CMV4000 reconstruction and comparisons with published full-well and spectral measurements. Pixel layouts can specify the pitch, storage and transfer-gate dimensions.
