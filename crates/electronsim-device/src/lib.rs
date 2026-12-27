@@ -31,6 +31,7 @@ pub mod mobility;
 pub mod solve;
 pub mod spec;
 pub mod stats;
+pub mod thermoelectric;
 pub mod traps;
 mod quantum;
 pub mod metrics;

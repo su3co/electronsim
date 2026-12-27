@@ -252,8 +252,16 @@ fn characterize_batch(py:Python<'_>, jobs:&str, osdi:Vec<String>, threads:usize)
     py.detach(|| electronsim_core::characterize::run(jobs,&opts,threads)).map_err(err)
 }
 
+/// Heat and current in a network of conductors (`electronsim.thermoelectric`):
+/// the network as JSON, its steady state, transient and modulated response back.
+#[pyfunction]
+fn thermoelectric_run(py: Python<'_>, network_json: &str) -> PyResult<String> {
+    py.detach(|| electronsim_device::thermoelectric::run_json(network_json)).map_err(err)
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(thermoelectric_run, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(characterize_batch, m)?)?;
     m.add_function(wrap_pyfunction!(simulate, m)?)?;
