@@ -564,6 +564,7 @@ pub struct DcSweep {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Analysis {
+    TranNoiseMoment { step:f64,stop:f64,low:f64,high:f64,out:Node,reference:Node },
     TranNoise(crate::transient_noise::TransientNoise),
     PhaseNoise(crate::periodic::PssOptions,Vec<f64>,crate::periodic::PhaseMethod),
     Conversion(crate::periodic::PssOptions,crate::conversion::Conversion),

@@ -130,7 +130,7 @@ def column_gain(card, *, pdk=None, steps=2048):
             (empty["fd_signal"]-filled["fd_signal"])/n, (empty["signal"]-filled["signal"])/n)
 
 
-def noise_budget(card, *, pdk=None, steps=2048, points=12, min_frequency=2e3):
+def noise_budget(card, *, pdk=None, steps=2048, points=12, min_frequency=2e3, transient_band=False):
     """One-sided sampled source variance in V² at the input to an ideal ADC.
 
     Integrate to the readout Nyquist frequency. Independent subtractive dither
@@ -139,9 +139,11 @@ def noise_budget(card, *, pdk=None, steps=2048, points=12, min_frequency=2e3):
     """
     c = readout(card, pdk=pdk, steps=steps)
     def spectra(circuit, double):
+        band = (min_frequency, .5*steps/PERIOD) if transient_band else None
+        lower = min_frequency*1e-3 if transient_band else min_frequency
         return circuit.sampled_noise("hr" if double else "hs", SAMPLE_PHASE, "dec",
-                                     points, min_frequency, .5/PERIOD,
-                                     reference="hs" if double else None)
+                                     points, lower, .5/PERIOD,
+                                     reference="hs" if double else None, flicker_band=band)
     gain, fd, single = column_gain(card, pdk=pdk, steps=steps)
     results, sources = {}, {}
     for double, label in [(False, "single"), (True, "cds")]:

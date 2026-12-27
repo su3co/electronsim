@@ -348,10 +348,11 @@ class Circuit:
                               points=points, fstart=fstart, fstop=fstop, sidebands=sidebands or 0,
                               output_band=output_band, orbit=orbit))
 
-    def sampled_noise(self, output, phase, sweep, points, fstart, fstop, reference=None, orbit=None, method="time"):
-        """Voltage spectrum sampled once per period at phase in [0, 1)."""
+    def sampled_noise(self, output, phase, sweep, points, fstart, fstop, reference=None, orbit=None, method="time", flicker_band=None):
+        """Voltage spectrum sampled once per period at phase in [0, 1). Optional flicker_band matches the transient OU corners."""
         return self._run(dict(type="pnoise", method=method, input="", output=output, reference=reference, sweep=sweep,
-                              points=points, fstart=fstart, fstop=fstop, sample={"phase":phase}, orbit=orbit))
+                              points=points, fstart=fstart, fstop=fstop, sample={"phase":phase},
+                              flicker_band=flicker_band, orbit=orbit))
 
     def edge_jitter(self, output, threshold, sweep, points, fstart, fstop, edge="rising", reference=None, orbit=None, method="time"):
         """RMS timing jitter at the first matching crossing, integrated over the specified baseband."""
@@ -366,6 +367,16 @@ class Circuit:
             source = ",".join(source)
         return self._run(dict(type="tran_noise", tstep=tstep, tstop=tstop, seed=seed, tstart=tstart,
                               uic=uic, fmin=fmin, fmax=fmax, source=source))
+
+    def transient_noise_moment(self, output, tstep, tstop, *, fmin, fmax=None, reference=None):
+        """Source variances at the final sample of a fixed-step transient.
+
+        Sum the second moments of the independent current innovations along
+        the noiseless trajectory. Sources use the transient generator's OU
+        bank. The initial circuit voltages are deterministic.
+        """
+        return self._run(dict(type="tran_noise_moment", output=output, reference=reference,
+                              tstep=tstep, tstop=tstop, fmin=fmin, fmax=.5/tstep if fmax is None else fmax))
 
     def noise_ensemble(self, runs, tstep, tstop, signals=(), seed=1, **options):
         """Run consecutive independent noise seeds on one circuit using the CPU batch executor."""

@@ -27,17 +27,14 @@ fn first_seed() -> u64 {1}
 
 struct Pole { corner:f64, decay:f64, innovation:f64 }
 
-struct Generator {
-    rng:StdRng,
+pub(crate) struct FlickerBank {
     poles:Vec<Pole>,
-    // Each source keeps its own stationary unit-variance OU processes,
-    // including through intervals where its coupling to the circuit is zero.
-    states:Vec<Vec<f64>>,
     log_spacing:f64,
+    step:f64,
 }
 
-impl Generator {
-    fn new(seed:u64, h:f64, low:f64, high:f64, count:usize) -> Self {
+impl FlickerBank {
+    pub(crate) fn new(h:f64,low:f64,high:f64) -> Self {
         let span=(high/low).ln();
         let modes=((high/low).log10()*6.).ceil().max(1.) as usize;
         let log_spacing=span/modes as f64;
@@ -46,7 +43,33 @@ impl Generator {
             let a=TAU*corner*h;
             Pole {corner,decay:(-a).exp(),innovation:(-(-2.*a).exp_m1()).sqrt()}
         }).collect();
-        Self {rng:StdRng::seed_from_u64(seed),poles,states:vec![vec![];count],log_spacing}
+        Self {poles,log_spacing,step:h}
+    }
+
+    fn weight(corner:f64, exponent:f64) -> f64 {
+        if exponent==1. {1.} else {corner.powf(1.-exponent)*(TAU*exponent/4.).sin()}
+    }
+
+    /// One-sided PSD of the unit-coefficient OU bank on its actual time grid.
+    pub(crate) fn density(&self, hz:f64, exponent:f64) -> f64 {
+        let angle=(0.5*TAU*hz*self.step).sin().powi(2);
+        self.poles.iter().map(|p| {
+            let one_minus_decay=-(-TAU*p.corner*self.step).exp_m1();
+            Self::weight(p.corner,exponent)*p.innovation.powi(2)/(one_minus_decay.powi(2)+4.*p.decay*angle)
+        }).sum::<f64>()*2.*self.step*self.log_spacing
+    }
+}
+
+struct Generator {
+    rng:StdRng,
+    bank:FlickerBank,
+    // Each source keeps stationary OU states through intervals of zero coupling.
+    states:Vec<Vec<f64>>,
+}
+
+impl Generator {
+    fn new(seed:u64, h:f64, low:f64, high:f64, count:usize) -> Self {
+        Self {rng:StdRng::seed_from_u64(seed),bank:FlickerBank::new(h,low,high),states:vec![vec![];count]}
     }
 
     fn current(&mut self, i:usize, white:f64, flicker:f64, exponent:f64, h:f64) -> f64 {
@@ -56,19 +79,19 @@ impl Generator {
         } else {0.};
         let states=&mut self.states[i];
         if flicker>0. && states.is_empty() {
-            states.extend(self.poles.iter().map(|_| -> f64 {StandardNormal.sample(&mut self.rng)}));
+            states.extend(self.bank.poles.iter().map(|_| -> f64 {StandardNormal.sample(&mut self.rng)}));
         }
         if !states.is_empty() {
             let mut sum=0.;
-            for (x,p) in states.iter_mut().zip(&self.poles) {
+            for (x,p) in states.iter_mut().zip(&self.bank.poles) {
                 let z:f64=StandardNormal.sample(&mut self.rng);
                 *x=p.decay* *x+p.innovation*z;
                 // A density f^-a is a log-spaced mixture of Lorentzians,
                 // with variance proportional to corner^(1-a) sin(pi*a/2).
-                let weight=if exponent==1. {1.} else {(p.corner.powf(1.-exponent)*(TAU*exponent/4.).sin()).sqrt()};
+                let weight=FlickerBank::weight(p.corner,exponent).sqrt();
                 sum+=*x*weight;
             }
-            sample+=sum*(flicker*self.log_spacing).sqrt();
+            sample+=sum*(flicker*self.bank.log_spacing).sqrt();
         }
         sample
     }
@@ -166,5 +189,104 @@ impl Engine {
             if time>=o.tstart {tr.time.push(time);tr.x.push(x.clone());}
         }
         Ok(tr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folded_noise_of_the_ou_bank_integrates_to_its_stationary_variance() {
+        let step=1e-6;
+        let bank=FlickerBank::new(step,1e3,3e5);
+        for exponent in [0.7,1.,1.3] {
+            let df=0.5/step/4096.;
+            let sampled=(0..4096).map(|i| bank.density((i as f64+0.5)*df,exponent)).sum::<f64>()*df;
+            let stationary=bank.poles.iter().map(|p| FlickerBank::weight(p.corner,exponent)).sum::<f64>()*bank.log_spacing;
+            assert!((sampled/stationary-1.).abs()<1e-11);
+        }
+    }
+}
+
+impl Engine {
+    /// Finite-record variance of the linearized stochastic transient. The
+    /// independent white and OU innovations have unit covariance, so the
+    /// squared response to each innovation sums to the output variance.
+    pub(crate) fn transient_noise_moment(&mut self,h:f64,stop:f64,low:f64,high:f64,out:usize,reference:usize) -> Result<crate::run::Table> {
+        use crate::sparse::StepFactor;
+        struct Frame { factor:StepFactor, charge:Vec<f64>, density:Vec<[f64;3]> }
+        let count=(stop/h).round();
+        ensure!(h>0. && h.is_finite() && count>=1. && count<usize::MAX as f64 && (count*h-stop).abs()<=1e-12*stop,
+            "transient moment needs a positive step and an integer number of steps");
+        ensure!(low>0. && low<high && high<=0.5/h*(1.+1e-12),"invalid OU noise band");
+        self.check_periodic_devices("transient noise moment")?;
+        let gmin=self.ckt.options.gmin;
+        let mut x=self.op_for(true)?.x;
+        self.start_transient(&x,gmin);
+        let labels=self.transient_sources(&x,low,high)?;
+        let mut ac=self.complex_solver_for_batch();
+        let mut frames=Vec::new();
+        for j in 1..=count as usize {
+            let mut ld=Load::gear(h,h,j as f64*h,gmin);
+            if j==1 {ld.a0=1./h;ld.a2=0.;}
+            self.newton(&mut x,ld,self.ckt.options.itl4.max(30)).with_context(|| format!("quiet noise step {j}"))?;
+            let sources=self.transient_sources(&x,low,high)?;
+            self.save_noise_probe_bias(&x);
+            ld.noise_corrector=true;
+            self.load(&x,&ld);
+            self.solver.factor()?;
+            let factor=self.solver.save_factor();
+            self.accept(&x);
+            self.load_ac(&x,1.,&mut ac);
+            frames.push(Frame { factor,charge:ac.values.iter().map(|z| z.im).collect(),
+                density:sources.iter().map(|s| [s.white,s.flicker,s.exponent]).collect() });
+        }
+        let bank=FlickerBank::new(h,low,high);
+        let mut white=vec![0.;labels.len()];
+        let mut colored=white.clone();
+        let mut ou=vec![vec![];labels.len()];
+        let mut cost=vec![0.;self.n];
+        let mut earlier=cost.clone();
+        if out>0 {cost[out-1]+=1.;}
+        if reference>0 {cost[reference-1]-=1.;}
+        for i in (0..frames.len()).rev() {
+            let frame=&frames[i];
+            frame.factor.transpose(&mut cost);
+            for (k,s) in labels.iter().enumerate() {
+                let at=|n:i32| if n<0 {0.} else {cost[n as usize]};
+                let z=at(s.n)-at(s.p);
+                let [sw,sf,a]=frame.density[k];
+                white[k]+=z*z*sw/(2.*h);
+                if sf>0. && ou[k].is_empty() {ou[k].resize(bank.poles.len(),0.);}
+                for (memory,p) in ou[k].iter_mut().zip(&bank.poles) {
+                    if sf>0. {
+                        ensure!(a>0. && a<2.,"unsupported OU slope for {}:{}",s.device,s.kind);
+                        *memory+=z*(sf*bank.log_spacing*FlickerBank::weight(p.corner,a)).sqrt();
+                    }
+                    colored[k]+=(*memory*p.innovation).powi(2);
+                    *memory*=p.decay;
+                }
+            }
+            // Voltage and charge history at t=0 are deterministic. All
+            // earlier stochastic steps use the two-history Gear formula.
+            if i>0 {
+                let mut older=vec![0.;self.n];
+                for (slot,&(r,c)) in self.solver.pattern.entries.iter().enumerate() {
+                    earlier[c as usize]+=2.*frames[i-1].charge[slot]*cost[r as usize]/h;
+                    if i>1 {older[c as usize]-=0.5*frames[i-2].charge[slot]*cost[r as usize]/h;}
+                }
+                cost=earlier; earlier=older;
+            }
+        }
+        let mut names=vec![];
+        let mut data=vec![];
+        for (i,s) in labels.iter().enumerate() {
+            colored[i]+=ou[i].iter().map(|v| v*v).sum::<f64>();
+            names.push(format!("white({}:{})",s.device,s.kind)); data.push(vec![white[i]]);
+            names.push(format!("flicker({}:{})",s.device,s.kind)); data.push(vec![colored[i]]);
+        }
+        Ok(crate::run::Table {kind:"tran_noise_moment".into(),sweep_name:"time".into(),sweep:vec![stop],
+            names,data,imag:None,meta:serde_json::json!({"variance":white.iter().sum::<f64>()+colored.iter().sum::<f64>()})})
     }
 }

@@ -721,3 +721,27 @@ def test_noise_draws_can_select_several_generators_and_separate_a_white_componen
     assert not np.any(r["v(b)"])
     z = c.transient_noise(1e-9, 80e-9, source="r1:thermal/flicker")
     assert not np.any(z["v(a)"])
+
+
+def test_sampled_flicker_uses_the_same_finite_corners_as_the_transient_generator():
+    bench = es.Circuit("Vbias b 0 1.5\nM1 out b 0 0 n w=1u l=1u\n"
+                       ".model n nmos(vto=.5 kp=200u nlev=3 kf=1e-21 af=1)\n"
+                       "Vdd dd 0 2.5\nR1 dd out 1k\nC1 out 0 1n\n.pss 10u steps=128")
+    args = ("out", .5, "lin", 1, .5, .5)
+    unbounded = bench.sampled_noise(*args)["onoise(m1:channel)"][0]
+    limited = bench.sampled_noise(*args, flicker_band=[1e3, 3e6])["onoise(m1:channel)"][0]
+    assert 0 < limited < .01*unbounded
+    with pytest.raises(RuntimeError, match="flicker corners"):
+        bench.sampled_noise(*args, flicker_band=[2e3, 1e3])
+
+
+def test_transient_variance_matches_each_resistor_in_a_differential_rc_sample():
+    c = es.Circuit("R1 a 0 1k\nC1 a 0 10p\nR2 b 0 2k\nC2 b 0 20p\n.temp 26.85")
+    h, stop = 1e-10, 2e-8
+    r = c.transient_noise_moment("a", h, stop, fmin=1e4, reference="b")
+    for name, resistance, capacitance in [("r1", 1e3, 10e-12), ("r2", 2e3, 20e-12)]:
+        tau = resistance * capacitance
+        thermal = 1.380649e-23 * 300 / capacitance * (-np.expm1(-2*stop/tau))
+        assert r[f"white({name}:thermal)"][0] == pytest.approx(thermal, rel=.01)
+        assert r[f"flicker({name}:thermal)"][0] == 0
+    assert r.meta["variance"] == pytest.approx(sum(r[s][0] for s in r.names))

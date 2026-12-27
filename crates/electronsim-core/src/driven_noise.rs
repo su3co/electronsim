@@ -189,12 +189,17 @@ impl Engine {
         Ok(spectra)
     }
 
-    pub(crate) fn time_noise(&mut self, orbit:&PssResult, s:&Conversion, out:usize, reference:usize, input:&str, sample:Option<Sample>, method:NoiseMethod) -> Result<Table> {
+    pub(crate) fn time_noise(&mut self, orbit:&PssResult, s:&Conversion, out:usize, reference:usize, input:&str, sample:Option<Sample>, method:NoiseMethod, flicker_band:Option<[f64;2]>) -> Result<Table> {
         let ns=orbit.time.len()-1;
         let n=self.n;
         ensure!(out<=n && reference<=n,"invalid periodic-noise output");
         let f0=1./orbit.period;
         let fs=ns as f64*f0;
+        let bank=if let Some([low,high])=flicker_band {
+            ensure!(sample.is_some() && low>0. && low<high && high<=0.5*fs*(1.+1e-12),
+                "sampled flicker corners must be positive, ordered and within mesh Nyquist");
+            Some(crate::transient_noise::FlickerBank::new(1./fs,low,high))
+        } else { None };
         let freqs=sweep_points(s.kind,s.points,s.fstart,s.fstop)?;
         let obs=sample.map(|v| observation(orbit,out,reference,v)).transpose()?;
         if obs.is_some() {
@@ -276,6 +281,7 @@ impl Engine {
                     (base+band as f64*f0).abs()
                 }).collect();
                 let mut psd=vec![];
+                let mut laws=std::collections::HashMap::new();
                 for s in &spectra {
                     let a:Vec<_>=u.iter().zip(&phase).map(|(row,p)| {
                         let at=|k:i32| if k<0 {Z::default()} else {row[k as usize]};
@@ -283,6 +289,7 @@ impl Engine {
                     }).collect();
                     let mut power=a.iter().zip(&s.white).map(|(z,d)| (z*d).norm_sqr()).sum::<f64>()/ns as f64;
                     if s.direct {
+                        ensure!(bank.is_none(),"finite flicker corners require a separable source spectrum");
                         power=0.;
                         for (k,&hz) in bins.iter().enumerate() {
                             let mut coef=Z::default();
@@ -297,8 +304,16 @@ impl Engine {
                     } else if s.colored.iter().any(|v| *v>0.) {
                         let mut coeff:Vec<_>=a.iter().zip(&s.colored).map(|(v,d)| v*d).collect();
                         fft.process(&mut coeff);
-                        for (z,hz) in coeff.iter().zip(&bins) {
-                            if z.norm_sqr()>0. { power+=(z/ns as f64).norm_sqr()*hz.powf(s.exponent.unwrap()); }
+                        let exponent=s.exponent.unwrap();
+                        if let Some(bank)=&bank {
+                            ensure!(exponent<0. && exponent> -2.,"OU bank requires a decaying power law with exponent below two");
+                            let law=laws.entry(exponent.to_bits()).or_insert_with(||
+                                bins.iter().map(|&hz| bank.density(hz,-exponent)).collect::<Vec<_>>());
+                            for (z,d) in coeff.iter().zip(law) { power+=(z/ns as f64).norm_sqr() * *d; }
+                        } else {
+                            for (z,hz) in coeff.iter().zip(&bins) {
+                                if z.norm_sqr()>0. { power+=(z/ns as f64).norm_sqr()*hz.powf(exponent); }
+                            }
                         }
                     }
                     psd.push(power);

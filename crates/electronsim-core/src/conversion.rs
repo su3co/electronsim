@@ -17,7 +17,7 @@ use std::f64::consts::TAU;
 pub enum Probe {
     Ac(String),
     Transfer { out: usize, reference: usize },
-    Noise { out: usize, reference: usize, input: String, #[serde(default)] method: NoiseMethod, #[serde(default)] sample:Option<Sample> },
+    Noise { out: usize, reference: usize, input: String, #[serde(default)] method: NoiseMethod, #[serde(default)] sample:Option<Sample>, #[serde(default)] flicker_band:Option<[f64;2]> },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -70,9 +70,10 @@ impl Engine {
     }
 
     pub(crate) fn conversion_at(&mut self, orbit:&PssResult, s:&Conversion) -> Result<Table> {
-        if let Probe::Noise {out,reference,input,method,sample} = &s.probe && *method!=NoiseMethod::Fourier {
-            return self.time_noise(orbit,s,*out,*reference,input,*sample,*method);
+        if let Probe::Noise {out,reference,input,method,sample,flicker_band} = &s.probe && *method!=NoiseMethod::Fourier {
+            return self.time_noise(orbit,s,*out,*reference,input,*sample,*method,*flicker_band);
         }
+        ensure!(!matches!(s.probe,Probe::Noise {flicker_band:Some(_),..}),"finite flicker corners require sampled time-domain noise");
         if !matches!(s.probe,Probe::Noise {..}) {return self.time_conversion(orbit,s);}
         ensure!(!matches!(s.probe,Probe::Noise {sample:Some(_),..}),"sampling requires time-domain noise");
         let ns = orbit.time.len()-1;
@@ -302,7 +303,7 @@ mod tests {
         let row=t.names.iter().position(|s| s=="v(x)@0").unwrap();
         assert!((Z::new(t.data[row][0],t.imag.as_ref().unwrap()[row][0])/expected-1.).norm()<1e-12);
         assert!(t.signal("v(x)@1").unwrap()[0].abs()<1e-15);
-        s.probe=Probe::Noise {out:k+1,reference:0,input:"v1".into(),method:NoiseMethod::Fourier,sample:None};
+        s.probe=Probe::Noise {out:k+1,reference:0,input:"v1".into(),method:NoiseMethod::Fourier,sample:None,flicker_band:None};
         let periodic=e.conversion(&opts,&s).unwrap();
         let stationary=e.noise(k+1,0,"v1",SweepKind::Lin,1,f,f).unwrap();
         assert!((periodic.data[0][0]/stationary.output[0]-1.).abs()<1e-10);
