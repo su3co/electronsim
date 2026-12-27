@@ -16,7 +16,7 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | `.ic`, `.nodeset`, `uic` | yes |
 | Behavioural sources (`B`), `value = {...}` on `E` and `G`, `POLY`, `TABLE`, `.func` | yes, with exact derivatives; no `ddt`/`idt` inside a formula (a charge is written `Q = ...`) |
 | Ideal transmission line (`T`) | yes |
-| S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted rational model in the operating point and transient analyses; the noise parameters of a two-port file in noise analyses, not in transient noise |
+| S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted passive model of delays and rational functions in the operating point and transient analyses; the noise parameters of a two-port file in noise analyses, not in transient noise |
 | Lossy and coupled lines (`O`, `U`, `P`, W-element) | no |
 | `.measure`, `.four`, `.step`, `.control` scripts | no (the Python API takes their place) |
 | HSPICE forms | partly: those the [netlist guide](guide/netlists.md) names (numbers such as `1.5x` and `1d3`, `$` comments, functions in `.param`, `.options scale`, `vcvs` and `vccs` with `min` and `max`, the waveforms `pu` and `pl`) |

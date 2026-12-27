@@ -264,7 +264,7 @@ impl Engine {
                 }
                 for (_, rows, w) in self.block_noise(*f) {
                     for k in 0..4 {
-                        c[k] += block_density(&rows, &w, &to_wave[k / 2], &to_wave[k % 2]);
+                        c[k] += block_density(rows, &w, &to_wave[k / 2], &to_wave[k % 2]);
                     }
                 }
                 noise.push(NoiseParameters::of(&m, &c, ports[0].2, out.kelvin));
@@ -769,20 +769,6 @@ impl Engine {
         sources.iter().map(|s| match s.model {
             Some((e, src)) => by_model.iter().find(|(ei, _)| *ei == e).map(|(_, d)| d[src]).unwrap_or(0.0),
             None => s.white + s.flicker / f.powf(s.exponent),
-        }).collect()
-    }
-
-    /// The noise of the S-parameter blocks whose files give noise
-    /// parameters, at the frequency `f`: the block, the rows of its two
-    /// equations and the correlation of what the noise adds to them.
-    fn block_noise(&self, f: f64) -> Vec<(&str, [usize; 2], [Complex64; 4])> {
-        self.ckt.devices.iter().filter_map(|d| {
-            let Kind::Nport { net, model, .. } = &d.kind else { return None };
-            // the matrix that the small-signal equations use
-            let inside = f >= net.freqs[0] * (1.0 - 1e-9) && f <= net.freqs[net.freqs.len() - 1] * (1.0 + 1e-9);
-            let s = if inside { net.at(f) } else { model.at(Complex64::new(0.0, 2.0 * std::f64::consts::PI * f)) };
-            let w = net.noise_waves(f, &s)?;
-            Some((d.name.as_str(), [1, 2].map(|k| self.unknown(&format!("i({}#{k})", d.name)).expect("the current of a port")), w))
         }).collect()
     }
 
@@ -1690,8 +1676,9 @@ impl Engine {
 /// The cross density of two outputs from the noise that a block adds to its
 /// equations `rows` with the correlation `w`; `a` and `b` lead from every
 /// equation to the outputs.
-fn block_density(rows: &[usize; 2], w: &[Complex64; 4], a: &[Complex64], b: &[Complex64]) -> Complex64 {
-    (0..4).map(|k| a[rows[k / 2]] * w[k] * b[rows[k % 2]].conj()).sum()
+fn block_density(rows: &[usize], w: &[Complex64], a: &[Complex64], b: &[Complex64]) -> Complex64 {
+    let n = rows.len();
+    (0..n * n).map(|k| a[rows[k / n]] * w[k] * b[rows[k % n]].conj()).sum()
 }
 
 /// The parameters of an element that are not zero, each with what its name

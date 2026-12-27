@@ -9,12 +9,11 @@
 //! analyses and for the small-signal matrices of AC and noise analyses.
 
 use crate::behav::{BVar, Program};
+use crate::block::{Block, Law, corner};
 use crate::circuit::*;
 use crate::models::*;
 use crate::osdi;
-use crate::rational::Rational;
 use crate::sparse::{Pattern, Solver};
-use crate::touchstone::Network;
 use anyhow::{Result, bail};
 use num_complex::Complex64;
 use rayon::prelude::*;
@@ -120,13 +119,8 @@ enum Elem {
     /// unknowns. `hist` holds, at the accepted time points, the time and the
     /// waves `v + z0 i` that left each port; `w` the waves of the last load.
     Tline { ports: [i32; 4], b1: usize, b2: usize, s: [usize; 16], z0: f64, td: f64, hist: Vec<[f64; 3]>, w: [f64; 2] },
-    /// A linear N-port given by S-parameters. The currents into its ports
-    /// are unknowns; the equation of port `i` is
-    /// `v_i - z0 i_i = sum_j S_ij (v_j + z0 i_j)`. In the small-signal
-    /// analyses `S` is the table; elsewhere it is the fitted rational
-    /// function, whose poles are states (`NState`) driven by the incident
-    /// wave of each port.
-    Nport(Box<NportElem>),
+    /// A linear block given by its scattering matrix ([`crate::block`]).
+    Block(Box<Block>),
     /// A compact model from an OSDI library.
     Osdi(Box<OsdiElem>),
 }
@@ -291,96 +285,6 @@ impl OsdiElem {
     }
 }
 
-#[derive(Clone, Debug)]
-struct NportElem {
-    z0: f64,
-    ports: Vec<(i32, i32)>,
-    /// slots `(p_i, b_i)`, `(n_i, b_i)`
-    kcl: Vec<[usize; 2]>,
-    /// row of port `i`, columns of port `j`: `(b_i, p_j)`, `(b_i, n_j)`, `(b_i, b_j)`
-    row: Vec<[usize; 3]>,
-    states: Vec<NState>,
-    /// slots `(b_i, state)` and the coefficient of the state in the row of port `i`
-    out: Vec<(usize, f64)>,
-    /// constant term of the model
-    d: Vec<f64>,
-    net: Network,
-}
-
-/// One state of an N-port's rational model, scaled to volts: a node with a
-/// capacitor `1 / |p|` and a conductance `-Re p / |p|` to ground, coupled to
-/// the other state of a complex pair, and driven by `k (v_j + z0 i_j)`.
-#[derive(Clone, Debug)]
-struct NState {
-    node: usize,
-    cap: Branch,
-    c: f64,
-    g: f64,
-    sd: usize,
-    pair: Option<(usize, f64)>,
-    inj: Option<([usize; 3], f64)>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn nstate(pat: &mut Pattern, st: usize, node: i32, wp: f64, re: f64, pair: Option<(i32, f64)>, port: (i32, i32), br: i32, k: f64) -> NState {
-    NState {
-        node: node as usize,
-        cap: Branch { p: node, n: -1, ctrl: vec![Ctrl { cp: node, cn: -1, s: quad(pat, node, -1, node, -1) }], charge: Some(st) },
-        c: 1.0 / wp,
-        g: -re / wp,
-        sd: slot(pat, node, node),
-        pair: pair.map(|(o, v)| (slot(pat, node, o), v)),
-        inj: if k != 0.0 { Some(([slot(pat, node, port.0), slot(pat, node, port.1), slot(pat, node, br)], k)) } else { None },
-    }
-}
-
-fn nport(pat: &mut Pattern, state: &mut dyn FnMut() -> usize, ports: &[(Node, Node)], extra: &[i32], net: &Network, model: &Rational) -> NportElem {
-    let n = ports.len();
-    let pn: Vec<(i32, i32)> = ports.iter().map(|(a, b)| (idx(*a), idx(*b))).collect();
-    let br = &extra[..n];
-    let order = model.order();
-    let kcl = (0..n).map(|i| [slot(pat, pn[i].0, br[i]), slot(pat, pn[i].1, br[i])]).collect();
-    let mut row = vec![];
-    for i in 0..n {
-        for j in 0..n {
-            row.push([slot(pat, br[i], pn[j].0), slot(pat, br[i], pn[j].1), slot(pat, br[i], br[j])]);
-        }
-    }
-    let mut states = vec![];
-    for j in 0..n {
-        let nodes = &extra[n + j * order..n + (j + 1) * order];
-        let mut k = 0;
-        for p in &model.poles {
-            let wp = p.re.hypot(p.im);
-            if p.im == 0.0 {
-                states.push(nstate(pat, state(), nodes[k], wp, p.re, None, pn[j], br[j], 1.0));
-                k += 1;
-            } else {
-                states.push(nstate(pat, state(), nodes[k], wp, p.re, Some((nodes[k + 1], -p.im / wp)), pn[j], br[j], 2.0));
-                states.push(nstate(pat, state(), nodes[k + 1], wp, p.re, Some((nodes[k], p.im / wp)), pn[j], br[j], 0.0));
-                k += 2;
-            }
-        }
-    }
-    let mut out = vec![];
-    for i in 0..n {
-        let mut k = 0;
-        for j in 0..n {
-            for (m, p) in model.poles.iter().enumerate() {
-                let wp = p.re.hypot(p.im);
-                let r = model.residues[m][i * n + j];
-                out.push((slot(pat, br[i], states[k].node as i32), r.re / wp));
-                k += 1;
-                if p.im != 0.0 {
-                    out.push((slot(pat, br[i], states[k].node as i32), r.im / wp));
-                    k += 1;
-                }
-            }
-        }
-    }
-    NportElem { z0: net.z0, ports: pn, kcl, row, states, out, d: model.d.clone(), net: net.clone() }
-}
-
 /// The waves that left the two ports of a line at time `t`, from its
 /// history (linear interpolation; before the first point, its values).
 fn delayed(hist: &[[f64; 3]], t: f64) -> (f64, f64) {
@@ -531,14 +435,9 @@ impl Engine {
                     extra[di].push(add(format!("i({}#1)", d.name), false));
                     extra[di].push(add(format!("i({}#2)", d.name), false));
                 }
-                Kind::Nport { ports, model, .. } => {
+                Kind::Nport { ports, .. } => {
                     for k in 0..ports.len() {
                         extra[di].push(add(format!("i({}#{})", d.name, k + 1), false));
-                    }
-                    for j in 0..ports.len() {
-                        for st in 0..model.order() {
-                            extra[di].push(add(format!("v({}#x{}_{})", d.name, j + 1, st + 1), true));
-                        }
                     }
                 }
                 Kind::Diode { model, .. } if model.rs > 0.0 => extra[di].push(add(format!("v({}#anode)", d.name), true)),
@@ -826,7 +725,13 @@ impl Engine {
                     ];
                     Elem::Tline { ports: [p1, n1, p2, n2], b1: b1 as usize, b2: b2 as usize, s, z0: *z0, td: *td, hist: vec![], w: [0.0; 2] }
                 }
-                Kind::Nport { ports, net, model } => Elem::Nport(Box::new(nport(&mut pat, &mut state, ports, &extra[di], net, model))),
+                Kind::Nport { ports, net, model } => {
+                    // a = v + z0 i
+                    let n = ports.len();
+                    let diagonal = |x: f64| (0..n * n).map(|k| if k % (n + 1) == 0 { x } else { 0.0 }).collect::<Vec<f64>>();
+                    let ports = ports.iter().map(|(p, n)| (idx(*p), idx(*n))).collect();
+                    Elem::Block(Box::new(Block::new(&mut pat, slot, ports, &extra[di], diagonal(1.0), diagonal(net.z0), Law::table(net, model))))
+                }
             };
             elems.push(e);
         }
@@ -852,7 +757,7 @@ impl Engine {
         let diag: Vec<usize> = (0..n).map(|i| if is_voltage[i] { pat.slot(i, i) } else { NONE }).collect();
         let solver = Solver::new(pat, names.clone());
         // the matrix of linear elements changes with the time step only: the solver may keep a factorisation
-        let linear = elems.iter().all(|e| matches!(e, Elem::Res { .. } | Elem::Cap { .. } | Elem::Ind { .. } | Elem::Vsrc { .. } | Elem::Isrc { .. } | Elem::Vcvs { .. } | Elem::Vccs { .. } | Elem::Cccs { .. } | Elem::Ccvs { .. } | Elem::Tline { .. } | Elem::Nport(_)));
+        let linear = elems.iter().all(|e| matches!(e, Elem::Res { .. } | Elem::Cap { .. } | Elem::Ind { .. } | Elem::Vsrc { .. } | Elem::Isrc { .. } | Elem::Vcvs { .. } | Elem::Vccs { .. } | Elem::Cccs { .. } | Elem::Ccvs { .. } | Elem::Tline { .. } | Elem::Block(_)));
         let mut solver = solver;
         solver.reuse = linear;
         solver.method = ckt.options.solver;
@@ -1366,35 +1271,10 @@ impl Engine {
                         self.radd(*g, val);
                     }
                 }
-                Elem::Nport(np) => {
-                    let n = np.ports.len();
-                    for i in 0..n {
-                        self.add(np.kcl[i][0], 1.0);
-                        self.add(np.kcl[i][1], -1.0);
-                        for j in 0..n {
-                            // v_i - z0 i_i - sum_j d_ij (v_j + z0 i_j) - (states) = 0
-                            let (s, dij) = (np.row[i * n + j], np.d[i * n + j]);
-                            let own = if i == j { 1.0 } else { 0.0 };
-                            self.add(s[0], own - dij);
-                            self.add(s[1], dij - own);
-                            self.add(s[2], -(own + dij) * np.z0);
-                        }
-                    }
-                    for (s, c) in &np.out {
-                        self.add(*s, -*c);
-                    }
-                    for st in &np.states {
-                        let y = x[st.node];
-                        self.stamp(&st.cap, st.c * y, &[st.c], &[y], ld);
-                        self.add(st.sd, st.g);
-                        if let Some((s, v)) = st.pair {
-                            self.add(s, v);
-                        }
-                        if let Some((s, k)) = st.inj {
-                            self.add(s[0], -k);
-                            self.add(s[1], k);
-                            self.add(s[2], -k * np.z0);
-                        }
+                Elem::Block(b) => {
+                    let c = b.load((!ld.dc).then_some(ld.time), |s, v| self.add(s, v));
+                    for (row, c) in b.currents.iter().zip(c) {
+                        self.rhs[*row] += c;
                     }
                 }
             }
@@ -1513,22 +1393,14 @@ impl Engine {
                         hist.clear();
                     }
                     hist.push([time, w[0], w[1]]);
-                    // A corner in a wave that left a port (its slope changes
-                    // at one time point, by much more than at the point
-                    // before) arrives at the other port a delay later: ask
-                    // for a time point there, so that the edge is not
-                    // smeared over a step.
+                    // A corner in a wave that left a port arrives at the
+                    // other port a delay later: ask for a time point
+                    // there, so that the edge is not smeared over a step.
                     let n = hist.len();
                     if n >= 4 {
-                        let (p0, p1, p2, p3) = (hist[n - 4], hist[n - 3], hist[n - 2], hist[n - 1]);
                         for k in [1, 2] {
-                            let s0 = (p1[k] - p0[k]) / (p1[0] - p0[0]);
-                            let s1 = (p2[k] - p1[k]) / (p2[0] - p1[0]);
-                            let s2 = (p3[k] - p2[k]) / (p3[0] - p2[0]);
-                            let (bend, before) = ((s2 - s1).abs(), (s1 - s0).abs());
-                            let step = (p3[0] - p2[0]).min(p2[0] - p1[0]);
-                            if bend > 4.0 * before && bend * step > 1e-6 * (p2[k].abs() + p3[k].abs()) + 1e-9 {
-                                self.bp_req.push((p2[0] + *td, false));
+                            if corner([4, 3, 2, 1].map(|j| (hist[n - j][0], hist[n - j][k]))) {
+                                self.bp_req.push((hist[n - 2][0] + *td, false));
                             }
                         }
                     }
@@ -1538,6 +1410,7 @@ impl Engine {
                         hist.drain(0..old - 1);
                     }
                 }
+                Elem::Block(b) => b.accept(time, x, |t| self.bp_req.push((t, false))),
                 _ => {}
             }
         }
@@ -1696,7 +1569,7 @@ impl Engine {
             let why = match element {
                 Elem::Switch {width:None,..} if analysis=="HB" => "its switching thresholds depend on the previous state",
                 Elem::Tline { .. } if charge_history => "the propagating wave has a delay history outside the lumped state",
-                Elem::Nport(_) if charge_history => "the Touchstone small-signal table and transient rational fit have different states",
+                Elem::Block(_) if charge_history => "the waves inside the block are a history outside the lumped state",
                 Elem::Mos { op, .. } if op.cox != 0.0 && !op.conserved_charge => "Meyer gate charge is path dependent and has no terminal charge Jacobian",
                 Elem::Fet { meyer, .. } if !meyer.is_empty() => "the gate charge of the MESFET is path dependent and has no terminal charge Jacobian",
                 _ => continue,
@@ -1756,10 +1629,10 @@ impl Engine {
 
     /// Keep delay lines and measured multiports in the frequency domain
     /// throughout HB. Their exact AC stamps include phase delay and, outside
-    /// a measured band, the same fitted states as ordinary AC analysis.
+    /// a measured band, the same fitted model as ordinary AC analysis.
     pub(crate) fn with_harmonic_networks<T>(&mut self,omega:&[f64],
         solve:impl FnOnce(&mut Self,Vec<Vec<(usize,Complex64)>>)->Result<T>) -> Result<T> {
-        let distributed:Vec<_>=self.elems.iter().map(|e|matches!(e,Elem::Tline {..}|Elem::Nport(_))).collect();
+        let distributed:Vec<_>=self.elems.iter().map(|e|matches!(e,Elem::Tline {..}|Elem::Block(_))).collect();
         if !distributed.contains(&true) { return solve(self,vec![]); }
         let mut local=vec![]; let mut network=vec![];
         for (e,&frequency) in std::mem::take(&mut self.elems).into_iter().zip(&distributed) {
@@ -1810,7 +1683,32 @@ impl Engine {
 
     /// Whether an element reads its past between stored time points.
     pub(crate) fn has_delays(&self) -> bool {
+        self.elems.iter().any(|e| match e {
+            Elem::Tline { .. } => true,
+            Elem::Block(b) => b.has_delay(),
+            _ => false,
+        })
+    }
+
+    /// Whether there is an ideal line, whose waves the transient noise does not carry.
+    pub(crate) fn has_lines(&self) -> bool {
         self.elems.iter().any(|e| matches!(e, Elem::Tline { .. }))
+    }
+
+    /// Whether the small-signal equations of an element are not of the form `G + j w C`.
+    pub(crate) fn is_distributed(&self) -> bool {
+        self.elems.iter().any(|e| matches!(e, Elem::Tline { .. } | Elem::Block(_)))
+    }
+
+    /// The noise of the blocks that have a noise of their own, at the
+    /// frequency `f`: the block, the rows of its equations and the
+    /// correlation of what the noise adds to them.
+    pub(crate) fn block_noise(&self, f: f64) -> Vec<(&str, &[usize], Vec<Complex64>)> {
+        let names = self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).map(|d| d.name.as_str());
+        self.elems.iter().zip(names).filter_map(|(e, name)| match e {
+            Elem::Block(b) => b.law.noise(f).map(|w| (name, &b.currents[..], w)),
+            _ => None,
+        }).collect()
     }
 
     /// Tell the independent sources which transient analysis runs: its print
@@ -2042,49 +1940,7 @@ impl Engine {
                         add(solver, *sl, Complex64::new(st.inst.jac[k], omega * st.inst.jac_react[k]));
                     }
                 }
-                Elem::Nport(np) => {
-                    let n = np.ports.len();
-                    let f = omega / (2.0 * std::f64::consts::PI);
-                    let (lo, hi) = (np.net.freqs[0], np.net.freqs[np.net.freqs.len() - 1]);
-                    // inside the band of the table: the table itself; outside: the fitted model
-                    let table = if f >= lo * (1.0 - 1e-9) && f <= hi * (1.0 + 1e-9) { Some(np.net.at(f)) } else { None };
-                    for i in 0..n {
-                        add(solver, np.kcl[i][0], one);
-                        add(solver, np.kcl[i][1], -one);
-                        for j in 0..n {
-                            let s = np.row[i * n + j];
-                            let sij = match &table {
-                                Some(t) => t[i * n + j],
-                                None => one * np.d[i * n + j],
-                            };
-                            let own = if i == j { one } else { Complex64::new(0.0, 0.0) };
-                            add(solver, s[0], own - sij);
-                            add(solver, s[1], sij - own);
-                            add(solver, s[2], -(own + sij) * np.z0);
-                        }
-                    }
-                    for st in &np.states {
-                        if table.is_some() {
-                            // the states are not used: each is its own equation
-                            add(solver, st.sd, one);
-                            continue;
-                        }
-                        add(solver, st.sd, one * st.g + j * st.c);
-                        if let Some((s, v)) = st.pair {
-                            add(solver, s, one * v);
-                        }
-                        if let Some((s, k)) = st.inj {
-                            add(solver, s[0], -one * k);
-                            add(solver, s[1], one * k);
-                            add(solver, s[2], -one * (k * np.z0));
-                        }
-                    }
-                    if table.is_none() {
-                        for (s, c) in &np.out {
-                            add(solver, *s, -one * *c);
-                        }
-                    }
-                }
+                Elem::Block(b) => b.load_ac(omega, |s, v| add(solver, s, v)),
             }
         }
         rhs

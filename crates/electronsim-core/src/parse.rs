@@ -2225,7 +2225,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     bail!("{line}: an S-parameter block inside a subcircuit instance with m = {mult} is not supported (the instance cannot be taken {mult} times in parallel)");
                 }
                 let mut nodes = pos[1..].to_vec();
-                let (mut file, mut tol, mut order) = (pair("file").or_else(|| pair("tstonefile")), 1e-3, 40.0);
+                let (mut file, mut tol, mut order) = (pair("file").or_else(|| pair("tstonefile")), 1e-3, None);
                 if file.is_none() {
                     let mname = nodes.pop().ok_or_else(|| anyhow!("{line}: YLIN takes the port nodes, then a model name or file = \"...\""))?;
                     let m = model(ctx, &mname, scope).ok_or_else(|| anyhow!("{line}: model {mname:?} is not defined"))?;
@@ -2236,7 +2236,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                         match k.as_str() {
                             "tstonefile" | "file" => file = Some(v.clone()),
                             "tol" => tol = value(v, scope)?,
-                            "order" => order = value(v, scope)?,
+                            "order" => order = Some(value(v, scope)?),
                             other => ctx.circuit.warnings.push(format!("model {mname}: parameter {other} is not used")),
                         }
                     }
@@ -2245,7 +2245,10 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     tol = value(&v, scope)?;
                 }
                 if let Some(v) = pair("order") {
-                    order = value(&v, scope)?;
+                    order = Some(value(&v, scope)?);
+                }
+                if tol.is_nan() || tol <= 0.0 || order.is_some_and(|n| n.is_nan() || n < 1.0) {
+                    bail!("{line}: tol must be positive and order at least one");
                 }
                 let file = file.ok_or_else(|| anyhow!("{line}: no Touchstone file is given (file = \"...\", or TSTONEFILE in the model)"))?;
                 if nodes.is_empty() || nodes.len() % 2 != 0 {
@@ -2260,14 +2263,14 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 if net.freqs.len() < 4 {
                     bail!("{line}: {} has {} frequencies; at least four are needed to model the network between and beyond them", path.display(), net.freqs.len());
                 }
-                // the rational model of the operating point and of the transient analysis
-                let entries: Vec<Vec<num_complex::Complex64>> = (0..net.n * net.n).map(|e| net.s.iter().map(|m| m[e]).collect()).collect();
-                let model = crate::rational::fit(&net.freqs, &entries, tol, order as usize).with_context(|| line.to_string())?;
+                // the model of the operating point and of the transient analysis
+                let model = crate::delayed::fit_cached(&net, tol, order.map(|n| n as usize)).with_context(|| line.to_string())?;
                 if model.max_error > tol {
-                    ctx.circuit.warnings.push(format!("{name}: the rational model of {} (order {}) deviates from the file by up to {:.2e}; the operating point and transient analyses use the model, the small-signal analyses the file", path.display(), model.order(), model.max_error));
+                    let (_, (i, j), f) = model.deviation(&net);
+                    ctx.circuit.warnings.push(format!("{name}: the rational model of {} (order {}) deviates from the file by up to {:.2e}; the largest deviation is that of S{}{}{} at {f:.4e} Hz, the root-mean-square {:.2e}, tol = {tol:e} was asked for; the operating point and transient analyses use the model, the small-signal analyses the file", path.display(), model.order(), model.max_error, i + 1, if net.n > 9 { "," } else { "" }, j + 1, model.rms_error));
                 }
                 let excess = net.passivity_excess();
-                if excess > 1e-3 {
+                if excess > crate::delayed::ACTIVE {
                     ctx.circuit.warnings.push(format!("{name}: the S-parameters of {} are not passive (largest singular value {:.4}): a transient analysis may be unstable", path.display(), 1.0 + excess));
                 }
                 if let Some(p) = net.unphysical_noise() {

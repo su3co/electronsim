@@ -193,11 +193,37 @@ longer than the delay turns the line into a wire.
 circuit: for example the S-parameters of a connector, a filter or a
 photonic or MEMS device from a field solver. The small-signal analyses (AC,
 noise, S-parameters) use the file itself, with linear interpolation between
-its frequencies. The operating point and the transient
-analysis use a rational function fitted to the file (vector fitting, stable
-poles); `tol=` (default 1e-3) is the deviation the fit aims for and
-`order=` (default 40) the largest number of states per port. A warning says
-when the fit is worse than `tol`, and when the file is not passive.
+its frequencies. The operating point and the transient analysis use a model
+fitted to the file: every S-parameter is a sum of delays, each with a
+rational function behind it (vector fitting, stable poles). A long channel
+needs few poles that way, whatever its length: a wave that enters one end
+arrives at the other after the delay, and its corners get time points there
+as on a `T` line. A network that is short against its shortest wavelength
+has no delays, only the rational function. For a file whose model has delays
+the small-signal analyses interpolate, between the frequencies, only what the
+model leaves of the file: a straight line between two points of a phase that
+turns fast would lose amplitude. Outside the range of the file they use the
+model.
+
+`tol=` (default 1e-3) is the largest deviation from any S-parameter at any
+frequency of the file that the fit aims for. The number of poles follows from
+it: the fit grows until it is within `tol`, or until more poles do not bring
+it closer, which is where the noise of a measured file begins. `order=`
+limits the states behind one delay of one S-parameter (without it, half the
+number of frequencies, and less for files of many hundred points, whose fit
+then takes seconds). When `tol` is not reached a warning gives the largest
+deviation, its S-parameter and frequency, and the root-mean-square one: that
+is the accuracy of the operating point and of the transient.
+
+The model of a passive file is passive at every frequency, also between and
+beyond those of the file, so that passive elements around it cannot make it
+oscillate. A file with a singular value above 1.001 is that of an active
+network; its model is left as fitted, and a warning says that it is not
+passive. The operating point uses the model at 0 Hz: give the file a row at
+0 Hz when it matters (it is met to 1e-6 or so); otherwise the value is what
+the model makes of the lowest frequencies. The periodic steady state
+by shooting (`Circuit.pss`) and poles and zeros refuse the block by name;
+harmonic balance takes it.
 
 A file of a two-port may give noise parameters after its S-parameters, as the
 measured files of transistors do: rows of the frequency, the minimum noise

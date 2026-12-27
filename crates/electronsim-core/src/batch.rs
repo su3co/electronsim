@@ -40,6 +40,10 @@ impl Engine {
     /// point, when they have the form `G + j w C` (`None` otherwise: the
     /// circuit holds an element with another dependence on frequency).
     pub fn small_signal(&mut self, x: &[f64]) -> Option<SmallSignal> {
+        // (a short line is hard to tell from a capacitor at the frequencies tried below)
+        if self.is_distributed() {
+            return None;
+        }
         let mut solver = self.complex_solver_for_batch();
         let b0 = self.load_ac(x, 0.0, &mut solver);
         let v0 = solver.values.clone();
