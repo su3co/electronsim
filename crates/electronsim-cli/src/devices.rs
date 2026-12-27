@@ -34,6 +34,17 @@ pub fn accepted() -> String {
     }
 }
 
+/// Whether this build takes `vulkan:N` or `metal:N`. (Off Apple's platforms
+/// there is no Metal, whatever the build: a `metal:N` there is answered as
+/// a device the machine has not.)
+#[cfg(any(feature = "vulkan", feature = "metal"))]
+fn takes(api: electronsim_wgpu::Api) -> bool {
+    match api {
+        electronsim_wgpu::Api::Vulkan => cfg!(feature = "vulkan"),
+        electronsim_wgpu::Api::Metal => cfg!(feature = "metal") || !cfg!(target_vendor = "apple"),
+    }
+}
+
 /// The batch device a string names: none for the CPU, a GPU for `cuda:N`,
 /// `vulkan:N` and `metal:N`. A GPU is opened at its first use and kept for
 /// the batches that follow ([`release_gpus`] lets it go).
@@ -52,11 +63,10 @@ pub fn batch_device(name: Option<&str>) -> Result<Option<Arc<dyn Device>>> {
         }
         kind @ ("vulkan" | "metal") => {
             #[cfg(any(feature = "vulkan", feature = "metal"))]
-            {
+            if takes(if kind == "vulkan" { electronsim_wgpu::Api::Vulkan } else { electronsim_wgpu::Api::Metal }) {
                 let (api, index) = electronsim_wgpu::Api::parse(s).ok_or_else(|| anyhow::anyhow!("device {s:?}: expected {kind}:N"))?;
-                Ok(Some(electronsim_wgpu::Gpu::shared(api, index)?))
+                return Ok(Some(electronsim_wgpu::Gpu::shared(api, index)?));
             }
-            #[cfg(not(any(feature = "vulkan", feature = "metal")))]
             bail!("device {s:?}: this build of electronsim has no {} support; it takes {}", if kind == "vulkan" { "Vulkan" } else { "Metal" }, accepted())
         }
         _ => bail!("unknown device {s:?}: use {}", accepted()),
@@ -91,7 +101,7 @@ pub fn gpu_list() -> Vec<String> {
         d.push(format!("{} {}{}", g.id(), g.name, if g.usable() { String::new() } else { format!(" (compute capability {}.{}: not used)", g.capability.0, g.capability.1) }));
     }
     #[cfg(any(feature = "vulkan", feature = "metal"))]
-    for g in electronsim_wgpu::all_devices() {
+    for g in electronsim_wgpu::all_devices().into_iter().filter(|g| takes(g.api)) {
         d.push(format!("{} {}{}", g.id(), g.name, if g.usable() { "" } else { " (no double precision: not used)" }));
     }
     d
@@ -111,7 +121,12 @@ mod tests {
             assert!(e.contains(&format!("{bad:?}")), "{bad:?}: {e}");
             // what would be accepted: the form of the interface asked for, or the forms of this build
             let kind = bad.split(':').next().unwrap();
-            let built = (kind == "cuda" && cfg!(feature = "cuda")) || (matches!(kind, "vulkan" | "metal") && cfg!(any(feature = "vulkan", feature = "metal")));
+            let built = match kind {
+                "cuda" => cfg!(feature = "cuda"),
+                "vulkan" => cfg!(feature = "vulkan"),
+                "metal" => cfg!(feature = "metal") || (cfg!(feature = "vulkan") && !cfg!(target_vendor = "apple")),
+                _ => false,
+            };
             if built {
                 assert!(e.contains(&format!("expected {kind}:N")), "{bad:?}: {e}");
             } else {
