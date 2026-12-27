@@ -221,14 +221,17 @@ class SParameters:
 
 
 class PoleZero:
-    """Poles and zeros of a transfer function (complex, in rad/s), and its
-    gain at zero frequency (infinite with a pole at the origin, zero with a
-    zero there)."""
+    """Poles and zeros of a transfer function (complex, in rad/s, each as
+    many times as it is repeated), its gain at zero frequency (zero with a
+    zero at the origin) and `leading`: at low frequency the transfer function
+    tends to `leading * s**m`, `m` the number of zeros at the origin (without
+    one, `leading` is the gain)."""
 
-    def __init__(self, poles, zeros, gain):
+    def __init__(self, poles, zeros, gain, leading=None):
         self.poles = np.asarray(poles, dtype=complex)
         self.zeros = np.asarray(zeros, dtype=complex)
         self.gain = float(gain)
+        self.leading = self.gain if leading is None else float(leading)
 
     @property
     def poles_hz(self):
@@ -240,16 +243,18 @@ class PoleZero:
 
     def at(self, frequency):
         """The transfer function at frequencies (Hz), from the poles, the
-        zeros and the gain at zero frequency (which must be finite and not
-        zero: no pole or zero at the origin)."""
-        if not np.isfinite(self.gain) or self.gain == 0.0:
-            raise ValueError("the response from poles and zeros needs a finite, non-zero gain at zero frequency")
+        zeros and `leading`: `leading * s**m * prod(1 - s/z) / prod(1 - s/p)`
+        over the zeros `z` away from the origin and the poles `p`, with `m`
+        zeros at the origin."""
+        at_origin = self.zeros == 0
+        if not np.isfinite(self.leading) or np.any(self.poles == 0) or (self.leading == 0.0 and at_origin.any()):
+            raise ValueError("the response from poles and zeros needs a finite gain at zero frequency, or with zeros at the origin the value of `leading`")
         s = 2j * np.pi * np.asarray(frequency, dtype=float)
-        h = np.full(s.shape, self.gain, dtype=complex)
-        for z in self.zeros:
-            h *= (s - z) / (-z)
+        h = self.leading * s ** int(at_origin.sum())
+        for z in self.zeros[~at_origin]:
+            h = h * (1 - s / z)
         for p in self.poles:
-            h *= (-p) / (s - p)
+            h = h / (1 - s / p)
         return h
 
     def __repr__(self):
@@ -429,14 +434,17 @@ class Circuit:
     def pz(self, output, source, reference=None):
         """Poles and zeros of the small-signal transfer function from an
         independent source to an output voltage, at the operating point.
-        Returns `PoleZero`: `poles` and `zeros` (complex, rad/s), `gain` (at
-        zero frequency) and the response `at(frequencies)`. For circuits of
-        lumped elements (no transmission line or S-parameter block)."""
+        Returns `PoleZero`: `poles` and `zeros` (complex, rad/s, a repeated
+        root as many times as it is repeated), `gain` (at zero frequency),
+        `leading` (what stands before the lowest power of `s`: the gain, or
+        with zeros at the origin the constant that the gain cannot give) and
+        the response `at(frequencies)`. For circuits of lumped elements (no
+        transmission line or S-parameter block)."""
         res = self._run({"type": "pz", "output": output, "reference": reference, "input": source})
         s = np.asarray(res.data[:, 0], dtype=complex)
         n = int(res.meta["poles"])
         gain = res.meta["gain"]
-        return PoleZero(s[:n], s[n:], float("inf") if gain is None else gain)
+        return PoleZero(s[:n], s[n:], float("inf") if gain is None else gain, res.meta.get("leading"))
 
     def monte_carlo(self, runs, analysis="op", signals=(), seed=1, device=None, **kwargs):
         """One analysis for `runs` samples of the statistical parameters of

@@ -103,14 +103,38 @@ zero in the right half-plane at `gm2 / Cc`. `pz.at(frequencies)` is the
 transfer function from the poles, the zeros and the gain; it agrees with the
 AC analysis of the same circuit to eight digits.
 
-The linearised circuit is `(G + s C) x = b u`. The poles are the finite
-eigenvalues of that matrix pencil and the zeros those of the pencil with the
-input and the output added; each candidate is then polished on the circuit's
-own sparse matrix and kept only if the circuit has a root there, which
-removes the eigenvalues at infinity that rounding makes finite. The
-eigenvalue step works on dense matrices, so the analysis is for circuits of
-up to a few thousand unknowns, and of lumped elements: a transmission line
-or an S-parameter block has no finite set of poles.
+A repeated root is listed as many times as it is repeated: a high-pass
+ladder of order five has five zeros at the origin. With a zero at the origin
+the gain at zero frequency is 0 and says nothing of the size of the
+response, so the result also has `leading`: at low frequency the transfer
+function tends to `leading * s**m`, with `m` zeros at the origin (without
+one, `leading` is the gain). `pz.at` uses it, and the whole transfer function
+is `leading * s**m * prod(1 - s/z) / prod(1 - s/p)` over the other zeros `z`
+and the poles `p`. A natural frequency of the network that this output does
+not see, or this input does not move, is neither a pole nor a zero of the
+transfer function and is not listed.
+
+The linearised circuit is `(G + s C) x = b u`, `y = c^T x`. Candidates for
+the natural frequencies are the finite eigenvalues of that matrix pencil,
+candidates for the zeros those of the pencil with the input and the output
+added: both from the QZ algorithm on the balanced pencils and from the
+eigenvalues of the shifted and inverted matrices at shifts spread over the
+range found. Each candidate is polished on the circuit's own sparse matrix
+by inverse iteration and dropped when no root is where it was, which removes
+the eigenvalues at infinity that rounding makes finite. What a root is in
+this transfer function is then read from the transfer function itself: the
+number of turns of its phase around a small circle about the root is the
+number of zeros less the number of poles inside (the argument principle),
+which gives a repeated root its multiplicity and drops what cancels. The
+zeros at the origin are counted the same way on a circle inside the smallest
+pole. Sizes are relative throughout (a pole at 1 rad/s is found beside
+conductances of 1e6 S), and the result is checked before it is returned: the
+product over the poles and zeros has to agree with the response of the
+circuit at points between the roots, and the analysis stops with a message
+when it does not. The eigenvalue steps work on dense matrices, so the
+analysis is for circuits of up to a few thousand unknowns, and of lumped
+elements: a transmission line or an S-parameter block has no finite set of
+poles.
 
 ## S-parameters
 

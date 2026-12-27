@@ -230,7 +230,7 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
                 names: all.iter().map(|(n, _)| n.clone()).collect(),
                 data: all.iter().map(|(_, s)| vec![s.re]).collect(),
                 imag: Some(all.iter().map(|(_, s)| vec![s.im]).collect()),
-                meta: json!({"poles": r.poles.len(), "zeros": r.zeros.len(), "gain": if r.gain.is_finite() { json!(r.gain) } else { Value::Null }, "unit": "rad/s"}),
+                meta: json!({"poles": r.poles.len(), "zeros": r.zeros.len(), "gain": if r.gain.is_finite() { json!(r.gain) } else { Value::Null }, "leading": if r.leading.is_finite() { json!(r.leading) } else { Value::Null }, "unit": "rad/s"}),
             }
         }
         Outcome::Tf(r) => Table { kind: "tf".into(), sweep_name: String::new(), sweep: vec![0.0], names: vec!["gain".into(), "input_resistance".into(), "output_resistance".into()], data: vec![vec![r.gain], vec![r.input_resistance], vec![r.output_resistance]], imag: None, meta: json!({}) },

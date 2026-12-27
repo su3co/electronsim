@@ -69,13 +69,20 @@ pub struct TfResult {
     pub output_resistance: f64,
 }
 
-/// Poles and zeros (rad/s) of a transfer function, with its gain at zero
-/// frequency (infinite with a pole there, zero with a zero there).
+/// Poles and zeros (rad/s) of a transfer function, each as many times as
+/// it is repeated, with its gain at zero frequency (zero with a zero
+/// there).
 #[derive(Clone, Debug)]
 pub struct PzResult {
     pub poles: Vec<Complex64>,
     pub zeros: Vec<Complex64>,
     pub gain: f64,
+    /// What stands before the lowest power of `s` at low frequency: the
+    /// transfer function tends to `leading * s^m` for `s -> 0`, `m` the
+    /// number of zeros at the origin. Without such a zero it is the gain.
+    /// The transfer function is `leading * s^m * prod(1 - s/z) / prod(1 -
+    /// s/p)`, over the zeros `z` away from the origin and the poles `p`.
+    pub leading: f64,
 }
 
 /// The S-parameters of a circuit over frequency.
@@ -655,14 +662,34 @@ impl Engine {
     /// independent source to the voltage between `out` and `reference`, at
     /// the operating point.
     ///
-    /// The linearised circuit is `(G + s C) x = b u`, `y = c^T x`. Its poles
-    /// are the finite eigenvalues of the pencil `(G, -C)`; its zeros those
-    /// of the pencil of the system matrix `[[G, -b], [c^T, 0]]` (the values
-    /// of `s` at which an input gives no output). Both come from faer's
-    /// dense LU and eigenvalue solvers on the shift-inverted matrices: the
-    /// analysis is for circuits of up to a few thousand unknowns. Entries
-    /// that are common to the two lists (modes the output does not see)
-    /// cancel and are removed from both.
+    /// The linearised circuit is `(G + s C) x = b u`, `y = c^T x`. Its
+    /// natural frequencies are the finite eigenvalues of the pencil `(G,
+    /// -C)`; the zeros of the system matrix `[[G + s C, -b], [c^T, 0]]` are
+    /// the values of `s` at which an input gives no output, and the natural
+    /// frequencies that this output does not see or this input does not
+    /// move. Candidates for both come from two dense eigenvalue steps (so
+    /// the analysis is for circuits of up to a few thousand unknowns): the
+    /// QZ algorithm (faer) on the pencil balanced as Lemonnier and Van
+    /// Dooren (SIAM J. Matrix Anal. Appl. 28, 2006), and the eigenvalues of
+    /// the shifted and inverted matrix at shifts spread over the range
+    /// found, which gives the small roots the accuracy the large ones take
+    /// from QZ. Each candidate is polished on the circuit's sparse matrix
+    /// by inverse iteration with a moving shift, and dropped when a start
+    /// beside it does not come back to it: that is what an eigenvalue at
+    /// infinity made finite by rounding does.
+    ///
+    /// What a root is in this transfer function is read from the transfer
+    /// function itself. The turns of its phase around a small circle about
+    /// the root count the zeros less the poles inside (the argument
+    /// principle): a repeated root gets its multiplicity, a natural
+    /// frequency outside the transfer function counts as nothing. Zeros at
+    /// the origin are counted the same way on a circle inside the smallest
+    /// pole, and `leading` is the first term of the expansion of the
+    /// transfer function at zero frequency that is not zero. No size in
+    /// the analysis is absolute: a root is judged against its own
+    /// magnitude. Before the result is returned, the product over its
+    /// poles and zeros is compared with the response of the circuit at
+    /// points between the roots; the analysis is an error when they differ.
     pub fn pz(&mut self, out: usize, reference: usize, input: &str) -> Result<PzResult> {
         if self.ckt.devices.iter().any(|d| matches!(d.kind, Kind::Tline { .. } | Kind::Nport { .. })) {
             bail!("a pole-zero analysis needs a circuit of lumped elements: a transmission line or an S-parameter block has no finite set of poles");
@@ -697,133 +724,494 @@ impl Engine {
         if reference > 0 {
             cv[reference - 1] -= 1.0;
         }
-        // frequencies in units of w0, so that the two matrices have entries of one size
-        let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        let (gn, cn) = (norm(&g), norm(&c));
-        if cn == 0.0 {
+        if c.iter().all(|v| *v == 0.0) {
             // no capacitor, no inductor: no dynamics
-            return Ok(PzResult { poles: vec![], zeros: vec![], gain: self.tf(out, reference, input)?.gain });
+            let gain = self.tf(out, reference, input)?.gain;
+            return Ok(PzResult { poles: vec![], zeros: vec![], gain, leading: gain });
         }
-        let w0 = gn / cn;
-        // The finite eigenvalues `s` of `A + s B` (`A = G`, `B = C`, or the system matrix with
-        // the input and output lines added): with a shift `w0` on the positive real axis, where
-        // a stable circuit has no pole, `(A + w0 B)^-1 B` has the eigenvalues `1 / (w0 - s)`,
-        // and zero for every equation without dynamics. faer's dense LU and eigenvalue solver.
-        let finite = |m: usize, with_io: bool| -> Result<Vec<Complex64>> {
-            use faer::linalg::solvers::Solve;
-            let mut a = faer::Mat::<f64>::zeros(m, m);
-            let mut bm = faer::Mat::<f64>::zeros(m, m);
-            for (k, (r, col)) in entries.iter().enumerate() {
-                a[(*r as usize, *col as usize)] += g[k] + w0 * c[k];
-                bm[(*r as usize, *col as usize)] += w0 * c[k];
-            }
-            if with_io {
-                // the two added lines get the size of the other entries
-                let scale = gn / (n as f64).sqrt();
-                for i in 0..n {
-                    a[(i, n)] = -b[i] * scale;
-                    a[(n, i)] = cv[i] * scale;
+        let zero = Complex64::new(0.0, 0.0);
+
+        // The finite eigenvalues `s` of a pencil `A + s B`, by the QZ algorithm (faer) on the balanced
+        // pencil. Balancing as Lemonnier and Van Dooren (SIAM J. Matrix Anal. Appl. 28, 2006): rows and
+        // columns are scaled, by powers of two, until each row and each column of `|A|^2 + |B|^2` has
+        // about the same sum (`B` in the unit that gives the two matrices one size). The eigenvalues
+        // come as pairs `(alpha, beta)`, `s = -alpha / beta`, one per unknown: a pair without `beta`
+        // is an eigenvalue at infinity (an equation without dynamics).
+        fn finite_eigenvalues(mut a: faer::Mat<f64>, mut b: faer::Mat<f64>) -> Result<Vec<Complex64>> {
+            use faer::dyn_stack::{MemBuffer, MemStack};
+            use faer::linalg::evd::ComputeEigenvectors;
+            let m = a.nrows();
+            for _ in 0..3 {
+                let (na, nb) = (a.norm_l2(), b.norm_l2());
+                if !(na > 0.0 && nb > 0.0) {
+                    return Ok(vec![]);
+                }
+                let w = (na / nb) * (na / nb);
+                let mut moved = false;
+                for _ in 0..50 {
+                    let mut again = false;
+                    for columns in [true, false] {
+                        for k in 0..m {
+                            let at = |l: usize| if columns { (l, k) } else { (k, l) };
+                            let sum: f64 = (0..m).map(|l| a[at(l)] * a[at(l)] + w * b[at(l)] * b[at(l)]).sum();
+                            if !(sum > 0.0 && sum.is_finite()) {
+                                continue;
+                            }
+                            let power = (-0.5 * sum.log2()).round() as i32;
+                            if power != 0 {
+                                let factor = 2f64.powi(power);
+                                for l in 0..m {
+                                    a[at(l)] *= factor;
+                                    b[at(l)] *= factor;
+                                }
+                                again = true;
+                            }
+                        }
+                    }
+                    if !again {
+                        break;
+                    }
+                    moved = true;
+                }
+                if !moved {
+                    break;
                 }
             }
-            let mu = a.partial_piv_lu().solve(&bm).eigenvalues().map_err(|e| anyhow!("the eigenvalue solver failed: {e:?}"))?;
-            if mu.iter().any(|x| !x.re.is_finite() || !x.im.is_finite()) {
-                bail!("the circuit has a pole at the shift of the analysis ({w0:.3e} rad/s): it is unstable there");
-            }
+            let (na, nb) = (a.norm_l2(), b.norm_l2());
+            let par = faer::get_global_parallelism();
+            let (mut re, mut im, mut beta) = (faer::diag::Diag::<f64>::zeros(m), faer::diag::Diag::<f64>::zeros(m), faer::diag::Diag::<f64>::zeros(m));
+            let mut work = MemBuffer::new(faer::linalg::gevd::gevd_scratch::<f64>(m, ComputeEigenvectors::No, ComputeEigenvectors::No, par, Default::default()));
+            faer::linalg::gevd::gevd_real(a.as_mut(), b.as_mut(), re.as_mut(), im.as_mut(), beta.as_mut(), None, None, par, MemStack::new(&mut work), Default::default())
+                .map_err(|e| anyhow!("pz: the eigenvalue solver did not converge ({e:?})"))?;
+            let (re, im, beta) = (re.column_vector(), im.column_vector(), beta.column_vector());
             let mut out = vec![];
-            for x in mu {
-                // in units of w0: mu = 1 / (1 - s / w0); nearly zero for an eigenvalue at infinity
-                if x.norm() > 1e-10 {
-                    let s = (Complex64::new(1.0, 0.0) - Complex64::new(1.0, 0.0) / x) * w0;
-                    // tidy the imaginary part of a real eigenvalue
-                    out.push(if s.im.abs() < 1e-9 * s.norm() { Complex64::new(s.re, 0.0) } else { s });
+            let mut i = 0;
+            while i < m {
+                let alpha = Complex64::new(re[i], im[i]);
+                // a complex pair takes two places, and the first holds it: the other root is its conjugate
+                let pair = im[i] != 0.0 && i + 1 < m;
+                // at infinity to rounding: nothing of B is left in the pair
+                if beta[i].abs() / nb > m as f64 * f64::EPSILON * alpha.norm() / na {
+                    let s = -alpha / beta[i];
+                    if s.re.is_finite() && s.im.is_finite() && s.norm() > 0.0 {
+                        out.push(s);
+                        if pair {
+                            out.push(s.conj());
+                        }
+                    }
                 }
+                i += 1 + pair as usize;
             }
             Ok(out)
-        };
-        // An eigenvalue at infinity that roundoff has made finite (they come in blocks, and a
-        // block of k is perturbed by the k-th root of the rounding error) is told from a root
-        // by what the circuit does there: `u^T (G + s C)^-1 v` is evaluated with the sparse
-        // solver, the candidate is polished by the secant rule, and it is kept if a root lies
-        // where it was. The same step gives each root the full accuracy of the solver.
-        let mut transfer = |s: Complex64, u: &[f64], v: &[f64]| -> Option<Complex64> {
-            for k in 0..g.len() {
-                solver.values[k] = Complex64::new(g[k], 0.0) + s * c[k];
-            }
-            solver.factor().ok()?;
-            let mut x: Vec<Complex64> = v.iter().map(|q| Complex64::new(*q, 0.0)).collect();
-            solver.solve(&mut x);
-            let y: Complex64 = u.iter().zip(&x).map(|(a, q)| q * *a).sum();
-            y.re.is_finite().then_some(y)
-        };
-        let floor = 1e-9 * w0;
-        let polish = |z0: Complex64, f: &mut dyn FnMut(Complex64) -> Option<Complex64>| -> Option<Complex64> {
-            let (mut a, mut b) = (z0, z0 + 1e-4 * z0.norm().max(1e3 * floor));
-            let (mut fa, mut fb) = (f(a)?, f(b)?);
-            for _ in 0..12 {
-                if fb == fa || fb.norm() == 0.0 {
-                    break;
+        }
+
+        /// The circuit's matrix at a complex frequency, by the sparse solver: `G + s C`, and the
+        /// system matrix `[[G + s C, -b], [c^T, 0]]` by elimination of that block.
+        struct At<'a> {
+            solver: &'a mut Solver<Complex64>,
+            entries: &'a [(u32, u32)],
+            g: &'a [f64],
+            c: &'a [f64],
+            b: &'a [f64],
+            cv: &'a [f64],
+            n: usize,
+        }
+        fn dot(u: &[f64], x: &[Complex64]) -> Complex64 {
+            u.iter().zip(x).map(|(a, q)| q * *a).sum()
+        }
+        fn finite(x: &[Complex64]) -> bool {
+            x.iter().all(|v| v.re.is_finite() && v.im.is_finite())
+        }
+        impl At<'_> {
+            /// Factorise `G + s C`; false when it is singular to rounding.
+            fn factor(&mut self, s: Complex64) -> bool {
+                for k in 0..self.g.len() {
+                    self.solver.values[k] = Complex64::new(self.g[k], 0.0) + s * self.c[k];
                 }
-                let next = b - fb * (b - a) / (fb - fa);
-                (a, fa) = (b, fb);
-                b = next;
-                fb = match f(b) {
-                    Some(v) => v,
-                    // the matrix is singular to rounding: this is the root
-                    None => break,
+                self.solver.factor().is_ok()
+            }
+            /// Solve in place with the matrix last factorised: `G + s C`, or with `system` the system
+            /// matrix, whose last unknown is the input.
+            fn solve(&self, system: bool, x: &mut [Complex64]) -> bool {
+                if !system {
+                    self.solver.solve(x);
+                    return finite(x);
+                }
+                // [[A, -b], [c^T, 0]] [x; v] = [r; q]:  x = A^-1 r + A^-1 b v,  v = (q - c^T A^-1 r) / (c^T A^-1 b)
+                let mut column: Vec<Complex64> = self.b.iter().map(|q| Complex64::new(*q, 0.0)).collect();
+                self.solver.solve(&mut column);
+                let (head, last) = x.split_at_mut(self.n);
+                self.solver.solve(head);
+                let h = dot(self.cv, &column);
+                if h.norm() == 0.0 {
+                    return false;
+                }
+                let v = (last[0] - dot(self.cv, head)) / h;
+                head.iter_mut().zip(&column).for_each(|(x, q)| *x += q * v);
+                last[0] = v;
+                finite(x)
+            }
+            /// `C x`; with `system`, the last unknown (the input) has no part in it.
+            fn dynamic(&self, x: &[Complex64]) -> Vec<Complex64> {
+                let mut out = vec![Complex64::new(0.0, 0.0); x.len()];
+                for (k, (r, col)) in self.entries.iter().enumerate() {
+                    out[*r as usize] += x[*col as usize] * self.c[k];
+                }
+                out
+            }
+            /// The transfer function at `s`.
+            fn transfer(&mut self, s: Complex64) -> Option<Complex64> {
+                if !self.factor(s) {
+                    return None;
+                }
+                let mut x: Vec<Complex64> = self.b.iter().map(|q| Complex64::new(*q, 0.0)).collect();
+                self.solver.solve(&mut x);
+                let h = dot(self.cv, &x);
+                (h.re.is_finite() && h.im.is_finite()).then_some(h)
+            }
+            /// Candidates by a second way: with a shift `sigma` on the positive real axis, where a
+            /// stable circuit has no root, `(A + sigma B)^-1 B` has the eigenvalues `1 / (sigma - s)`,
+            /// and zero for every equation without dynamics. The inverse is applied by the sparse
+            /// solver, which keeps what a small element between two large ones contributes; the
+            /// eigenvalues are faer's, of the matrix balanced as Parlett and Reinsch (1969).
+            fn shifted(&mut self, system: bool, sigma: f64) -> Option<Vec<Complex64>> {
+                let len = self.n + system as usize;
+                // the unknowns with dynamics: the columns of C with an entry
+                let mut columns: Vec<Vec<(usize, f64)>> = vec![vec![]; len];
+                for (k, (r, col)) in self.entries.iter().enumerate() {
+                    if self.c[k] != 0.0 {
+                        columns[*col as usize].push((*r as usize, self.c[k]));
+                    }
+                }
+                let dynamic: Vec<usize> = (0..len).filter(|j| !columns[*j].is_empty()).collect();
+                let d = dynamic.len();
+                if !self.factor(Complex64::new(sigma, 0.0)) {
+                    return None;
+                }
+                let mut k = faer::Mat::<f64>::zeros(d, d);
+                for (jj, j) in dynamic.iter().enumerate() {
+                    let mut x = vec![Complex64::new(0.0, 0.0); len];
+                    for (i, v) in &columns[*j] {
+                        x[*i] += *v;
+                    }
+                    if !self.solve(system, &mut x) {
+                        return None;
+                    }
+                    for (ii, i) in dynamic.iter().enumerate() {
+                        k[(ii, jj)] = x[*i].re;
+                    }
+                }
+                loop {
+                    let mut done = true;
+                    for i in 0..d {
+                        let (mut column, row): (f64, f64) = ((0..d).filter(|j| *j != i).map(|j| k[(j, i)].abs()).sum(), (0..d).filter(|j| *j != i).map(|j| k[(i, j)].abs()).sum());
+                        if !(column > 0.0 && row > 0.0 && column.is_finite() && row.is_finite()) {
+                            continue;
+                        }
+                        let (mut factor, sum) = (1.0, column + row);
+                        while column < row / 2.0 {
+                            factor *= 2.0;
+                            column *= 4.0;
+                        }
+                        while column >= row * 2.0 {
+                            factor /= 2.0;
+                            column /= 4.0;
+                        }
+                        if (column + row) / factor < 0.95 * sum {
+                            done = false;
+                            for j in 0..d {
+                                k[(i, j)] /= factor;
+                                k[(j, i)] *= factor;
+                            }
+                        }
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                let mu = k.eigenvalues().ok()?;
+                let largest = mu.iter().fold(0.0f64, |a, x| a.max(x.norm()));
+                Some(mu.into_iter().filter(|x| x.norm() > 1e-15 * largest).map(|x| sigma - 1.0 / x).filter(|s| s.re.is_finite() && s.im.is_finite() && s.norm() > 0.0).collect())
+            }
+            /// The root of the pencil at a candidate, by inverse iteration with the shift moved to the
+            /// root as it shows (Wielandt): `(A + s B) z' = B z` makes `z'` the vector of the root
+            /// nearest to `s`, longer than `z` by `1 / (s - root)`, so that the root is `s - z'^H z /
+            /// z'^H z'`. Nothing but the sparse solve enters, whose result is as good as the matrix.
+            /// The shift stays at the candidate until the root has settled, then follows it, which
+            /// converges quadratically to a simple root. Given up when it leaves the candidate: an
+            /// eigenvalue at infinity that roundoff has made finite has no root where it is.
+            fn refine(&mut self, system: bool, s0: Complex64) -> Option<Complex64> {
+                let len = self.n + system as usize;
+                let mut z: Vec<Complex64> = (0..len).map(|i| Complex64::new(((i as f64 + 1.0) * 1.7).sin() + 0.1, 0.0)).collect();
+                let near = |s: Complex64| s.re.is_finite() && s.im.is_finite() && (s - s0).norm() <= 0.1 * s0.norm();
+                let root = 'found: {
+                    // singular to rounding at a shift: the shift is the root
+                    if !self.factor(s0) {
+                        break 'found s0;
+                    }
+                    let (mut s, mut root, mut moving) = (s0, s0, false);
+                    // how far the last step moved the root, relative to it
+                    let mut moved = f64::INFINITY;
+                    for _ in 0..24 {
+                        if moving {
+                            if !self.factor(root) {
+                                break 'found root;
+                            }
+                            s = root;
+                        }
+                        let mut next = self.dynamic(&z);
+                        if !self.solve(system, &mut next) {
+                            break 'found s;
+                        }
+                        let (zz, nn): (Complex64, f64) = (next.iter().zip(&z).map(|(p, q)| p.conj() * q).sum(), next.iter().map(|p| p.norm_sqr()).sum());
+                        // nothing comes back: no root that this vector has a part in
+                        if !(nn > 0.0 && nn.is_finite()) {
+                            return None;
+                        }
+                        let size = nn.sqrt();
+                        z = next.iter().map(|x| x / size).collect();
+                        let found = s - zz / nn;
+                        if !near(found) {
+                            return None;
+                        }
+                        moved = (found - root).norm() / found.norm();
+                        root = found;
+                        if moved <= 1e-14 {
+                            break 'found root;
+                        }
+                        // the vector is that of the root: from here the shift goes with it
+                        moving |= moved <= 1e-4;
+                    }
+                    // a repeated root with one vector is approached slowly: it is kept where it has got
+                    // to, and counted with its neighbours
+                    if moved > 1e-3 {
+                        return None;
+                    }
+                    root
                 };
-                if (b - a).norm() <= 1e-13 * b.norm().max(floor) {
-                    break;
+                if (root - s0).norm() > 1e-2 * s0.norm() {
+                    return None;
                 }
+                // Far outside the roots (and beside a repeated root at the origin) the inverse is large
+                // at every shift, and the iteration reports each shift as a root. A root stays where it
+                // is when the shift moves: from a shift beside it, the iteration comes back to it.
+                let beside = root * (1.0 + 1e-3);
+                if !self.factor(beside) {
+                    return None;
+                }
+                let mut back = beside;
+                for _ in 0..12 {
+                    let mut next = self.dynamic(&z);
+                    if !self.solve(system, &mut next) {
+                        return None;
+                    }
+                    let (zz, nn): (Complex64, f64) = (next.iter().zip(&z).map(|(p, q)| p.conj() * q).sum(), next.iter().map(|p| p.norm_sqr()).sum());
+                    if !(nn > 0.0 && nn.is_finite()) {
+                        return None;
+                    }
+                    let size = nn.sqrt();
+                    z = next.iter().map(|x| x / size).collect();
+                    back = beside - zz / nn;
+                    if (back - root).norm() <= 1e-6 * root.norm() {
+                        break;
+                    }
+                }
+                ((back - root).norm() <= 0.5 * (beside - root).norm()).then_some(root)
             }
-            ((b - z0).norm() <= 1e-2 * z0.norm().max(1e3 * floor)).then_some(if b.norm() < floor {
-                Complex64::new(0.0, 0.0)
-            } else if b.im.abs() < 1e-9 * b.norm() {
-                Complex64::new(b.re, 0.0)
-            } else {
-                b
-            })
-        };
-        // two fixed vectors without a pattern: a natural frequency of the circuit shows between them
-        let probe = |seed: f64| -> Vec<f64> { (0..n).map(|i| ((i as f64 + 1.0) * seed).sin() + 0.1).collect() };
-        let (u1, u2) = (probe(1.7), probe(2.9));
-        let mut poles: Vec<Complex64> = finite(n, false)?.into_iter().filter_map(|z| polish(z, &mut |s| transfer(s, &u1, &u2).map(|y| if y.norm() > 0.0 { 1.0 / y } else { Complex64::new(f64::INFINITY, 0.0) }).or(Some(Complex64::new(0.0, 0.0))))).collect();
-        let mut zeros: Vec<Complex64> = finite(n + 1, true)?.into_iter().filter_map(|z| polish(z, &mut |s| transfer(s, &cv, &b))).collect();
-        // a root found twice (two candidates polished onto it) counts once per multiplicity seen
-        let dedup = |v: &mut Vec<Complex64>| {
-            let mut out: Vec<Complex64> = vec![];
-            for z in v.drain(..) {
-                if !out.iter().any(|o| (*o - z).norm() <= 1e-9 * z.norm().max(floor)) {
-                    out.push(z);
+            /// Zeros less poles of the transfer function inside a circle, by the argument principle:
+            /// the turns of its phase along the circle.
+            fn turns(&mut self, centre: Complex64, radius: f64) -> Option<i64> {
+                use std::f64::consts::PI;
+                let mut count = 16;
+                while count <= 256 {
+                    let values: Vec<Complex64> = (0..count).map_while(|k| self.transfer(centre + Complex64::from_polar(radius, 2.0 * PI * k as f64 / count as f64)).filter(|v| v.norm() > 0.0)).collect();
+                    // a point of the circle is on a root
+                    if values.len() < count {
+                        return None;
+                    }
+                    let steps: Vec<f64> = (0..count).map(|k| (values[(k + 1) % count] / values[k]).arg()).collect();
+                    if steps.iter().all(|a| a.abs() < 0.5 * PI) {
+                        return Some((steps.iter().sum::<f64>() / (2.0 * PI)).round() as i64);
+                    }
+                    count *= 2;
                 }
-            }
-            *v = out;
-        };
-        dedup(&mut poles);
-        dedup(&mut zeros);
-        // a mode that the output does not see, or the input does not move, is in both lists
-        let mut k = 0;
-        while k < poles.len() {
-            let p = poles[k];
-            match zeros.iter().position(|z| (*z - p).norm() <= 1e-6 * p.norm().max(1e-6 * w0)) {
-                Some(j) => {
-                    zeros.swap_remove(j);
-                    poles.swap_remove(k);
-                }
-                None => k += 1,
+                None
             }
         }
-        let order = |v: &mut Vec<Complex64>| v.sort_by(|x, y| x.norm().total_cmp(&y.norm()).then(x.im.total_cmp(&y.im)));
-        order(&mut poles);
-        order(&mut zeros);
-        let at_zero = |v: &[Complex64]| v.iter().any(|s| s.norm() <= 1e-9 * w0);
-        let gain = if at_zero(&poles) {
-            f64::INFINITY
-        } else if at_zero(&zeros) {
-            0.0
-        } else {
-            self.tf(out, reference, input)?.gain
+
+        // Candidates for the natural frequencies (the finite eigenvalues of `G + s C`) and for the
+        // zeros of the system matrix `[[G + s C, -b], [c^T, 0]]` (the zeros of the transfer function,
+        // and the natural frequencies that this output does not see or this input does not move), by
+        // the two eigenvalue steps; each is then polished on the circuit's own sparse matrix and
+        // dropped when no root is where it was. Every size here is relative to the candidate itself:
+        // a root is as good at 1 rad/s as at 1e12.
+        let mut at = At { solver: &mut solver, entries: &entries, g: &g, c: &c, b: &b, cv: &cv, n };
+        let tidy = |s: Complex64| if s.im.abs() < 1e-9 * s.norm() { Complex64::new(s.re, 0.0) } else { s };
+        let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let scale = norm(&g) / norm(&c);
+        // an output that does not follow the input at any frequency
+        if [0.0, 1.0, 1e3].iter().all(|k| at.transfer(Complex64::from_polar(k * scale, std::f64::consts::FRAC_PI_3)).is_some_and(|h| h.norm() == 0.0)) {
+            return Ok(PzResult { poles: vec![], zeros: vec![], gain: 0.0, leading: 0.0 });
+        }
+        let mut points: Vec<Complex64> = vec![];
+        for system in [false, true] {
+            let m = n + system as usize;
+            let (mut a, mut bm) = (faer::Mat::<f64>::zeros(m, m), faer::Mat::<f64>::zeros(m, m));
+            for (k, (r, col)) in entries.iter().enumerate() {
+                a[(*r as usize, *col as usize)] += g[k];
+                bm[(*r as usize, *col as usize)] += c[k];
+            }
+            if system {
+                for i in 0..n {
+                    a[(i, n)] = -b[i];
+                    a[(n, i)] = cv[i];
+                }
+            }
+            let mut candidates = finite_eigenvalues(a, bm)?;
+            // the shifts: over what the first step found, three decades apart (a shift shows best
+            // the roots of its own size and somewhat larger), six at most
+            let (low, high) = candidates.iter().fold((scale, scale), |(l, h), s| (l.min(s.norm()), h.max(s.norm())));
+            let shifts = (((high / low).log10() / 3.0).ceil() as usize + 1).min(6);
+            for k in 0..shifts {
+                let sigma = 0.1 * low * (10.0 * high / low).powf(k as f64 / shifts as f64);
+                if let Some(more) = (0..3).find_map(|k| at.shifted(system, sigma * 2f64.powi(k))) {
+                    candidates.extend(more);
+                }
+            }
+            for z in candidates {
+                // a candidate at a root already found (the steps return the same roots) adds nothing
+                if points.iter().any(|p| (*p - z).norm() <= 1e-9 * z.norm()) {
+                    continue;
+                }
+                if let Some(s) = at.refine(system, z) {
+                    points.push(tidy(s));
+                }
+            }
+        }
+        // one point for the candidates that were polished onto one root
+        let mut distinct: Vec<(Complex64, f64)> = vec![];
+        for z in points {
+            match distinct.iter_mut().find(|(sum, k)| (*sum / *k - z).norm() <= 1e-9 * z.norm()) {
+                Some((sum, k)) => {
+                    *sum += z;
+                    *k += 1.0;
+                }
+                None => distinct.push((z, 1.0)),
+            }
+        }
+        let distinct: Vec<Complex64> = distinct.into_iter().map(|(sum, k)| tidy(sum / k)).collect();
+
+        // What each point is in this transfer function is read from the transfer function itself:
+        // the turns of its phase around a small circle about the point are the zeros less the poles
+        // inside (the argument principle). A natural frequency that the output does not see takes
+        // no turn and drops out; a repeated root takes as many turns as it is repeated.
+        // (A point around which the phase cannot be followed is left out: the matrix at a frequency far
+        // above every root holds nothing of G any more. The check at the end tells whether it mattered.)
+        let mut orders: Vec<(Complex64, i64)> = vec![];
+        for (i, z) in distinct.iter().enumerate() {
+            let gap = distinct.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, o)| (o - z).norm()).fold(f64::INFINITY, f64::min);
+            let radius = (1e-3 * z.norm()).min(0.3 * gap);
+            orders.push((*z, at.turns(*z, radius).or_else(|| at.turns(*z, 0.7 * radius)).unwrap_or(0)));
+        }
+        // Roots that lie within a few percent of each other are also counted together: a root repeated
+        // k times with one vector comes from the eigenvalue step as k points on a circle about it, of
+        // the size of the k-th root of the rounding error, and none of their own circles need hold it.
+        // What the common circle holds beyond the single counts is at the centre of the group.
+        let mut group: Vec<usize> = (0..distinct.len()).collect();
+        for i in 0..distinct.len() {
+            for j in 0..i {
+                if (distinct[i] - distinct[j]).norm() <= 3e-2 * distinct[i].norm() && group[i] != group[j] {
+                    let (from, to) = (group[i], group[j]);
+                    group.iter_mut().filter(|g| **g == from).for_each(|g| *g = to);
+                }
+            }
+        }
+        for id in 0..distinct.len() {
+            let members: Vec<usize> = (0..distinct.len()).filter(|i| group[*i] == id).collect();
+            if members.len() < 2 {
+                continue;
+            }
+            let centre = members.iter().map(|i| distinct[*i]).sum::<Complex64>() / members.len() as f64;
+            let radius = 2.0 * members.iter().map(|i| (distinct[*i] - centre).norm()).fold(0.0, f64::max);
+            let others = (0..distinct.len()).filter(|i| group[*i] != id).map(|i| (distinct[i] - centre).norm()).fold(centre.norm(), f64::min);
+            if radius > 0.5 * others {
+                continue;
+            }
+            let single: i64 = members.iter().map(|i| orders[*i].1).sum();
+            if let Some(all) = at.turns(centre, radius).or_else(|| at.turns(centre, 1.2 * radius)).filter(|all| *all != single) {
+                orders.push((tidy(centre), all - single));
+            }
+        }
+        // The zeros at the origin, the same way: the turns around a circle inside the smallest pole,
+        // less the zeros inside it that were counted on their own. A zero so close to the origin that
+        // the transfer function around it is below the rounding of the solver could not be counted
+        // there: it is one of those at the origin. (The matrix at zero frequency is that of the
+        // operating point, not singular: no pole there.)
+        let smallest = |sign: i64| orders.iter().filter(|(_, k)| k * sign > 0).map(|(z, _)| z.norm()).fold(f64::INFINITY, f64::min);
+        let inside = [smallest(-1), smallest(1), 1e-2 * scale / 0.3].into_iter().find(|r| r.is_finite()).unwrap_or(1.0) * 0.3;
+        let (inside, around) = [inside, 0.5 * inside].into_iter().find_map(|r| at.turns(zero, r).map(|k| (r, k))).ok_or_else(|| anyhow!("pz: the zeros at zero frequency could not be counted (the transfer function could not be followed around a circle of {inside:.3e} rad/s)"))?;
+        let at_origin = around - orders.iter().filter(|(z, _)| z.norm() < inside).map(|(_, k)| *k).sum::<i64>();
+        if at_origin < 0 {
+            bail!("pz: the transfer function has more poles than zeros within {inside:.3e} rad/s of zero frequency, and no pole was found there");
+        }
+        let at_origin = at_origin as usize;
+        // What stands before `s^m` there, from the expansion at zero frequency: `H(s) = sum of (c^T r_k)
+        // s^k`, `G r_0 = b`, `G r_k = -C r_(k-1)`. The terms are kept at the size of one, with what
+        // was taken out in `leading`.
+        if !at.factor(zero) {
+            bail!("pz: the circuit has no solution at zero frequency, as with a pole there");
+        }
+        let (mut r, mut leading) = (at.b.to_vec(), 1.0);
+        for k in 0..=at_origin {
+            if k > 0 {
+                let next = at.dynamic(&r.iter().map(|v| Complex64::new(-*v, 0.0)).collect::<Vec<_>>());
+                r = next.iter().map(|v| v.re).collect();
+                let size = r.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+                if size > 0.0 && size.is_finite() {
+                    r.iter_mut().for_each(|v| *v /= size);
+                    leading *= size;
+                }
+            }
+            let mut x: Vec<Complex64> = r.iter().map(|v| Complex64::new(*v, 0.0)).collect();
+            at.solver.solve(&mut x);
+            r = x.iter().map(|v| v.re).collect();
+        }
+        let leading = leading * cv.iter().zip(&r).map(|(a, q)| a * q).sum::<f64>();
+        let list = |sign: i64| -> Vec<Complex64> {
+            let mut out: Vec<Complex64> = orders.iter().filter(|(_, k)| k * sign > 0).flat_map(|(z, k)| std::iter::repeat_n(*z, k.unsigned_abs() as usize)).collect();
+            out.sort_by(|x, y| x.norm().total_cmp(&y.norm()).then(x.im.total_cmp(&y.im)));
+            out
         };
-        Ok(PzResult { poles, zeros, gain })
+        let poles = list(-1);
+        let mut zeros = list(1);
+        zeros.splice(0..0, std::iter::repeat_n(zero, at_origin));
+
+        // The result is checked against the circuit: the product over the poles and zeros and the
+        // response of the circuit itself, at points of the complex plane between the roots (off the
+        // imaginary axis, where the roots of a filter are).
+        let mut sizes: Vec<f64> = poles.iter().chain(&zeros).map(|z| z.norm()).filter(|z| *z > 0.0).collect();
+        sizes.sort_by(f64::total_cmp);
+        sizes.dedup_by(|x, y| *x <= 1.001 * *y);
+        if let (Some(lowest), Some(highest)) = (sizes.first().copied(), sizes.last().copied()) {
+            let mut radii = vec![0.3 * lowest, 3.0 * highest];
+            radii.extend(sizes.windows(2).step_by(sizes.len().div_ceil(10)).map(|w| (w[0] * w[1]).sqrt()));
+            for radius in radii {
+                let s = Complex64::from_polar(radius, std::f64::consts::FRAC_PI_3);
+                let Some(h) = at.transfer(s) else { continue };
+                let mut product = Complex64::new(leading, 0.0) * s.powu(at_origin as u32);
+                for z in zeros.iter().filter(|z| z.norm() > 0.0) {
+                    product *= 1.0 - s / z;
+                }
+                for pole in &poles {
+                    product /= 1.0 - s / pole;
+                }
+                let off = (product - h).norm();
+                if off.is_nan() || off > 1e-4 * h.norm() {
+                    bail!("pz: the {} poles and {} zeros found do not give the response of the circuit (at s = {s:.3e} rad/s the product over them is {product:.6e}, the circuit gives {h:.6e}): roots too close to each other, or too sensitive to rounding, for this analysis", poles.len(), zeros.len());
+                }
+            }
+        }
+        Ok(PzResult { poles, zeros, gain: if at_origin == 0 { leading } else { 0.0 }, leading })
     }
 
     /// DC small-signal transfer function from a source to an output, with
@@ -1355,6 +1743,146 @@ R2 b 0 1k
         // the directive
         let ckt = parse("d\nV1 in 0 ac 1\nR1 in out 1k\nC1 out 0 1u\n.pz v(out) v1\n").unwrap();
         assert!(matches!(ckt.analyses[0], Analysis::Pz { .. }));
+    }
+
+    /// Poles and zeros of the transfer function from a source to `v(out) - v(reference)`.
+    fn pz_of(net: &str, out: &str, reference: &str, src: &str) -> PzResult {
+        let mut e = engine(net);
+        let node = |name: &str| if name.is_empty() { 0 } else { e.ckt.find_node(name).unwrap() };
+        let (o, r) = (node(out), node(reference));
+        e.pz(o, r, src).unwrap()
+    }
+
+    /// The largest relative distance between the roots found and the roots expected, each expected
+    /// root taken once; infinite when their numbers differ.
+    fn apart(found: &[Complex64], expected: &[Complex64]) -> f64 {
+        if found.len() != expected.len() {
+            return f64::INFINITY;
+        }
+        let mut left = found.to_vec();
+        let mut worst = 0.0f64;
+        for e in expected {
+            let (k, d) = left.iter().enumerate().map(|(k, f)| (k, (f - e).norm())).min_by(|x, y| x.1.total_cmp(&y.1)).unwrap();
+            left.swap_remove(k);
+            worst = worst.max(if e.norm() > 0.0 { d / e.norm() } else { d });
+        }
+        worst
+    }
+
+    /// The two roots of `a s^2 + b s + c`.
+    fn quadratic(a: f64, b: f64, c: f64) -> [Complex64; 2] {
+        let d = b * b - 4.0 * a * c;
+        if d < 0.0 {
+            [Complex64::new(-b / (2.0 * a), d.abs().sqrt() / (2.0 * a)), Complex64::new(-b / (2.0 * a), -d.abs().sqrt() / (2.0 * a))]
+        } else {
+            let q = -0.5 * (b + b.signum() * d.sqrt());
+            [Complex64::new(q / a, 0.0), Complex64::new(c / q, 0.0)]
+        }
+    }
+
+    #[test]
+    fn poles_do_not_depend_on_the_largest_entry_of_the_matrix() {
+        let real = |x: f64| Complex64::new(x, 0.0);
+        // 1 Gohm and 1 pF: -1/RC = -1000 rad/s, beside the unit entries of the voltage source
+        let r = pz_of("rc\nV1 in 0 ac 1\nR1 in out 1g\nC1 out 0 1p\n", "out", "", "v1");
+        assert!(apart(&r.poles, &[real(-1e3)]) < 1e-9 && r.zeros.is_empty() && (r.gain - 1.0).abs() < 1e-9, "{r:?}");
+        // an RC section and an amplifier of gain 1e6 after it: the pole stays at -1/RC = -100 rad/s
+        let r = pz_of("amp\nV1 in 0 ac 1\nR1 in a 10k\nC1 a 0 1u\nE1 out 0 a 0 1e6\nR2 out 0 1k\n", "out", "", "v1");
+        assert!(apart(&r.poles, &[real(-100.0)]) < 1e-9 && r.zeros.is_empty() && (r.gain / 1e6 - 1.0).abs() < 1e-9, "{r:?}");
+        // an integrator with a resistor across its capacitor, amplifier of gain A: from the current
+        // balance at the amplifier's input, vin / R1 = -vo ((1 + 1/A) (1/Rf + s C) + 1 / (A R1))
+        for gain in [1e4, 1e6] {
+            let r = pz_of(&format!("int\nV1 in 0 ac 1\nR1 in x 1k\nRf x out 1meg\nC1 x out 1n\nE1 out 0 0 x {gain}\n"), "out", "", "v1");
+            let pole = -(1e-6 + 1.0 / (1e3 * (gain + 1.0))) / 1e-9;
+            let dc = -1.0 / (1e3 * ((1.0 + 1.0 / gain) * 1e-6 + 1.0 / (gain * 1e3)));
+            assert!(apart(&r.poles, &[real(pole)]) < 1e-9 && r.zeros.is_empty() && (r.gain / dc - 1.0).abs() < 1e-9, "gain {gain}: {r:?}, expected {pole} and {dc}");
+        }
+        // a two-integrator loop (Tow-Thomas) at 10 kHz with Q = 5, amplifiers of gain 1e6: with ideal
+        // amplifiers s^2 + s w0/Q + w0^2 and a gain of R/Rg = 1 at the low-pass output; the finite gain
+        // moves the poles by a few parts in 1e6
+        let w0 = 2e4 * std::f64::consts::PI;
+        let res = 1.0 / (w0 * 10e-9);
+        let net = format!(
+            "tt\nV1 in 0 ac 1\nRg in x1 {res}\nRfb v3 x1 {res}\nRq x1 v1 {}\nC1 x1 v1 10n\nE1 v1 0 0 x1 1e6\nR2 v1 x2 {res}\nC2 x2 v2 10n\nE2 v2 0 0 x2 1e6\nR3 v2 x3 10k\nR4 x3 v3 10k\nE3 v3 0 0 x3 1e6\n",
+            5.0 * res
+        );
+        let r = pz_of(&net, "v2", "", "v1");
+        let ideal = quadratic(1.0, w0 / 5.0, w0 * w0);
+        assert!(apart(&r.poles, &ideal) < 1e-4 && r.zeros.is_empty() && (r.gain - 1.0).abs() < 1e-4, "{r:?}, expected {ideal:?}");
+    }
+
+    #[test]
+    fn poles_of_rc_networks_over_many_decades() {
+        // Thirteen sections of R parallel C in series, time constants 1 s to 1 ps (1 Mohm and 1 uF down
+        // to 1 ohm and 1 pF): the impedance is the sum of R / (1 + s R C), with its poles at -1/RC, its
+        // value at zero frequency the sum of the resistances, and one zero between each two poles.
+        let mut net = String::from("foster\nI1 0 n0 ac 1\n");
+        let (mut total, mut expected) = (0.0, vec![]);
+        for k in 0..13 {
+            let (res, cap) = (10f64.powf(6.0 - 0.5 * k as f64), 10f64.powf(-6.0 - 0.5 * k as f64));
+            let to = if k == 12 { "0".to_string() } else { format!("n{}", k + 1) };
+            net += &format!("R{k} n{k} {to} {res:e}\nC{k} n{k} {to} {cap:e}\n");
+            total += res;
+            expected.push(Complex64::new(-1.0 / (res * cap), 0.0));
+        }
+        let r = pz_of(&net, "n0", "", "i1");
+        assert!(apart(&r.poles, &expected) < 1e-9, "{r:?}");
+        assert!((r.gain / total - 1.0).abs() < 1e-12 && r.zeros.len() == 12, "{r:?}");
+        for (k, z) in r.zeros.iter().enumerate() {
+            assert!(z.im == 0.0 && -z.re > 0.999 * 10f64.powi(k as i32) && -z.re < 1.001 * 10f64.powi(k as i32 + 1), "zero {k}: {z}");
+        }
+        // A uniform ladder of twelve sections, 1 Mohm in series and 1 pF to ground, open at its end:
+        // the poles are -(4/RC) sin^2((2k - 1) pi / (2 (2N + 1))), k = 1..N (the eigenvalues of the
+        // second difference with one fixed and one free end), and there is no zero.
+        let n = 12;
+        let mut net = String::from("ladder\nV1 n0 0 ac 1\n");
+        for k in 0..n {
+            net += &format!("R{k} n{k} n{} 1meg\nC{k} n{} 0 1p\n", k + 1, k + 1);
+        }
+        let r = pz_of(&net, &format!("n{n}"), "", "v1");
+        let expected: Vec<Complex64> = (1..=n).map(|k| Complex64::new(-4e6 * ((2 * k - 1) as f64 * std::f64::consts::PI / (2.0 * (2 * n + 1) as f64)).sin().powi(2), 0.0)).collect();
+        assert!(apart(&r.poles, &expected) < 1e-9 && r.zeros.is_empty() && (r.gain - 1.0).abs() < 1e-12, "{r:?}");
+    }
+
+    #[test]
+    fn zeros_at_the_origin_are_counted() {
+        let origin = Complex64::new(0.0, 0.0);
+        // two RC high-pass sections: s^2 a / (s^2 a + s b + 1), a = R1 R2 C1 C2, b = R1 C1 + R2 C2 + R1 C2
+        let r = pz_of("hp2\nVs s 0 ac 1\nC1 s a 1n\nR1 a 0 1k\nC2 a o 1n\nR2 o 0 2k\n", "o", "", "vs");
+        assert!(r.zeros == [origin, origin] && apart(&r.poles, &quadratic(2e-12, 4e-6, 1.0)) < 1e-9, "{r:?}");
+        assert!(r.gain == 0.0 && (r.leading / 2e-12 - 1.0).abs() < 1e-9, "{r:?}");
+        // a series RLC circuit, output across the resistor: s R C / (s^2 L C + s R C + 1)
+        let r = pz_of("bp\nV1 in 0 ac 1\nL1 in a 1m\nC1 a out 1u\nR1 out 0 10\n", "out", "", "v1");
+        assert!(r.zeros == [origin] && apart(&r.poles, &quadratic(1e-9, 1e-5, 1.0)) < 1e-9 && r.gain == 0.0 && (r.leading / 1e-5 - 1.0).abs() < 1e-9, "{r:?}");
+        // a Butterworth high-pass ladder of order 3 between equal terminations (series capacitors
+        // 1/(wc R0), inductor R0/(2 wc) to ground): (1/2) s^3 / ((s + 1) (s^2 + s + 1)), s in units of wc
+        let wc = 2e6 * std::f64::consts::PI;
+        let (cap, ind) = (1.0 / (wc * 50.0), 50.0 / (2.0 * wc));
+        let r = pz_of(&format!("hp3\nVs s 0 ac 1\nRs s a 50\nC1 a b {cap:e}\nL2 b 0 {ind:e}\nC3 b o {cap:e}\nRL o 0 50\n"), "o", "", "vs");
+        let [p1, p2] = quadratic(1.0, wc, wc * wc);
+        assert!(r.zeros == [origin, origin, origin] && apart(&r.poles, &[Complex64::new(-wc, 0.0), p1, p2]) < 1e-9, "{r:?}");
+        assert!(r.gain == 0.0 && (r.leading * wc.powi(3) / 0.5 - 1.0).abs() < 1e-9, "{r:?}");
+    }
+
+    #[test]
+    fn natural_frequencies_outside_the_transfer_function_cancel() {
+        // A lattice of two inductors and two capacitors between equal resistances R0, L/C = R0^2: its
+        // transfer function is (R0 - s L) / (2 (R0 + s L)), one pole and one zero, though the network
+        // has four natural frequencies (-R0/L twice, and +-j R0/L).
+        let w1 = 1e7 * std::f64::consts::PI;
+        let (ind, cap) = (50.0 / w1, 1.0 / (50.0 * w1));
+        let r = pz_of(&format!("lattice\nVs s 0 dc 0 ac 1\nRs s a 50\nL1 a c {ind:e}\nL2 0 d {ind:e}\nC1 a d {cap:e}\nC2 0 c {cap:e}\nRL c d 50\n"), "c", "d", "vs");
+        assert!(apart(&r.poles, &[Complex64::new(-w1, 0.0)]) < 1e-9 && apart(&r.zeros, &[Complex64::new(w1, 0.0)]) < 1e-9 && (r.gain - 0.5).abs() < 1e-12, "{r:?}");
+        // Four equal branches of R, L and C in series from a node to ground, a resistor Rp beside
+        // them: the impedance of the node is q / (q / Rp + 4 s C), q = s^2 L C + s R C + 1. Two zeros
+        // and two poles; the three other pairs of natural frequencies of the branches are not in it.
+        let mut net = String::from("branches\nI1 0 a ac 1\nRp a 0 100\n");
+        for k in 0..4 {
+            net += &format!("R{k} a m{k} 0.05\nL{k} m{k} n{k} 1n\nC{k} n{k} 0 100n\n");
+        }
+        let r = pz_of(&net, "a", "", "i1");
+        assert!(apart(&r.zeros, &quadratic(1e-16, 5e-9, 1.0)) < 1e-9 && apart(&r.poles, &quadratic(1e-16, 5e-9 + 4.0 * 100.0 * 1e-7, 1.0)) < 1e-9, "{r:?}");
+        assert!((r.gain - 100.0).abs() < 1e-9, "{r:?}");
     }
 
     #[test]

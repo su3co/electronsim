@@ -149,6 +149,9 @@ fn run(args: &[String]) -> Result<()> {
             "noise" => println!("noise: {} points, integrated output {:.4e} V^2, input-referred {:.4e}", t.sweep.len(), t.meta["total_output"].as_f64().unwrap_or(0.0), t.meta["total_input"].as_f64().unwrap_or(0.0)),
             "pz" => {
                 println!("poles and zeros (gain at zero frequency: {}):", t.meta["gain"].as_f64().map(|g| format!("{g:.6e}")).unwrap_or_else(|| "infinite".into()));
+                if let (Some(k), true) = (t.meta["leading"].as_f64(), t.meta["gain"].as_f64() == Some(0.0)) {
+                    println!("  the response at low frequency is {k:.6e} times s to the number of zeros at the origin");
+                }
                 for (i, n) in t.names.iter().enumerate() {
                     let (re, im) = (t.data[i][0], t.imag.as_ref().map(|m| m[i][0]).unwrap_or(0.0));
                     println!("  {n:<8} {re:>14.6e} {im:>+14.6e}j rad/s   ({:.6e} Hz)", (re * re + im * im).sqrt() / (2.0 * std::f64::consts::PI));

@@ -301,6 +301,30 @@ Cc a out 2p
         es.Circuit("V1 in 0 ac 1\nT1 in 0 out 0 z0=50 td=1n\nR1 out 0 50\n").pz("v(out)", "v1")
 
 
+def test_zeros_at_the_origin_and_the_response_built_from_them():
+    # a series L and C into a resistor: H = s R C / (1 + s R C + s^2 L C)
+    r, l, c = 100.0, 1e-3, 1e-9
+    ckt = es.Circuit(f"V1 in 0 dc 0 ac 1\nL1 in a {l}\nC1 a out {c}\nR1 out 0 {r}\n")
+    pz = ckt.pz("v(out)", "v1")
+    np.testing.assert_array_equal(pz.zeros, [0.0])
+    assert pz.gain == 0.0
+    np.testing.assert_allclose(pz.leading, r * c, rtol=1e-9)
+    expected = np.roots([l * c, r * c, 1.0])
+    np.testing.assert_allclose(np.sort_complex(pz.poles), np.sort_complex(expected), rtol=1e-9)
+    f = np.logspace(3, 7, 41)
+    s = 2j * np.pi * f
+    np.testing.assert_allclose(pz.at(f), s * r * c / (1 + s * r * c + s**2 * l * c), rtol=1e-9)
+    # two capacitor-resistor sections one after the other: two zeros at the origin,
+    # H = s^2 R1 C1 R2 C2 / (1 + s (R1 C1 + R2 C2 + R1 C2) + s^2 R1 C1 R2 C2)
+    r1, c1, r2, c2 = 1e3, 1e-9, 1e5, 1e-11
+    ckt = es.Circuit(f"V1 in 0 dc 0 ac 1\nC1 in a {c1}\nR1 a 0 {r1}\nC2 a out {c2}\nR2 out 0 {r2}\n")
+    pz = ckt.pz("v(out)", "v1")
+    np.testing.assert_array_equal(pz.zeros, [0.0, 0.0])
+    np.testing.assert_allclose(pz.leading, r1 * c1 * r2 * c2, rtol=1e-9)
+    k = r1 * c1 * r2 * c2
+    np.testing.assert_allclose(pz.at(f), s**2 * k / (1 + s * (r1 * c1 + r2 * c2 + r1 * c2) + s**2 * k), rtol=1e-9)
+
+
 @pytest.mark.skipif(not hasattr(signal, "SIGPIPE"), reason="no SIGPIPE on this platform")
 def test_the_command_stops_quietly_when_its_reader_does():
     """`electronsim --help | head` used to end with a Rust panic and a Python
