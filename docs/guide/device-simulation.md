@@ -23,6 +23,25 @@ Lengths are in cm, densities in cm^-3, energies in eV, voltages in V and
 temperatures in K. Currents are in amperes for the width of the device (1 um
 unless `width` says otherwise), and per cm^2 for a stack.
 
+## Rectangular cross-sections
+
+`device.regions(temperature, bias, *, x, y, width, regions, contacts, interfaces=[], physics={}, controls={})`
+accepts named contacts on a two-dimensional tensor grid. Lengths and the
+out-of-plane width are in cm. Currents and charges include that width.
+
+| Input | Meaning |
+|---|---|
+| `x`, `y` | Increasing mesh lines, or a dictionary with `spacing`, `max_spacing` and optional `growth`. The graded grid includes both ends of every rectangle and segment. Explicit lines must already contain those coordinates. |
+| `regions` | Ordered rectangles with `x=[left,right]`, `y=[top,bottom]` and `material` of `silicon`, `oxide`, `insulator` or `void`. An insulator requires relative `permittivity`. Material replaces earlier cells. Each silicon rectangle replaces both nodal dopant densities, including on its boundary. Set `add=True` to sum implants. |
+| `donors`, `acceptors` | A density in cm⁻³, a Gaussian implant or a bilinear table. The Gaussian uses `peak * exp(-((y-center_y)/depth)² - (distance(x,window)/straggle)²)`, with zero distance inside the two-ended window. A table supplies ascending `x`, `y` and flattened `values` with x varying fastest. It must cover its rectangle. |
+| `contacts` | Each has a distinct `name` and two points `from` and `to` on one exposed edge. Silicon takes an ohmic contact. A gate takes an insulating edge and `barrier` in V, the work function relative to silicon's electron affinity. |
+| `interfaces` | A Si/insulator segment with `from`, `to`, signed `fixed_charge` in elementary charges/cm² and `velocity` in cm/s. Equal electron and hole capture velocities give the midgap SRH surface rate. |
+| `controls.floating` | One list per DC bias and corresponding transient plateau. An empty list drives all terminals. A named ohmic terminal finds its open-circuit voltage in DC and draws zero total current during the transient. Leave at least one ohmic reference driven. Read the solved voltages with `voltage(name)` or `transient()["bias"]`. |
+
+See `examples/cryo_mosfet.py --bipolar` for a three-contact Gummel sweep.
+The same fields, capacitance, optical modulation, noise and transient controls
+apply to a region-built device.
+
 ## Why it runs cold
 
 At 4.2 K the thermal voltage is 0.36 mV. A carrier density changes by a
@@ -1349,6 +1368,34 @@ For the Hubbard exchange, the (1,1) triplet defines zero energy. The singlet bas
 
 ## What was checked
 
+A rectangular n/i/p diode and a Gaussian-junction MOSFET on the fixed
+builders' grids reproduce terminal currents, capacitances, optical response
+and noise to rounding. A depleted 0.5 µm by 1 µm surface with midgap capture
+at 5 cm/s generates 2.097e−17 A against 2.134e−17 A from q ni s A/2.
+A 300 K illuminated junction floats at 0.33486122 V, within 6 pV of bisection
+on the independently driven current. During 1 ns of release following a
+−0.2 V reset, its largest cumulative charge error is 4.14e−30 C, or
+4.69e−6 of the charge injected into that terminal.
+
+The bipolar example has an emitter, base and collector at 1e18, 1e17 and
+1e16 cm⁻³. With a 0.45 µm base and a p+ side tap, the simulated collector
+current at 0.5 V is 1.681 nA. The short-base expression gives 1.717 nA
+using the 0.344 µm neutral width. Current gain is 22.0 against 24.4 from
+the ratio of emitter and base Gummel numbers. At 0.9 V the measured gain
+falls to 8.01. A one-dimensional high-injection estimate gives 7.29.
+It uses charge neutrality at the emitting edge, `n (n + NA) = ni² exp(VBE/VT)`,
+and integrates electron drift and diffusion through the neutral base,
+giving `q Dn [2n − NA ln(1+n/NA)] / WB` for the current density.
+At 0.9 V the ideal collector current is 2.63 mA against 0.424 mA in the
+simulation. Series voltage loss and current crowding at the side contact
+affect both currents. Removing the p+ tap makes the absorbing side contact collect
+more electrons and lowers the 0.5 V gain to 10.8. The one-dimensional
+estimate excludes that current. For a 0.1 µm base and 1e19 cm⁻³ emitter,
+the depletion layers overlap by 14.5 nm at 0.5 V and 1 V on the collector.
+The neutral-base expression then has no positive width. [Hu, *Modern Semiconductor Devices*, §§8.2–8.4, especially Eq. 8.2.9 and Fig. 8–8](https://www.chu.berkeley.edu/wp-content/uploads/2020/01/Chenming-Hu_ch8-2.pdf)
+
+![Base and collector currents versus forward bias and the resulting gain at 1 V collector bias](../img/bipolar-gummel.png)
+
 - An exported photodiode reproduces the dark stack current, optical gain and terminal capacitance at three reverse biases and three wavelengths.
 
 A 77 K p-i-n diode with an interior illuminated slice delivered 1.76235 mA/cm², within 5×10⁻¹³ relative to q∫(G−R) dV. Gauss integration was checked on stacks, planar and extruded transistors, SOI, a wire and a dot with fixed interface charge.
@@ -1515,6 +1562,10 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 - The lattice heat balance passes at bath temperatures of 1, 4.2 and 300 K. In an 11 nm SOI film on 145 nm of buried oxide with source, drain and back held at 4.2 K, the calculated mean channel rise is 38.4 K at 0.100 mW/µm and 83.4 K at 0.501 mW/µm. The corresponding experimental rises are about 44 and 169 K. For the 10 µm-wide device, assigning each 45 nm-long source/drain contact 35,556 K/W, the back 488 K/W, and each internal Si/oxide interface 2e-4 K cm²/W gives rises of 41.1, 116.4 and 215.6 K at 0.1, 0.5 and 1 mW/µm. The measurements are 44, 169 and 255 K. The middle point misses the 25% target. The source/drain value uses an independently published UTBB contact resistivity. Its extrapolation to 4.2 K and the contact footprint are process assumptions. [Costa et al.](https://doi.org/10.29292/jics.v15i2.194) · [Triantopoulos et al., Fig. 5(a)](https://doi.org/10.1109/TED.2019.2919924)
 
 ## What it does not do yet
+
+Region masks and contact segments are axis-aligned. An open DC voltage
+requires a conducting path. An isolated gate requires an independent
+initial charge condition.
 
 The photodiode circuit card models junction charge and low-frequency optical gain over its characterised bias range. Use the device AC response for carrier transit and diffusion roll-off. Each table represents the extraction temperature.
 

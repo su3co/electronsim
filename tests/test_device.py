@@ -1516,3 +1516,58 @@ def test_a_blocked_wavelength_has_only_dark_noise():
     assert np.all(np.isnan(filtered.bandwidth[:,0])) and np.all(filtered.responsivity[:,1] > 0.)
     np.testing.assert_array_equal(filtered.noise[:,0], opaque.noise[:,1])
     assert np.all(filtered.noise[:,1] > filtered.noise[:,0])
+
+
+def test_rectangular_implants_and_contacts_reproduce_a_doped_bar():
+    length, width = 2e-5, 1e-4
+    spec = dict(x=[0., width], y=[0., length/2, length], width=width,
+                contacts=[{"name": "a", "from": [0, 0], "to": [width, 0]},
+                          {"name": "b", "from": [0, length], "to": [width, length]}])
+    rectangle = dict(x=[0, width], y=[0, length], material="si")
+    table = dict(x=[0, width], y=[0, length], values=[3e16]*4)
+    regions = [dict(rectangle, donors=2e16), dict(rectangle, donors=table, add=True)]
+    current = device.regions(300, [{"a": .01}], physics=TEXTBOOK, regions=regions, **spec).current("a")[0]
+    assert current == pytest.approx(Q * 400 * 5e16 * .01 * width**2 / length, rel=1e-9)
+    gaussian = dict(peak=1e17, center_y=0, depth=length, window=[0, width], straggle=width)
+    donors = [v for y in spec["y"] for v in [1e17 * math.exp(-(y/length)**2)]*2]
+    for profile in (gaussian, dict(x=spec["x"], y=spec["y"], values=donors)):
+        result = device.regions(300, [{}], physics=TEXTBOOK, regions=[dict(rectangle, donors=profile)],
+                                controls={"fields": True}, **spec)
+        if profile is gaussian:
+            potential = result.fields()["potential"]
+        else:
+            np.testing.assert_allclose(result.fields()["potential"], potential, rtol=0, atol=1e-13)
+
+
+def test_rectangular_mesh_explains_invalid_segments_and_mask_edges():
+    spec = dict(x=[0, 1e-5, 2e-5], y=[0, 1e-5, 2e-5], width=1e-4,
+                regions=[dict(x=[0, 2e-5], y=[0, 2e-5], material="si", donors=1e17)])
+    for start, end, error in [([0, 0], [2e-5, 2e-5], "axis-aligned"),
+                              ([0, 1e-5], [2e-5, 1e-5], "exposed"),
+                              ([0, 0], [1.5e-5, 0], "missing from the mesh"),
+                              ([0, 0], [0, 0], "nonzero")]:
+        with pytest.raises(RuntimeError, match=error):
+            device.regions(300, [{}], contacts=[{"name": "a", "from": start, "to": end}], **spec)
+    with pytest.raises(RuntimeError, match="separate silicon and insulator"):
+        device.regions(300, [{}], contacts=[{"name": "a", "from": [0, 0], "to": [2e-5, 0]}],
+                       interfaces=[{"from": [0, 0], "to": [0, 2e-5], "velocity": 5}], **spec)
+
+
+def test_an_illuminated_floating_junction_conserves_charge_after_reset():
+    um = 1e-4
+    depths = [0., .2*um, 1.2*um, 1.4*um]
+    doping = [dict(donors=1e17), {}, dict(acceptors=1e17)]
+    regions = [dict(material="si", x=[0., um], y=[top, bottom], **implant)
+               for top, bottom, implant in zip(depths[:-1], depths[1:], doping)]
+    contacts = [{"name": name, "from": [0, y], "to": [um, y]} for name, y in [("n", 0), ("p", depths[-1])]]
+    structure = dict(x=[0., um], y=dict(spacing=2e-7, max_spacing=4e-6), width=um, regions=regions, contacts=contacts)
+    physics = dict(TEXTBOOK, recombination=True, generation=1e19)
+    bias = [{"p": -.2}, {}, {"p": -.2}]
+    result = device.regions(300, bias, physics=physics, **structure,
+                            controls=dict(transient=dict(duration=1e-9, tolerance=5e-5), floating=[[], ["p"], []]))
+    assert result.voltage("p")[1] == pytest.approx(.3348612185, abs=2e-8)
+    trace = result.transient()
+    released = (trace["time"] > 0) & (trace["time"] <= 1e-9)
+    assert -.2 < trace["bias"][released, 1][-1] < -.1999
+    assert trace["bias"][-1, 1] == -.2
+    assert max(abs(trace["transferred"][released, 1])) < 1e-5 * max(abs(trace["injected"][released, 1]))

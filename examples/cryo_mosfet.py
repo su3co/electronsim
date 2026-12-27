@@ -34,6 +34,7 @@ accepted steps, Krylov iterations and load across wire meshes. cryo_noise_limits
 diffusion noise on nested resistor and saturated MOSFET meshes.
 """
 
+import sys
 import json
 from pathlib import Path
 import time
@@ -85,7 +86,35 @@ def edge_noise(temperature):
     return threshold,*spectra
 
 
+def bipolar():
+    """Collector and base currents of a short-base silicon transistor at 300 K."""
+    um = 1e-4
+    right = 5 * um
+    depth = [0, .30 * um, .75 * um, 1.75 * um]
+    implants = [dict(donors=1e18), dict(acceptors=1e17), dict(donors=1e16)]
+    regions = [dict(material="si", x=[0, right], y=[top, bottom], **doping)
+               for top, bottom, doping in zip(depth[:-1], depth[1:], implants)]
+    tap = [.49 * um, .56 * um]
+    regions.append(dict(material="si", x=[0, .05 * um], y=tap, acceptors=1e19))
+    contacts = [{"name": name, "from": start, "to": end} for name, start, end in
+                [("emitter", [0, 0], [right, 0]), ("collector", [0, depth[-1]], [right, depth[-1]]),
+                 ("base", [0, tap[0]], [0, tap[1]])]]
+    physics = dict(statistics="boltzmann", mobility_model="constant", electron_mobility=1000,
+                   hole_mobility=350, incomplete_ionization=False, velocity_saturation=False,
+                   recombination=True, electron_lifetime=1e-6, hole_lifetime=1e-6)
+    voltages = np.linspace(.35, .9, 23)
+    result = device.regions(300, [dict(base=v, collector=1.) for v in voltages], width=um,
+                            x=dict(spacing=1e-6, max_spacing=1e-5), y=dict(spacing=4e-7, max_spacing=3e-6),
+                            regions=regions, contacts=contacts, physics=physics)
+    print("V_BE (V)      I_C (A)      I_B (A)      gain")
+    for v, ic, ib in zip(voltages, result.current("collector"), result.current("base")):
+        print(f"{v:8.3f} {ic:12.5e} {ib:12.5e} {ic / ib:9.3f}")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--bipolar"]:
+        bipolar()
+        sys.exit(0)
     print("    T (K)  tail (meV)  log10 Id(0 V)  swing (mV/dec)  Id(1.2 V) (uA/um)  time (s)  peak electron mobility (cm²/Vs)")
     for row in run():
         print(f"{row['temperature']:9.1f}  {row['tail'] * 1e3:10.1f}  {row['off']:13.1f}  {row['swing']:14.2f}  {row['on'] * 1e6:17.2f}  {row['seconds']:8.2f}  {row['peak_mu']:10.1f}")

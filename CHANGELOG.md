@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Planar devices accept rectangular material and implant masks, named contacts, interface charge and surface generation. Ohmic contacts can float at open circuit and switch between driven and floating during time integration.
+
 - Driven shooting resolves source corners and switch transitions between output samples. Periodic AC and transfer use the internal time steps for the charge derivative and harmonic projection.
 
 - Silicon illumination now defaults to Green’s measured absorption and temperature coefficients at 249–473 K. Select Green, the earlier Franta model, or a wavelength table in the stack and photodiode APIs.

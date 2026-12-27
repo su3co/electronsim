@@ -385,13 +385,16 @@ impl Simulation {
         }
     }
 
-    fn terminal_step(&mut self, solver:&mut TimeSolver, old:&History, older:Option<&History>, h:f64, bias:&[f64], free:&[usize]) -> Result<(History,Vec<f64>)> {
+    fn terminal_step(&mut self, solver:&mut TimeSolver, old:&History, older:Option<&History>, h:f64, bias:&[f64], free:&[usize], released:&[f64]) -> Result<(History,Vec<f64>)> {
         if free.is_empty() {return self.time_step(solver,old,older,h,bias);}
         let mut start=bias.to_vec();
         for &k in free {start[k]=old.bias[k];}
         let (_,solved)=super::floating::open_circuit(&start,free,self.material.vt,self.material.vt*self.controls.tolerance,|v| {
             let step=self.time_step(solver,old,older,h,v)?;
-            Ok((step.1.clone(),step))
+            // Use the integrated terminal equation so the finite Newton
+            // tolerance cannot accumulate charge over a floating plateau.
+            let residual=step.0.transferred.iter().zip(released).map(|(q,target)|q-target).collect();
+            Ok((residual,step))
         })?;
         Ok(solved)
     }
@@ -569,6 +572,16 @@ impl Simulation {
         ensure!(controls.duration.is_finite() && controls.duration>0.0 && controls.tolerance.is_finite() && controls.tolerance>0.0,
             "transient duration and voltage error tolerance must be positive and finite");
         let mut sim = self.dynamic_copy()?;
+        // Measure potentials from the initial voltage of a released reservoir.
+        // The relative quasi-Fermi gradients carrying its tiny ohmic current
+        // would otherwise lose bits to the common reset voltage.
+        let gauge=if let Some(name)=self.controls.floating.iter().flatten().next() {
+            self.bias[self.device.contact(name)?]
+        } else {0.};
+        if gauge!=0. {
+            for value in sim.state.psi.iter_mut().chain(sim.state.phi.iter_mut().flatten()).chain(sim.bias.iter_mut()) {*value-=gauge;}
+            sim.hold_contacts();
+        }
         sim.refresh_mobility();
         // The copy supplies the dynamic carrier unknowns. Share the selected
         // adapter and its live allocation budget with the original DC system.
@@ -587,7 +600,7 @@ impl Simulation {
         let mut old = History { bias:sim.bias.clone(),state:sim.state.clone(),pop:sim.populations(),charge:sim.contact_charges(),h:0.,displacement:zeros.clone(),injection:zeros.clone(),injected:zeros.clone(),transferred:zeros.clone() };
         let mut time = 0.0;
         let light=self.controls.light.as_ref();
-        let mut trace = vec![TimePoint { time,light_scale:light.map(|l|l.dc),bias:sim.bias.clone(),charge:old.charge.clone(),current:self.terminals().iter().map(|t|t.current).collect(),injected:zeros.clone(),transferred:zeros }];
+        let mut trace = vec![TimePoint { time,light_scale:light.map(|l|l.dc),bias:self.bias.clone(),charge:old.charge.clone(),current:self.terminals().iter().map(|t|t.current).collect(),injected:zeros.clone(),transferred:zeros }];
         let fixed_bias;
         let levels=if levels.is_empty() && light.is_some_and(|l|!l.levels.is_empty() || l.sine.is_some()) {
             fixed_bias=vec![self.bias.clone();light.unwrap().levels.len().max(1)];
@@ -596,6 +609,12 @@ impl Simulation {
         ensure!(light.is_none_or(|l|l.levels.is_empty() || l.levels.len()==levels.len()),
             "transient light levels need one entry per bias after the initial DC point");
         for (plateau,bias) in levels.iter().enumerate() {
+            let driven=bias;
+            let shifted;
+            let bias=if gauge==0. {bias} else {
+                shifted=bias.iter().map(|v|v-gauge).collect(); &shifted
+            };
+            let released=old.transferred.clone();
             let free=self.floating_at(if self.controls.floating.len()==1 {0} else {plateau+1})?;
             ensure!(bias.len()==self.bias.len() && bias.iter().all(|v| v.is_finite()),"invalid transient bias");
             let end = time+controls.duration;
@@ -624,11 +643,11 @@ impl Simulation {
                 ensure!(time+h>time,"transient step is below floating-point resolution at {time} s");
                 let attempt = (|| -> Result<_> {
                     if let Some(l)=light {sim.log_light=l.scale(plateau,time+h).ln();}
-                    let full = sim.terminal_step(&mut solver,&old,older.as_ref(),h,bias,&free)?;
+                    let full = sim.terminal_step(&mut solver,&old,older.as_ref(),h,bias,&free,&released)?;
                     if let Some(l)=light {sim.log_light=l.scale(plateau,time+h/2.).ln();}
-                    let (half,_) = sim.terminal_step(&mut solver,&old,older.as_ref(),h/2.,bias,&free)?;
+                    let (half,_) = sim.terminal_step(&mut solver,&old,older.as_ref(),h/2.,bias,&free,&released)?;
                     if let Some(l)=light {sim.log_light=l.scale(plateau,time+h).ln();}
-                    let (fine,_) = sim.terminal_step(&mut solver,&half,Some(&old),h/2.,bias,&free)?;
+                    let (fine,_) = sim.terminal_step(&mut solver,&half,Some(&old),h/2.,bias,&free,&released)?;
                     let a = &full.0.state;
                     let b = &fine.state;
                     let error = a.psi.iter().zip(&b.psi).chain(a.phi.iter().flatten().zip(b.phi.iter().flatten()))
@@ -640,7 +659,9 @@ impl Simulation {
                     Ok(((next,current),error)) => {
                         retries = 0;
                         time += h;
-                        trace.push(TimePoint { time,light_scale:light.map(|l|l.scale(plateau,time)),bias:next.bias.clone(),charge:next.charge.clone(),current,injected:next.injected.clone(),transferred:next.transferred.clone() });
+                        let mut voltage=driven.clone();
+                        for &k in &free {voltage[k]=next.bias[k]+gauge;}
+                        trace.push(TimePoint { time,light_scale:light.map(|l|l.scale(plateau,time)),bias:voltage,charge:next.charge.clone(),current,injected:next.injected.clone(),transferred:next.transferred.clone() });
                         older = Some(std::mem::replace(&mut old,next));
                         // Round the proposed growth so roundoff in equivalent meshes
                         // does not drift into different output times. Each trial still
