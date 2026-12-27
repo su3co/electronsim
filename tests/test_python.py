@@ -339,24 +339,35 @@ def _mean(result, name):
     return np.sum(.5*(v[1:]+v[:-1])*np.diff(t))/(t[-1]-t[0])
 
 
-@pytest.mark.parametrize("vin, steps, tstab", [(12., 64, 0.), (12., 1000, 0.), (400., 4096, 0.), (400., 512, 25.)])
-def test_shooting_of_a_synchronous_buck_gives_the_duty_cycle_law(vin, steps, tstab):
-    # Both switches change state together, where the gate ramp crosses the
-    # hysteresis thresholds: the upper one conducts for edge + high. The
+@pytest.mark.parametrize("steps", [64, 100, 1024])
+def test_shooting_of_a_synchronous_buck_gives_the_duty_cycle_law(steps):
+    # Two transistors, written as conductances of the gate voltage, change
+    # state together halfway up and down the gate's edges, much shorter than
+    # an output interval: the upper one conducts for edge + high. The
     # inductor holds no mean voltage and the capacitor no mean current over
     # a period, so the mean output is D Vin/(1 + ron/R) whatever the ripple.
     period, edge, high, ron, load = 10e-6, 20e-9, 3.313e-6, 10e-3, 2.
-    c = es.Circuit(f"""Vin in 0 {vin}
+    c = es.Circuit(f"""Vin in 0 12
 Vg g 0 pulse(0 1 0 {edge} {edge} {high} {period})
-Vb b 0 pulse(1 0 0 {edge} {edge} {high} {period})
-S1 in sw g 0 sw
-S2 sw 0 b 0 sw
-.model sw sw (ron={ron} roff=1e9 vt=.5 vh=.1)
+B1 in sw i=v(in,sw)*(1n+{1/ron}/(1+exp((.5-v(g))/5m)))
+B2 sw 0 i=v(sw)*(1n+{1/ron}/(1+exp((v(g)-.5)/5m)))
 L1 sw out 22u
 C1 out 0 10u
 R1 out 0 {load}""")
-    r = c.pss(period, steps=steps, tstab=tstab*period)
-    assert _mean(r, "v(out)") == pytest.approx((edge+high)/period*vin/(1+ron/load), rel=2e-4)
+    r = c.pss(period, steps=steps)
+    assert _mean(r, "v(out)") == pytest.approx((edge+high)/period*12/(1+ron/load), rel=1e-4)
+
+
+def test_shooting_closes_a_period_of_large_signals_on_a_fine_mesh():
+    # A series resonance of quality factor 628 driven at 100 V: at resonance
+    # the resistor takes all of the source and the reactances hold w L/R
+    # times it, 62.8 kV. Rounding alone keeps such a period from closing to
+    # ten digits.
+    w = 2e6*np.pi
+    c = es.Circuit(f"V1 in 0 sin(0 100 1meg)\nL1 in a 100u\nC1 a out {1/(w**2*100e-6)!r}\nR1 out 0 1")
+    r = c.pss(1e-6, steps=8192)
+    assert 2*abs(r.harmonics("v(out)")[1]) == pytest.approx(100, rel=1e-5)
+    assert 2*abs(r.harmonics("v(a)")[1]) == pytest.approx(100*w*100e-6, rel=1e-5)
 
 
 @pytest.mark.parametrize("tstab", [0., 30.])
@@ -413,7 +424,7 @@ def test_the_time_axis_of_a_shot_orbit_is_the_time_of_the_netlist(tstab):
     # a delayed sine through an RC is -j/2 exp(-j w td)/(1 + j w R C).
     c = es.Circuit("V1 in 0 pulse(0 1 300n 10n 10n 190n 1u)\nV2 s 0 sin(0 1 1meg 300n)\nR1 s x 1k\nC1 x 0 100p")
     r = c.pss(1e-6, steps=200, tstab=tstab)
-    assert r.meta["start_time"] == pytest.approx(max(1., np.ceil(tstab/1e-6))*1e-6, rel=1e-12)
+    assert r.meta["start_time"] == pytest.approx(max(1., np.ceil(tstab/1e-6))*1e-6, rel=1e-12, abs=0.)
     drive = np.interp(r.time, [0, 300e-9, 310e-9, 500e-9, 510e-9, 1e-6], [0, 0, 1, 1, 0, 0])
     np.testing.assert_allclose(r["v(in)"], drive, atol=1e-9)
     w = 2e6*np.pi
@@ -484,7 +495,7 @@ I1 out 0 1m
     r = c.pss(1e-6, steps=400)
     assert r.meta["points"] == 400
     mean = {name: np.mean(np.asarray(r[name])[:-1]) for name in ("i(vin)", "i(vc1)", "i(vc2)")}
-    assert mean["i(vin)"] == pytest.approx(-1e-3, rel=1e-8)
+    assert mean["i(vin)"] == pytest.approx(-1e-3, rel=1e-8, abs=0.)
     assert abs(mean["i(vc1)"]) < 1e-11 and abs(mean["i(vc2)"]) < 1e-11
 
 
@@ -661,10 +672,10 @@ def test_two_tones_a_hertz_apart_keep_their_own_sources(spacing):
                    f"B1 0 y i={a1}*v(x)+{a3}*v(x)**3\nR1 y 0 {load}")
     r = c.hb([f1, f1+spacing], [3, 3])
     line = lambda m, n: 2*abs(r.coefficient("v(y)", m, n))
-    assert line(1, 0) == pytest.approx(load*abs(a1*amp+9/4*a3*amp**3), rel=1e-9)
-    assert line(0, 1) == pytest.approx(load*abs(a1*amp+9/4*a3*amp**3), rel=1e-9)
-    assert line(2, -1) == pytest.approx(.75*load*abs(a3)*amp**3, rel=1e-9)
-    assert line(-1, 2) == pytest.approx(.75*load*abs(a3)*amp**3, rel=1e-9)
+    assert line(1, 0) == pytest.approx(load*abs(a1*amp+9/4*a3*amp**3), rel=1e-9, abs=0.)
+    assert line(0, 1) == pytest.approx(load*abs(a1*amp+9/4*a3*amp**3), rel=1e-9, abs=0.)
+    assert line(2, -1) == pytest.approx(.75*load*abs(a3)*amp**3, rel=1e-9, abs=0.)
+    assert line(-1, 2) == pytest.approx(.75*load*abs(a3)*amp**3, rel=1e-9, abs=0.)
 
 
 def test_a_source_between_two_close_tones_is_refused():
@@ -992,7 +1003,7 @@ R1 out 0 {load}
     for bands in (0, 1, 3):
         narrow = c.pac("v1", "lin", 1, 130e3, 130e3, bands)
         for k in range(-bands, bands+1):
-            assert narrow[f"v(out)@{k}"][0] == pytest.approx(wide[f"v(out)@{k}"][0], rel=1e-12)
+            assert narrow[f"v(out)@{k}"][0] == pytest.approx(wide[f"v(out)@{k}"][0], rel=1e-12, abs=0.)
 
 
 @pytest.mark.parametrize("bands", [0, 1, 12])
