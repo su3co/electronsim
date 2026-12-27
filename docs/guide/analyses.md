@@ -185,7 +185,10 @@ pole. Sizes are relative throughout (a pole at 1 rad/s is found beside
 conductances of 1e6 S), and the result is checked before it is returned: the
 product over the poles and zeros has to agree with the response of the
 circuit at points between the roots, and the analysis stops with a message
-when it does not. The eigenvalue steps work on dense matrices, so the
+when it does not. A pole and a zero closer to each other than 1e-9 of their
+size cannot be told apart in double precision and count as cancelled. A root
+is as good as the matrix entries it comes from: 1 fF beside 1 uF at one node
+is known to seven digits, and so is a pole that it makes. The eigenvalue steps work on dense matrices, so the
 analysis is for circuits of up to a few thousand unknowns, and of lumped
 elements: a transmission line or an S-parameter block has no finite set of
 poles.

@@ -31,7 +31,7 @@ def test_op_dc_ac_tran():
     assert (tf["gain"], tf["output_resistance"]) == (pytest.approx(0.5), pytest.approx(500.0))
     # a current for the output: 1 V across 1k with the output held at 0 V
     sense = es.Circuit("V1 a 0 1\nR1 a b 1k\nVout b 0 0\n").tf("I(Vout)", "v1")
-    assert (sense["gain"], sense["output_resistance"]) == (pytest.approx(1e-3), pytest.approx(1e3))
+    assert (sense["gain"], sense["output_resistance"]) == (pytest.approx(1e-3, rel=1e-9, abs=0.0), pytest.approx(1e3, rel=1e-9, abs=0.0))
     with pytest.raises(RuntimeError, match="no reference node"):
         ckt.tf("i(v1)", "v1", reference="out")
     with pytest.raises(KeyError, match="no signal"):
@@ -44,21 +44,21 @@ def test_sensitivities():
     # v = 5 g1 / (g1 + g2 + gl)
     s = es.Circuit("V1 in 0 5\nR1 in out 1k\nR2 out 0 2k\nRL out 0 10k\nC1 out 0 1n\n")
     dc = s.sens("out")
-    assert dc["r1"] == pytest.approx(-(5 - 3.125) / 1.6e-3 / 1e6) and dc["v1"] == pytest.approx(0.625)
+    assert dc["r1"] == pytest.approx(-(5 - 3.125) / 1.6e-3 / 1e6, rel=1e-9, abs=0.0) and dc["v1"] == pytest.approx(0.625, rel=1e-9, abs=0.0)
     assert dc.meta["values"]["r1"] == 1e3 and dc.meta["output"] == [pytest.approx(3.125)]
     ac = es.Circuit("V1 in 0 0 ac 1\nR1 in out 1k\nC1 out 0 1n\n").sens("v(out)", "dec", 1, 1e4, 1e6)
     s = 2j * np.pi * ac.frequency
-    assert np.allclose(ac["c1"], -1e3 * s / (1 + 1e-6 * s) ** 2, rtol=1e-8)
+    assert np.allclose(ac["c1"], -1e3 * s / (1 + 1e-6 * s) ** 2, rtol=1e-8, atol=0.0)
     # the line of a netlist runs, and is not an operating point
     [run] = es.Circuit("V1 in 0 5\nR1 in out 1k\nR2 out 0 2k\n.sens v(out)\n").run()
-    assert run.kind == "sens" and run["r2"] == pytest.approx(5 / 3e3 - 5 * 2e3 / 3e3**2)
+    assert run.kind == "sens" and run["r2"] == pytest.approx(5 / 3e3 - 5 * 2e3 / 3e3**2, rel=1e-9, abs=0.0)
 
 
 def test_noise_parameters_of_a_two_port():
     # a series resistor R: its noise voltage alone, F = 1 + R / z0, best source an open circuit
     pad = es.Circuit("R1 a b 25\n")
     sp = pad.sparameters(["a", "b"], "lin", 2, 1e6, 1e9, noise=True)
-    assert sp["nf"] == pytest.approx([10 * np.log10(1.5)] * 2) and sp["rn"] == pytest.approx([25.0] * 2)
+    assert sp["nf"] == pytest.approx([10 * np.log10(1.5)] * 2, rel=1e-9, abs=0.0) and sp["rn"] == pytest.approx([25.0] * 2, rel=1e-9, abs=0.0)
     assert np.allclose(sp["sopt"], 1.0, atol=1e-6) and np.allclose(sp["nfmin"], 0.0, atol=1e-6)
     assert np.allclose(sp["s21"], 0.8) and sp.noise["temperature"] == pytest.approx(300.15)
     with pytest.raises(KeyError, match="noise=True"):
@@ -75,13 +75,13 @@ def test_noise_parameters_in_a_touchstone_file(tmp_path):
     sp = es.Circuit("R1 a b 25\nC1 b 0 1p\n").sparameters(["a", "b"], "lin", 5, 1e8, 1e9, noise=True)
     path = sp.write(tmp_path / "pad.s2p")
     back = es.SParameters.read(path)
-    assert back.noise["temperature"] == 290 and np.allclose(back["rn"], 25 * 300.15 / 290) and np.allclose(back["sopt"], sp["sopt"])
-    assert np.allclose(back.noise["frequency"], sp.frequency)
+    assert back.noise["temperature"] == 290 and np.allclose(back["rn"], 25 * 300.15 / 290, rtol=1e-9, atol=0.0) and np.allclose(back["sopt"], sp["sopt"], rtol=1e-9, atol=0.0)
+    assert np.allclose(back.noise["frequency"], sp.frequency, rtol=1e-9, atol=0.0)
     line = back.block("1", ["a", "0", "b", "0"], tmp_path / "again.s2p")
     amp = es.Circuit(f"V1 s 0 0 ac 1\nRs s a 50\n{line}\nRl b 0 50\n")
     nz = amp.noise("v(b)", "v1", "lin", 2, 1e8, 1e9)
     # the resistor of 25 ohm at 27 C in series with the source
-    assert np.allclose(nz["onoise(ylin1:noise)"] / nz["onoise(rs:thermal)"], 0.5, rtol=1e-9)
+    assert np.allclose(nz["onoise(ylin1:noise)"] / nz["onoise(rs:thermal)"], 0.5, rtol=1e-9, atol=0.0)
 
 
 def test_parameters_and_monte_carlo():

@@ -237,7 +237,7 @@ impl Network {
         }
         // noise: frequency, minimum noise figure in dB, best source as magnitude and angle, resistance over z0
         let rest = &nums[(rows * per).min(nums.len())..];
-        if rest.len() % 5 != 0 {
+        if !rest.len().is_multiple_of(5) {
             bail!("{} numbers after the network data do not make whole points of noise parameters (5 numbers each)", rest.len());
         }
         for p in rest.chunks(5) {

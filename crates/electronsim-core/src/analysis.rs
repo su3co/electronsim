@@ -1266,33 +1266,47 @@ impl Engine {
             let radius = (1e-3 * z.norm()).min(0.3 * gap);
             orders.push((*z, at.turns(*z, radius).or_else(|| at.turns(*z, 0.7 * radius)).unwrap_or(0)));
         }
-        // Roots that lie within a few percent of each other are also counted together: a root repeated
-        // k times with one vector comes from the eigenvalue step as k points on a circle about it, of
-        // the size of the k-th root of the rounding error, and none of their own circles need hold it.
-        // What the common circle holds beyond the single counts is at the centre of the group.
+        // Points that lie close to each other are also counted together: a root repeated k times with one
+        // vector comes from the eigenvalue step as k points on a circle about it, of the size of the k-th
+        // root of the rounding error, and a root known to few digits as several points around it; none of
+        // their own circles need hold it. From the closest groups to those within a few percent, what the
+        // common circle holds beyond the counts already made inside is at the centre of the group. The
+        // circle lies between the farthest point of the group and the nearest point outside.
         let mut group: Vec<usize> = (0..distinct.len()).collect();
-        for i in 0..distinct.len() {
-            for j in 0..i {
-                if (distinct[i] - distinct[j]).norm() <= 3e-2 * distinct[i].norm() && group[i] != group[j] {
-                    let (from, to) = (group[i], group[j]);
-                    group.iter_mut().filter(|g| **g == from).for_each(|g| *g = to);
+        let mut counted: Vec<Vec<usize>> = (0..distinct.len()).map(|i| vec![i]).collect();
+        for near in [1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 3e-2] {
+            for i in 0..distinct.len() {
+                for j in 0..i {
+                    if (distinct[i] - distinct[j]).norm() <= near * distinct[i].norm() && group[i] != group[j] {
+                        let (from, to) = (group[i], group[j]);
+                        group.iter_mut().filter(|g| **g == from).for_each(|g| *g = to);
+                    }
                 }
             }
-        }
-        for id in 0..distinct.len() {
-            let members: Vec<usize> = (0..distinct.len()).filter(|i| group[*i] == id).collect();
-            if members.len() < 2 {
-                continue;
-            }
-            let centre = members.iter().map(|i| distinct[*i]).sum::<Complex64>() / members.len() as f64;
-            let radius = 2.0 * members.iter().map(|i| (distinct[*i] - centre).norm()).fold(0.0, f64::max);
-            let others = (0..distinct.len()).filter(|i| group[*i] != id).map(|i| (distinct[i] - centre).norm()).fold(centre.norm(), f64::min);
-            if radius > 0.5 * others {
-                continue;
-            }
-            let single: i64 = members.iter().map(|i| orders[*i].1).sum();
-            if let Some(all) = at.turns(centre, radius).or_else(|| at.turns(centre, 1.2 * radius)).filter(|all| *all != single) {
-                orders.push((tidy(centre), all - single));
+            for id in 0..distinct.len() {
+                let members: Vec<usize> = (0..distinct.len()).filter(|i| group[*i] == id).collect();
+                if members.len() < 2 || counted.contains(&members) {
+                    continue;
+                }
+                let centre = members.iter().map(|i| distinct[*i]).sum::<Complex64>() / members.len() as f64;
+                let spread = members.iter().map(|i| (distinct[*i] - centre).norm()).fold(0.0, f64::max);
+                let others = (0..distinct.len()).filter(|i| group[*i] != id).map(|i| (distinct[i] - centre).norm()).fold(centre.norm(), f64::min);
+                if spread > 0.25 * others {
+                    continue;
+                }
+                let radius = (spread * others).sqrt();
+                let within: Vec<usize> = (0..counted.len()).filter(|k| counted[*k].iter().all(|i| members.contains(i))).collect();
+                if let Some(all) = at.turns(centre, radius).or_else(|| at.turns(centre, 1.2 * radius)) {
+                    let mut rest = all - within.iter().map(|k| orders[*k].1).sum::<i64>();
+                    // points that agree to six digits, with a pole on one and a zero on the other that the
+                    // common circle does not confirm: their own circles were below the rounding error
+                    if near <= 1e-6 && within.iter().any(|k| orders[*k].1 * rest < 0) {
+                        within.iter().for_each(|k| orders[*k].1 = 0);
+                        rest = all;
+                    }
+                    orders.push((tidy(centre), rest));
+                    counted.push(members);
+                }
             }
         }
         // The zeros at the origin, the same way: the turns around a circle inside the smallest pole,
@@ -1307,29 +1321,48 @@ impl Engine {
         if at_origin < 0 {
             bail!("pz: the transfer function has more poles than zeros within {inside:.3e} rad/s of zero frequency, and no pole was found there");
         }
-        let at_origin = at_origin as usize;
+        let mut at_origin = at_origin as usize;
         // What stands before `s^m` there, from the expansion at zero frequency: `H(s) = sum of (c^T r_k)
         // s^k`, `G r_0 = b`, `G r_k = -C r_(k-1)`. The terms are kept at the size of one, with what
-        // was taken out in `leading`.
+        // was taken out in `leading`. A term below its own rounding error, `eps |u|^T (|G| |r_k| +
+        // |rhs|)` with `G^T u = c` (the componentwise backward error, Oettli and Prager 1964, which the
+        // solve has after iterative refinement, Skeel 1980), is zero: the smallest zero found is then
+        // where rounding has put one of the origin.
         if !at.factor(zero) {
             bail!("pz: the circuit has no solution at zero frequency, as with a pole there");
         }
-        let (mut r, mut leading) = (at.b.to_vec(), 1.0);
-        for k in 0..=at_origin {
-            if k > 0 {
-                let next = at.dynamic(&r.iter().map(|v| Complex64::new(-*v, 0.0)).collect::<Vec<_>>());
-                r = next.iter().map(|v| v.re).collect();
-                let size = r.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-                if size > 0.0 && size.is_finite() {
-                    r.iter_mut().for_each(|v| *v /= size);
-                    leading *= size;
+        let mut u: Vec<Complex64> = cv.iter().map(|v| Complex64::new(*v, 0.0)).collect();
+        at.solver.solve_transposed(&mut u);
+        let (mut r, mut size, mut k) = (at.b.to_vec(), 1.0, 0);
+        let leading = loop {
+            let rhs = r.clone();
+            r = vec![0.0; n];
+            for _ in 0..3 {
+                let mut x: Vec<Complex64> = rhs.iter().map(|v| Complex64::new(*v, 0.0)).collect();
+                entries.iter().zip(&g).for_each(|((row, col), v)| x[*row as usize] -= v * r[*col as usize]);
+                at.solver.solve(&mut x);
+                r.iter_mut().zip(&x).for_each(|(r, x)| *r += x.re);
+            }
+            let term = cv.iter().zip(&r).map(|(a, q)| a * q).sum::<f64>();
+            if k >= at_origin {
+                let rounding = f64::EPSILON * (entries.iter().zip(&g).map(|((row, col), v)| u[*row as usize].norm() * (v * r[*col as usize]).abs()).sum::<f64>() + u.iter().zip(&rhs).map(|(u, q)| u.norm() * q.abs()).sum::<f64>());
+                let nearest = orders.iter_mut().filter(|(z, count)| *count > 0 && z.norm() < inside).min_by(|a, b| a.0.norm().total_cmp(&b.0.norm()));
+                match nearest {
+                    Some((_, count)) if term.abs() <= rounding => {
+                        *count -= 1;
+                        at_origin += 1;
+                    }
+                    _ => break size * term,
                 }
             }
-            let mut x: Vec<Complex64> = r.iter().map(|v| Complex64::new(*v, 0.0)).collect();
-            at.solver.solve(&mut x);
-            r = x.iter().map(|v| v.re).collect();
-        }
-        let leading = leading * cv.iter().zip(&r).map(|(a, q)| a * q).sum::<f64>();
+            r = at.dynamic(&r.iter().map(|v| Complex64::new(-*v, 0.0)).collect::<Vec<_>>()).iter().map(|v| v.re).collect();
+            let largest = r.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+            if largest > 0.0 && largest.is_finite() {
+                r.iter_mut().for_each(|v| *v /= largest);
+                size *= largest;
+            }
+            k += 1;
+        };
         let list = |sign: i64| -> Vec<Complex64> {
             let mut out: Vec<Complex64> = orders.iter().filter(|(_, k)| k * sign > 0).flat_map(|(z, k)| std::iter::repeat_n(*z, k.unsigned_abs() as usize)).collect();
             out.sort_by(|x, y| x.norm().total_cmp(&y.norm()).then(x.im.total_cmp(&y.im)));
@@ -1937,7 +1970,8 @@ mod tests {
         assert_eq!(r.parameters.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["v1", "r1", "r2", "rl", "c1", "r0"]);
         // a voltage between two nodes, and a current: i(v1) = -(5 - v) / 1k
         let two = sens_run(&format!("{net}.sens v(in,out) dc\n.sens i(v1)\n"));
-        assert!((sens_of(&two[0], "r1").re - (5.0 - v) / (g * 1e6)).abs() < 1e-12);
+        let exact = (5.0 - v) / (g * 1e6);
+        assert!((sens_of(&two[0], "r1").re - exact).abs() < 1e-9 * exact, "{}", sens_of(&two[0], "r1"));
         let exact = (5.0 - v) / 1e6 - (5.0 - v) / (g * 1e6) / 1e3;
         assert!((sens_of(&two[1], "r1").re - exact).abs() < 1e-9 * exact, "{}", sens_of(&two[1], "r1"));
         // what the line gets wrong is said
@@ -1956,7 +1990,7 @@ mod tests {
         let v = res[0].output[0].re;
         let (e, gmin) = ((v / nvt).exp(), 1e-12);
         let (i, gd, dgd) = (is * (e - 1.0) + gmin * v, is * e / nvt + gmin, is * e / (nvt * nvt));
-        assert!((i - (2.0 - v) / r0).abs() < 1e-12);
+        assert!((i - (2.0 - v) / r0).abs() < 1e-9 * i, "{i} {v}");
         let g = 1.0 / r0 + gd;
         // the junction voltage of `n` is v / n: di/dn = -v is e / (n nvt)
         let (di_dis, di_dn) = (e - 1.0, -v * is * e / (1.5 * nvt));
@@ -1969,7 +2003,7 @@ mod tests {
         let w = 2.0 * std::f64::consts::PI * 1e6;
         let y = Complex64::new(gd, w * 1e-9);
         let h = 1.0 / (1.0 + r0 * y);
-        assert!((res[1].output[1] - h).norm() < 1e-8);
+        assert!((res[1].output[1] - h).norm() < 1e-8 * h.norm(), "{} {h}", res[1].output[1]);
         let of_gd = -h * h * r0;
         // (gd at a fixed voltage: gd / is; for n the exponential and the factor 1 / nvt)
         let fixed = [("v1", 0.0), ("d1:is", (gd - gmin) / is), ("d1_area", gd - gmin), ("d1:n", -(gd - gmin) / 1.5 * (1.0 + v / nvt))];
@@ -1983,7 +2017,7 @@ mod tests {
         assert!((sens_of(&res[1], "r1") - exact).norm() < 1e-6 * exact.norm());
         let exact = -h * h * r0 * Complex64::new(0.0, w);
         assert!((sens_of(&res[1], "c1") - exact).norm() < 1e-9 * exact.norm());
-        assert!((sens_of(&res[1], "v1_acmag") - h).norm() < 1e-9);
+        assert!((sens_of(&res[1], "v1_acmag") - h).norm() < 1e-8 * h.norm(), "{} {h}", sens_of(&res[1], "v1_acmag"));
     }
 
     #[test]
@@ -2465,6 +2499,12 @@ R2 b 0 1k
         let r = pz_of(&net, &format!("n{n}"), "", "v1");
         let expected: Vec<Complex64> = (1..=n).map(|k| Complex64::new(-4e6 * ((2 * k - 1) as f64 * std::f64::consts::PI / (2.0 * (2 * n + 1) as f64)).sin().powi(2), 0.0)).collect();
         assert!(apart(&r.poles, &expected) < 1e-9 && r.zeros.is_empty() && (r.gain - 1.0).abs() < 1e-12, "{r:?}");
+        // Sections of very different sizes, the output on an open branch: H = 1 / (1 + s R C) with
+        // R = 100 Mohm + 4.4 kohm and C = 2.5 fF. The branch (540 Mohm, 66 nF) and the other section on
+        // the source have natural frequencies that are not in it. (Beside 66 nF at the same node the
+        // 2.5 fF are known to 6e-9.)
+        let r = pz_of("open\nV1 n1 0 0 ac 1\nR0 n2 n1 100meg\nR1 n3 n2 4.4k\nR2 n4 0 2k\nR3 n5 0 1.1\nR4 n6 n3 540meg\nC5 n5 0 98f\nC6 n6 n3 66n\nC7 n3 0 2.5f\nC8 n1 n5 160n\n", "n6", "", "v1");
+        assert!(apart(&r.poles, &[Complex64::new(-1.0 / (100.0044e6 * 2.5e-15), 0.0)]) < 1e-7 && r.zeros.is_empty() && (r.gain - 1.0).abs() < 1e-9, "{r:?}");
     }
 
     #[test]
@@ -2485,6 +2525,27 @@ R2 b 0 1k
         let [p1, p2] = quadratic(1.0, wc, wc * wc);
         assert!(r.zeros == [origin, origin, origin] && apart(&r.poles, &[Complex64::new(-wc, 0.0), p1, p2]) < 1e-9, "{r:?}");
         assert!(r.gain == 0.0 && (r.leading * wc.powi(3) / 0.5 - 1.0).abs() < 1e-9, "{r:?}");
+    }
+
+    #[test]
+    fn roots_that_rounding_moves_are_counted_once() {
+        // The output hangs by R2 on a node that the inductor holds at 0 V at zero frequency, and by C on
+        // the input; a current gm v(in) flows into that node. With g = 1/R1 + 1/R2:
+        // H = s (C - gm L / R2 + s C L g) / (1/R2 + s (C + L / (R1 R2)) + s^2 C L g), a zero at the origin
+        // exactly, which the solver sees at 1e-10 rad/s.
+        let (c, l, r1, r2, gm) = (24e-12, 5.3e-6, 400.0, 3.9e3, 7.5e-6);
+        let g = 1.0 / r1 + 1.0 / r2;
+        let r = pz_of("hold\nV1 n1 0 0 ac 1\nR0 n2 0 100\nR1 n3 0 400\nR2 n4 n3 3.9k\nC3 n4 n1 24p\nG4 0 n3 n1 n2 -7.5u\nC5 n2 0 12p\nL6 0 n3 5.3u\n", "n4", "", "v1");
+        assert!(apart(&r.poles, &quadratic(c * l * g, c + l / (r1 * r2), 1.0 / r2)) < 1e-9, "{r:?}");
+        assert!(r.zeros.len() == 2 && r.zeros[0] == Complex64::new(0.0, 0.0) && apart(&r.zeros[1..], &[Complex64::new(-(c - gm * l / r2) / (c * l * g), 0.0)]) < 1e-9, "{r:?}");
+        assert!(r.gain == 0.0 && (r.leading / (r2 * (c - gm * l / r2)) - 1.0).abs() < 1e-9, "{r:?}");
+        // A capacitor of 1.4 fF beside one of 0.4 uF: the pole and the zero near 1.5e10 rad/s, 0.1 % from
+        // each other, come out of the matrix with eight digits. (The roots of the two determinants,
+        // from arithmetic with 80 digits.)
+        let r = pz_of("few\nV1 n1 0 0 ac 1\nR0 n2 n1 34k\nC1 n3 n2 1.4f\nR2 n5 n2 42\nG3 n3 0 n2 n3 21u\nC4 n4 n3 400n\nL5 0 n4 2m\n", "n5", "", "v1");
+        let real = |x: f64| Complex64::new(x, 0.0);
+        assert!(apart(&r.poles, &[real(52.5001154480602), real(23874528.8771375), real(14959125418.6227)]) < 1e-6, "{r:?}");
+        assert!(apart(&r.zeros, &[real(52.5001155792589), real(23847384.6598822), real(14976152562.84)]) < 1e-6, "{r:?}");
     }
 
     #[test]
