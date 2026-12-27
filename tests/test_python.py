@@ -441,6 +441,70 @@ def test_shooting_a_relaxation_oscillation_takes_the_steps_of_a_transient():
     assert np.max(np.abs(r["v(x)"])) == pytest.approx(peak, rel=3e-4)
 
 
+def test_the_period_of_an_oscillator_does_not_depend_on_its_guess():
+    # The van der Pol oscillator at mu = 10, whose jumps need more than 64
+    # steps a period; the reference is a fourth-order Runge-Kutta
+    # integration, timed between its upward zero crossings.
+    def rate(y):
+        return np.array([y[1], 10*(1-y[0]**2)*y[1]-y[0]])
+    h, y, crossings = 1e-3, np.array([2., 0.]), []
+    for i in range(60000):
+        a = rate(y); b = rate(y+h/2*a); c = rate(y+h/2*b); d = rate(y+h*c)
+        new = y+h/6*(a+2*b+2*c+d)
+        if y[0] < 0 <= new[0]:
+            crossings.append(h*(i+y[0]/(y[0]-new[0])))
+        y = new
+    reference = crossings[-1]-crossings[-2]
+    c = es.Circuit("C1 x 0 1\nL1 x 0 1\nB1 x 0 i=10*(v(x)**3/3-v(x))\n.ic v(x)=1\n.options reltol=1e-5")
+    runs = [c.pss(guess*reference, steps=64, tstab=100., oscillator=True) for guess in (.8, 1., 1.2)]
+    assert all(r.meta["points"] > 64 for r in runs)
+    assert all(r.period == pytest.approx(reference, rel=1e-3) for r in runs)
+    assert max(r.period for r in runs)/min(r.period for r in runs)-1 < 1e-7
+
+
+def test_equal_steps_balance_the_charge_of_every_capacitor():
+    # Two pump stages behind three diodes: each period carries the load's
+    # charge through every diode, so the supply delivers the load current
+    # and the clocks, which drive capacitors only, none. A large trtol keeps
+    # the output intervals as the steps, on which the sum of every capacitor
+    # current over the period is zero.
+    c = es.Circuit("""Vin in 0 3
+Vc1 c1 0 pulse(0 3 0 10n 10n 480n 1u)
+Vc2 c2 0 pulse(3 0 0 10n 10n 480n 1u)
+D1 in a dx
+D2 a b dx
+D3 b out dx
+C1 a c1 10n
+C2 b c2 10n
+C3 out 0 10n
+I1 out 0 1m
+.model dx d(is=1e-12)
+.options trtol=1e3
+""")
+    r = c.pss(1e-6, steps=400)
+    assert r.meta["points"] == 400
+    mean = {name: np.mean(np.asarray(r[name])[:-1]) for name in ("i(vin)", "i(vc1)", "i(vc2)")}
+    assert mean["i(vin)"] == pytest.approx(-1e-3, rel=1e-8)
+    assert abs(mean["i(vc1)"]) < 1e-11 and abs(mean["i(vc2)"]) < 1e-11
+
+
+@pytest.mark.parametrize("delay, closed", [(.25, True), (.75, False)])
+def test_a_switch_with_hysteresis_begins_the_period_in_the_state_it_ends_it_in(delay, closed):
+    # The ramp rises for 0.5 us and falls for 0.5 us; the switch closes above
+    # 0.7 and opens below 0.3. The orbit starts on the first whole period
+    # after the delay, with the ramp near 0.5: the switch is still closed on
+    # the way down and still open on the way up. It is closed for
+    # 0.5 us of each period of 1.001 us (the ramp stays at its peak for 1 ns
+    # and crosses both thresholds 0.35 us after an end).
+    c = es.Circuit(f"Vd c 0 pulse(0 1 {delay}u .5u .5u 1n 1.001u)\nV1 in 0 1\nR1 in o 1k\nS1 o 0 c 0 sw\n"
+                   ".model sw sw(vt=.5 vh=.2 ron=1 roff=1e9)")
+    r = c.pss(1.001e-6, steps=1000)
+    on, off = 1/1001, 1/(1+1e-6)
+    v = np.asarray(r["v(o)"])
+    assert v[0] == v[-1] == pytest.approx(on if closed else off, rel=1e-6)
+    assert np.mean(v[:-1]) == pytest.approx(off+(on-off)*.501/1.001, abs=2e-3)
+
+
 def test_the_trapezoidal_rule_keeps_the_amplitude_of_a_high_q_oscillator():
     # Lindstedt's series of the van der Pol oscillator at small mu: the
     # frequency is 1 - mu^2/16 and the fundamental 2 (1 + mu^2/128). The
