@@ -16,7 +16,9 @@ after the suffix are ignored (`10pF`, `5V`). The exponent is written with
 `e` or with `d` (`1d3`), and the micro sign stands for `u` (`1µ`). Two
 forms are read as HSPICE reads them, with a warning, because ngspice reads
 another value: `x` is mega (`1.5x` is 1.5e6; ngspice reads 1.5), and `amps`
-is a unit (`20amps` is 20; ngspice reads the `a` as atto).
+is a unit (`20amps` is 20; ngspice reads the `a` as atto). A number with the
+letter `a` alone is atto, as in ngspice and HSPICE (`5A` is 5e-18), with a
+warning, because Xyce reads 5 amperes.
 
 An expression goes in braces or quotes and may use parameters, the
 functions of `.func` lines, `+ - * / % \ ** ^`, the comparisons
@@ -263,6 +265,19 @@ file of `+` lines continues the statement written before the `.include`,
 and a `.end` line in an included file (a model file that was written as a
 whole netlist) ends nothing. A `.lib` call for a section the file does not
 have is an error that lists the file's sections.
+
+## Netlists written for Xyce
+
+A netlist is read with the meanings of SPICE and ngspice. Three lines of a
+Xyce netlist have another meaning there:
+
+| Line | Here, and in ngspice | In Xyce | Write |
+|---|---|---|---|
+| `I1 0 1 5A`, `R2 2 0 1a` | 5e-18 A, 1e-18 ohm (`a` is atto), with a warning | 5 A, 1 ohm | `5`, `1` |
+| `B1 4 0 V={log(v(2))}` | the natural logarithm | the logarithm to base 10 | `ln` or `log10` |
+| `C1 1 0 40u ic=1` without `uic` | not used: the operating point decides | held in the operating point | `.tran ... uic` |
+
+`.incl` is `.include`, as in both.
 
 ## Errors
 

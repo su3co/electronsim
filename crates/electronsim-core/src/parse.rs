@@ -3063,6 +3063,10 @@ S10 d2 0 ctl 0 swx
         let c = parse("t\nI1 0 b 1\nRa b 0 1d3\nRb b 0 2.5D-1\nRc b 0 1.5\u{b5}\n").unwrap();
         assert_eq!((resistance(&c, "ra"), resistance(&c, "rb")), (1000.0, 0.25));
         assert!((resistance(&c, "rc") - 1.5e-6).abs() < 1e-20 && c.warnings.is_empty());
+        // `5A` is 5e-18 in ngspice 45.2 (`I1 0 b 5A` into 1 ohm: v(b) = 5e-18) and 5 A in Xyce: read as ngspice, with a warning
+        let c = parse("t\nI1 0 b pulse(1A 5A 1 1 1 1 9)\nR1 b 0 1\n").unwrap();
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        assert!(c.warnings[0].starts_with("line 2: 1a is read as 1e-18: the letter a is atto, as in ngspice and HSPICE (Xyce takes it for the unit ampere and reads 1)"), "{:?}", c.warnings);
     }
 
     #[test]

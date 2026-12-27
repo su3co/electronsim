@@ -140,6 +140,8 @@ enum Letters {
     Mega,
     /// `amps`: a unit in HSPICE, atto and unit letters in ngspice
     Amps,
+    /// `a` alone: atto in ngspice and HSPICE, the unit ampere in Xyce
+    Atto,
 }
 
 /// A SPICE number: a float followed by an optional magnitude suffix and
@@ -210,7 +212,12 @@ fn read_number(s: &str) -> Option<(f64, Letters)> {
             Some('n') => 1e-9,
             Some('p') => 1e-12,
             Some('f') => 1e-15,
-            Some('a') => 1e-18,
+            Some('a') => {
+                if rest == "a" {
+                    letters = Letters::Atto;
+                }
+                1e-18
+            }
             // unit letters without a magnitude (v, s, h, ohm, ...)
             Some(_) => 1.0,
         }
@@ -230,6 +237,7 @@ fn number(text: &str, notes: &Notes) -> Option<f64> {
         Letters::Plain => {}
         Letters::Mega => notes.add("x", || format!("{text} is read as {v}: the letter x is mega, as in HSPICE (ngspice takes it for a unit letter and reads {}); meg is mega in both", v / 1e6)),
         Letters::Amps => notes.add("amps", || format!("{text} is read as {v}: the letters are the unit ampere, as in HSPICE (ngspice reads the a as atto: {:e})", v * 1e-18)),
+        Letters::Atto => notes.add("a", || format!("{text} is read as {v:e}: the letter a is atto, as in ngspice and HSPICE (Xyce takes it for the unit ampere and reads {})", v * 1e18)),
     }
     Some(v)
 }
@@ -782,6 +790,11 @@ mod tests {
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(notes[0].1.starts_with("1.5x is read as 1500000") && notes[1].1.starts_with("20amps is read as 20"), "{notes:?}");
         assert!(value("1.5meg", &mut s).is_ok() && s.notes.take().is_empty());
+        // ngspice 45.2 and the HSPICE table: A is 1e-18. Xyce reads `5A` as 5 (the gold files of IPULSE/ipulse.cir
+        // and GLOBALNODE/global3.cir of its regression suite). With more unit letters (`5aF`) there is no remark
+        assert!(close(value("5a", &mut s).unwrap(), 5e-18) && close(value("5aF", &mut s).unwrap(), 5e-18));
+        let notes = s.notes.take();
+        assert!(notes.len() == 1 && notes[0].1.starts_with("5a is read as 5e-18: the letter a is atto"), "{notes:?}");
     }
 
     #[test]
