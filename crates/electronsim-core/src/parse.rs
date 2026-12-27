@@ -131,6 +131,8 @@ struct Ctx {
     here: (u32, u32),
     /// the elements and subcircuit instances read so far, by their full name, with their line
     names: HashMap<String, (u32, u32)>,
+    /// `.options scale`: the unit of the lengths written on element lines
+    scale: f64,
     /// parameters and words that an element does not take: (first letter of the element, the word, the
     /// warning about its first line, how many more lines have it)
     unused: Vec<(char, String, usize, usize)>,
@@ -903,7 +905,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         l.text = lower_outside_quotes(&l.text);
         full_directive(&mut l.text);
     }
-    let mut ctx = Ctx { circuit: Circuit::new(&title), blocks: vec![Block::default()], block: 0, globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0), names: HashMap::new(), unused: vec![], mult: 1.0, multiplied: vec![] };
+    let mut ctx = Ctx { circuit: Circuit::new(&title), blocks: vec![Block::default()], block: 0, globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0), names: HashMap::new(), scale: 1.0, unused: vec![], mult: 1.0, multiplied: vec![] };
     for lib in &opts.osdi {
         ctx.load_osdi(&lib.to_string_lossy())?;
     }
@@ -1217,6 +1219,54 @@ fn model(ctx: &mut Ctx, name: &str, scope: &mut Scope) -> Option<RawModel> {
     Some(m)
 }
 
+/// The card of a model that is given in bins (`name.1`, `name.2`, ..., each
+/// with `lmin`, `lmax`, `wmin` and `wmax`): the first whose ranges hold the
+/// length and the width of the instance, by the rule of ngspice,
+/// min <= value < max. `None` when the netlist has no card `name.N`.
+fn binned_model(ctx: &mut Ctx, name: &str, l: f64, w: f64, scope: &mut Scope) -> Result<Option<(String, RawModel)>> {
+    let family = format!("{name}.");
+    let number = |card: &str| card.strip_prefix(&family).and_then(|n| n.parse::<u64>().ok());
+    // the cards of the nearest block that has any, with the texts of their four limits
+    let mut cards: Vec<(String, [Option<String>; 4])> = vec![];
+    let mut at = Some(ctx.block);
+    while let Some(b) = at {
+        for (card, m) in ctx.blocks[b].models.iter().filter(|(card, _)| number(card).is_some()) {
+            let text = |k: &str| m.params.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+            cards.push((card.clone(), [text("lmin"), text("lmax"), text("wmin"), text("wmax")]));
+        }
+        if !cards.is_empty() {
+            // (the limits are expressions of the block that holds the cards)
+            if b != ctx.block {
+                if let Some(own) = ctx.blocks[b].params.as_mut() {
+                    std::mem::swap(&mut scope.params, own);
+                }
+            }
+            let mut limits = vec![];
+            for (card, texts) in &cards {
+                let mut x = [f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY];
+                for (x, text) in x.iter_mut().zip(texts) {
+                    if let Some(v) = text.as_ref().and_then(|t| value(t, scope).ok()) {
+                        *x = v;
+                    }
+                }
+                limits.push((card.clone(), x));
+            }
+            if b != ctx.block {
+                if let Some(own) = ctx.blocks[b].params.as_mut() {
+                    std::mem::swap(&mut scope.params, own);
+                }
+            }
+            limits.sort_by_key(|(card, _)| number(card));
+            return match limits.iter().find(|(_, x)| x[0] <= l && l < x[1] && x[2] <= w && w < x[3]) {
+                Some((card, _)) => Ok(model(ctx, card, scope).map(|m| (card.clone(), m))),
+                None => bail!("model {name} is given in {} bins ({} to {}), each for a range of lengths and widths (lmin, lmax, wmin, wmax): none of them holds l = {l:e} and w = {w:e}", limits.len(), limits[0].0, limits[limits.len() - 1].0),
+            };
+        }
+        at = ctx.blocks[b].outer;
+    }
+    Ok(None)
+}
+
 fn cryo_instance(model:&RawModel, base:&Card, pairs:&[(String,String)], scope:&mut Scope, nodes:[Node;4]) -> Result<Kind> {
     let mut fields=serde_json::to_value(base)?;
     for (k,v) in &model.params {
@@ -1496,6 +1546,19 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
     if depth > 30 {
         bail!("subcircuits are nested deeper than 30 levels: one contains itself");
     }
+    // The lines of a netlist stand in any order. The options and the temperature are read first (the
+    // elements use them), the other directives after the elements, whose nodes and sources they name.
+    let early = |head: &str| matches!(head, ".options" | ".option" | ".temp");
+    if depth == 0 {
+        for line in lines.iter().filter(|l| l.starts_with('.')) {
+            let toks = tokens(line);
+            if toks.first().is_some_and(|h| early(h)) {
+                ctx.here = (line.file, line.no);
+                directive(line, &toks, scope, ctx)?;
+                ctx.take_notes(scope);
+            }
+        }
+    }
     for line in lines {
         ctx.take_notes(scope);
         ctx.here = (line.file, line.no);
@@ -1505,9 +1568,6 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
         }
         let head = toks[0].as_str();
         if head.starts_with('.') {
-            if depth == 0 {
-                directive(line, &toks, scope, ctx)?;
-            }
             continue;
         }
         let (pos, pairs) = split_pairs(&toks);
@@ -1548,7 +1608,9 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                             None => Ok(None),
                         }
                     };
-                    let (w, l) = (num("w")?.unwrap_or(of("defw", 10e-6)) - of("narrow", 0.0), num("l")?.unwrap_or(of("defl", 0.0)) - of("short", 0.0));
+                    // (`.options scale`: the lengths on the line are in that unit)
+                    let unit = ctx.scale;
+                    let (w, l) = (num("w")?.map(|w| w * unit).unwrap_or(of("defw", 10e-6)) - of("narrow", 0.0), num("l")?.map(|l| l * unit).unwrap_or(of("defl", 0.0)) - of("short", 0.0));
                     let c = match p.get("cap") {
                         Some(c) => *c,
                         None => of("cj", 0.0) * w * l + 2.0 * of("cjsw", 0.0) * (w + l),
@@ -1789,7 +1851,8 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
                 let mode = if kind == 'e' { BMode::Voltage } else { BMode::Current };
                 let rest = rest_after(line, 3);
-                let keyword = |k: &str| -> Option<&str> { rest.strip_prefix(k).map(str::trim_start).and_then(|r| r.strip_prefix('=')) };
+                // (`value = {...}`, or as PSpice writes it `value {...}`)
+                let keyword = |k: &str| -> Option<&str> { rest.strip_prefix(k).map(str::trim_start).and_then(|r| r.strip_prefix('=').or_else(|| r.starts_with('{').then_some(r))) };
                 if pos.get(3).map(String::as_str) == Some("poly") {
                     // POLY(n) c1+ c1- ... cn+ cn- p0 p1 ...
                     need(5)?;
@@ -1967,9 +2030,27 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 ctx.circuit.add(&name, Kind::Bjt { c, b, e, s, model: BjtModel::from_params(&p, m.kind == "npn"), area: area * mult });
             }
             'm' => {
+                need(5)?;
+                // (a VDMOS has three terminals: its model stands one word earlier)
+                if let Some(v) = pos[4..pos.len().min(6)].iter().find(|w| ctx.find_model(w).is_some_and(|(_, m)| m.kind == "vdmos")) {
+                    bail!("{line}: model {v} is a VDMOS model (a power MOSFET), which is not built in: the built-in MOSFET is level 1");
+                }
                 need(6)?;
                 let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
-                let m = model(ctx, &pos[5], scope).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?;
+                // the card of that name, or of a model given in bins the card for this length and width
+                let (card_name, m) = match model(ctx, &pos[5], scope) {
+                    Some(m) => (pos[5].clone(), m),
+                    None => {
+                        let mut size = |k: &str| -> Result<f64> {
+                            match pairs.iter().find(|(a, _)| a == k) {
+                                Some((_, x)) => Ok(value(x, scope).with_context(|| line.to_string())? * ctx.scale),
+                                None => Ok(1e-4),
+                            }
+                        };
+                        let (l, w) = (size("l")?, size("w")?);
+                        binned_model(ctx, &pos[5], l, w, scope).with_context(|| line.to_string())?.ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?
+                    }
+                };
                 if let Some(card)=&m.card {
                     asked.borrow_mut().fill(true);
                     anyhow::ensure!(pos.len()==6,"{line}: unexpected EKV instance fields");
@@ -1981,23 +2062,43 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     break 'element;
                 }
                 if m.kind != "nmos" && m.kind != "pmos" {
-                    bail!("{line}: model {:?} is not a MOSFET model", pos[5]);
+                    bail!("{line}: model {card_name:?} is not a MOSFET model");
                 }
-                let p = model_params(&m, scope, MOS_KEYS, &[], &pos[5], &mut ctx.circuit.warnings)?;
+                // the level decides what the other parameters of the card mean: it is looked at before them
+                let level = match m.params.iter().find(|(k, _)| k == "level") {
+                    Some((_, v)) => value(v, scope).with_context(|| format!("{line}: the level of model {card_name}"))?,
+                    None => 1.0,
+                };
+                if level != 1.0 {
+                    let family = match level as i64 {
+                        2 | 3 | 6 | 9 => "",
+                        4 | 5 => " (BSIM1, BSIM2)",
+                        8 | 49 => " (BSIM3)",
+                        14 | 54 => " (BSIM4)",
+                        10 | 55..=58 => " (BSIM-SOI)",
+                        44 => " (EKV)",
+                        45 => " (PSP)",
+                        60 | 68 => " (HiSIM2)",
+                        61 | 62 | 73 => " (HiSIM-HV)",
+                        72 => " (BSIM-CMG)",
+                        _ => "",
+                    };
+                    let card = if card_name == pos[5] { format!("model {card_name}") } else { format!("model {card_name}, the bin of {} for this length and width,", pos[5]) };
+                    bail!("{line}: MOSFET level {level}{family} is not implemented (level 1 is): {card} cannot be used. A model that is published as Verilog-A can be compiled to OSDI and used as an N device");
+                }
+                let p = model_params(&m, scope, MOS_KEYS, &[], &card_name, &mut ctx.circuit.warnings)?;
                 anyhow::ensure!(matches!(p.get("capmod").copied().unwrap_or(0.),0. | 1.),"{line}: level 1 capmod must be 0 (Meyer) or 1 (terminal charges)");
                 anyhow::ensure!(matches!(p.get("nlev").copied().unwrap_or(3.),0.|1.|2.|3.),"{line}: MOS nlev must be 0, 1, 2 or 3");
-                let level = p.get("level").copied().unwrap_or(1.0);
-                if level != 1.0 {
-                    bail!("{line}: MOSFET level {level} is not implemented (level 1 is; see the roadmap for BSIM)");
-                }
-                let mut geom = |k: &str, d: f64| -> Result<f64> {
+                // (`.options scale`: the lengths on the line are in that unit, the areas in its square)
+                let unit = ctx.scale;
+                let mut geom = |k: &str, d: f64, power: i32| -> Result<f64> {
                     match pair(k) {
-                        Some(x) => value(&x, scope),
+                        Some(x) => Ok(value(&x, scope)? * unit.powi(power)),
                         None => Ok(d),
                     }
                 };
-                let (w, l) = (geom("w", 1e-4)?, geom("l", 1e-4)?);
-                let kind = Kind::Mosfet { d: n[0], g: n[1], s: n[2], b: n[3], model: MosModel::from_params(&p, m.kind == "nmos"), w, l, ad: geom("ad", 0.0)?, as_: geom("as", 0.0)?, pd: geom("pd", 0.0)?, ps: geom("ps", 0.0)?, m: geom("m", 1.0)? * mult };
+                let (w, l) = (geom("w", 1e-4, 1)?, geom("l", 1e-4, 1)?);
+                let kind = Kind::Mosfet { d: n[0], g: n[1], s: n[2], b: n[3], model: MosModel::from_params(&p, m.kind == "nmos"), w, l, ad: geom("ad", 0.0, 2)?, as_: geom("as", 0.0, 2)?, pd: geom("pd", 0.0, 1)?, ps: geom("ps", 0.0, 1)?, m: geom("m", 1.0, 0)? * mult };
                 ctx.circuit.add(&name, kind);
             }
             's' => {
@@ -2164,6 +2265,16 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
         }
     }
     ctx.take_notes(scope);
+    if depth == 0 {
+        for line in lines.iter().filter(|l| l.starts_with('.')) {
+            let toks = tokens(line);
+            if toks.first().is_some_and(|h| !early(h)) {
+                ctx.here = (line.file, line.no);
+                directive(line, &toks, scope, ctx)?;
+                ctx.take_notes(scope);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2345,6 +2456,14 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             let (pos, pairs) = split_pairs(toks);
             for (k, v) in pairs {
                 let x = value(&v, scope).unwrap_or(f64::NAN);
+                if k == "scale" {
+                    // the unit of the lengths on element lines (HSPICE, ngspice): `w=10 l=1` with scale=1u
+                    if !(x > 0.0) {
+                        bail!("{line}: scale must be a positive number");
+                    }
+                    ctx.scale = x;
+                    continue;
+                }
                 let o = &mut ctx.circuit.options;
                 match k.as_str() {
                     "temp" => o.temp = x,
@@ -2367,11 +2486,11 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                             _ => bail!("{line}: solver is auto, program, general or supernodal"),
                         }
                     }
-                    _ => ctx.circuit.warnings.push(format!("option {k} is not used")),
+                    _ => ctx.warn(format!("option {k} is not used")),
                 }
             }
             for p in pos.iter().skip(1) {
-                ctx.circuit.warnings.push(format!("option {p} is not used"));
+                ctx.warn(format!("option {p} is not used"));
             }
         }
         ".ic" | ".nodeset" => {
@@ -3092,6 +3211,72 @@ S10 d2 0 ctl 0 swx
         assert!((op_value("t\nVa a 0 -1\nG1 0 c a 0 2m MIN=-1m\nRl c 0 1k\n", "v(c)") + 1.0).abs() < 1e-9);
         // inside a subcircuit the controlling nodes are those of the instance
         assert!((op_value("t\n.subckt amp i o\nE1 o 0 VCVS i 0 4 MAX=3\n.ends\nVa a 0 0.5\nX1 a c amp\nR1 c 0 1k\n", "v(c)") - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn directives_may_stand_before_the_elements_they_name() {
+        // ngspice manual 2.1.1: the order of the lines is arbitrary
+        let rc = "V1 in 0 0 ac 1\nR1 in out 1k\nC1 out 0 1u\n";
+        for first in [".nodeset v(out)=0.5", ".noise v(out) v1 dec 10 1 1k", ".tf v(out) v1", ".pz v(out) v1", ".ic v(out)=1"] {
+            let c = parse(&format!("t\n{first}\n{rc}")).unwrap_or_else(|e| panic!("{first}: {e}"));
+            assert!(c.warnings.is_empty(), "{first}: {:?}", c.warnings);
+        }
+        let c = parse(&format!("t\n.nodeset v(out)=0.5\n.ic v(out)=1\n.noise v(out) v1 dec 10 1 1k\n.op\n{rc}")).unwrap();
+        assert_eq!((c.nodesets.len(), c.ics.len(), c.analyses.len()), (1, 1, 2));
+        assert!(matches!(c.analyses[0], Analysis::Noise { .. }) && matches!(c.analyses[1], Analysis::Op));
+        // the capacitor discharges from the initial condition written at the top: exp(-t / RC) with RC = 1 ms
+        let v = tran_values(&format!("t\n.ic v(out)=1\n.tran 10u 3m uic\n{rc}"), "v(out)", &[1e-3, 2e-3]);
+        assert!((v[0] - (-1f64).exp()).abs() < 2e-3 && (v[1] - (-2f64).exp()).abs() < 2e-3, "{v:?}");
+        // a node that no element makes is still an error, at the line of the directive
+        let e = parse(&format!("t\n.ic v(nosuch)=1\n{rc}")).unwrap_err().to_string();
+        assert!(e.starts_with("line 2: ") && e.contains("node \"nosuch\" does not exist"), "{e}");
+    }
+
+    #[test]
+    fn option_scale_is_the_unit_of_lengths() {
+        // level 1 in saturation: id = kp/2 w/(l - 2 ld) (vgs - vto)^2 = 50u * 10u/0.8u = 0.625 mA; ngspice 45.2
+        // gives 0.625000 mA for both ways of writing the transistor
+        let deck = |scale: &str, size: &str| format!("t\n{scale}\n.model nm nmos level=1 vto=0.5 kp=100u ld=0.1u tox=10n\nM1 d g 0 0 nm {size}\nVg g 0 1.5\nVd d 0 1.5\n");
+        for net in [deck("", "w=10u l=1u"), deck(".option scale=1u", "w=10 l=1"), deck(".OPTIONS SCALE=1u", "w=10 l=1 ad=20 pd=24")] {
+            assert!((op_value(&net, "i(vd)") + 0.625e-3).abs() < 1e-9, "{net}");
+        }
+        // the option may stand below the elements
+        let net = "t\n.model nm nmos level=1 vto=0.5 kp=100u ld=0.1u\nM1 d g 0 0 nm w=10 l=1 ad=20 as=20 pd=24 ps=24\nVg g 0 1.5\nVd d 0 1.5\n.option scale=1u\n";
+        assert!((op_value(net, "i(vd)") + 0.625e-3).abs() < 1e-9);
+        let c = parse(net).unwrap();
+        let Kind::Mosfet { w, l, ad, pd, .. } = &c.devices[c.find_device("m1").unwrap()].kind else { panic!() };
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9 * b;
+        assert!(close(*w, 10e-6) && close(*l, 1e-6) && close(*ad, 20e-12) && close(*pd, 24e-6) && c.warnings.is_empty(), "{:?}", c.warnings);
+        // an option that is not used says where it stands
+        let c = parse("t\nV1 a 0 1\nR1 a 0 1\n.opt acct reltol=0.003\n").unwrap();
+        assert_eq!((c.options.reltol, c.warnings.as_slice()), (0.003, &["line 4: option acct is not used".to_string()][..]));
+    }
+
+    #[test]
+    fn models_given_in_bins_and_models_that_are_not_built_in() {
+        // a model in bins: the card whose ranges hold l and w, min <= value < max (the rule of ngspice):
+        // id = kp/2 w/l (vgs - vto)^2 = 0.5 mA with kp = 100u at l = 1u, 0.75 mA with kp = 300u at l = 2u
+        let bins = ".model nch.1 nmos level=1 vto=0.5 kp=100u lmin=0.1u lmax=2u wmin=0.1u wmax=20u\n.model nch.2 nmos level=1 vto=0.5 kp=300u lmin=2u lmax=3u wmin=0.1u wmax=20u\n";
+        let net = format!("t\nVg g 0 1.5\nV1 d1 0 1.5\nV2 d2 0 1.5\nM1 d1 g 0 0 nch l=1u w=10u\nM2 d2 g 0 0 nch l=2u w=10u\n{bins}");
+        assert!((op_value(&net, "i(v1)") + 0.5e-3).abs() < 1e-9 && (op_value(&net, "i(v2)") + 0.75e-3).abs() < 1e-9);
+        let msg = |net: &str| parse(net).unwrap_err().to_string();
+        let e = msg(&format!("t\nVd d 0 1\nM1 d d 0 0 nch l=3u w=10u\n{bins}"));
+        assert!(e.contains("model nch is given in 2 bins (nch.1 to nch.2)") && e.contains("none of them holds l = 3e-6"), "{e}");
+        // the level is said before anything about the other parameters of the card
+        let e = msg("t\nVd d 0 1\nM1 d d 0 0 n1 w=1u l=1u\n.model n1 nmos level=8 version=3.3.0\n");
+        assert!(e.contains("MOSFET level 8 (BSIM3) is not implemented") && e.contains("OSDI"), "{e}");
+        let e = msg("t\nVd d 0 1\nM1 d d 0 0 n1 w=1u l=1u\n.model n1 nmos level=10 capmod=3\n");
+        assert!(e.contains("MOSFET level 10 (BSIM-SOI) is not implemented"), "{e}");
+        let e = msg("t\nVd d 0 1\nM1 d d 0 0 nch l=1u w=1u\n.model nch.0 nmos level=54 capmod=2 lmin=0.1u lmax=20u wmin=0.1u wmax=10u\n");
+        assert!(e.contains("MOSFET level 54 (BSIM4) is not implemented") && e.contains("model nch.0, the bin of nch for this length and width"), "{e}");
+        // a VDMOS model, with three or four terminals
+        for line in ["M1 d d 0 irf", "M1 d d 0 0 irf"] {
+            let e = msg(&format!("t\nVd d 0 1\n{line}\n.model irf vdmos(kp=2.9 vto=3)\n"));
+            assert!(e.contains("model irf is a VDMOS model"), "{e}");
+        }
+        assert!(msg("t\nVd d 0 1\nM1 d d 0 0 nosuch\n").contains("model \"nosuch\" is not defined"));
+        // the PSpice form of a source by formula, without `=`
+        assert!((op_value("t\nV1 1 0 1\nE1 2 0 value { v(1)*2 }\nR2 2 0 1k\n", "v(2)") - 2.0).abs() < 1e-9);
     }
 
     #[test]

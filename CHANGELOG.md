@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The lines of a netlist stand in any order: `.ic`, `.nodeset`, `.noise`, `.tf` and `.pz` may be written before the elements whose nodes they name. Before, such a line was refused with "node does not exist".
+
+- `.options scale=` is applied: it is the unit of `w`, `l`, `pd`, `ps` (and, squared, of `ad`, `as`) of a MOSFET and of `w`, `l` of a capacitor given by its geometry, as in HSPICE and ngspice. Before, the option gave a warning and the dimensions were read in metres. A warning about an option that is not used names its line.
+
+- A MOSFET model given in bins (`name.1`, `name.2`, ... with `lmin lmax wmin wmax`) is found: the instance takes the card for its length and width. Before, the model was "not defined". A model card of a level that is not built in is refused with a message that names the level and its family (`MOSFET level 54 (BSIM4) is not implemented`), also when the card has a `version` or a `capmod` of that level; a VDMOS model is named as such. `value {expression}` without `=` is read on `E` and `G` sources.
+
 - A parameter or a word on an element line that the element does not take (`T1 ... r=5` on the ideal line, `ix=` for `ic=`, a parameter of another simulator) gives a warning that names the element, the word and the line. Before, it was dropped without a message.
 
 - A `K` line that names a core model after its coefficient, or more than two inductors, is refused with a message that says so. Before, the core model was dropped without a message and the coupling was linear.

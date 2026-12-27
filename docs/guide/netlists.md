@@ -185,6 +185,12 @@ The expressions of a model card are evaluated where the card is written: a
 model of the netlist keeps its values when it is used in a subcircuit that
 has a parameter of the same name as one in the card.
 
+A MOSFET model may be given in bins, cards named `name.1`, `name.2`, ...
+with `lmin`, `lmax`, `wmin` and `wmax`: an instance of `name` takes the
+first card whose ranges hold its length and width (min <= value < max). A
+card of a level that is not built in is refused with a message that names
+the level, before anything is said about its other parameters.
+
 A name is defined once. Two elements of one name are an error (the name
 of an element is its identity in the results). Of two `.model` cards or two
 `.subckt` definitions of one name in the same place, the first is used, as
@@ -223,11 +229,22 @@ not UTF-8 are read as Latin-1.
 | `.if (expression)`, `.elseif (expression)`, `.else`, `.endif` | lines kept or left out by the value of parameters, also inside a subcircuit (where the parameters of the instance decide) |
 | `.osdi file` | load a library of compact models compiled from Verilog-A ([compact models](compact-models.md)) |
 | `.global node ...` | nodes shared by all subcircuits |
-| `.temp celsius`, `.options key=value ...` (also `.option`, `.opt`, `.opts`) | temperature; `gmin reltol abstol vntol trtol itl1 itl4 tnom`, and `solver` |
+| `.temp celsius`, `.options key=value ...` (also `.option`, `.opt`, `.opts`) | temperature; `gmin reltol abstol vntol trtol itl1 itl4 tnom`, `solver`, and `scale` |
 | `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient; first guess of the operating point |
 | `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf`, `.pz`, `.sp` | [analyses](analyses.md) |
 | `.print`, `.plot`, `.save`, `.probe` | accepted; every signal is kept |
 | `.end` | end of the netlist |
+
+The lines of a netlist stand in any order: a `.ic`, `.nodeset`, `.noise`,
+`.tf` or `.pz` line may come before the elements whose nodes it names, and
+an option holds for the whole netlist wherever it is written.
+
+`.options scale=1u` is the unit of the lengths on element lines, as in
+HSPICE and ngspice: with it `M1 ... w=10 l=1` is a transistor of 10 um by
+1 um. It applies to `w`, `l`, `pd` and `ps` of a MOSFET, with its square to
+`ad` and `as`, and to `w` and `l` of a capacitor given by its geometry. The
+lengths of a model card (`ld`) are not scaled. An option that is not used
+gives a warning with its line.
 
 Lines that electronsim does not act on (`.measure`, `.four`, `.step`,
 `.control` blocks besides their `pre_osdi` lines) are skipped with a
