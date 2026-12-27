@@ -1467,6 +1467,10 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
             }
             // a switch controlled by the current through a voltage source: `W1 n+ n- Vname model [on|off]`
             'w' => {
+                // HSPICE gives the letter to its lossy line
+                if let Some((k, _)) = pairs.iter().find(|(k, _)| matches!(k.as_str(), "rlgcmodel" | "rlgcfile" | "tabularmodel" | "umodel" | "fsmodel" | "smodel")) {
+                    bail!("{line}: a lossy transmission line (element type 'w' with {k} =) is not supported; `Wname n+ n- Vname model` is a current-controlled switch");
+                }
                 need(5)?;
                 let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
                 let m = ctx.models.get(&pos[4]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[4]))?;

@@ -3097,6 +3097,9 @@ mod tests {
         assert!(e.contains("current-controlled switch"), "{e}");
         let e = parse(&net("csw it=1m", "r1")).unwrap_err().to_string();
         assert!(e.contains("must be a voltage source"), "{e}");
+        // (the same letter is a lossy line in HSPICE)
+        let e = parse("line\nv1 b 0 1\nw1 b 0 c 0 n=1 rlgcmodel=w1 l=1\nr1 c 0 50\n.model w1 w modeltype=rlgc lo=250n co=100p ro=1\n").unwrap_err().to_string();
+        assert!(e.contains("lossy transmission line (element type 'w'"), "{e}");
     }
 
     /// `temper` in a parameter expression is the circuit temperature in degrees C (ngspice manual, the
