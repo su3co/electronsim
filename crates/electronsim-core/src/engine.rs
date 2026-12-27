@@ -83,7 +83,8 @@ struct Meyer {
 #[derive(Debug)]
 #[allow(dead_code)]
 enum Elem {
-    Res { a: i32, b: i32, s: [usize; 4], g: f64 },
+    /// `gac`: the conductance in the small-signal analyses; `kt4`: 4 k T at the temperature of the resistor (0 for a noiseless one).
+    Res { a: i32, b: i32, s: [usize; 4], g: f64, gac: f64, kt4: f64 },
     Cap { a: i32, b: i32, s: [usize; 4], c: f64, st: usize, ic: Option<f64> },
     Ind { a: i32, b: i32, br: usize, s: [usize; 4], sbb: usize, l: f64, st: usize, coupled: Vec<(usize, f64, usize)>, ic: Option<f64> },
     Vsrc { p: i32, n: i32, br: usize, s: [usize; 4], src: Source },
@@ -102,7 +103,9 @@ enum Elem {
     /// unknown, the slots of the source and those of the formula's
     /// derivatives in the branch equation. `grad` keeps the derivatives of
     /// the last load (the small-signal analyses use them).
-    Behav { br: Branch, vs: Option<(usize, [usize; 4], Vec<[usize; 2]>)>, prog: Program, work: Vec<f64>, grad: Vec<f64>, xv: Vec<f64> },
+    /// `res`: a resistor written as a formula (the current `v / r`): what its current is divided by at the temperature
+    /// of the element, and 4 k T there (0 for a noiseless one).
+    Behav { br: Branch, vs: Option<(usize, [usize; 4], Vec<[usize; 2]>)>, prog: Program, work: Vec<f64>, grad: Vec<f64>, xv: Vec<f64>, res: Option<(f64, f64)> },
     /// An ideal transmission line: the currents into its two ports are
     /// unknowns. `hist` holds, at the accepted time points, the time and the
     /// waves `v + z0 i` that left each port; `w` the waves of the last load.
@@ -562,21 +565,24 @@ impl Engine {
                     Elem::Osdi(Box::new(OsdiElem { name: d.name.clone(), glob, slots, charge, state: std::cell::RefCell::new(OsdiState { inst, probes, small_at: None, ret: 0 }) }))
                 }
                 Kind::Resistor { a, b, r, tc1, tc2 } => {
-                    let dt = temp - tnom;
-                    let rt = r * (1.0 + tc1 * dt + tc2 * dt * dt);
+                    let own = d.passive.clone().unwrap_or_default();
+                    let (t, factor) = own.at(temp, tnom, *tc1, *tc2);
+                    anyhow::ensure!(factor > 0.0 && factor.is_finite(), "{}: its temperature coefficients make the resistance {:e} ohm at {t} C", d.name, r * factor);
                     let (a, b) = (idx(*a), idx(*b));
-                    Elem::Res { a, b, s: quad(&mut pat, a, b, a, b), g: 1.0 / rt }
+                    let g = 1.0 / (r * factor);
+                    Elem::Res { a, b, s: quad(&mut pat, a, b, a, b), g, gac: own.ac.map_or(g, |r| 1.0 / (r * factor)), kt4: if own.noiseless { 0.0 } else { 4.0 * BOLTZMANN * (t + 273.15) } }
                 }
                 Kind::Capacitor { a, b, c, ic, tc1, tc2 } => {
-                    let dt = temp - tnom;
+                    let factor = d.passive.clone().unwrap_or_default().at(temp, tnom, *tc1, *tc2).1;
                     let (a, b) = (idx(*a), idx(*b));
-                    Elem::Cap { a, b, s: quad(&mut pat, a, b, a, b), c: *c * (1.0 + tc1 * dt + tc2 * dt * dt), st: state(), ic: *ic }
+                    Elem::Cap { a, b, s: quad(&mut pat, a, b, a, b), c: *c * factor, st: state(), ic: *ic }
                 }
                 Kind::Inductor { a, b, l, ic } => {
+                    let factor = d.passive.clone().unwrap_or_default().at(temp, tnom, 0.0, 0.0).1;
                     let (a, b) = (idx(*a), idx(*b));
                     let br = extra[di][0];
                     let s = [slot(&mut pat, a, br), slot(&mut pat, b, br), slot(&mut pat, br, a), slot(&mut pat, br, b)];
-                    Elem::Ind { a, b, br: br as usize, s, sbb: slot(&mut pat, br, br), l: *l, st: state(), coupled: vec![], ic: *ic }
+                    Elem::Ind { a, b, br: br as usize, s, sbb: slot(&mut pat, br, br), l: *l * factor, st: state(), coupled: vec![], ic: *ic }
                 }
                 Kind::Mutual { .. } => continue,
                 Kind::Vsource { p, n, src } => {
@@ -707,11 +713,20 @@ impl Engine {
                         let s = [slot(&mut pat, p, b), slot(&mut pat, n, b), slot(&mut pat, b, p), slot(&mut pat, b, n)];
                         let cs: Vec<[usize; 2]> = cols.iter().map(|(cp, cn)| [slot(&mut pat, b, *cp), slot(&mut pat, b, *cn)]).collect();
                         let br = Branch { p, n, ctrl: cols.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: [NONE; 4] }).collect(), charge: None };
-                        Elem::Behav { br, vs: Some((b as usize, s, cs)), prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv] }
+                        Elem::Behav { br, vs: Some((b as usize, s, cs)), prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res: None }
                     } else {
                         let charge = if *mode == BMode::Charge { Some(state()) } else { None };
                         let br = Branch { p, n, ctrl: cols.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: quad(&mut pat, p, n, *cp, *cn) }).collect(), charge };
-                        Elem::Behav { br, vs: None, prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv] }
+                        // a resistor written as a formula: its temperature law divides the current
+                        let res = match d.passive.as_ref().filter(|_| *mode == BMode::Current) {
+                            Some(own) => {
+                                let (t, factor) = own.at(temp, tnom, 0.0, 0.0);
+                                anyhow::ensure!(factor > 0.0 && factor.is_finite(), "{}: its temperature coefficients multiply the resistance by {factor:e} at {t} C", d.name);
+                                Some((factor, if own.noiseless { 0.0 } else { 4.0 * BOLTZMANN * (t + 273.15) }))
+                            }
+                            None => None,
+                        };
+                        Elem::Behav { br, vs: None, prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res }
                     }
                 }
                 Kind::Tline { p1, n1, p2, n2, z0, td } => {
@@ -1079,11 +1094,15 @@ impl Engine {
                     let (g, dg) = switch_state_g(model, vctl,*on);
                     self.stamp(br, g * vsw, &[g, dg * vsw], &[vsw, vctl], ld);
                 }
-                Elem::Behav { br, vs, prog, work, grad, xv } => {
+                Elem::Behav { br, vs, prog, work, grad, xv, res } => {
                     for (k, c) in br.ctrl.iter().enumerate() {
                         xv[k] = v(c.cp) - v(c.cn);
                     }
-                    let val = prog.eval(xv, ld.time, self.temp, work, grad);
+                    let mut val = prog.eval(xv, ld.time, self.temp, work, grad);
+                    if let Some((factor, _)) = res {
+                        val /= *factor;
+                        grad.iter_mut().for_each(|g| *g /= *factor);
+                    }
                     match vs {
                         // a current or a charge from p to n
                         None => self.stamp(br, val, grad, xv, ld),
@@ -1376,10 +1395,11 @@ impl Engine {
     /// Check a time-dependent residual and its state derivatives one period apart.
     pub(crate) fn check_formula_period(&self, period: f64) -> Result<()> {
         for e in &self.elems {
-            if let Elem::Behav { prog,xv,grad,.. } = e && prog.uses_time() {
+            if let Elem::Behav { prog,xv,grad,res,.. } = e && prog.uses_time() {
                 let mut work = vec![];
                 let mut other = vec![0.;xv.len()];
                 let next = prog.eval(xv,self.time+period,self.temp,&mut work,&mut other);
+                if let Some((factor,_)) = res { other.iter_mut().for_each(|g| *g /= *factor); }
                 let now = prog.eval(xv,self.time,self.temp,&mut work,&mut vec![0.;xv.len()]);
                 let agrees = |a:f64,b:f64| (a-b).abs()<=1e-10*(1.0+a.abs().max(b.abs()));
                 if !agrees(now,next) || grad.iter().zip(&other).any(|(&a,&b)| !agrees(a,b)) {
@@ -1509,7 +1529,7 @@ impl Engine {
         };
         for e in &self.elems {
             match e {
-                Elem::Res { s, g, .. } => quadc(solver, s, one * *g),
+                Elem::Res { s, gac, .. } => quadc(solver, s, one * *gac),
                 Elem::Cap { s, c, .. } => quadc(solver, s, j * *c),
                 Elem::Ind { s, sbb, l, coupled, .. } => {
                     add(solver, s[0], one);
@@ -1745,7 +1765,28 @@ impl Engine {
                     }
                 }
                 Elem::Switch { br, model, on } => thermal(&mut out,name,"thermal",br.p,br.n,switch_state_g(model,v(br.ctrl[1].cp)-v(br.ctrl[1].cn),*on).0),
-                Elem::Res { a, b, g, .. } => thermal(&mut out, name, "thermal", *a, *b, *g),
+                // (ngspice's density too is that of the resistance of the operating point where `ac=` gives another)
+                Elem::Res { a, b, g, kt4, .. } => {
+                    if *kt4 > 0.0 {
+                        out.push(NoiseSource { device: name.into(), kind: "thermal".into(), p: *a, n: *b, white: kt4 * g, flicker: 0.0, exponent: 1., model: None });
+                    }
+                }
+                // a resistor written as a formula: Nyquist's noise of the conductance it has at the operating point,
+                // its current over its voltage (where no current flows, the slope of the current in that voltage)
+                Elem::Behav { br, prog, res: Some((factor, kt4)), .. } if *kt4 > 0.0 => {
+                    let xv: Vec<f64> = br.ctrl.iter().map(|c| v(c.cp) - v(c.cn)).collect();
+                    let (mut work, mut grad) = (vec![], vec![0.0; xv.len()]);
+                    let i = prog.eval(&xv, 0.0, self.temp, &mut work, &mut grad) / factor;
+                    let vd = v(br.p) - v(br.n);
+                    let g = if vd.abs() > 1e-6 {
+                        i / vd
+                    } else {
+                        br.ctrl.iter().zip(&grad).map(|(c, g)| if (c.cp, c.cn) == (br.p, br.n) { g / factor } else if (c.cp, c.cn) == (br.n, br.p) { -g / factor } else { 0.0 }).sum()
+                    };
+                    if g > 0.0 {
+                        out.push(NoiseSource { device: name.into(), kind: "thermal".into(), p: br.p, n: br.n, white: kt4 * g, flicker: 0.0, exponent: 1., model: None });
+                    }
+                }
                 Elem::Diode { op, cur, rs, photo, .. } => {
                     let vd = v(cur.p) - v(cur.n);
                     let i = op.current(vd, if photo.is_some() || !op.dark_curve.is_empty() {0.} else {gmin}).0;
@@ -2237,5 +2278,158 @@ mod tests {
                 assert!(close(got[k], want[k], if k == 3 { 3e-5 } else { 2e-6 }), "{card} at {temp} C, capacitance {k}: {} against {}", got[k], want[k]);
             }
         }
+    }
+
+    /// What a resistor (fed with 1 mA), a capacitor (from its admittance at 1 MHz) or an inductor
+    /// (from its impedance) is worth at a temperature.
+    fn passive_value(lines: &str, kind: char, temp: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * 1e6;
+        let source = match kind {
+            'r' => "I1 0 a dc 1m",
+            'c' => "V1 a 0 dc 0 ac 1",
+            _ => "I1 0 a dc 0 ac 1",
+        };
+        let mut e = engine(&format!("passive\n{source}\n{lines}\n.temp {temp}\n"));
+        assert!(e.ckt.warnings.is_empty(), "{lines}: {:?}", e.ckt.warnings);
+        match kind {
+            'r' => e.op().unwrap().x[e.unknown("v(a)").unwrap()] * 1e3,
+            'c' => -e.ac(SweepKind::Lin, 1, 1e6, 1e6).unwrap().x[0][e.unknown("i(v1)").unwrap()].im / w,
+            _ => e.ac(SweepKind::Lin, 1, 1e6, 1e6).unwrap().x[0][e.unknown("v(a)").unwrap()].im / w,
+        }
+    }
+
+    /// The temperature laws, multipliers and models of resistor, capacitor and inductor lines against
+    /// ngspice 45.2 at -40, 27 and 125 degrees C. Each line stands in
+    ///
+    /// ```text
+    /// I1 0 a dc 1m          (resistor; `op`, `print v(a)`)
+    /// V1 a 0 dc 0 ac 1      (capacitor; `ac lin 1 1e6 1e6`, `print imag(i(v1))/(-2*pi*1e6)`)
+    /// I1 0 a dc 0 ac 1      (inductor; `ac lin 1 1e6 1e6`, `print imag(v(a))/(2*pi*1e6)`)
+    /// <the line or lines>
+    /// .temp <temp>
+    /// ```
+    ///
+    /// and the numbers are ngspice's (they are those of its manual's equations: `r (1 + tc1 dT + tc2
+    /// dT^2)`, `r 1.01^(tce dT)`, `r scale / m`, `rsh (l - 2 short) / (w - 2 narrow)`, `c scale m`,
+    /// `l scale / m`).
+    #[test]
+    fn passive_lines_follow_ngspice_over_temperature() {
+        let rp = ".model rp r (rsh=200 narrow=0.1u short=0.2u tc1=1e-3)\n";
+        for (lines, kind, want) in [
+            ("R1 a 0 1k tc1=2e-3 tc2=1e-5".into(), 'r', [9.1089000000e+02, 1.0000000000e+03, 1.2920400000e+03]),
+            ("R1 a 0 1k tce=0.3".into(), 'r', [8.1872940205e+02, 1.0000000000e+03, 1.3398259629e+03]),
+            ("R1 a 0 1k tc1=1e-3 tc2=1e-5 tce=0.2".into(), 'r', [8.7517235627e+02, 1.0000000000e+03, 1.2153431741e+03]),
+            ("R1 a 0 1k m=4 scale=2".into(), 'r', [5.0000000000e+02, 5.0000000000e+02, 5.0000000000e+02]),
+            ("R1 a 0 1k tc=1e-3, 1e-5".into(), 'r', [9.7789000000e+02, 1.0000000000e+03, 1.1940400000e+03]),
+            ("R1 a 0 1k tc=1e-3".into(), 'r', [9.3300000000e+02, 1.0000000000e+03, 1.0980000000e+03]),
+            ("R1 a 0 1k tc1=1e-2 dtemp=10".into(), 'r', [4.3000000000e+02, 1.1000000000e+03, 2.0800000000e+03]),
+            ("R1 a 0 1k tc1=1e-2 temp=77".into(), 'r', [1.5000000000e+03, 1.5000000000e+03, 1.5000000000e+03]),
+            (format!("{rp}R1 a 0 rp l=20u w=2u"), 'r', [2.0318666667e+03, 2.1777777778e+03, 2.3912000000e+03]),
+            (format!("{rp}R1 a 0 rp l=20u w=2u tc1=2e-3"), 'r', [1.8859555556e+03, 2.1777777778e+03, 2.6046222222e+03]),
+            (format!("{rp}R1 a 0 rp l=20u w=2u m=2 scale=3"), 'r', [3.0478000000e+03, 3.2666666667e+03, 3.5868000000e+03]),
+            (format!("{rp}R1 a 0 3k rp l=20u w=2u"), 'r', [2.7990000000e+03, 3.0000000000e+03, 3.2940000000e+03]),
+            (format!("{rp}R1 a 0 rp 3k"), 'r', [2.7990000000e+03, 3.0000000000e+03, 3.2940000000e+03]),
+            (".model rp r (rsh=200 tc1=1e-3 tc2=1e-5 tnom=50)\nR1 a 0 rp l=20u w=2u".into(), 'r', [1.9820000000e+03, 1.9645800000e+03, 2.2625000000e+03]),
+            (".model rp r (rsh=200 tce=0.1)\nR1 a 0 rp l=20u w=2u".into(), 'r', [1.8710129409e+03, 2.0000000000e+03, 2.2048520804e+03]),
+            (".model rp r (res=5k tc1=1e-3)\nR1 a 0 rp".into(), 'r', [4.6650000000e+03, 5.0000000000e+03, 5.4900000000e+03]),
+            (".model rp r (rsh=200 defw=4u)\nR1 a 0 rp l=20u".into(), 'r', [1.0000000000e+03, 1.0000000000e+03, 1.0000000000e+03]),
+            ("R1 a 0 r='1k*(1+0.1*v(a))' tc1=1e-3 tc2=1e-5".into(), 'r', [1.0838816157e+03, 1.1111110000e+03, 1.3559452916e+03]),
+            ("C1 a 0 1p tc1=1e-3 tc2=2e-6".into(), 'c', [9.4197800000e-13, 1.0000000000e-12, 1.1172080000e-12]),
+            ("C1 a 0 1p m=3 scale=2".into(), 'c', [6.0000000000e-12, 6.0000000000e-12, 6.0000000000e-12]),
+            ("C1 a 0 1p tc1=1e-3 dtemp=20".into(), 'c', [9.5300000000e-13, 1.0200000000e-12, 1.1180000000e-12]),
+            ("C1 a 0 1p tc1=1e-3 temp=77".into(), 'c', [1.0500000000e-12, 1.0500000000e-12, 1.0500000000e-12]),
+            (".model cm c (cj=1e-3 cjsw=1e-10 tc1=5e-4 tnom=50)\nC1 a 0 cm l=10u w=8u dtemp=10".into(), 'c', [8.0256000000e-14, 8.3056600000e-14, 8.7153000000e-14]),
+            ("L1 a 0 1u tc1=1e-3 tc2=1e-5".into(), 'l', [9.7789000000e-07, 1.0000000000e-06, 1.1940400000e-06]),
+            ("L1 a 0 1u m=4 scale=2".into(), 'l', [5.0000000000e-07, 5.0000000000e-07, 5.0000000000e-07]),
+            ("L1 a 0 1u tc1=1e-3 dtemp=20".into(), 'l', [9.5300000000e-07, 1.0200000000e-06, 1.1180000000e-06]),
+            ("L1 a 0 1u tc1=1e-3 temp=77".into(), 'l', [1.0500000000e-06, 1.0500000000e-06, 1.0500000000e-06]),
+        ] {
+            for (temp, want) in [-40.0, 27.0, 125.0].into_iter().zip(want) {
+                let got = passive_value(&lines, kind, temp);
+                assert!(close(got, want, 2e-6), "{lines} at {temp} C: {got} against {want}");
+            }
+        }
+    }
+
+    /// What a resistor, capacitor or inductor line says and the simulator does not use is reported
+    /// by name, and so are parameters of a resistor model.
+    #[test]
+    fn unused_parameters_of_passive_lines_are_reported() {
+        let c = parse("unused\nI1 0 a dc 1m\nR1 a 0 1k foo=3 1e-5\nC1 a 0 1p noisy=0\nL1 a b 1u tc=1e-3 nt=3\nR2 b 0 rp l=10u\n.model rp r (rsh=100 kf=1e-20 zz=2)\nR3 a 0 r='1k*(1+v(a))' ac=3\n").unwrap();
+        for (element, word) in [("r1", "foo"), ("r1", "1e-5"), ("c1", "noisy"), ("l1", "tc"), ("l1", "nt"), ("rp", "kf"), ("rp", "zz"), ("r3", "ac")] {
+            assert!(c.warnings.iter().any(|w| w.contains(element) && w.contains(word)), "{element} {word}: {:?}", c.warnings);
+        }
+        assert_eq!(c.warnings.len(), 8, "{:?}", c.warnings);
+        // a model without a resistance for the line is refused, and the message names the model
+        let error = parse("none\nI1 0 a dc 1m\nR1 a 0 rp\n.model rp r (tc1=1e-3)\n").unwrap_err().to_string();
+        assert!(error.contains("model rp"), "{error}");
+    }
+
+    /// The thermal noise of a resistor is Nyquist's at the resistor's own temperature (`temp`,
+    /// `dtemp`), and none with `noisy=0` (or `noise=0`). In the divider
+    ///
+    /// ```text
+    /// V1 in 0 dc 1 ac 1
+    /// R1 in out 1k <parameters>
+    /// R2 out 0 1k
+    /// ```
+    ///
+    /// each resistor adds `4 k T / R (R1 R2 / (R1 + R2))^2` to the output: 4.1440e-18 V^2/Hz at 27 C.
+    /// (ngspice 45.2 gives 4.1440165328e-18, 5.5246650528e-18 with `dtemp=100` and no contribution
+    /// with `noisy=0`; with `ac=3k` it too keeps the density of the 1 kohm of the operating point,
+    /// 9.3240371988e-18 through the divider of the small-signal resistance.)
+    #[test]
+    fn resistor_noise_follows_its_own_temperature_and_switch() {
+        let run = |parameters: &str| noise(&format!("divider\nV1 in 0 dc 1 ac 1\nR1 in out 1k {parameters}\nR2 out 0 1k\n"), "v1", 1e3, 1e3);
+        let nyquist = |kelvin: f64, r: f64, z: f64| 4.0 * BOLTZMANN * kelvin / r * z * z;
+        let r = run("");
+        assert!(close(part(&r, "r1", "thermal")[0], nyquist(300.15, 1e3, 500.0), 1e-12) && close(part(&r, "r1", "thermal")[0], 4.1440165328e-18, 1e-5));
+        for parameters in ["temp=127", "dtemp=100"] {
+            let r = run(parameters);
+            assert!(close(part(&r, "r1", "thermal")[0], nyquist(400.15, 1e3, 500.0), 1e-12), "{parameters}");
+            assert!(close(part(&r, "r2", "thermal")[0], nyquist(300.15, 1e3, 500.0), 1e-12), "{parameters}");
+        }
+        // a temperature coefficient moves the resistance and the temperature of the noise together
+        let r = run("tc1=1e-3 temp=127");
+        let z = 1100.0 * 1000.0 / 2100.0;
+        assert!(close(part(&r, "r1", "thermal")[0], nyquist(400.15, 1100.0, z), 1e-12));
+        for parameters in ["noisy=0", "noise=0"] {
+            let r = run(parameters);
+            assert!(!r.contributions.iter().any(|(d, _, _)| d == "r1"), "{parameters}");
+            assert!(close(r.output[0], nyquist(300.15, 1e3, 500.0), 1e-12), "{parameters}");
+        }
+        let r = run("noisy=1");
+        assert!(close(part(&r, "r1", "thermal")[0], nyquist(300.15, 1e3, 500.0), 1e-12));
+        let r = run("ac=3k");
+        assert!(close(part(&r, "r1", "thermal")[0], nyquist(300.15, 1e3, 750.0), 1e-12) && close(part(&r, "r1", "thermal")[0], 9.3240371988e-18, 1e-5));
+    }
+
+    /// A resistor written as a formula of a voltage is a resistor: it makes Nyquist's noise of the
+    /// conductance it has at the operating point, `4 k T / R(v)`. Without bias the 10 kohm below
+    /// give `4 k T R` at the output and `k T / C` over all frequencies; with 1 V across the divider
+    /// the resistor carries `v1 = 0.50625 V` (from `v1 = (1 - v1) (1 + 0.05 v1)`), is `R(v1)` for its
+    /// noise and `R0 (1 + 0.05 v1)^2` for small signals.
+    #[test]
+    fn a_resistor_given_by_a_formula_makes_thermal_noise() {
+        let kt4 = 4.0 * BOLTZMANN * 300.15;
+        let r = noise("formula\nV1 in 0 dc 0 ac 1\nR1 in out r='10k*(1+0.05*v(in,out))'\nC1 out 0 1p\n", "v1", 1e3, 1e3);
+        assert!(close(part(&r, "r1", "thermal")[0], kt4 * 1e4, 1e-6), "{}", part(&r, "r1", "thermal")[0]);
+        let mut e = engine("formula\nV1 in 0 dc 0 ac 1\nR1 in out r='10k*(1+0.05*v(in,out))'\nC1 out 0 1p\n");
+        let out = e.ckt.find_node("out").unwrap();
+        let wide = e.noise(out, 0, "v1", SweepKind::Dec, 40, 1e3, 1e12).unwrap();
+        let total: f64 = wide.freqs.windows(2).zip(wide.output.windows(2)).map(|(f, s)| 0.5 * (s[0] + s[1]) * (f[1] - f[0])).sum();
+        assert!(close(total, BOLTZMANN * 300.15 / 1e-12, 2e-2), "{total}");
+        // with bias, and written the other way round
+        for formula in ["10k*(1+0.05*v(in,out))", "10k*(1-0.05*v(out,in))"] {
+            let r = noise(&format!("formula\nV1 in 0 dc 1 ac 1\nR1 in out r='{formula}'\nR2 out 0 10k\n"), "v1", 1e3, 1e3);
+            let v1 = (-1.95 + (1.95f64 * 1.95 + 0.2).sqrt()) / 0.1;
+            let z = 1.0 / (1.0 / (1e4 * (1.0 + 0.05 * v1).powi(2)) + 1e-4);
+            assert!(close(part(&r, "r1", "thermal")[0], kt4 / (1e4 * (1.0 + 0.05 * v1)) * z * z, 1e-6), "{formula}: {}", part(&r, "r1", "thermal")[0]);
+        }
+        // its own temperature and its switch, as for a plain resistor
+        let r = noise("formula\nV1 in 0 dc 0 ac 1\nR1 in out r='10k*(1+0.05*v(in,out))' dtemp=100\nC1 out 0 1p\n", "v1", 1e3, 1e3);
+        assert!(close(part(&r, "r1", "thermal")[0], 4.0 * BOLTZMANN * 400.15 * 1e4, 1e-6));
+        let r = noise("formula\nV1 in 0 dc 0 ac 1\nR1 in out r='10k*(1+0.05*v(in,out))' noisy=0\nR2 out 0 10k\n", "v1", 1e3, 1e3);
+        assert!(!r.contributions.iter().any(|(d, _, _)| d == "r1"));
     }
 }

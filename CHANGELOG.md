@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Resistor, capacitor and inductor lines read the parameters of ngspice: `tce`, `tc=first, second`, `scale`, `temp`, `dtemp`, `noisy=0` (or `noise=0`) and `ac` on a resistor, `scale`, `temp` and `dtemp` on a capacitor, `tc1`, `tc2`, `scale`, `temp` and `dtemp` on an inductor; the semiconductor resistor `.model name r (rsh=.. narrow=.. short=..)` with `Rname n1 n2 model l=.. w=..`; and `tnom` of a capacitor model. See the [parameters](docs/guide/netlists.md#resistors-capacitors-and-inductors).
+
+- Changed results. A resistor written as a formula of voltages or currents makes thermal noise, `4 k T / R(v)` at the operating point. It was noiseless, so an RC filter with such a resistor had no kT/C noise.
+
+- Changed behaviour. A `name=value` that a resistor, capacitor, inductor, diode, bipolar transistor or MOSFET line does not use gives a warning that names it (`ckt.warnings`). `tce`, `scale`, `tc=`, `noisy=0`, `temp` and `dtemp` on a resistor and `tc1`, `tc2` on an inductor were accepted and did nothing, without a message; a resistor line with a model name stopped at "unknown parameter" of an expression.
+
 - Changed results. A diode with a broad breakdown (a large `nbv`, as in the antenna and pad diodes of foundry kits) leaks below its breakdown voltage as in ngspice. The earlier curve was shifted by the size of SPICE's jump at `-3 n vt` to stay continuous, which took a constant (3.7e-11 A for one kit's 35 um^2 diode at 27 degrees C, half its current at 1 V reverse) off the leakage at every voltage below `bv`. The jump is now removed over the next `3 n vt` only.
 
 - Changed results. Junction potentials and capacitances of diodes and bipolar transistors follow the temperature as in SPICE (7 to 14 % between -40 and 125 degrees C; they were those of the card at every temperature), and the diode card's temperature coefficients act: `tcv`/`tbv1`, `trs1`/`trs`, `trs2`, `ttt1`, `ttt2`, `tm1`, `tm2`, the linear capacitance laws of `tlevc=1` (`cta`, `ctp`, `tpb`, `tphp`), the gap law of `tlev=2` (`gap1`, `gap2`) and `tref`. They were ignored with a warning. A circuit at the nominal temperature is unchanged. See the [diode's temperature laws](docs/reference/models.md#diode-model-name-d-).

@@ -615,6 +615,58 @@ pub const SWITCH_KEYS: &[&str] = &["ron", "roff", "vt", "vh"];
 /// A capacitor model: capacitance per area and per perimeter, default and
 /// lost dimensions, or the capacitance itself; temperature coefficients.
 pub const CAPACITOR_KEYS: &[&str] = &["cj", "cjsw", "defw", "defl", "narrow", "short", "cap", "tc1", "tc2", "tnom"];
+/// A resistor model (the semiconductor resistor of SPICE): sheet resistance,
+/// default width and lost dimensions, or the resistance itself; temperature
+/// coefficients.
+pub const RESISTOR_KEYS: &[&str] = &["rsh", "defw", "narrow", "dw", "short", "dlr", "r", "res", "tc1", "tc2", "tce", "tnom"];
+/// Read but not modelled: the flicker noise of a resistor model and its voltage limit.
+pub const RESISTOR_UNMODELLED: &[&str] = &["kf", "af", "lf", "wf", "ef", "bv_max"];
+
+/// What the line of a resistor, capacitor or inductor says beyond its value.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Passive {
+    /// Temperature coefficients of an element whose [`Kind`] has none (an
+    /// inductor, a resistor written as a formula): the value carries `1 +
+    /// tc1 dT + tc2 dT^2`.
+    #[serde(default)]
+    pub tc1: f64,
+    #[serde(default)]
+    pub tc2: f64,
+    /// Exponential temperature coefficient of a resistor (`tce`, per cent
+    /// per kelvin): the value carries `1.01^(tce dT)` instead of the
+    /// polynomial.
+    #[serde(default)]
+    pub tce: Option<f64>,
+    /// The element's own temperature (`temp=`, degrees C).
+    #[serde(default)]
+    pub temp: Option<f64>,
+    /// Its temperature above the circuit's (`dtemp=`, kelvin), when `temp`
+    /// is not given.
+    #[serde(default)]
+    pub dtemp: f64,
+    /// The nominal temperature of its model (degrees C), when it has one
+    /// that says so.
+    #[serde(default)]
+    pub tnom: Option<f64>,
+    /// `noisy=0` (or `noise=0`): a resistor without thermal noise.
+    #[serde(default)]
+    pub noiseless: bool,
+    /// `ac=`: the resistance in the small-signal analyses (ohm).
+    #[serde(default)]
+    pub ac: Option<f64>,
+}
+
+impl Passive {
+    /// The temperature of the element (degrees C) and the factor its value
+    /// carries there, in a circuit at `temp` with the nominal temperature
+    /// `tnom`; `tc1` and `tc2` are the coefficients of the element's kind.
+    pub fn at(&self, temp: f64, tnom: f64, tc1: f64, tc2: f64) -> (f64, f64) {
+        let t = self.temp.unwrap_or(temp + self.dtemp);
+        let dt = t - self.tnom.unwrap_or(tnom);
+        let (tc1, tc2) = (tc1 + self.tc1, tc2 + self.tc2);
+        (t, self.tce.map_or(1.0 + tc1 * dt + tc2 * dt * dt, |tce| 1.01f64.powf(tce * dt)))
+    }
+}
 
 impl SwitchModel {
     pub fn from_params(p: &HashMap<String, f64>) -> SwitchModel {
@@ -682,6 +734,11 @@ pub enum Kind {
 pub struct Device {
     pub name: String,
     pub kind: Kind,
+    /// What the line of a resistor, capacitor or inductor says beyond its
+    /// value. A behavioural current source that has it is a resistor
+    /// written as a formula of voltages or currents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive: Option<Passive>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -820,7 +877,7 @@ impl Circuit {
         self.device_names.find(&self.devices, |d| &d.name, &name.to_ascii_lowercase())
     }
     pub fn add(&mut self, name: &str, kind: Kind) -> usize {
-        self.devices.push(Device { name: name.to_ascii_lowercase(), kind });
+        self.devices.push(Device { name: name.to_ascii_lowercase(), kind, passive: None });
         self.device_names.follow(&self.devices, |d| &d.name);
         self.devices.len() - 1
     }

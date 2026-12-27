@@ -22,9 +22,9 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 
 | Element | Form |
 |---|---|
-| Resistor | `Rname n1 n2 value [tc1=..] [tc2=..]`; the value may be a formula of voltages and currents of the circuit (`r = '1k * (1 + 0.1 * v(a, b))'`) |
-| Capacitor | `Cname n1 n2 value [ic=..] [tc1=..] [tc2=..]`, or from its geometry and a model: `Cname n1 n2 model l=.. w=.. [m=..]` with `.model name c (cj=.. cjsw=..)` (area times `cj`, perimeter times `cjsw`) |
-| Inductor | `Lname n1 n2 value [ic=..]` |
+| Resistor | `Rname n1 n2 value [parameters]`; the value may be a formula of voltages and currents of the circuit (`r = '1k * (1 + 0.1 * v(a, b))'`); or from its geometry and a model: `Rname n1 n2 model l=.. w=..` with `.model name r (rsh=..)` ([parameters](#resistors-capacitors-and-inductors)) |
+| Capacitor | `Cname n1 n2 value [ic=..] [parameters]`, or from its geometry and a model: `Cname n1 n2 model l=.. w=..` with `.model name c (cj=.. cjsw=..)` (area times `cj`, perimeter times `cjsw`) |
+| Inductor | `Lname n1 n2 value [ic=..] [parameters]` |
 | Coupling | `Kname L1 L2 k` |
 | Voltage source | `Vname n+ n- [dc] value [ac mag [phase]] [waveform] [portnum N [z0 R]]` (with `portnum`: an RF port, the source behind `z0`) |
 | Current source | `Iname n+ n- ...` (current flows from n+ through the source to n-) |
@@ -47,6 +47,29 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 
 Waveforms: `pulse(v1 v2 td tr tf pw per)`, `sin(vo va freq td theta phase)`,
 `pwl(t1 v1 t2 v2 ...)`, `exp(v1 v2 td1 tau1 td2 tau2)`.
+
+A `name=value` on the line of a resistor, capacitor, inductor, diode,
+bipolar transistor or MOSFET that the element does not use is reported in
+`ckt.warnings` by its name; it is not dropped silently.
+
+### Resistors, capacitors and inductors
+
+| Parameter | On | Meaning |
+|---|---|---|
+| `tc1`, `tc2` | R, C, L | temperature coefficients: the value carries `1 + tc1 dT + tc2 dT^2`, with `dT` the temperature of the element less the nominal temperature |
+| `tc=first[, second]` | R | the same two coefficients in one parameter |
+| `tce` | R | exponential coefficient (per cent per kelvin): the value carries `1.01^(tce dT)` instead of the polynomial |
+| `m` | R, C, L | parallel copies: `r / m`, `c m`, `l / m` |
+| `scale` | R, C, L | a factor on the value: `r scale`, `c scale`, `l scale` |
+| `temp`, `dtemp` | R, C, L | the element's own temperature (degrees C), or its temperature above the circuit's; the value and the thermal noise of a resistor follow it |
+| `noisy=0` (or `noise=0`) | R | a resistor without thermal noise |
+| `ac` | R | the resistance in `.ac`, `.noise` and the other small-signal analyses about an operating point; the noise current keeps the density of the resistance of the operating point, as in ngspice |
+| `l`, `w` | R, C | length and width for a [resistor model](../reference/models.md#resistor-model-name-r-) or a [capacitor model](../reference/models.md#capacitor-model-name-c-) |
+
+These follow ngspice. A resistor written as a formula takes the same
+parameters except `ac`, and makes the thermal noise of the conductance it
+has at the operating point, `4 k T / R(v)` (in ngspice such a resistor is
+noiseless).
 
 ### Optical diode input
 

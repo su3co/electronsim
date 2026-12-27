@@ -227,6 +227,28 @@ multiplier `m` of the device.
 | `narrow`, `short` | what etching takes from the width and the length (m) | 0 |
 | `cap` | the capacitance itself, instead of the geometry (F) | none |
 | `tc1`, `tc2` | temperature coefficients (1/K, 1/K^2) | 0 |
+| `tnom` | temperature at which the values hold (degrees C) | that of the circuit |
+
+## Resistor: `.model name r (...)`
+
+The semiconductor resistor of SPICE. For `Rname n1 n2 model l=.. w=..` the
+resistance is `rsh (l - 2 short) / (w - 2 narrow)`, times the `scale` and
+divided by the multiplier `m` of the device (ngspice's code and HSPICE take
+the lost dimension off both ends, as here; ngspice's manual prints it once).
+A value on the line (`Rname n1 n2 model 2k`, in either order) is used
+instead of the geometry, with the temperature coefficients of the model.
+
+| Parameter | Meaning | Default |
+|---|---|---|
+| `rsh` | sheet resistance (ohm per square) | 0 |
+| `defw` | width of a device that gives none (m) | 10 um |
+| `narrow` (or `dw`), `short` (or `dlr`) | what etching takes from each side of the width and each end of the length (m) | 0 |
+| `r` (or `res`) | the resistance of a device that gives neither a value nor a length (ohm) | none |
+| `tc1`, `tc2`, `tce` | temperature coefficients, as on the [resistor's line](../guide/netlists.md#resistors-capacitors-and-inductors), which has the last word | 0 |
+| `tnom` | temperature at which the values hold (degrees C) | that of the circuit |
+
+Read but not modelled: `kf`, `af`, `lf`, `wf`, `ef` (the flicker noise of
+the resistor) and `bv_max` (a netlist that sets them gets a warning).
 
 ## Switch: `.model name sw (...)`
 
