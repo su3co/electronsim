@@ -608,7 +608,7 @@ def test_cold_white_noise_uses_the_measured_suppression_and_chord_resistance():
             thermal=4*1.380649e-23*t
             assert eq["white_drain_noise"]==pytest.approx(thermal*eq["did_dv"][0],rel=1e-12,abs=0)
             denom=2*1.602176634e-19*abs(op["id"])+thermal*op["did_dv"][0]**2*.1/abs(op["id"])
-            assert op["white_drain_noise"]/denom==pytest.approx(factor,rel=1e-12)
+            assert op["white_drain_noise"]/denom==pytest.approx(factor,rel=1e-12,abs=0)
             assert reverse["white_drain_noise"]==pytest.approx(op["white_drain_noise"],rel=1e-12,abs=0)
 
 
@@ -624,7 +624,7 @@ def test_measured_flicker_transfers_the_input_referred_ratio_at_matched_inversio
             op=device.evaluate_ekv(card,t,bias)[0]
             x=abs(op["id"]/op["did_dv"][1])
             ratio=flat*((1+cold*x)/(1+warm*x))**2
-            assert coefficient(op)/coefficient(rt)==pytest.approx(ratio**((300-t)/295.8),rel=1e-12)
+            assert coefficient(op)/coefficient(rt)==pytest.approx(ratio**((300-t)/295.8),rel=1e-12,abs=0)
 
 
 def test_halving_the_mosfet_mesh_preserves_the_contacts_and_doubles_the_interval_counts():
@@ -1527,7 +1527,7 @@ def test_rectangular_implants_and_contacts_reproduce_a_doped_bar():
     table = dict(x=[0, width], y=[0, length], values=[3e16]*4)
     regions = [dict(rectangle, donors=2e16), dict(rectangle, donors=table, add=True)]
     current = device.regions(300, [{"a": .01}], physics=TEXTBOOK, regions=regions, **spec).current("a")[0]
-    assert current == pytest.approx(Q * 400 * 5e16 * .01 * width**2 / length, rel=1e-9)
+    assert current == pytest.approx(Q * 400 * 5e16 * .01 * width**2 / length, rel=1e-9, abs=0)
     gaussian = dict(peak=1e17, center_y=0, depth=length, window=[0, width], straggle=width)
     donors = [v for y in spec["y"] for v in [1e17 * math.exp(-(y/length)**2)]*2]
     for profile in (gaussian, dict(x=spec["x"], y=spec["y"], values=donors)):
@@ -1690,7 +1690,7 @@ def test_ten_bit_camera_uses_its_converter_step_in_the_noise_budget():
     assert np.all(np.diff(c.wavelength) > 0) and len(c.qe) == len(c.wavelength)
     assert c.qe[np.argmax(c.qe)] > c.qe[-1]
     budget = noise_budget(c, pdk=False, steps=256, points=4)
-    assert budget["variance"]["cds"]["adc"] == pytest.approx(1/(12*1024**2))
+    assert budget["variance"]["cds"]["adc"] == pytest.approx(1/(12*1024**2), abs=0)
 
 
 def test_converter_span_gain_and_pedestal_change_the_code_step_and_nothing_else():
@@ -1716,7 +1716,7 @@ def test_converter_span_gain_and_pedestal_change_the_code_step_and_nothing_else(
     other = noise_budget(replace(c, adc_span=.5, analog_gain=2., bits=12), pdk=False, steps=256, points=4)
     assert other["gain"] == base["gain"]
     for name, variance in base["variance"]["cds"].items():
-        assert other["variance"]["cds"][name] == (pytest.approx((.25/4096)**2/12) if name == "adc" else variance)
+        assert other["variance"]["cds"][name] == (pytest.approx((.25/4096)**2/12, abs=0) if name == "adc" else variance)
     # Gain and span in the same ratio leave every code where it was.
     np.testing.assert_array_equal(convert(replace(c, adc_span=4., analog_gain=4.), v, d), earlier)
     for bad in [dict(adc_span=0.), dict(analog_gain=-1.), dict(adc_span=np.inf), dict(pedestal=1024.), dict(pedestal=-1.)]:
@@ -1735,7 +1735,7 @@ def test_converter_range_matched_to_the_simulated_full_well():
     matched = replace(c, adc_span=full_well_span(c, .05, **opts))
     # A full packet reads 1/1.05 of the 1,008 codes above the pedestal.
     assert swing/matched.step == pytest.approx(1008/1.05, rel=1e-12)
-    assert full_well_span(replace(c, analog_gain=3.), .05, **opts) == pytest.approx(3*matched.adc_span, rel=1e-12)
+    assert full_well_span(replace(c, analog_gain=3.), .05, **opts) == pytest.approx(3*matched.adc_span, rel=1e-12, abs=0)
     gain = column_gain(c, **opts)[0]
     record = pixel.camera_record(c, full_well_margin=.05, **opts)
     assert record["pedestal"] == 16. and record["bits"] == 10

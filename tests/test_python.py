@@ -662,7 +662,7 @@ Eamp out 0 0 neg 1meg
     assert abs(gain["v(out)@0"][0]) == pytest.approx(.3183,rel=.01)
     for band in (-2,0,2):
         adj = c.ptf("out","lin",1,1e4,1e4,2,band)
-        assert adj["v1"][0] == pytest.approx(gain[f"v(out)@{band}"][0],rel=1e-9)
+        assert adj["v1"][0] == pytest.approx(gain[f"v(out)@{band}"][0],rel=1e-9,abs=0)
     assert c.pac("v1","lin",1,1e4,1e4,0)["v(out)@0"][0] == gain["v(out)@0"][0]
 
 
@@ -744,7 +744,7 @@ def test_transient_variance_matches_each_resistor_in_a_differential_rc_sample():
         thermal = 1.380649e-23 * 300 / capacitance * (-np.expm1(-2*stop/tau))
         assert r[f"white({name}:thermal)"][0] == pytest.approx(thermal, rel=.01)
         assert r[f"flicker({name}:thermal)"][0] == 0
-    assert r.meta["variance"] == pytest.approx(sum(r[s][0] for s in r.names))
+    assert r.meta["variance"] == pytest.approx(sum(r[s][0] for s in r.names),abs=0)
 
 
 def test_linear_transient_and_its_adjoint_use_the_same_white_noise_draws():
