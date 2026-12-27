@@ -427,12 +427,25 @@ impl Simulation {
         let rate = (1.0+2.0*ratio)/((1.0+ratio)*h);
         let memory = ratio*ratio/(1.0+2.0*ratio);
         let bdf = Bdf { old, older:older.unwrap_or(old), rate, memory };
-        if !warm {self.state.clone_from(&old.state);}
+        if !warm {
+            self.state.clone_from(&old.state);
+            if let Some(previous)=older.filter(|_|!self.controls.waveform.is_empty()) {
+                // Continue the accepted potential slopes within this hold.
+                // The history is reset at every change of waveform segment.
+                let predict_ratio=ratio.min(2.);
+                let predict=|u:&mut [f64],last:&[f64]| {
+                    for (x,p) in u.iter_mut().zip(last) {*x+=predict_ratio*(*x-p);}
+                };
+                predict(&mut self.state.psi,&previous.state.psi);
+                for c in 0..2 {predict(&mut self.state.phi[c],&previous.state.phi[c]);}
+            }
+        }
         self.bias.clone_from_slice(bias);
         self.hold_contacts();
         if !warm && !self.log_pairs.is_empty() {self.seed_light_step(old,h);}
 
         let mut polished = false;
+        let mut last_update=0.;
         for _ in 0..self.controls.max_iterations.min(80) {
             let mut pop = self.populations();
             let (_,mut scales) = self.coupled_equations(false,None);
@@ -459,6 +472,7 @@ impl Simulation {
                 return Err(error);
             }
             let max = residual.iter().fold(0.0f64, |a,v| a.max(v.abs()));
+            last_update=max;
             // The terminal flux at a conducting reservoir can be more sensitive
             // to roundoff than the internal potentials. Resolve its last update.
             if max < self.controls.tolerance*self.material.vt && (polished || max==0.) {
@@ -474,6 +488,15 @@ impl Simulation {
                     change = change.max((d(0)-d(c+1)).abs()*slope.exp());
                 }
             }
+            if change>3. && !self.controls.waveform.is_empty() {
+                // A depleted minority population can need a huge formal
+                // Fermi-voltage update. Apply its density ratio locally,
+                // as for DC, without reducing every other node's update.
+                let potential=self.psi_index.iter().filter_map(|&j|residual.get(j)).fold(0.0f64,|a,v|a.max(v.abs()));
+                let base=self.state.clone();
+                self.apply(&base,&residual,(3.*self.material.vt/potential).min(1.));
+                continue;
+            }
             let step = (3.0/change).min(1.0);
             for (i,col) in self.columns.iter().enumerate() {
                 if let Some(v) = residual.get(col[0]) { self.state.psi[i] += step*v; }
@@ -482,7 +505,7 @@ impl Simulation {
                 }
             }
         }
-        bail!("transient Newton iteration did not converge")
+        bail!("transient Newton iteration did not converge (last update {last_update:e} V)")
     }
 
     fn store_charge(&self, b:Bdf, scales:&[Vec<f64>;2], pop:&mut Populations, ac:&mut SmallSignal, r:&mut [f64]) {
@@ -671,21 +694,26 @@ impl Simulation {
             // At a later event the earliest representable output is one ulp away.
             h = h.max(time.next_up()-time);
             let mut retries = 0;
+            let mut first_order=false;
             while time < end {
                 if let Some(s)=light.and_then(|l|l.sine.as_ref()) {h=h.min(1./(32.*s.frequency));}
                 h = h.min(end-time);
                 ensure!(time+h>time,"transient step is below floating-point resolution at {time} s");
+                let mut solved=false;
+                let history=if first_order {None} else {older.as_ref()};
+                let half_history=if first_order {None} else {Some(&old)};
                 let attempt = (|| -> Result<_> {
                     if let Some(l)=light {sim.log_light=l.scale(plateau,time+h).ln();}
                     let end_voltage=ramp.then(||at_time(time+h));
                     let mid_voltage=ramp.then(||at_time(time+h/2.));
                     let end_bias=end_voltage.as_deref().unwrap_or(bias);
                     let mid_bias=mid_voltage.as_deref().unwrap_or(bias);
-                    let full = sim.terminal_step(&mut solver,&old,older.as_ref(),h,end_bias,&free,&released)?;
+                    let full = sim.terminal_step(&mut solver,&old,history,h,end_bias,&free,&released)?;
                     if let Some(l)=light {sim.log_light=l.scale(plateau,time+h/2.).ln();}
-                    let (half,_) = sim.terminal_step(&mut solver,&old,older.as_ref(),h/2.,mid_bias,&free,&released)?;
+                    let (half,_) = sim.terminal_step(&mut solver,&old,history,h/2.,mid_bias,&free,&released)?;
                     if let Some(l)=light {sim.log_light=l.scale(plateau,time+h).ln();}
-                    let (fine,_) = sim.terminal_step(&mut solver,&half,Some(&old),h/2.,end_bias,&free,&released)?;
+                    let (fine,_) = sim.terminal_step(&mut solver,&half,half_history,h/2.,end_bias,&free,&released)?;
+                    solved=true;
                     let a = &full.0.state;
                     let b = &fine.state;
                     let error = a.psi.iter().zip(&b.psi).chain(a.phi.iter().flatten().zip(b.phi.iter().flatten()))
@@ -705,13 +733,24 @@ impl Simulation {
                         // Round the proposed growth so roundoff in equivalent meshes
                         // does not drift into different output times. Each trial still
                         // passes the original unrounded voltage-error test.
-                        let growth=(0.9*(controls.tolerance/error).cbrt()).clamp(0.6,2.0);
+                        let factor=controls.tolerance/error;
+                        let growth=(0.9*if first_order {factor.sqrt()} else {factor.cbrt()}).clamp(0.6,2.0);
+                        first_order=false;
                         h *= (growth*1024.).round()/1024.;
                     }
                     Err(e) => {
                         if sim.trace_steps {eprintln!("rejected transient step at {time:.8e} s, h={h:.4e} s: {e}");}
-                        h *= 0.5;
                         solver.profile.rejected_steps+=1;
+                        // BDF2 can extrapolate a rapidly disappearing carrier
+                        // population below zero. Retry the same interval by
+                        // backward Euler and still require step doubling to
+                        // meet the original error tolerance.
+                        if !solved && !first_order && older.is_some() && !free.is_empty() && hold.is_some() {
+                            first_order=true;
+                            continue;
+                        }
+                        first_order=false;
+                        h *= 0.5;
                         retries += 1;
                         if retries>60 || time+h==time { return Err(e.context(format!("transient at {time} s"))); }
                     }
