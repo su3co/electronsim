@@ -7,6 +7,7 @@ pub mod analysis;
 pub mod batch;
 pub mod behav;
 mod block;
+mod line;
 pub mod circuit;
 pub mod characterize;
 pub mod dual;

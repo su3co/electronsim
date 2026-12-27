@@ -17,6 +17,8 @@
 //! stays passive in time.
 
 use crate::delayed::Delayed;
+use crate::line::Line;
+use crate::circuit::BOLTZMANN;
 use crate::sparse::Pattern;
 use crate::touchstone::Network;
 use num_complex::Complex64;
@@ -31,6 +33,8 @@ pub(crate) enum Law {
     /// A table over frequency and the model fitted to it. `rest`: what the table differs by from a model
     /// with delays.
     Table { net: Network, model: Arc<Delayed>, rest: OnceLock<Vec<Vec<C>>> },
+    /// A uniform line at a temperature (kelvin). Its time-domain model is made when a transient analysis asks.
+    Line { line: Line, kelvin: f64, model: OnceLock<Arc<Delayed>> },
 }
 
 impl Law {
@@ -44,6 +48,7 @@ impl Law {
     /// the model that runs in a straight line from point to point.
     pub(crate) fn at(&self, omega: f64) -> Vec<C> {
         match self {
+            Law::Line { line, .. } => line.at(omega),
             Law::Table { net, model, rest } => {
                 let f = omega / (2.0 * std::f64::consts::PI);
                 let k = net.freqs.len();
@@ -75,6 +80,7 @@ impl Law {
     fn dc(&self) -> Vec<f64> {
         match self {
             Law::Table { model, .. } => model.dc(),
+            Law::Line { line, .. } => line.at(0.0).iter().map(|v| v.re).collect(),
         }
     }
 
@@ -82,19 +88,38 @@ impl Law {
     fn model(&self) -> Arc<Delayed> {
         match self {
             Law::Table { model, .. } => model.clone(),
+            Law::Line { line, model, .. } => model.get_or_init(|| line.model()).clone(),
         }
     }
 
-    /// The correlation of what the noise of the block adds to its equations at `f` hertz (row-major, V^2/Hz).
-    pub(crate) fn noise(&self, f: f64) -> Option<Vec<C>> {
+    fn has_delay(&self) -> bool {
         match self {
-            Law::Table { net, .. } => net.noise_waves(f, &self.at(2.0 * std::f64::consts::PI * f)).map(|w| w.to_vec()),
+            Law::Table { model, .. } => model.has_delay(),
+            Law::Line { line, .. } => line.has_delay(),
+        }
+    }
+
+    /// The correlation of what the noise of the block adds to its equations at `f` hertz (row-major, in the units
+    /// of the waves squared per hertz), and what the noise is.
+    pub(crate) fn noise(&self, f: f64) -> Option<(&'static str, Vec<C>)> {
+        let s = self.at(2.0 * std::f64::consts::PI * f);
+        match self {
+            Law::Table { net, .. } => net.noise_waves(f, &s).map(|w| ("noise", w.to_vec())),
+            // the thermal noise of a passive network at one temperature: 4 k T (1 - S S^H) for waves whose squares
+            // are powers (Bosma, Philips Res. Rep. Suppl. 10, 1967)
+            Law::Line { kelvin, .. } => {
+                let n = s.len().isqrt();
+                Some(("thermal", (0..n * n).map(|e| (e / n, e % n)).map(|(i, j)| {
+                    let through: C = (0..n).map(|k| s[i * n + k] * s[j * n + k].conj()).sum();
+                    4.0 * BOLTZMANN * kelvin * (if i == j { 1.0 } else { 0.0 } - through)
+                }).collect()))
+            }
         }
     }
 }
 
 /// `exp(z)`, `(exp(z) - 1) / z` and `(exp(z) - 1 - z) / z^2`.
-fn exponentials(z: C) -> [C; 3] {
+pub(crate) fn exponentials(z: C) -> [C; 3] {
     if z.norm_sqr() < 1.0 {
         let mut p2 = ZERO;
         for k in (2..20).rev() {
@@ -127,6 +152,8 @@ struct Filter {
 struct Run {
     model: Arc<Delayed>,
     longest: f64,
+    /// The ports and the delays after which a corner of the wave that enters there can be seen elsewhere.
+    fronts: Vec<(usize, f64)>,
     filters: Vec<Filter>,
     /// The accepted time points, and the waves that entered there (`n` per time point).
     times: Vec<f64>,
@@ -174,7 +201,7 @@ impl Block {
 
     /// Whether a wave takes longer than no time from one port to another.
     pub(crate) fn has_delay(&self) -> bool {
-        self.law.model().has_delay()
+        self.law.has_delay()
     }
 
     /// The equations for the scattering matrix `s`: the entries go to `add`.
@@ -249,13 +276,7 @@ impl Block {
         if m >= 4 && run.longest > 0.0 {
             for j in 0..n {
                 if corner([4, 3, 2, 1].map(|k| (run.times[m - k], run.waves[(m - k) * n + j]))) {
-                    let mut asked = 0.0;
-                    for p in run.model.parts.iter().filter(|p| p.from == j) {
-                        if p.delay > 0.0 && p.delay != asked {
-                            asked = p.delay;
-                            ask(run.times[m - 2] + p.delay);
-                        }
-                    }
+                    run.fronts.iter().filter(|(from, _)| *from == j).for_each(|(_, delay)| ask(run.times[m - 2] + delay));
                 }
             }
         }
@@ -277,7 +298,11 @@ impl Run {
         }).collect();
         let n = model.n;
         let longest = model.parts.iter().map(|p| p.delay).fold(0.0, f64::max);
-        Run { model, longest, filters, times: vec![time], waves: a, span: (f64::NAN, f64::NAN), s: vec![0.0; n * n], c: vec![0.0; n] }
+        // (an echo of less than a hundredth of the wave needs no time point of its own)
+        let mut fronts: Vec<(usize, f64)> = model.parts.iter().filter(|p| p.delay > 0.0 && p.front() > 1e-2).map(|p| (p.from, p.delay)).collect();
+        fronts.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        fronts.dedup();
+        Run { model, longest, fronts, filters, times: vec![time], waves: a, span: (f64::NAN, f64::NAN), s: vec![0.0; n * n], c: vec![0.0; n] }
     }
 
     /// The wave into port `j` at `t`, up to the last time point.

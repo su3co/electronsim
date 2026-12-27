@@ -293,6 +293,8 @@
 
 - The states of a Touchstone block are no longer unknowns of the circuit: the signals `v(yname#x1_1)` are gone from the tables.
 
+- New: the lossy transmission line of SPICE, `O` with a `.model name ltra` (`r`, `l`, `g`, `c` per length and `len`), and `Y` with a `txl` model for the same line in ngspice's other notation. It takes lines with any losses, lines without inductance and lines of `r` and `g`. The small-signal analyses, the operating point and the noise solve the telegraph equations; the transient analysis takes the delays out and convolves with decaying exponentials, which follows the exact answer to a step within 1e-3 over a hundred reflections. Before, both elements were refused. The words of the card that steer the convolution of SPICE have no effect; `ic=` is not used, with a warning.
+
 ## 0.1.2
 
 - The Windows wheel carries the Vulkan backend for frequency sweeps on a GPU

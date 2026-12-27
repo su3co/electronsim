@@ -216,6 +216,7 @@ impl Ctx {
             'c' => "a capacitor",
             'l' => "an inductor",
             't' => "a transmission line",
+            'o' => "a lossy line",
             'd' => "a diode",
             'q' => "a bipolar transistor",
             'm' => "a MOSFET",
@@ -1224,6 +1225,9 @@ fn model_pairs(toks: &[String], line: &str) -> Result<Vec<(String, String)>> {
     Ok(params)
 }
 
+/// Words on a model card of a lossy line (`ltra`) that steer how SPICE computes the convolution and the time step.
+const LTRA_CONTROL: [&str; 9] = ["ltra", "nocontrol", "steplimit", "nosteplimit", "lininterp", "quadinterp", "mixedinterp", "truncnr", "truncdontcut"];
+
 /// The circuit temperature that the lines ask for (`.temp`, `.options temp=`; the last one counts).
 /// (One that cannot be evaluated is reported when the line itself is read.)
 fn asked_temperature(lines: &[Line], scope: &Scope) -> Option<f64> {
@@ -1252,7 +1256,11 @@ fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
         bail!("{line}: .model needs a name and a type");
     }
     let pos = &toks[..3];
-    let mut params = model_pairs(&toks[3..], line)?;
+    let mut toks = toks[3..].to_vec();
+    if pos[2] == "ltra" {
+        toks.retain(|t| !LTRA_CONTROL.contains(&t.as_str()));
+    }
+    let mut params = model_pairs(&toks, line)?;
     let card = if pos[2]=="cryoekv" {
         let mut card = Card::default();
         if let Some(i) = params.iter().position(|(k,_)| k=="file") {
@@ -1655,6 +1663,21 @@ fn model_params(m: &RawModel, scope: &mut Scope, known: &[&str], ignored: &[&str
     Ok(p)
 }
 
+/// The values per length of a model card for uniform lines and its length: `ltra` (`len`), or `txl` (`length`).
+fn line_card(ctx: &mut Ctx, line: &str, name: &str, kinds: &[&str], scope: &mut Scope) -> Result<([f64; 4], Option<f64>)> {
+    let m = model(ctx, name, scope).ok_or_else(|| anyhow!("{line}: model {name:?} is not defined"))?;
+    if !kinds.contains(&m.kind.as_str()) {
+        bail!("{line}: model {name:?} is of the type {}; this element takes {}", m.kind, kinds.join(" or "));
+    }
+    // (`rel`, `abs`, `compactrel` and `compactabs` set how SPICE steps in time and shortens its convolution)
+    let known = ["r", "l", "g", "c", "len", "length", "rel", "abs", "compactrel", "compactabs"];
+    let known = if m.kind == "ltra" { &known[..] } else { &known[..6] };
+    let mut warnings = vec![];
+    let p = model_params(&m, scope, known, &[], name, &mut warnings)?;
+    ctx.circuit.warnings.extend(warnings);
+    Ok((["r", "l", "g", "c"].map(|k| p.get(k).copied().unwrap_or(0.0)), p.get("len").or(p.get("length")).copied()))
+}
+
 fn node(ctx: &mut Ctx, name: &str, prefix: &str, map: &HashMap<String, String>) -> Node {
     if let Some(actual) = map.get(name) {
         return ctx.circuit.node(actual);
@@ -1933,6 +1956,8 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
             if pos.len() < n { bail!("{line}: too few fields") } else { Ok(()) }
         };
         let kind = head.chars().next().unwrap();
+        // (what the element is called where a word on its line is not used)
+        let mut called = kind;
         'element: {
         match kind {
             'r' | 'c' | 'l' => {
@@ -2215,11 +2240,32 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 ctx.circuit.add(&name, Kind::Tline { p1: n[0], n1: n[1], p2: n[2], n2: n[3], z0: z0 / mult, td });
                 ignored.extend(pos.iter().skip(5).cloned());
             }
+            // Oname p1+ p1- p2+ p2- model     with  .model model ltra r= l= g= c= len=
+            // Yname p1 ref1 p2 ref2 model     with  .model model txl r= l= g= c= length=
+            'o' | 'y' if kind == 'o' || pos.get(5).and_then(|m| ctx.find_model(m)).is_some_and(|(_, m)| m.kind == "txl") => {
+                called = 'o';
+                need(6)?;
+                let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
+                let (par, mut len) = line_card(ctx, line, &pos[5], if kind == 'o' { &["ltra"] } else { &["txl"] }, scope)?;
+                if let Some(own) = if kind == 'y' { pair("len").or_else(|| pair("length")) } else { None } {
+                    len = Some(value(&own, scope)?);
+                }
+                let len = len.ok_or_else(|| anyhow!("{line}: the model {} has no length ({} = )", pos[5], if kind == 'o' { "len" } else { "length" }))?;
+                if len.is_nan() || len <= 0.0 || par.iter().any(|x| x.is_nan() || *x < 0.0) {
+                    bail!("{line}: the length of a line must be positive, and r, l, g and c not negative");
+                }
+                // (m lines side by side)
+                let [r, l, g, c] = [par[0] / mult, par[1] / mult, par[2] * mult, par[3] * mult].map(|x| vec![x]);
+                crate::line::Line::new(1, &[r[0] * len], &[l[0] * len], &[g[0] * len], &[c[0] * len]).with_context(|| line.to_string())?;
+                ctx.circuit.add(&name, Kind::Line { ports: vec![(n[0], n[1]), (n[2], n[3])], r, l, g, c, len });
+                // (the numbers of ic= after the first are words of the line)
+                ignored.extend(pos.iter().skip(6).filter(|_| !pairs.iter().any(|(k, _)| k == "ic")).cloned());
+            }
             'y' => {
                 // YLIN name p1 n1 p2 n2 ... model      with  .model model LIN TSTONEFILE="file.s2p"
                 // YLIN name p1 n1 p2 n2 ... file="file.s2p"
                 if !head.starts_with("ylin") {
-                    bail!("{line}: of the Y elements, YLIN (a linear N-port given by a Touchstone file) is supported");
+                    bail!("{line}: of the Y elements, YLIN (a linear N-port given by a Touchstone file) and a line with a txl model are supported");
                 }
                 if mult != 1.0 {
                     bail!("{line}: an S-parameter block inside a subcircuit instance with m = {mult} is not supported (the instance cannot be taken {mult} times in parallel)");
@@ -2752,15 +2798,15 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 let kind = compiled_device(ctx, scope, module, &model_name, &m, DeviceLine { text: line, first: &[], used: &[], pairs: &pairs, nodes, lengths: &[], areas: &[], unit: 1.0, parallel: mult, strict: true })?;
                 ctx.circuit.add(&name, kind);
             }
-            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q J Z M S W X, and N for a model of an OSDI library)"),
+            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T O Y D Q J Z M S W X, and N for a model of an OSDI library)"),
         }
         }
         // what the line holds and the element does not take
         for ((k, _), _) in pairs.iter().zip(asked.borrow().iter()).filter(|(_, asked)| !**asked) {
-            ctx.not_used(kind, k, &name, true);
+            ctx.not_used(called, k, &name, true);
         }
         for word in &ignored {
-            ctx.not_used(kind, word, &name, false);
+            ctx.not_used(called, word, &name, false);
         }
     }
     ctx.take_notes(scope);

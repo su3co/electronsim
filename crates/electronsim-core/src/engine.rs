@@ -11,10 +11,11 @@
 use crate::behav::{BVar, Program};
 use crate::block::{Block, Law, corner};
 use crate::circuit::*;
+use crate::line::Line;
 use crate::models::*;
 use crate::osdi;
 use crate::sparse::{Pattern, Solver};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use num_complex::Complex64;
 use rayon::prelude::*;
 
@@ -435,7 +436,7 @@ impl Engine {
                     extra[di].push(add(format!("i({}#1)", d.name), false));
                     extra[di].push(add(format!("i({}#2)", d.name), false));
                 }
-                Kind::Nport { ports, .. } => {
+                Kind::Nport { ports, .. } | Kind::Line { ports, .. } => {
                     for k in 0..ports.len() {
                         extra[di].push(add(format!("i({}#{})", d.name, k + 1), false));
                     }
@@ -724,6 +725,13 @@ impl Engine {
                         slot(&mut pat, b2, b1),
                     ];
                     Elem::Tline { ports: [p1, n1, p2, n2], b1: b1 as usize, b2: b2 as usize, s, z0: *z0, td: *td, hist: vec![], w: [0.0; 2] }
+                }
+                Kind::Line { ports, r, l, g, c, len } => {
+                    let whole = |m: &[f64]| m.iter().map(|x| x * len).collect::<Vec<f64>>();
+                    let line = Line::new(ports.len() / 2, &whole(r), &whole(l), &whole(g), &whole(c)).with_context(|| d.name.clone())?;
+                    let (u, w) = line.waves();
+                    let ports = ports.iter().map(|(p, n)| (idx(*p), idx(*n))).collect();
+                    Elem::Block(Box::new(Block::new(&mut pat, slot, ports, &extra[di], u, w, Law::Line { line, kelvin: temp + 273.15, model: Default::default() })))
                 }
                 Kind::Nport { ports, net, model } => {
                     // a = v + z0 i
@@ -1690,9 +1698,13 @@ impl Engine {
         })
     }
 
-    /// Whether there is an ideal line, whose waves the transient noise does not carry.
+    /// Whether there is a line, whose waves the transient noise does not carry.
     pub(crate) fn has_lines(&self) -> bool {
-        self.elems.iter().any(|e| matches!(e, Elem::Tline { .. }))
+        self.elems.iter().any(|e| match e {
+            Elem::Tline { .. } => true,
+            Elem::Block(b) => matches!(b.law, Law::Line { .. }),
+            _ => false,
+        })
     }
 
     /// Whether the small-signal equations of an element are not of the form `G + j w C`.
@@ -1701,12 +1713,12 @@ impl Engine {
     }
 
     /// The noise of the blocks that have a noise of their own, at the
-    /// frequency `f`: the block, the rows of its equations and the
-    /// correlation of what the noise adds to them.
-    pub(crate) fn block_noise(&self, f: f64) -> Vec<(&str, &[usize], Vec<Complex64>)> {
+    /// frequency `f`: the block and what its noise is, the rows of its
+    /// equations and the correlation of what the noise adds to them.
+    pub(crate) fn block_noise(&self, f: f64) -> Vec<([&str; 2], &[usize], Vec<Complex64>)> {
         let names = self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).map(|d| d.name.as_str());
         self.elems.iter().zip(names).filter_map(|(e, name)| match e {
-            Elem::Block(b) => b.law.noise(f).map(|w| (name, &b.currents[..], w)),
+            Elem::Block(b) => b.law.noise(f).map(|(kind, w)| ([name, kind], &b.currents[..], w)),
             _ => None,
         }).collect()
     }

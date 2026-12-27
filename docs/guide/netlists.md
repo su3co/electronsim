@@ -79,6 +79,7 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Polynomial source | `Ename n+ n- poly(n) nc1+ nc1- ... p0 p1 ...`, the same for `G`; `Fname n+ n- poly(n) V1 ... p0 p1 ...`, the same for `H` |
 | Tabulated source | `Ename n+ n- table {expr} = (x1, y1) (x2, y2) ...`, the same for `G` |
 | Transmission line | `Tname p1+ p1- p2+ p2- z0=.. td=..` (or `f=.. nl=..`: `nl` wavelengths at `f`) |
+| Lossy line | `Oname p1+ p1- p2+ p2- model` with `.model name ltra r=.. l=.. g=.. c=.. len=..`; also `Yname p1+ p1- p2+ p2- model [len=..]` with `.model name txl r=.. l=.. g=.. c=.. length=..` |
 | S-parameter block | `YLINname p1+ p1- p2+ p2- ... file="network.s2p"` (or a model: `.model name lin tstonefile="..."`) |
 | Subcircuit instance | `Xname n1 n2 ... subckt [param=value ...]` |
 | Compiled model | `Nname n1 n2 ... model [param=value ...]`: a device of a model whose type is a module of an OSDI library ([compact models](compact-models.md)) |
@@ -182,12 +183,44 @@ itself a formula of voltages or currents (`C1 a b c = '...v(a, b)...'`) is
 not read: give the charge. Time derivatives and integrals inside a formula
 (`ddt`, `idt`) are not supported.
 
-### Transmission lines and S-parameter blocks
+### Transmission lines
 
 `T` is an ideal (lossless) line: a delay and a characteristic impedance. A
 corner of a wave that enters one end gets a time point where it arrives at
 the other, so edges stay sharp over many reflections; a time step much
 longer than the delay turns the line into a wire.
+
+`O` is a line with losses, as in SPICE: resistance, inductance, conductance
+and capacitance per length, and the length (`.model name ltra`; what is left
+out is zero). It takes any losses with `l` and `c`, a line without inductance
+(`r` and `c`, with or without `g`: an on-chip wire) and one of `r` and `g`
+alone; one conductor with `r` and `l` only is refused, as in ngspice. Units
+are those of the card: with `len` in metres the others are per metre. `Y`
+with a `txl` model is the same line in the notation of ngspice's other model.
+
+The small-signal analyses and the operating point solve the telegraph
+equations of the line, `.noise` includes the thermal noise of its losses
+(`onoise(o1:thermal)`, at the temperature of the circuit; ngspice has none),
+and `.sens` gives the derivatives with respect to `o1_r`, `o1_l`, `o1_g`,
+`o1_c` and `o1_len`. In time the line answers with an impulse after its delay
+and a tail behind it, which a dozen or more decaying exponentials follow to
+1e-6 (a line without inductance to 1e-5); the cost of a time step does not
+grow with the time simulated. A wave does not arrive before the delay, the
+corners of a wave get time points where they arrive, and the resistance at
+the end of a transient is the one of the operating point. The time step is
+the only setting: the words of the card that steer the convolution of SPICE
+(`rel`, `abs`, `compactrel`, `compactabs`, `steplimit`, `mixedinterp`, ...)
+are read and have no effect. `ic=` on the line is not used: a transient
+starts from the operating point, or with `uic` from a line at rest.
+
+The resistance is the same at all frequencies. The skin effect of a cable or
+of a board trace grows with the root of the frequency: give such a line as a
+Touchstone file.
+
+Poles and zeros, the periodic steady state by shooting and transient noise
+refuse a line by name; harmonic balance takes it.
+
+### S-parameter blocks
 
 `YLIN` puts a network given by a Touchstone file (`.s1p`, `.s2p`, ...) in a
 circuit: for example the S-parameters of a connector, a filter or a

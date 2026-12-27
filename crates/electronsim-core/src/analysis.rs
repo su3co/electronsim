@@ -788,7 +788,7 @@ impl Engine {
         };
         let mut solver = self.complex_solver();
         let mut r = NoiseResult { freqs: freqs.clone(), output: vec![], input: vec![], gain2: vec![], contributions: sources.iter().map(|s| (s.device.clone(), s.kind.clone(), vec![])).collect(), total_output: 0.0, total_input: 0.0 };
-        r.contributions.extend(self.block_noise(0.0).into_iter().map(|(name, ..)| (name.to_string(), "noise".to_string(), vec![])));
+        r.contributions.extend(self.block_noise(0.0).into_iter().map(|([name, kind], ..)| (name.to_string(), kind.to_string(), vec![])));
         let zero = Complex64::new(0.0, 0.0);
         for f in &freqs {
             let _ = self.load_ac(&op.x, 2.0 * std::f64::consts::PI * f, &mut solver);
@@ -863,7 +863,7 @@ impl Engine {
     /// poles and zeros is compared with the response of the circuit at
     /// points between the roots; the analysis is an error when they differ.
     pub fn pz(&mut self, out: usize, reference: usize, input: &str) -> Result<PzResult> {
-        if self.ckt.devices.iter().any(|d| matches!(d.kind, Kind::Tline { .. } | Kind::Nport { .. })) {
+        if self.ckt.devices.iter().any(|d| matches!(d.kind, Kind::Tline { .. } | Kind::Line { .. } | Kind::Nport { .. })) {
             bail!("a pole-zero analysis needs a circuit of lumped elements: a transmission line or an S-parameter block has no finite set of poles");
         }
         let op = self.op()?;
@@ -1706,6 +1706,11 @@ fn parameters(element: &mut Device, ac: bool) -> Vec<(String, &mut f64)> {
         Kind::Vccs { gm, .. } => vec![(String::new(), gm)],
         Kind::Ccvs { r, .. } => vec![(String::new(), r)],
         Kind::Tline { z0, td, .. } => vec![("_z0".into(), z0), ("_td".into(), td)],
+        // (of one conductor; zero stays zero)
+        Kind::Line { r, l, g, c, len, .. } if r.len() == 1 => {
+            let own = [("_r", &mut r[0]), ("_l", &mut l[0]), ("_g", &mut g[0]), ("_c", &mut c[0]), ("_len", len)];
+            own.into_iter().filter(|(_, x)| **x != 0.0).map(|(n, x)| (n.to_string(), x)).collect()
+        }
         Kind::Switch { model, .. } => named!(":", model, ron roff vt vh),
         Kind::CSwitch { model, .. } => {
             let mut v = named!(":", model, ron roff);
@@ -1758,7 +1763,7 @@ fn parameters(element: &mut Device, ac: bool) -> Vec<(String, &mut f64)> {
             }
             v
         }
-        Kind::CryoEkv { .. } | Kind::Behav { .. } | Kind::Nport { .. } => vec![],
+        Kind::CryoEkv { .. } | Kind::Behav { .. } | Kind::Line { .. } | Kind::Nport { .. } => vec![],
     };
     // what the line of a resistor, capacitor or inductor says beyond its value
     if let Some(own) = &mut element.passive {
@@ -1814,6 +1819,7 @@ fn element_alone(ckt: &Circuit, di: usize) -> (Circuit, usize) {
             Kind::Mosfet { d, g, s, b, .. } => [d, g, s, b].into_iter().for_each(&mut node),
             Kind::Tline { p1, n1, p2, n2, .. } => [p1, n1, p2, n2].into_iter().for_each(&mut node),
             Kind::Osdi(dev) => dev.nodes.iter_mut().for_each(&mut node),
+            Kind::Line { ports, .. } => ports.iter_mut().flat_map(|(p, n)| [p, n]).for_each(&mut node),
             // without parameters
             Kind::CryoEkv { .. } | Kind::Behav { .. } | Kind::Nport { .. } => kind = Kind::Resistor { a: 0, b: 0, r: 1.0, tc1: 0.0, tc2: 0.0 },
         }

@@ -66,6 +66,18 @@ pub struct Part {
     pub outputs: Vec<Output>,
 }
 
+impl Part {
+    /// The largest share of a wave that leaves soon after the delay: the gain at frequencies above its inverse.
+    pub(crate) fn front(&self) -> f64 {
+        let gain = |o: &Output, w: f64| {
+            let s = C::new(0.0, w);
+            let tail = |(p, r): (&Pole, &C)| if p.im == 0.0 { r / (s - p.re) } else { r / (s - C::new(p.re, p.im)) + r.conj() / (s - C::new(p.re, -p.im)) };
+            if w.is_infinite() { o.d.abs() } else { (self.poles.iter().zip(&o.residues).map(tail).sum::<C>() + o.d).norm() }
+        };
+        self.outputs.iter().flat_map(|o| [1.0, 3.0, 10.0, 30.0, 100.0, f64::INFINITY].map(|k| gain(o, k / self.delay.max(1e-300)))).fold(0.0, f64::max)
+    }
+}
+
 /// A linear network of `n` ports in the time domain.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Delayed {
@@ -189,7 +201,7 @@ fn matrix(terms: &[Term], n: usize, value: impl Fn(&Term) -> C) -> Vec<C> {
 }
 
 /// The largest singular value.
-fn norm(m: &[C], n: usize) -> f64 {
+pub(crate) fn norm(m: &[C], n: usize) -> f64 {
     match n {
         1 => m[0].norm(),
         2 => {
@@ -585,23 +597,24 @@ impl Data<'_> {
 
     /// Least squares hardly see a few points that miss the tolerance among many that are well within, such as the
     /// lowest ones of a line with skin effect, which starts with the root of the frequency. More weight to the
-    /// points in proportion to what they miss brings the largest deviation down (Lawson's iteration).
-    fn level(&self, mut m: Model, tol: f64) -> Model {
+    /// points in proportion to what they miss brings the largest deviation down (Lawson's iteration). Where that
+    /// does not reach the tolerance the least squares stand: the points may be off by the noise of the table.
+    fn level(&self, m: Model, tol: f64) -> Model {
         let mut weight = self.weight.to_vec();
         let mut last = m.clone();
         for _ in 0..6 {
-            if m.max <= tol || m.rms > 0.5 * tol {
+            if last.max <= tol {
+                return last;
+            }
+            if last.rms > 0.5 * tol {
                 break;
             }
             weight.iter_mut().zip(&last.rest).for_each(|(w, e)| *w *= (e.norm() / (0.5 * tol)).clamp(1.0, 10.0));
             let data = Data { w: self.w, s: self.s.clone(), h: self.h.clone(), weight: &weight };
             let Some(next) = data.model(&m.delays, last.poles.clone(), 3) else { break };
             last = next;
-            if last.max < m.max {
-                m = last.clone();
-            }
         }
-        m
+        if last.max <= tol { last } else { m }
     }
 
     /// The model with the order the data asks for: at least `least` states per delay, and more until the
