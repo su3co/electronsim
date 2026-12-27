@@ -221,7 +221,7 @@ def figures(sheet, power, area, absorptance=1., frequencies=None, amplifier=0.):
     """The figures of a detector drawn on `sheet`, which absorbs `power` watts and has the
     terminals `minus` (held at zero volts) and `plus` (open). `absorptance` is the absorbed share of
     the incident power; `amplifier` an input noise in V/√Hz added to the detector's own."""
-    span = np.logspace(-1, 5, 25) if frequencies is None else np.asarray(frequencies, dtype=float)
+    span = np.logspace(-1, 5, 13) if frequencies is None else np.asarray(frequencies, dtype=float)
     out = sheet.solve(frequencies=np.concatenate([[0.], span]))
     plus = out.terminals["plus"]
     voltage = plus["voltage"]
@@ -231,7 +231,7 @@ def figures(sheet, power, area, absorptance=1., frequencies=None, amplifier=0.):
     if frequencies is None and below.size and below[0] > 0:
         # refine between the two frequencies that bracket the fall by √2
         k = below[0]
-        fine = np.logspace(np.log10(span[k-1]), np.log10(span[k]), 12)
+        fine = np.logspace(np.log10(span[k-1]), np.log10(span[k]), 7)
         again = sheet.solve(frequencies=np.concatenate([[0.], fine]))
         lv = abs(again.response["plus"][1:])/abs(again.response["plus"][0])
         j = np.flatnonzero(lv < np.sqrt(.5))[0]
