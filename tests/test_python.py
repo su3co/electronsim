@@ -452,25 +452,63 @@ def test_shooting_a_relaxation_oscillation_takes_the_steps_of_a_transient():
     assert np.max(np.abs(r["v(x)"])) == pytest.approx(peak, rel=3e-4)
 
 
-def test_the_period_of_an_oscillator_does_not_depend_on_its_guess():
-    # The van der Pol oscillator at mu = 10, whose jumps need more than 64
-    # steps a period; the reference is a fourth-order Runge-Kutta
-    # integration, timed between its upward zero crossings.
-    def rate(y):
-        return np.array([y[1], 10*(1-y[0]**2)*y[1]-y[0]])
-    h, y, crossings = 1e-3, np.array([2., 0.]), []
-    for i in range(60000):
+def _runge_kutta_period(rate, y, h, cycles):
+    """The last period of y' = rate(y) between rising zero crossings of y[0], by the fourth-order Runge-Kutta method."""
+    crossings, i = [], 0
+    while len(crossings) <= cycles:
         a = rate(y); b = rate(y+h/2*a); c = rate(y+h/2*b); d = rate(y+h*c)
         new = y+h/6*(a+2*b+2*c+d)
         if y[0] < 0 <= new[0]:
             crossings.append(h*(i+y[0]/(y[0]-new[0])))
-        y = new
-    reference = crossings[-1]-crossings[-2]
+        y, i = new, i+1
+    return crossings[-1]-crossings[-2]
+
+
+def test_the_period_of_an_oscillator_does_not_depend_on_its_guess():
+    # The van der Pol oscillator at mu = 10, whose jumps need more than 64
+    # steps a period.
+    reference = _runge_kutta_period(lambda y: np.array([y[1], 10*(1-y[0]**2)*y[1]-y[0]]), np.array([2., 0.]), 1e-3, 2)
     c = es.Circuit("C1 x 0 1\nL1 x 0 1\nB1 x 0 i=10*(v(x)**3/3-v(x))\n.ic v(x)=1\n.options reltol=1e-5")
     runs = [c.pss(guess*reference, steps=64, tstab=100., oscillator=True) for guess in (.8, 1., 1.2)]
     assert all(r.meta["points"] > 64 for r in runs)
     assert all(r.period == pytest.approx(reference, rel=1e-3) for r in runs)
     assert max(r.period for r in runs)/min(r.period for r in runs)-1 < 1e-7
+
+
+@pytest.mark.parametrize("options, tolerance", [("", 2e-2), (".options reltol=1e-5\n", 1e-3)])
+def test_shooting_finds_the_cycle_of_a_long_ring(options, tolerance):
+    # 51 inverting stages v' = -v - tanh(5 v_previous) on 256 steps, five to
+    # a stage: the step control adds what the edges need.
+    n = 51
+    start = np.zeros(n)
+    start[0] = .1
+    reference = _runge_kutta_period(lambda v: -v-np.tanh(5*np.roll(v, 1)), start, .05, 3)
+    net = "".join(f"B{i} n{(i+1)%n} 0 i=v(n{(i+1)%n})+tanh(5*v(n{i}))\nC{i} n{i} 0 1\n" for i in range(n))
+    r = es.Circuit(net+".ic v(n0)=.1\n"+options).pss(75., steps=256, oscillator=True, phase="n0")
+    assert r.period == pytest.approx(reference, rel=tolerance)
+
+
+def test_shooting_an_astable_multivibrator_runs_on_from_a_poor_start():
+    # A comparator with the output +-10 V, half of it fed back, charges C
+    # through R from one threshold to the other: 2 R C ln 3 for the ideal
+    # one. With this comparator's gain of 1000, its output resistance of
+    # 100 ohm and its time constant of 0.1 us the period is 1.0028705 times
+    # that and the peak 4.96797 V, from the equations of x and n by
+    # SciPy's solve_ivp (Radau, rtol 1e-9, atol 1e-10).
+    r, c = 10e3, 100e-9
+    ideal = 2*r*c*np.log(3)
+    ckt = es.Circuit(f"""B1 0 x i=(10*tanh(1e3*(v(p)-v(n)))-v(x))/100
+C2 x 0 1n
+R3 x p 100k
+R4 p 0 100k
+R1 x n {r}
+C1 n 0 {c}
+.ic v(n)=-1
+.options reltol=1e-6
+""")
+    orbit = ckt.pss(ideal, steps=4096, oscillator=True, phase="n")
+    assert orbit.period == pytest.approx(1.0028705*ideal, rel=1e-4)
+    assert np.max(orbit["v(n)"]) == pytest.approx(4.96797, rel=1e-3)
 
 
 def test_equal_steps_balance_the_charge_of_every_capacitor():

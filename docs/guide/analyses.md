@@ -199,9 +199,11 @@ In either case the end of the period meets its start within that
 tolerance. A Newton update is damped by halving; when no step along it
 brings the orbit nearer to closing, as when the update of one conduction
 mode points into another, the circuit runs on for one period, then two,
-then four, as a transient would, and Newton resumes from there. After 50
-updates or 256 such periods the analysis stops with the closure error.
-Switches with hysteresis end the period in the state they began it in.
+then four, as a transient would, and Newton resumes from there. A
+free-running circuit runs from one rise of its phase node to the next,
+which measures its period on the way. After 50 updates or 256 such
+periods the analysis stops with the closure error. Switches with
+hysteresis end the period in the state they began it in.
 
 The period is integrated with the two-step backward differentiation
 formula (`method=gear`). Its history runs across the start of the period,

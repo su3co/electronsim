@@ -337,6 +337,14 @@ impl Period {
         }
     }
 
+    /// The fractions of the period at which an unknown rises through a level.
+    fn rises(&self, k: usize, level: f64) -> impl Iterator<Item = f64> {
+        (1..self.wave.len()).filter_map(move |i| {
+            let (a,b,from,to) = (self.wave[i-1][k],self.wave[i][k],self.phase[i-1],self.phase[i]);
+            (a < level && b >= level).then(|| from+(level-a)/(b-a)*(to-from))
+        })
+    }
+
     /// The orbit at a fraction of the period, on straight lines between the points.
     fn at(&self, fraction: f64) -> Vec<f64> {
         let hi = self.phase.partition_point(|p| *p < fraction).clamp(1,self.phase.len()-1);
@@ -881,6 +889,9 @@ impl Engine {
                 if slow && within(1.0) {
                     // Rounding in the sweep keeps the closure error where it is.
                     converged = true;
+                } else if opts.oscillator && correction[m].abs() > 0.1 {
+                    // The period of a running oscillator is known better than that.
+                    advance = true;
                 } else {
                     let mut damping = 1.0;
                     let accepted = loop {
@@ -951,9 +962,23 @@ impl Engine {
             run_on += periods;
             ensure!(converged || iteration < 50 && run_on <= RUN_ON, "shooting failed after {iteration} updates of the start state and {run_on} periods, closure error {:.3e} times the tolerance of a transient step; start nearer the steady state with a longer tstab, or resolve the fastest transition with more steps or a smaller reltol",
                 largest_ratio(&gap(&run,&at,run.history),&self.step_tolerance(&run.peak)));
-            for _ in 0..periods {
-                at = run.end(&setup);
-                run = self.free_sweep(&setup,&at,period).with_context(|| format!("PSS, a period after {iteration} updates of the start state"))?;
+            let after = || format!("PSS, a period after {iteration} updates of the start state");
+            if let Some(k) = phase && periods > 0 {
+                // A free-running circuit does not keep the period it is given. The first sweep
+                // runs to where the phase node rises through its level, each further one from
+                // there to the next rise, which is its period.
+                for j in 0..=periods {
+                    at = run.end(&setup);
+                    let ahead = self.free_sweep(&setup,&at,1.5*period).with_context(after)?;
+                    let next = ahead.rises(k,level).map(|f| 1.5*f).filter(|f| *f > 0.25).min_by(|a,b| (a-1.0).abs().total_cmp(&(b-1.0).abs())).unwrap_or(1.0)*period;
+                    run = self.free_sweep(&setup,&at,next).with_context(after)?;
+                    if j > 0 { period = next; }
+                }
+            } else {
+                for _ in 0..periods {
+                    at = run.end(&setup);
+                    run = self.free_sweep(&setup,&at,period).with_context(after)?;
+                }
             }
             if periods > 0 {
                 (slow,updated) = (false,false);
