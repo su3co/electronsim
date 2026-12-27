@@ -5,6 +5,7 @@ A square aperture illuminates four silicon junctions. Each junction drives a tra
 ```sh
 python examples/sun_sensor.py quadrant
 python examples/sun_sensor.py coarse --angle 45
+python examples/sun_sensor.py quadrant --readout low-noise --pdk /path/to/sg13g2
 ```
 
 ## Detector and illumination
@@ -23,7 +24,7 @@ card = det.model("detector")                         # spectral D model
 # det.model("detector", spectral_weights=weights) accepts total in-band watts.
 ```
 
-The default spectrum is a 5772 K blackbody normalised to **1361 W/m² over all wavelengths**. The silicon calculation uses 998.6 W/m² within its tabulation. It predicts 7.267 mA across the four quadrants at normal incidence. A separate stack solve under the full local irradiance gave 29.13 mA/cm², within 0.20% of the linear spectral sum. The calculation assumes unit window transmission. Actual solar lines and continuum structure matter for absolute current. With the extraterrestrial column of the ASTM G173 reference spectrum on the same 1361 W/m² scale, the example gave 7.474 mA, 2.8% above the blackbody result. Common optical power cancels from the ideal angle ratio and affects the noise floor. Supply absolute spectral irradiance with `--spectrum FILE` (whitespace-separated nm and W/m²/nm). [Reference spectrum and column definitions](https://www.nlr.gov/grid/solar-resource/spectra-am1.5)
+The default spectrum is a 5772 K blackbody normalised to **1361 W/m² over all wavelengths**. The silicon calculation uses 998.6 W/m² within its tabulation. It predicts 7.241 mA across the four quadrants at normal incidence. A separate stack solve under the full local irradiance gave 29.02 mA/cm², within 0.20% of the linear spectral sum. The calculation assumes unit window transmission. Actual solar lines and continuum structure matter for absolute current. With the extraterrestrial column of the ASTM G173 reference spectrum on the same 1361 W/m² scale, the example gave 7.454 mA, 2.9% above the blackbody result. Common optical power cancels from the ideal angle ratio and affects the noise floor. Supply absolute spectral irradiance with `--spectrum FILE` (whitespace-separated nm and W/m²/nm). [Reference spectrum and column definitions](https://www.nlr.gov/grid/solar-resource/spectra-am1.5)
 
 ## Transfer and field of view
 
@@ -34,7 +35,7 @@ The aperture width is 5 mm and the spacing is 1.4 mm. In each axis the square sp
 | Aperture width / quadrant side / spacing | 5 / 5 / 1.4 mm | 5 / 5 / 1.4 mm |
 | Field for two-sided angle sensing, per axis | ±60.75° | ±60° |
 | Bare difference/sum linear in angle to 1% | ±9.86° | — |
-| Random x error at boresight, 64–4096 Hz bins, kit readout | 30.34 arcsec RMS (0.00843°) | — |
+| Random x error at boresight, 64–4096 Hz bins, kit readout | 30.45 arcsec RMS (0.00846°) | — |
 | Calibrated incidence error across the field | — | 0.1° (1σ), 0.25° (3σ) |
 
 Sun et al. measured the sensor on a two-axis turntable and calibrated its incidence response to a solar simulator. Their residual includes field distortion and the performance of that calibration. The example takes the three geometric dimensions directly from the paper. Its silicon profile and electronics are design assumptions. It omits quadrant gaps, mismatch, spot blur from the finite solar disk, mask misalignment, reflected Earth light and temperature drift. The geometric field ends where a complete row or column ceases to receive the spot. [Sun, Redondo Gutierrez and Yu, Fig. 2 and calibration results](https://doi.org/10.34133/space.0024)
@@ -45,14 +46,26 @@ Sun et al. measured the sensor on a two-axis turntable and calibrated its incide
 
 With `IHP_PDK` set (or `--pdk DIR`), each amplifier uses an SG13G2 PSP nMOS differential pair, pMOS mirror load, 50 µA tail bias, 5 pF compensation and an ideal output buffer. Without the kit it uses a 100 dB single-pole voltage amplifier with approximately 10 MHz gain-bandwidth and a 1.5 kΩ input noise resistor. Each circuit contains four optical D instances and four TIAs. The coarse case uses one of each. Feedback is 45 Ω in a quadrant and 11.25 Ω in the coarse channel, which receives four times the boresight power. The ADC has 18 bits, a 1.2 V range and a sample rate of 32,768 samples/s. The transfer table uses rounded codes. The noise ensemble uses known subtractive dither to realise an independent uniform quantisation error.
 
-The kit amplifier is a single stage with an open-loop gain of about 20. Its output moves by 77.9 mV for the 81.8 mV that photocurrent times feedback would give (95.3%), and that fraction falls from 95.4% at a quarter of the boresight light to 95.1% at twice and 81.9% at four times. The common factor cancels in the ratio. The signal dependence does not: the digitised transfer of the example reads (19.972°, −14.978°) at (20°, −15°), an error near 100 arcsec that a calibration must remove and that exceeds the random error. The converter column also reflects the smaller signal, 1.561 arcsec against 1.489 for an ideal amplifier.
+The kit amplifier is a single stage with an open-loop gain of about 20. Its output moves by 77.66 mV for the 81.47 mV that photocurrent times feedback would give (95.3%), and that fraction falls from 95.4% at a quarter of the boresight light to 95.1% at twice and 82.1% at four times. The common factor cancels in the ratio. The signal dependence does not: the digitised transfer of the example reads (19.9731°, −14.9766°) at (20°, −15°), errors of −97 and +84 arcsec that a calibration must remove and that exceeds the random error. The converter column also reflects the smaller signal, 1.567 arcsec against 1.494 for an ideal amplifier.
 
 The one-sided output PSDs from `.noise` are multiplied by the squared derivative of the angle estimator with respect to each output. Channels have independent device noise and ideal common supplies. For a 512-sample record, positive-frequency bins are 64 Hz apart. The example sums bin power from the first positive bin to each reported upper frequency. DC offsets and drift below the first bin have a different effect from fluctuations in this band. Values below are x-axis RMS arcseconds at boresight.
 
 | Upper Hz | Photocurrent shot | Dark shot | Feedback | Kit amplifier | ADC | Total | Transient ensemble |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 128 | 0.0276 | 0.00067 | 0.0220 | 17.01 | 0.276 | 17.02 | 19.28 |
-| 1024 | 0.0781 | 0.00191 | 0.0621 | 25.55 | 0.781 | 25.56 | 27.00 |
-| 4096 | 0.1563 | 0.00381 | 0.1243 | 30.30 | 1.561 | 30.34 | 31.36 |
+| 128 | 0.0277 | 0.00068 | 0.0221 | 17.07 | 0.277 | 17.08 | 19.06 |
+| 1024 | 0.0783 | 0.00191 | 0.0624 | 25.64 | 0.784 | 25.65 | 26.83 |
+| 4096 | 0.1565 | 0.00383 | 0.1247 | 30.40 | 1.567 | 30.45 | 31.24 |
 
-The check runs 24 independent `.trannoise` records through the four ADCs and the nonlinear angle estimator. At 4096 Hz the ensemble variance divided by the predicted variance was 1.068 ± 0.070 (one standard error). The macromodel gave 1.665 arcsec analytically and 1.684 arcsec by ensemble. Its input noise model omits the kit transistors’ strong low-frequency noise. The simplified single-diode case estimates unsigned incidence from the cosine response relative to its normal-incidence signal. At 45° the kit prediction and ensemble were 48.02 and 48.05 arcsec in the same band. At boresight the cosine slope vanishes, so the linearised coarse angle noise is undefined.
+The check runs 24 independent `.trannoise` records through the four ADCs and the nonlinear angle estimator. At 4096 Hz the ensemble variance divided by the predicted variance was 1.053 ± 0.066 (one standard error). The macromodel gave 1.671 arcsec analytically and 1.708 arcsec by ensemble. Its input noise model omits the kit transistors’ strong low-frequency noise. The simplified single-diode case estimates unsigned incidence from the cosine response relative to its normal-incidence signal. At 45° the kit prediction and ensemble were 48.19 and 48.17 arcsec in the same band. At boresight the cosine slope vanishes, so the linearised coarse angle noise is undefined.
+
+## Reducing read noise and angle bias
+
+At 4096 Hz the original kit amplifier contributes 30.4 arcsec of the 30.45 arcsec RMS total. In the low-noise version each transistor has four times the original length and width. The larger gate area reduces input flicker noise. A second differential stage increases loop gain, limiting movement of the photodiode bias with signal. A 100 pF capacitor compensates the first stage. The two stages each draw 50 µA of tail current, and the example retains the ideal output buffer and 45 Ω feedback.
+
+| Upper Hz | Photo shot | Dark shot | Feedback | Two-stage amplifier | ADC | Total RMS arcsec | Transient ensemble |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 0.0277 | 0.00068 | 0.0221 | 4.23 | 0.264 | 4.24 | 3.74 |
+| 1024 | 0.0784 | 0.00192 | 0.0625 | 6.39 | 0.748 | 6.43 | 6.27 |
+| 4096 | 0.1568 | 0.00384 | 0.1249 | 7.68 | 1.495 | 7.82 | 7.78 |
+
+At normal incidence the two-stage output delivers 81.38 mV, or 99.90% of the nominal transimpedance signal. At (20°, −15°) it reads (19.99756°, −14.99803°). The systematic errors are −8.8 and +7.1 arcsec, compared with −97 and +84 arcsec for the original kit readout. The single-pole macromodel gives +1.9 and −2.4 arcsec there. Increasing feedback to 100 Ω on the two-stage kit circuit would lower random noise further, but the x-axis error reaches −415 arcsec as the output approaches its swing limit.

@@ -55,20 +55,28 @@ def powers(case, x_deg, y_deg, irradiance):
     return irradiance*cosine*np.prod(overlap,axis=1)
 
 
-def amplifier(pdk):
+def amplifier(pdk, improved=False):
     if pdk:
         root = Path(pdk).resolve()/"libs.tech/ngspice"
         # Differential pair with a current-mirror load, ideal tail bias and
         # unity output buffer. The four PSP instances supply their native noise.
+        w, length = (80,4) if improved else (20,1)
+        # A second copy closes the loop with the product of the stage gains.
+        # Keep each transistor's W/L and the tail bias fixed as area increases.
+        stages = ("Vmid mid 0 .65\nXfirst pos neg first pair\nCcomp first 0 100p\nXsecond first mid sense pair"
+                  if improved else "Xfirst pos neg sense pair")
         return f""".lib "{root}/models/cornerMOSlv.lib" mos_tt
-.subckt amp pos neg out
+.subckt pair pos neg sense
 Vsup dd 0 1.2
 Itail tail 0 50u
-Xn1 mirror pos tail 0 sg13_lv_nmos w=20u l=1u
-Xn2 sense neg tail 0 sg13_lv_nmos w=20u l=1u
-Xp1 mirror mirror dd dd sg13_lv_pmos w=40u l=1u
-Xp2 sense mirror dd dd sg13_lv_pmos w=40u l=1u
+Xn1 mirror pos tail 0 sg13_lv_nmos w={w}u l={length}u
+Xn2 sense neg tail 0 sg13_lv_nmos w={w}u l={length}u
+Xp1 mirror mirror dd dd sg13_lv_pmos w={2*w}u l={length}u
+Xp2 sense mirror dd dd sg13_lv_pmos w={2*w}u l={length}u
 Cdom sense 0 5p
+.ends
+.subckt amp pos neg out
+{stages}
 Ebuffer out 0 sense 0 1
 .ends""", [root/"osdi/psp103.osdi"]
     return """.subckt amp pos neg out
@@ -148,7 +156,10 @@ def report(args):
     for w,r,q in zip(det.wavelength_nm,det.responsivity[1],det.quantum_efficiency[1]):
         print(f"{w:6.0f} {r:.6f} {q:.6f}")
     print("junction V, dark A, capacitance F",np.column_stack((det.bias,det.dark_current,det.capacitance)))
-    amp = amplifier(args.pdk)
+    improved = args.readout=="low-noise"
+    if improved and not args.pdk:
+        raise ValueError("the low-noise readout requires the SG13G2 kit (--pdk or IHP_PDK)")
+    amp = amplifier(args.pdk, improved)
     case = args.case
     angle = args.angle if args.angle is not None else (0. if case=="quadrant" else 45.)
     limit = np.rad2deg(np.arctan(APERTURE/(2*HEIGHT))) if case=="quadrant" else 90.
@@ -160,6 +171,7 @@ def report(args):
     dark = outputs(circuit(power(0)*0),names)
     full = (dark-outputs(circuit(power(0)),names))[0]
     print("amplifier", "SG13G2 PSP differential pair" if args.pdk else "single-pole macromodel")
+    print("readout",args.readout,"quadrant feedback ohm",RF)
     print("FOV half-angle deg",limit,"ADC bits, full scale V, sample rate Hz",BITS,VREF,FS)
     print("incident deg, quadrant ratio x or normalised cosine, digitised angle deg")
     angles = np.linspace(-limit,limit,13) if case=="quadrant" else np.linspace(0,90,10)
@@ -211,6 +223,8 @@ def report(args):
 if __name__=="__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case",choices=["quadrant","coarse"],nargs="?",default="quadrant")
+    parser.add_argument("--readout",choices=["original","low-noise"],default="original",
+                        help="low-noise uses two larger-area stages with the SG13G2 kit")
     parser.add_argument("--angle",type=float,help="x-axis incidence at which to evaluate noise, degrees")
     parser.add_argument("--spectrum",type=Path,help="two whitespace-separated columns: nm and W/m²/nm")
     parser.add_argument("--pdk",default=os.environ.get("IHP_PDK"),help="SG13G2 kit root (default IHP_PDK)")
