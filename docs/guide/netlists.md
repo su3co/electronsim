@@ -32,7 +32,7 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Inductor | `Lname n1 n2 value [ic=..]` |
 | Coupling | `Kname L1 L2 k` |
 | Voltage source | `Vname n+ n- [dc] value [ac mag [phase]] [waveform] [portnum N [z0 R]]` (with `portnum`: an RF port, the source behind `z0`) |
-| Current source | `Iname n+ n- ...` (current flows from n+ through the source to n-) |
+| Current source | `Iname n+ n- ... [m=..]` (current flows from n+ through the source to n-) |
 | Voltage-controlled voltage source | `Ename n+ n- nc+ nc- gain` |
 | Voltage-controlled current source | `Gname n+ n- nc+ nc- gm` |
 | Current-controlled current source | `Fname n+ n- Vname gain` |
@@ -127,6 +127,17 @@ with defaults, and may hold their own `.param` lines; a value given on the
 instance line stands over a `.param` of that name in the body, which is how
 process kits declare the parameters of their devices. The devices of an
 instance are named `x1.m1`, its internal nodes `x1.node`.
+
+`m=` on an instance line is that many instances in parallel: every element
+of the subcircuit is taken `m` times (times its own `m`), and the `m` of
+nested instances multiply. This holds for resistors, capacitors, inductors,
+diodes, transistors, switches, transmission lines, compiled models, current
+sources and the controlled sources `G` and `F`, also those given by a
+formula, a polynomial or a table. A subcircuit that declares a parameter `m`
+of its own (on its `.subckt` line or in a `.param` line) gets the value as
+that parameter instead, and uses it as it is written to. Two things are
+refused inside an instance with `m`: a formula that uses the current
+`i(...)` of an element of the same instance, and an S-parameter block.
 
 A cryogenic MOSFET accepts `Mname d g s b model [w=..] [l=..] [m=..]`.
 Use `.model cold CRYOEKV file="card.json"` to load an extracted card relative to the netlist base directory. A declaration such as `.model cold CRYOEKV (polarity=p vth0=0.45 length_um=0.25)` takes hand-written values. Numeric parameters can use expressions. Fields on the model line override the JSON values. [EKV parameters and dimensions](../reference/models.md#cryogenic-charge-based-mosfet)

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `m=` on a subcircuit instance is that many instances in parallel, as in SPICE: every element of the subcircuit gets the multiplier, and nested multipliers multiply. Before, the value was ignored without a message unless the subcircuit declared a parameter `m`; a subcircuit that does still receives it as its own parameter. A current source takes `m=`.
+
 - The lines of an included file now stand in the place of the `.include` line before continuation lines are joined. A file of `+` lines continues the statement before the `.include`. A `.end` line in an included file no longer ends the netlist; before, every element after such an `.include` was dropped without a message. `.incl` is read as `.include`. A quoted file name may hold blanks. A `.lib` call for a section the file does not have is an error that lists the sections; before, it was accepted and the netlist ran without the section.
 
 - Comments: `//`, `$` after a blank, a tab or a comma, `$` directly after a number, and a line that starts with `$`. A line that ends with two backslashes continues in the next line. The `$X=.. $Y=..` annotations of extracted netlists are comments.

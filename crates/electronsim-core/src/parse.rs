@@ -90,8 +90,9 @@ struct Ctx {
     models: HashMap<String, RawModel>,
     globals: HashSet<String>,
     /// controlled sources and couplings to resolve by name at the end:
-    /// (device index, referenced name, prefix it was used under)
-    pending: Vec<(usize, String, String)>,
+    /// (device index, referenced name, prefix it was used under, how many
+    /// times the block of the device stands in parallel)
+    pending: Vec<(usize, String, String, f64)>,
     rng: Option<Rng>,
     /// user functions (`.func`)
     funcs: Funcs,
@@ -105,6 +106,12 @@ struct Ctx {
     files: Vec<String>,
     /// the line being read: (file, line number)
     here: (u32, u32),
+    /// how many times the block being read stands in parallel: the product
+    /// of the `m` of the subcircuit instances around it
+    mult: f64,
+    /// formula sources placed in a block that stands several times in
+    /// parallel: (device index, that number)
+    multiplied: Vec<(usize, f64)>,
 }
 
 impl Ctx {
@@ -226,6 +233,14 @@ fn rest_after(line: &str, n: usize) -> &str {
         };
     }
     r
+}
+
+/// The formula `text` times `k` (a current or a charge of a block that
+/// stands `k` times in parallel).
+fn times_formula(k: f64, text: &str) -> String {
+    let t = text.trim();
+    let t = t.strip_prefix('{').and_then(|s| s.strip_suffix('}')).or_else(|| t.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))).unwrap_or(t);
+    format!("({k:e})*({t})")
 }
 
 /// Compile a formula written inside the subcircuit instance `prefix`.
@@ -658,7 +673,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     for l in &mut lines {
         l.text = lower_outside_quotes(&l.text);
     }
-    let mut ctx = Ctx { circuit: Circuit::new(&title), subckts: HashMap::new(), models: HashMap::new(), globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), funcs: Funcs::new(), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0) };
+    let mut ctx = Ctx { circuit: Circuit::new(&title), subckts: HashMap::new(), models: HashMap::new(), globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), funcs: Funcs::new(), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0), mult: 1.0, multiplied: vec![] };
     for lib in &opts.osdi {
         ctx.load_osdi(&lib.to_string_lossy())?;
     }
@@ -715,17 +730,33 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         return Err(e.context(ctx.place()));
     }
     // references by name
-    for (dev, name, prefix) in std::mem::take(&mut ctx.pending) {
-        let target = ctx.circuit.find_device(&format!("{prefix}{name}")).or_else(|| ctx.circuit.find_device(&name)).ok_or_else(|| anyhow!("{} refers to {name:?}, which does not exist", ctx.circuit.devices[dev].name))?;
+    for (dev, name, prefix, mult) in std::mem::take(&mut ctx.pending) {
+        let inside = ctx.circuit.find_device(&format!("{prefix}{name}"));
+        let target = inside.or_else(|| ctx.circuit.find_device(&name)).ok_or_else(|| anyhow!("{} refers to {name:?}, which does not exist", ctx.circuit.devices[dev].name))?;
+        // in a block that stands `mult` times in parallel, a source of the block carries the current of all
+        // of them, a source outside it that of one
+        let shared = inside.is_some() && !prefix.is_empty();
         let is_v = matches!(ctx.circuit.devices[target].kind, Kind::Vsource { .. });
         let is_l = matches!(ctx.circuit.devices[target].kind, Kind::Inductor { .. });
         let dname = ctx.circuit.devices[dev].name.clone();
         match &mut ctx.circuit.devices[dev].kind {
-            Kind::Cccs { ctrl, .. } | Kind::Ccvs { ctrl, .. } => {
+            Kind::Cccs { ctrl, gain, .. } => {
                 if !is_v {
                     bail!("{dname}: the controlling element {name:?} must be a voltage source");
                 }
                 *ctrl = target;
+                if !shared {
+                    *gain *= mult;
+                }
+            }
+            Kind::Ccvs { ctrl, r, .. } => {
+                if !is_v {
+                    bail!("{dname}: the controlling element {name:?} must be a voltage source");
+                }
+                *ctrl = target;
+                if shared {
+                    *r /= mult;
+                }
             }
             Kind::Mutual { l1, l2, .. } => {
                 if !is_l {
@@ -747,6 +778,11 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         if let Kind::Behav { prog, .. } = &ctx.circuit.devices[di].kind {
             for (k, v) in prog.vars.iter().enumerate() {
                 if let BVar::I(name) = v {
+                    if ctx.circuit.find_device(name).is_some() {
+                        if let Some((_, mult)) = ctx.multiplied.iter().find(|(d, _)| *d == di) {
+                            bail!("{}: the formula uses i({name}), a current inside a subcircuit instance that stands {mult} times in parallel (m = {mult}): that current is the sum of all of them, which a formula cannot be given yet; write the multiplier into the subcircuit", ctx.circuit.devices[di].name);
+                        }
+                    }
                     if ctx.circuit.find_device(name).is_none() {
                         let bare = ctx.pending_cur.iter().find(|(full, _)| full == name).map(|(_, b)| b.clone());
                         match bare.filter(|b| ctx.circuit.find_device(b).is_some()) {
@@ -1083,6 +1119,8 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
         }
         let (pos, pairs) = split_pairs(&toks);
         let name = format!("{prefix}{head}");
+        // the block stands `mult` times in parallel: every element of it does
+        let mult = ctx.mult;
         let pair = |k: &str| pairs.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
         let need = |n: usize| -> Result<()> {
             if pos.len() < n { bail!("{line}: too few fields") } else { Ok(()) }
@@ -1109,7 +1147,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                         Some(c) => *c,
                         None => of("cj", 0.0) * w * l + 2.0 * of("cjsw", 0.0) * (w + l),
                     };
-                    let c = c * num("scale")?.unwrap_or(1.0) * num("m")?.unwrap_or(1.0);
+                    let c = c * num("scale")?.unwrap_or(1.0) * num("m")?.unwrap_or(1.0) * mult;
                     if !(c > 0.0) {
                         bail!("{line}: the model {} gives this capacitor {c} F (a length l = and a width w = are needed)", pos[3]);
                     }
@@ -1126,13 +1164,16 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     ["v(", "i("].iter().any(|f| t.match_indices(f).any(|(at, _)| at == 0 || !t.as_bytes()[at - 1].is_ascii_alphanumeric() && t.as_bytes()[at - 1] != b'_'))
                 };
                 if kind == 'r' && probes(inner) {
-                    let m = match pair("m") {
+                    let m = mult * match pair("m") {
                         Some(x) => value(&x, scope).with_context(|| line.to_string())?,
                         None => 1.0,
                     };
                     let text = format!("({m:e})*v({},{})/({inner})", pos[1], pos[2]);
                     let prog = formula(&text, scope, prefix, map, ctx, line)?;
-                    ctx.circuit.add(&name, Kind::Behav { p: a, n: b, mode: BMode::Current, prog });
+                    let d = ctx.circuit.add(&name, Kind::Behav { p: a, n: b, mode: BMode::Current, prog });
+                    if mult != 1.0 {
+                        ctx.multiplied.push((d, mult));
+                    }
                     continue;
                 }
                 let v = value(&raw, scope).with_context(|| line.to_string())?;
@@ -1142,7 +1183,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                         None => Ok(None),
                     }
                 };
-                let m = opt("m", scope)?.unwrap_or(1.0);
+                let m = opt("m", scope)?.unwrap_or(1.0) * mult;
                 match kind {
                     'r' => {
                         if v == 0.0 {
@@ -1165,8 +1206,8 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     bail!("{line}: the coupling coefficient must lie between -1 and 1");
                 }
                 let d = ctx.circuit.add(&name, Kind::Mutual { l1: usize::MAX, l2: usize::MAX, k });
-                ctx.pending.push((d, pos[1].clone(), prefix.to_string()));
-                ctx.pending.push((d, pos[2].clone(), prefix.to_string()));
+                ctx.pending.push((d, pos[1].clone(), prefix.to_string(), mult));
+                ctx.pending.push((d, pos[2].clone(), prefix.to_string(), mult));
             }
             'v' | 'i' => {
                 need(3)?;
@@ -1194,7 +1235,18 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     }
                     port = Some((num as usize, z0));
                 }
-                let src = read_source(&words, scope, line)?;
+                // `m = `: that many current sources in parallel
+                let mut times = mult;
+                if kind == 'i' {
+                    if let (Some(x), Some(at)) = (pair("m"), words.iter().position(|w| w == "m")) {
+                        times *= value(&x, scope).with_context(|| line.to_string())?;
+                        words.drain(at..(at + 2).min(words.len()));
+                    }
+                }
+                let mut src = read_source(&words, scope, line)?;
+                if kind == 'i' {
+                    src.scale(times);
+                }
                 match port {
                     Some((num, z0)) => {
                         // the source behind its reference resistance
@@ -1222,8 +1274,16 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     "q" => BMode::Charge,
                     other => bail!("{line}: a B source takes V = ..., I = ... or Q = ..., not {other:?} = ..."),
                 };
-                let prog = formula(text, scope, prefix, map, ctx, line)?;
-                ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog });
+                // (a current or a charge is taken as many times as the block stands in parallel)
+                let prog = match mode {
+                    BMode::Voltage => formula(text, scope, prefix, map, ctx, line)?,
+                    _ if mult == 1.0 => formula(text, scope, prefix, map, ctx, line)?,
+                    _ => formula(&times_formula(mult, text), scope, prefix, map, ctx, line)?,
+                };
+                let d = ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog });
+                if mult != 1.0 {
+                    ctx.multiplied.push((d, mult));
+                }
             }
             't' => {
                 need(5)?;
@@ -1246,13 +1306,16 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 if !(z0 > 0.0) || !(td > 0.0) {
                     bail!("{line}: z0 and the delay of a transmission line must be positive");
                 }
-                ctx.circuit.add(&name, Kind::Tline { p1: n[0], n1: n[1], p2: n[2], n2: n[3], z0, td });
+                ctx.circuit.add(&name, Kind::Tline { p1: n[0], n1: n[1], p2: n[2], n2: n[3], z0: z0 / mult, td });
             }
             'y' => {
                 // YLIN name p1 n1 p2 n2 ... model      with  .model model LIN TSTONEFILE="file.s2p"
                 // YLIN name p1 n1 p2 n2 ... file="file.s2p"
                 if !head.starts_with("ylin") {
                     bail!("{line}: of the Y elements, YLIN (a linear N-port given by a Touchstone file) is supported");
+                }
+                if mult != 1.0 {
+                    bail!("{line}: an S-parameter block inside a subcircuit instance with m = {mult} is not supported (the instance cannot be taken {mult} times in parallel)");
                 }
                 let mut nodes = pos[1..].to_vec();
                 let (mut file, mut tol, mut order) = (pair("file").or_else(|| pair("tstonefile")), 1e-3, 40.0);
@@ -1316,14 +1379,19 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                         bail!("{line}: POLY(n) takes n pairs of controlling nodes, then the coefficients");
                     }
                     let vars: Vec<BVar> = (0..nd).map(|k| BVar::V(node(ctx, &pos[5 + 2 * k], prefix, map), node(ctx, &pos[6 + 2 * k], prefix, map))).collect();
+                    // (a current is taken as many times as the block stands in parallel)
+                    let times = if kind == 'g' { mult } else { 1.0 };
                     let mut coeffs = vec![];
                     for c in &pos[5 + 2 * nd..] {
-                        coeffs.push(value(c, scope).with_context(|| line.to_string())?);
+                        coeffs.push(times * value(c, scope).with_context(|| line.to_string())?);
                     }
                     ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog: behav::poly(vars, &coeffs) });
                 } else if let Some(text) = keyword("value").or_else(|| keyword("vol")).or_else(|| keyword("cur")) {
-                    let prog = formula(text, scope, prefix, map, ctx, line)?;
-                    ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog });
+                    let prog = if kind == 'g' && mult != 1.0 { formula(&times_formula(mult, text), scope, prefix, map, ctx, line)? } else { formula(text, scope, prefix, map, ctx, line)? };
+                    let d = ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog });
+                    if mult != 1.0 {
+                        ctx.multiplied.push((d, mult));
+                    }
                 } else if let Some(r) = rest.strip_prefix("table") {
                     // TABLE {expression} = (x1, y1) (x2, y2) ...
                     let r = r.trim_start();
@@ -1336,16 +1404,20 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     if nums.len() < 4 || nums.len() % 2 != 0 {
                         bail!("{line}: TABLE needs at least two (x, y) points");
                     }
-                    let pts: Vec<(f64, f64)> = nums.chunks(2).map(|c| (c[0], c[1])).collect();
+                    let times = if kind == 'g' { mult } else { 1.0 };
+                    let pts: Vec<(f64, f64)> = nums.chunks(2).map(|c| (c[0], times * c[1])).collect();
                     if pts.windows(2).any(|w| w[1].0 <= w[0].0) {
                         bail!("{line}: the abscissae of a TABLE must increase");
                     }
-                    ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog: behav::table_of(input, pts) });
+                    let d = ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog: behav::table_of(input, pts) });
+                    if mult != 1.0 {
+                        ctx.multiplied.push((d, mult));
+                    }
                 } else {
                     need(6)?;
                     let (cp, cn) = (node(ctx, &pos[3], prefix, map), node(ctx, &pos[4], prefix, map));
                     let v = value(&pos[5], scope).with_context(|| line.to_string())?;
-                    ctx.circuit.add(&name, if kind == 'e' { Kind::Vcvs { p, n, cp, cn, gain: v } } else { Kind::Vccs { p, n, cp, cn, gm: v } });
+                    ctx.circuit.add(&name, if kind == 'e' { Kind::Vcvs { p, n, cp, cn, gain: v } } else { Kind::Vccs { p, n, cp, cn, gm: v * mult } });
                 }
             }
             'f' | 'h' => {
@@ -1362,16 +1434,20 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                         ctx.pending_cur.push((format!("{prefix}{}", pos[5 + k]), pos[5 + k].clone()));
                         vars.push(BVar::I(format!("{prefix}{}", pos[5 + k])));
                     }
+                    let times = if kind == 'f' { mult } else { 1.0 };
                     let mut coeffs = vec![];
                     for c in &pos[5 + nd..] {
-                        coeffs.push(value(c, scope).with_context(|| line.to_string())?);
+                        coeffs.push(times * value(c, scope).with_context(|| line.to_string())?);
                     }
                     let mode = if kind == 'f' { BMode::Current } else { BMode::Voltage };
-                    ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog: behav::poly(vars, &coeffs) });
+                    let d = ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog: behav::poly(vars, &coeffs) });
+                    if mult != 1.0 {
+                        ctx.multiplied.push((d, mult));
+                    }
                 } else {
                     let v = value(&pos[4], scope)?;
                     let d = ctx.circuit.add(&name, if kind == 'f' { Kind::Cccs { p, n, ctrl: usize::MAX, gain: v } } else { Kind::Ccvs { p, n, ctrl: usize::MAX, r: v } });
-                    ctx.pending.push((d, pos[3].clone(), prefix.to_string()));
+                    ctx.pending.push((d, pos[3].clone(), prefix.to_string(), mult));
                 }
             }
             'd' => {
@@ -1390,7 +1466,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     Some(x) => value(&x, scope)?,
                     None => 1.0,
                 };
-                let mult = match pair("m") {
+                let mult = mult * match pair("m") {
                     Some(x) => value(&x, scope)?,
                     None => 1.0,
                 };
@@ -1431,7 +1507,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     Some(x) => value(&x, scope)?,
                     None => 1.0,
                 };
-                let mult = match pair("m") {
+                let mult = mult * match pair("m") {
                     Some(x) => value(&x, scope)?,
                     None => 1.0,
                 };
@@ -1443,7 +1519,10 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 let m = ctx.models.get(&pos[5]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?;
                 if let Some(card)=&m.card {
                     anyhow::ensure!(pos.len()==6,"{line}: unexpected EKV instance fields");
-                    let kind=cryo_instance(&m,card,&pairs,scope,[n[0],n[1],n[2],n[3]]).map_err(|e| anyhow!("{line}: {e:#}"))?;
+                    let mut kind=cryo_instance(&m,card,&pairs,scope,[n[0],n[1],n[2],n[3]]).map_err(|e| anyhow!("{line}: {e:#}"))?;
+                    if let Kind::CryoEkv { scale, .. } = &mut kind {
+                        *scale *= mult;
+                    }
                     ctx.circuit.add(&name,kind);
                     continue;
                 }
@@ -1464,7 +1543,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     }
                 };
                 let (w, l) = (geom("w", 1e-4)?, geom("l", 1e-4)?);
-                let kind = Kind::Mosfet { d: n[0], g: n[1], s: n[2], b: n[3], model: MosModel::from_params(&p, m.kind == "nmos"), w, l, ad: geom("ad", 0.0)?, as_: geom("as", 0.0)?, pd: geom("pd", 0.0)?, ps: geom("ps", 0.0)?, m: geom("m", 1.0)? };
+                let kind = Kind::Mosfet { d: n[0], g: n[1], s: n[2], b: n[3], model: MosModel::from_params(&p, m.kind == "nmos"), w, l, ad: geom("ad", 0.0)?, as_: geom("as", 0.0)?, pd: geom("pd", 0.0)?, ps: geom("ps", 0.0)?, m: geom("m", 1.0)? * mult };
                 ctx.circuit.add(&name, kind);
             }
             's' => {
@@ -1475,7 +1554,10 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                     bail!("{line}: model {:?} is not a switch model", pos[5]);
                 }
                 let p = model_params(&m, scope, SWITCH_KEYS, &[], &pos[5], &mut ctx.circuit.warnings)?;
-                ctx.circuit.add(&name, Kind::Switch { p: n[0], n: n[1], cp: n[2], cn: n[3], initially_on: pos.get(6).is_some_and(|s| s=="on"), model: SwitchModel::from_params(&p) });
+                let mut model = SwitchModel::from_params(&p);
+                model.ron /= mult;
+                model.roff /= mult;
+                ctx.circuit.add(&name, Kind::Switch { p: n[0], n: n[1], cp: n[2], cn: n[3], initially_on: pos.get(6).is_some_and(|s| s=="on"), model });
             }
             'x' => {
                 need(2)?;
@@ -1530,7 +1612,18 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                         read_model(l, ctx)?;
                     }
                 }
+                // `m = ` on the instance line: that many instances in parallel (ngspice manual 3.2.1), unless
+                // the subcircuit has a parameter `m` of its own, which it then uses as it is written to
+                let own = sub.params.iter().any(|(k, _)| k == "m") || (given.contains_key("m") && body.iter().any(|l| l.starts_with(".param") && split_pairs(&tokens(&whole_values(l))).1.iter().any(|(k, _)| k == "m")));
+                let outer_mult = ctx.mult;
+                if let Some(m) = given.get("m").filter(|_| !own) {
+                    if !(*m > 0.0) {
+                        bail!("{line}: the multiplier m of a subcircuit instance must be positive, not {m}");
+                    }
+                    ctx.mult *= m;
+                }
                 instantiate(&body, &mut inner, &format!("{name}."), &inner_map, ctx, depth + 1)?;
+                ctx.mult = outer_mult;
                 scope.rng = inner.rng.take();
             }
             'n' => {
@@ -1573,6 +1666,15 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                         bail!("{line}: {k} is a parameter of the model {model_name}, not of its instances: give it on the .model line");
                     }
                     inst_params.push((p.id, read(&p, v, scope).with_context(|| line.to_string())?));
+                }
+                if mult != 1.0 {
+                    // the block stands `mult` times in parallel: the multiplier of the device
+                    let p = module.param("$mfactor").ok_or_else(|| anyhow!("{line}: {} has no multiplier ($mfactor), and the subcircuit instance around it has m = {mult}", module.name()))?;
+                    match inst_params.iter_mut().find(|(id, _)| *id == p.id) {
+                        Some((_, osdi::Value::Real(x))) => *x *= mult,
+                        Some(_) => bail!("{line}: the multiplier of {} is not a number", module.name()),
+                        None => inst_params.push((p.id, osdi::Value::Real(mult))),
+                    }
                 }
                 ctx.circuit.add(&name, Kind::Osdi(osdi::Device { module, nodes, model_params, inst_params }));
             }
@@ -2112,6 +2214,94 @@ R5 g 0 1k
         // text that was given a title by the caller counts its own lines
         let e = format!("{:#}", parse_with("* added\nV1 a 0 1\nR1 a 0 0\n", &ParseOptions { added_title: true, ..Default::default() }).unwrap_err());
         assert!(e.starts_with("line 2: r1 a 0 0:"), "{e}");
+    }
+
+    #[test]
+    fn a_multiplier_on_a_subcircuit_instance() {
+        // ngspice manual 3.2.1: `m` on an X line is that many instances in parallel; the elements inside get
+        // the multiplier, times their own, and nested instances multiply
+        let c = parse(
+            "m on a subcircuit instance
+.subckt cell a k
+R1 a k 1k
+C1 a k 1p m=2
+L1 a k 1m
+I1 a k 1m
+G1 a k a k 1m
+D1 a k dm 2
+M1 a a k k nm w=1u l=1u m=3
+S1 a k a k sw1
+T1 a k a k z0=50 td=1n
+.ends
+.subckt outer a k
+X1 a k cell m=2
+.ends
+.subckt own a k params: m=1
+R1 a k {1k/m}
+.ends
+.model dm d is=1e-14
+.model nm nmos vto=0.5
+.model sw1 sw ron=10 roff=1e6
+.param mm = 2
+I1 0 m1 1m
+X1 m1 0 cell
+X2 m1 0 cell m=4
+X3 m1 0 cell m={mm*5}
+X4 m1 0 outer m=5
+X5 m1 0 own m=4
+",
+        )
+        .unwrap();
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        let kind = |name: &str| &c.devices[c.find_device(name).unwrap()].kind;
+        for (x, m) in [("x1", 1.0), ("x2", 4.0), ("x3", 10.0), ("x4.x1", 10.0)] {
+            let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs();
+            assert!(close(resistance(&c, &format!("{x}.r1")), 1e3 / m), "{x}");
+            assert!(matches!(kind(&format!("{x}.c1")), Kind::Capacitor { c, .. } if close(*c, 2e-12 * m)), "{x}");
+            assert!(matches!(kind(&format!("{x}.l1")), Kind::Inductor { l, .. } if close(*l, 1e-3 / m)), "{x}");
+            assert!(matches!(kind(&format!("{x}.i1")), Kind::Isource { src, .. } if close(src.dc, 1e-3 * m)), "{x}");
+            assert!(matches!(kind(&format!("{x}.g1")), Kind::Vccs { gm, .. } if close(*gm, 1e-3 * m)), "{x}");
+            assert!(matches!(kind(&format!("{x}.d1")), Kind::Diode { area, .. } if close(*area, 2.0 * m)), "{x}");
+            assert!(matches!(kind(&format!("{x}.m1")), Kind::Mosfet { m: mm, .. } if close(*mm, 3.0 * m)), "{x}");
+            assert!(matches!(kind(&format!("{x}.s1")), Kind::Switch { model, .. } if close(model.ron, 10.0 / m) && close(model.roff, 1e6 / m)), "{x}");
+            assert!(matches!(kind(&format!("{x}.t1")), Kind::Tline { z0, td, .. } if close(*z0, 50.0 / m) && *td == 1e-9), "{x}");
+        }
+        // a subcircuit with a parameter `m` of its own uses it as it is written to: no second multiplication
+        assert_eq!(resistance(&c, "x5.r1"), 250.0);
+        // `m` on a current source
+        let c = parse("t\nI1 0 a 2m m=3\nI2 0 a pulse(0 1m 0 1n 1n 1u 2u) m=2\nR1 a 0 1k\n").unwrap();
+        assert!(matches!(&c.devices[0].kind, Kind::Isource { src, .. } if (src.dc - 6e-3).abs() < 1e-18));
+        assert!(matches!(&c.devices[1].kind, Kind::Isource { src, .. } if matches!(src.wave, Some(Waveform::Pulse { v2, .. }) if (v2 - 2e-3).abs() < 1e-18)));
+    }
+
+    #[test]
+    fn a_multiplied_instance_equals_that_many_instances_in_parallel() {
+        // a cell with an internal node, a diode, a current-controlled source on its own sense source, one on
+        // a sense source outside, and sources by formula: `m=3` against three instances side by side
+        let cell = ".subckt cell a k
+R1 a mid 1k
+Vs mid n2 0
+D1 n2 k dm
+F1 a k Vs 0.5
+F2 a k Vtop 2
+H1 h k Vs 100
+Rh h k 1k
+G1 a k mid k 2m
+B1 a k I = 1m*tanh(v(a, k))
+E1 e k a k 2
+Re e k 500
+.ends
+.model dm d is=1e-12 n=1.5
+Vtop t 0 1
+Rtop t 0 1k
+.options reltol=1e-10 vntol=1e-12 abstol=1e-15
+";
+        let one = op_value(&format!("m\n{cell}I1 0 a 30m\nX1 a 0 cell m=3\n"), "v(a)");
+        let three = op_value(&format!("m\n{cell}I1 0 a 30m\nXa a 0 cell\nXb a 0 cell\nXc a 0 cell\n"), "v(a)");
+        assert!(one > 0.1 && (one - three).abs() < 1e-9 * three.abs(), "{one} {three}");
+        // what cannot be multiplied is refused with the reason
+        let e = parse("m\n.subckt cell a k\nVs a mid 0\nR1 mid k 1k\nB1 a k I = 2*i(vs)\n.ends\nI1 0 a 1m\nX1 a 0 cell m=2\n").unwrap_err();
+        assert!(format!("{e:#}").contains("i(x1.vs)") && format!("{e:#}").contains("m = 2"), "{e:#}");
     }
 
     #[test]

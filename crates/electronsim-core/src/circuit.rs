@@ -88,6 +88,21 @@ impl Waveform {
         }
     }
 
+    /// The waveform times `k`.
+    pub fn scale(&mut self, k: f64) {
+        match self {
+            Waveform::Pulse { v1, v2, .. } | Waveform::Exp { v1, v2, .. } => {
+                *v1 *= k;
+                *v2 *= k;
+            }
+            Waveform::Sin { vo, va, .. } => {
+                *vo *= k;
+                *va *= k;
+            }
+            Waveform::Pwl { points } => points.iter_mut().for_each(|p| p.1 *= k),
+        }
+    }
+
     /// Times at which the waveform has a corner, up to `tstop`: the
     /// integrator steps onto them.
     pub fn breakpoints(&self, tstop: f64) -> Vec<f64> {
@@ -126,6 +141,14 @@ pub struct Source {
 }
 
 impl Source {
+    /// The source times `k` (a current source taken `k` times in parallel).
+    pub fn scale(&mut self, k: f64) {
+        self.dc *= k;
+        self.ac_mag *= k;
+        if let Some(w) = &mut self.wave {
+            w.scale(k);
+        }
+    }
     /// Value at time `t` of a transient analysis.
     pub fn at(&self, t: f64) -> f64 {
         match &self.wave {
