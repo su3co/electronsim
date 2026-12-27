@@ -670,13 +670,32 @@ fn resolve_params(lines: &[String], scope: &mut Scope, overrides: &HashMap<Strin
     Ok(())
 }
 
+/// The parameters of a model card: `key = value`, or `key value` as SPICE2
+/// wrote them (`.model q1 npn bf 20 rb 100`), in any mixture.
+fn model_pairs(toks: &[String], line: &str) -> Result<Vec<(String, String)>> {
+    let mut params = vec![];
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i] == "=" {
+            bail!("{line}: an '=' without a parameter name before it");
+        }
+        let at = if toks.get(i + 1).is_some_and(|t| t == "=") { i + 2 } else { i + 1 };
+        match toks.get(at).filter(|v| *v != "=") {
+            Some(v) => params.push((toks[i].clone(), v.clone())),
+            None => bail!("{line}: the model parameter {:?} has no value", toks[i]),
+        }
+        i = at + 1;
+    }
+    Ok(params)
+}
+
 fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
     let toks = tokens(&whole_values(line));
-    let (pos, pairs) = split_pairs(&toks);
-    if pos.len() < 3 {
+    if toks.len() < 3 || toks[..3].iter().any(|t| t == "=") {
         bail!("{line}: .model needs a name and a type");
     }
-    let mut params = pairs;
+    let pos = &toks[..3];
+    let mut params = model_pairs(&toks[3..], line)?;
     let card = if pos[2]=="cryoekv" {
         let mut card = Card::default();
         if let Some(i) = params.iter().position(|(k,_)| k=="file") {
@@ -1785,5 +1804,41 @@ R5 g 0 1k
         assert_eq!(whole_values(".param a=(b>0)*max(c,d) e = 'x(1)' f={g(2)} h=3"), ".param a={(b>0)*max(c,d)} e = 'x(1)' f={g(2)} h=3");
         // a parenthesis that closes a list is not part of a value
         assert_eq!(whole_values(".model m d (is=1e-14 n=1)"), ".model m d (is=1e-14 n=1)");
+    }
+
+    /// The operating point of a netlist: the value of one signal.
+    fn op_value(netlist: &str, signal: &str) -> f64 {
+        let (tables, _) = crate::run::simulate(netlist, &[], &ParseOptions::default()).unwrap();
+        tables[0].signal(signal).unwrap_or_else(|| panic!("no signal {signal}"))[0]
+    }
+
+    #[test]
+    fn model_parameters_without_equals() {
+        // SPICE2 wrote a model card as `name value` pairs; the values are those of the card
+        let c = parse("rtl inverter\nVCC 4 0 5\nRB 1 2 10K\nQ1 3 2 0 Q1\nRC 3 4 1K\nV1 1 0 0\n.MODEL Q1 NPN BF 20 RB 100 TF .1NS CJC 2PF\n").unwrap();
+        match &c.devices[c.find_device("q1").unwrap()].kind {
+            Kind::Bjt { model, .. } => {
+                assert_eq!((model.bf, model.rb, model.cjc), (20.0, 100.0, 2e-12));
+                assert!((model.tf - 1e-10).abs() < 1e-22, "{}", model.tf);
+            }
+            _ => panic!(),
+        }
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        // with and without parentheses, with and without '=', and mixed: a level 1 MOSFET in saturation
+        // carries kp/2 W/L (vgs - vto)^2 = 2e-5/2 * 5 * (3 - 1)^2 = 0.2 mA
+        for card in ["nmos(vto=1 kp=2e-5)", "nmos(vto 1 kp 2e-5)", "nmos vto 1 kp 2e-5", "nmos(vto=1 kp 2e-5)", "nmos (vto 1 kp=2e-5)"] {
+            let i = op_value(&format!("m\nvd d 0 5\nvg g 0 3\nm1 d g 0 0 nm w=10u l=2u\n.model nm {card}\n"), "i(vd)");
+            assert!((i + 2e-4).abs() < 1e-9, "{card}: {i}");
+        }
+        // a diode at 1 mA: n vt ln(i / is + 1) = 2 * 25.8520 mV * ln(1e9 + 1) = 1.0715 V at 27 C (plus gmin: 1e-12 S)
+        let v = op_value("d\ni1 0 a 1m\nd1 a 0 dm\n.model dm d(is 1e-12 n 2)\n", "v(a)");
+        let vt = K_OVER_Q * 300.15;
+        assert!((v - 2.0 * vt * (1e9f64 + 1.0).ln()).abs() < 1e-6, "{v}");
+        // the level of a card is read in this form too: a level the simulator does not have is refused
+        let e = parse("m\nvd d 0 5\nm1 d d 0 0 nm w=10u l=2u\n.model nm nmos(vto 1 kp 2e-5 level 2)\n").unwrap_err();
+        assert!(format!("{e:#}").contains("level 2"), "{e:#}");
+        // a name without a value is an error that names it
+        let e = parse("m\nvd d 0 5\nm1 d d 0 0 nm\n.model nm nmos(vto 1 kp)\n").unwrap_err();
+        assert!(format!("{e:#}").contains("\"kp\" has no value"), "{e:#}");
     }
 }

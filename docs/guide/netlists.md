@@ -126,6 +126,10 @@ instance are named `x1.m1`, its internal nodes `x1.node`.
 A cryogenic MOSFET accepts `Mname d g s b model [w=..] [l=..] [m=..]`.
 Use `.model cold CRYOEKV file="card.json"` to load an extracted card relative to the netlist base directory. A declaration such as `.model cold CRYOEKV (polarity=p vth0=0.45 length_um=0.25)` takes hand-written values. Numeric parameters can use expressions. Fields on the model line override the JSON values. [EKV parameters and dimensions](../reference/models.md#cryogenic-charge-based-mosfet)
 
+The parameters of a model card are written `name=value` or, as SPICE2 wrote
+them, `name value` (`.model q1 npn bf 20 rb 100`), with or without the
+parentheses around the list.
+
 In `.param`, `.subckt` and `.model` lines a value may be an expression
 without quotes or braces as long as it has no blank outside parentheses:
 `.param a=(b>0)*max(c,d) rz=rzspec/w-(postsim>0)*rqrc/w`. Files that are
