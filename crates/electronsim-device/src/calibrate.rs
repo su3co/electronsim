@@ -85,6 +85,12 @@ fn loaded(sim:&mut Simulation,v:[f64;4],r:f64,guess:f64,effort:&mut Effort) -> R
 /// Intrinsic admittance and noise at each external bias. Solve on nested
 /// meshes at the same physical bias, then linearize the settled fine state.
 pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],noise:Option<NoiseControls>) -> Result<Output> {
+    spectra_with_fields(section,t,volts,frequencies,noise,&crate::solve::fields::FieldSelection::All(false))
+}
+
+pub fn spectra_with_fields(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],noise:Option<NoiseControls>,fields:&crate::solve::fields::FieldSelection) -> Result<Output> {
+    fields.validate(volts.len())?;
+    let with_axes=(0..volts.len()).any(|i|fields.at(i));
     ensure!(!volts.is_empty() && volts.iter().flatten().all(|x|x.is_finite()),"expected finite external bias points");
     ensure!(!frequencies.is_empty() && frequencies.iter().all(|f|f.is_finite() && *f>0.)
         && frequencies.windows(2).all(|p|p[0]<p[1]),"expected positive, finite, strictly increasing frequencies");
@@ -95,7 +101,7 @@ pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],n
     ensure!(divisions>0 && overlap>0 && windows.iter().all(|w|w.divisions>0),"mesh_divisions, overlap_divisions and mesh_window divisions must be positive");
     let r=section.access_ohm_um/(section.structure.width*1e4);
     let material=Material::silicon(t,&section.physics)?;
-    let result=volts.par_iter().map(|&v| -> Result<_> {
+    let mut result=volts.par_iter().enumerate().map(|(index,&v)| -> Result<_> {
         let begin=std::time::Instant::now();
         let mut model=section.clone();
         model.structure.mesh_divisions=1;
@@ -138,17 +144,19 @@ pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],n
         let grid=vec![sim.device.nx(),sim.device.ny()];
         let (effective_mobility,effective_field)=sim.effective_mobility();
         let bias=sim.device.contacts.iter().zip(&sim.bias).map(|(c,&v)|(c.name.clone(),v)).collect();
-        let (terminals,charges)=(sim.terminals(),sim.contact_charges());
+        let (terminals,charges)=(sim.terminal_currents(fields.at(index)),sim.contact_charges());
+        let axes=(index==0 && with_axes).then(||[sim.device.x.clone(),sim.device.y.clone(),sim.device.z.clone()]);
+        let fields=fields.at(index).then(||sim.fields());
         let spectrum=sim.into_admittance(frequencies)?;
         let cutoff_frequency=cutoff(&spectrum,gate,drain);
         if std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some() {
             eprintln!("external bias {v:?} mesh {divisions} drop {drop} DC {dc:.3} s spectrum {:.3} s",begin.elapsed().as_secs_f64()-dc);
         }
-        let point=Point {dot:None,bias,terminals,charges,effective_mobility,effective_field,capacitance:None,
+        let point=Point {dot:None,fields,bias,terminals,charges,effective_mobility,effective_field,capacitance:None,
             spectrum,cutoff_frequency,heat:None,effort,linear_profile:None};
-        Ok((grid,point))
+        Ok((grid,point,axes))
     }).collect::<Result<Vec<_>>>()?;
-    Ok(Output {axes:None,temperature:t,grid:result[0].0.clone(),points:result.into_iter().map(|(_,p)|p).collect(),transient:None,run_profile:None})
+    Ok(Output {axes:result[0].2.take(),temperature:t,grid:result[0].0.clone(),points:result.into_iter().map(|(_,p,_)|p).collect(),transient:None,run_profile:None})
 }
 
 #[derive(Clone,Copy,Deserialize,Hash,PartialEq,Eq)]

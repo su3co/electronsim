@@ -39,7 +39,7 @@ class Result:
     def __init__(self, out: dict):
         #: The grid: points along and across.
         self.grid = tuple(out["grid"])
-        self.axes = tuple(np.asarray(a) for a in out.get("axes", ()))
+        self.axes = tuple(np.asarray(a) for a in out.get("axes", ()) if len(a))
         self.temperature = out.get("temperature")
         #: Every bias point as data: `bias` (the voltage of each contact),
         #: `terminals` (the current into the device at each contact) and
@@ -169,6 +169,25 @@ class Result:
         if values.dtype == object:
             raise ValueError("tunnel coupling requires a double dot")
         return values
+
+    def carrier_current(self, contact: str, carrier: str, point: int = 0) -> float:
+        """Electron or hole conventional current into a contact at a fields-enabled bias."""
+        entry = self._terminal(contact)[point]
+        if "carrier_currents" not in entry:
+            raise ValueError(f"request controls.fields for bias point {point}")
+        return entry["carrier_currents"][("electron", "hole").index(carrier)]
+
+    def fields(self, point: int = 0) -> dict[str, np.ndarray]:
+        """Return DC fields at a requested bias, indexed by (z, y, x) or (y, x).
+        The electric field has a leading x, y, z component axis. Coordinates
+        are in self.axes in x, y, z order (cm). Missing material is NaN.
+        """
+        data = self.points[point].get("fields")
+        if data is None:
+            raise ValueError(f"request controls.fields for bias point {point}")
+        shape = self.grid[::-1]
+        return {name: np.asarray(values, dtype=float).reshape((3, *shape) if name == "electric_field" else shape)
+                for name, values in data.items()}
 
     def potential(self):
         """Empty-dot electrostatic potential (V) indexed by bias, z, y and x."""
@@ -657,7 +676,7 @@ def grid_current(section, temperature, volts):
     """DC current (A) at external D,G,S,B voltages, including both contact drops."""
     return np.asarray(_core.device_grid_current(json.dumps(section), temperature, np.asarray(volts).tolist()))
 
-def grid_spectrum(section, temperature, volts, frequencies, noise=None):
+def grid_spectrum(section, temperature, volts, frequencies, noise=None, *, fields=False):
     """Intrinsic spectra at the settled D,G,S,B biases behind both access resistors."""
     return Result(json.loads(_core.device_grid_spectrum(json.dumps(section),temperature,
-        np.asarray(volts).tolist(),list(frequencies),json.dumps(noise))))
+        np.asarray(volts).tolist(),list(frequencies),json.dumps(noise),json.dumps(fields))))

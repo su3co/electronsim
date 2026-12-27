@@ -217,10 +217,10 @@ fn device_calibrate(py:Python<'_>, data:&str) -> PyResult<String> {
     }).map_err(err)
 }
 
-#[pyfunction]
-fn device_grid_spectrum(py:Python<'_>,section:&str,t:f64,volts:Vec<[f64;4]>,frequencies:Vec<f64>,noise:&str) -> PyResult<String> {
+#[pyfunction(signature=(section,t,volts,frequencies,noise,fields="false"))]
+fn device_grid_spectrum(py:Python<'_>,section:&str,t:f64,volts:Vec<[f64;4]>,frequencies:Vec<f64>,noise:&str,fields:&str) -> PyResult<String> {
     py.detach(|| -> anyhow::Result<_> {
-        Ok(serde_json::to_string(&electronsim_device::calibrate::spectra(&serde_json::from_str(section)?,t,&volts,&frequencies,serde_json::from_str(noise)?)?)?)
+        Ok(serde_json::to_string(&electronsim_device::calibrate::spectra_with_fields(&serde_json::from_str(section)?,t,&volts,&frequencies,serde_json::from_str(noise)?,&serde_json::from_str(fields)?)?)?)
     }).map_err(err)
 }
 

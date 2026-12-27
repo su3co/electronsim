@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Device bias points can export spatial potentials, carrier concentrations, electric field, rates and charge on the finite-volume grid. Separate electron and hole terminal currents accompany requested fields.
+
 - Silicon transport accepts volumetric and spectral illumination, transient modulation, optical small-signal current response and correlated electron–hole generation noise.
 
 - Classical volume transients use adaptive backward differentiation on CPU or Vulkan. Terminal output includes cumulative reservoir injection and displacement charge. Profiling reports accepted and rejected steps, linear work and the backend used.

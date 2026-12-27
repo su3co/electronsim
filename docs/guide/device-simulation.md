@@ -260,6 +260,23 @@ Both dynamic analyses restore the transport unknowns of a one-reservoir capacito
 default. Explicit carrier selections still apply. Dynamic analyses currently use
 classical isothermal transport.
 
+## Spatial fields
+
+Request `controls={"fields": True}` for every DC bias, or `{"fields": [0, 2]}` for selected zero-based indices. Every device builder accepts the request. A calibrated cross-section uses `grid_spectrum(..., fields=[0])` after settling the access drops and refining the grid. Coordinates in cm are shared by the selected points in `result.axes`, in x, y, z order. The Rust JSON has one flat array per scalar in each requested point's `fields`, with x varying fastest. A planar JSON result carries an empty z axis.
+
+| Entry in `result.fields(point)` | Meaning |
+| --- | --- |
+| `potential` | Electrostatic potential in V on the section (y,x) or volume (z,y,x), including insulators. |
+| `electron_density`, `hole_density` | Carrier number per cm³ in silicon. Sheet reservoirs give their box-averaged number density. |
+| `log_electron_density`, `log_hole_density` | Natural logarithms, preserving finite values below the density underflow limit. |
+| `electron_quasi_fermi`, `hole_quasi_fermi` | Electron and hole quasi-Fermi potentials in V, using the solver's electrical sign. |
+| `electric_field` | Three components of −∇ψ in V/cm. At an interior node the adjacent edge slopes are interpolated to the node. Boundary slopes use one edge. A planar section has zero transverse component. |
+| `generation`, `recombination` | Applied optical pair generation and signed net SRH recombination in cm⁻³ s⁻¹. Negative SRH recombination represents thermal generation. |
+| `charge_density` | Net Poisson charge in C/cm³, including trapped, ionized and fixed interface charge distributed over the adjoining silicon box. |
+| `silicon_volume`, `transport_volume` | Silicon box weights in cm³ (cm³ per cm² for a stack). The transport weight excludes the imposed reservoirs and is zero when transport is disabled. |
+
+Missing values are JSON null and NumPy NaN. Multiply charge density by silicon volume and sum with `np.nansum` to compare space charge with the negative sum of electrode charges. The integral of q(G−R) over the transport boxes equals the sum of conventional electron currents into all contacts, and the negative of the corresponding hole sum. Read the components with `result.carrier_current(contact, "electron", point)` or `"hole"`. In a selective reverse-biased photodiode either collecting contact measures the pair current. A biased conductor can also carry current injected at one contact and collected at another.
+
 ## Carrier generation
 
 A nonnegative `physics.generation` number creates that many pairs per cm³ per second in silicon. An object sums a uniform `rate`, a list of `regions`, a `profile` and `illumination`. A region accepts `rate` and optional `x`, `y`, `z` bounds in cm. Set `y` to the two faces of a layer to illuminate that layer. The calculation integrates partial silicon boxes at region boundaries. A profile contains flat `values` in electrical node order (x fastest, then y, then z). Optional increasing `axes` in x, y, z order specify a user mesh covering the device. The solver uses multilinear interpolation there.
@@ -1301,6 +1318,8 @@ For the Hubbard exchange, the (1,1) triplet defines zero energy. The singlet bas
 
 ## What was checked
 
+A 77 K p-i-n diode with an interior illuminated slice delivered 1.76235 mA/cm², within 5×10⁻¹³ relative to q∫(G−R) dV. Gauss integration was checked on stacks, planar and extruded transistors, SOI, a wire and a dot with fixed interface charge.
+
 An illuminated uniform bar holds the low-injection excess density Gτ. Reverse-biased p-i-n stacks collect pairs at 300, 77 and 4.2 K. The low-frequency optical response agrees with a DC intensity difference, and the illuminated junction current gives the full shot-noise limit.
 
 For a 1 µm n⁺ emitter on a 49 µm p base at 0.5 V reverse bias, integrating the optical profile against the three-region collection probability gives the reference quantum efficiency. The depletion region collects every pair. In each neutral region the probability satisfies D P″ = P/τ, with P=0 at an ohmic surface and P=1 at the depletion edge. From 450 to 1000 nm the largest relative difference was 0.017% at 300 K and 0.033% at 77 K using constant mobilities and fully ionized dopants. [H. J. Hovel, *Solar Cells*, Semiconductors and Semimetals 11 (1975)](https://doi.org/10.1016/S0080-8784(08)62358-3)
@@ -1463,6 +1482,8 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 - The lattice heat balance passes at bath temperatures of 1, 4.2 and 300 K. In an 11 nm SOI film on 145 nm of buried oxide with source, drain and back held at 4.2 K, the calculated mean channel rise is 38.4 K at 0.100 mW/µm and 83.4 K at 0.501 mW/µm. The corresponding experimental rises are about 44 and 169 K. For the 10 µm-wide device, assigning each 45 nm-long source/drain contact 35,556 K/W, the back 488 K/W, and each internal Si/oxide interface 2e-4 K cm²/W gives rises of 41.1, 116.4 and 215.6 K at 0.1, 0.5 and 1 mW/µm. The measurements are 44, 169 and 255 K. The middle point misses the 25% target. The source/drain value uses an independently published UTBB contact resistivity. Its extrapolation to 4.2 K and the contact footprint are process assumptions. [Costa et al.](https://doi.org/10.29292/jics.v15i2.194) · [Triantopoulos et al., Fig. 5(a)](https://doi.org/10.1109/TED.2019.2919924)
 
 ## What it does not do yet
+
+Spatial fields are sampled at settled DC bias points. The transient API records terminal waveforms. At a dielectric interface, the reported nodal electric field averages the adjacent slopes. Use the potential drop on each side for a one-sided interface field.
 
 The face illumination model assumes straight rays, transparent insulators and one pair per absorbed photon. Interference, multiple reflections and parasitic optical loss require an external generation map.
 

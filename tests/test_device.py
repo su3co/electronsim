@@ -807,12 +807,15 @@ def test_refined_noise_linearizes_the_loaded_terminal_voltages():
                                 junction_spacing=5e-7,surface_spacing=2e-7),physics=TEXTBOOK,
                  access_ohm_um=20.,barrier_shift=.035)
     external=.12
-    r=device.grid_spectrum(section,300.,[[external,.65,0.,0.]],[1.],noise={})
+    r=device.grid_spectrum(section,300.,[[external,.65,0.,0.]],[1.],noise={},fields=True)
     shift=20.*r.current("drain")[0]
     bias=dict(drain=external-shift,source=shift,gate=.65-section["barrier_shift"])
-    direct=device.mosfet(300.,[bias],**section["structure"],physics=TEXTBOOK,controls=dict(frequencies=[1.],noise={}))
+    direct=device.mosfet(300.,[bias],**section["structure"],physics=TEXTBOOK,controls=dict(frequencies=[1.],noise={},fields=True))
     np.testing.assert_allclose(r.current("drain"),direct.current("drain"),rtol=1e-6)
     np.testing.assert_allclose(r.noise("drain"),direct.noise("drain"),rtol=1e-6,atol=0.)
+
+    np.testing.assert_allclose(r.fields()["potential"],direct.fields()["potential"],atol=1e-9,rtol=0.)
+    np.testing.assert_array_equal(r.axes[1],direct.axes[1])
 
 
 def test_volume_sizing_checks_finer_meshes_after_an_over_budget_band(monkeypatch):
@@ -1405,3 +1408,66 @@ def test_the_optical_step_and_ac_bandwidth_resolve_the_pin_transit():
         assert gain[0]>2**-.5>gain[-1]
         return np.exp(np.interp(2**-.5,gain[::-1],np.log(f)[::-1]))
     assert abs(bandwidth(h)/bandwidth(r.optical_response("top")[0])-1)<.02
+
+
+def test_fields_at_selected_biases_use_the_solved_voltages_and_box_volumes():
+    thickness, voltage = 2e-4, .02
+    layers = [dict(material="si", thickness=thickness, donors=1e16)]
+    r = device.stack(300., layers, [{}, {"top": voltage}], physics=TEXTBOOK, controls=dict(fields=[1]))
+    with pytest.raises(ValueError, match="bias point 0"):
+        r.fields(0)
+    assert tuple(map(len, r.axes)) == r.grid
+    f = r.fields(1)
+    np.testing.assert_allclose(f["electron_density"], np.exp(f["log_electron_density"]))
+    np.testing.assert_allclose(f["hole_density"], np.exp(f["log_hole_density"]))
+    np.testing.assert_allclose(f["electron_quasi_fermi"][:,0], voltage*(1-r.axes[1]/thickness), atol=1e-10)
+    np.testing.assert_allclose(f["electric_field"][1], voltage/thickness, rtol=1e-8)
+    np.testing.assert_allclose(f["electric_field"][[0,2]], 0., atol=1e-7)
+    assert f["silicon_volume"].sum() == pytest.approx(thickness)
+    assert np.all(f["transport_volume"][[0,-1]] == 0.)
+    assert np.all(f["generation"] == 0.) and abs(r.current("top")[1]) > 0.
+    with pytest.raises(RuntimeError, match="field bias point"):
+        device.stack(300., layers, [{}], controls=dict(fields=[1]))
+
+
+@pytest.mark.parametrize("temperature",[300.,77.,4.2])
+def test_integrated_charge_and_pair_collection_match_the_electrodes(temperature):
+    layers = [dict(material="si", thickness=d, donors=max(n,0), acceptors=max(-n,0))
+              for d,n in [(2e-5,1e17),(4e-4,0.),(2e-5,-1e17)]]
+    source = dict(regions=[dict(y=[9e-5,2e-4], rate=1e20)])
+    r = device.stack(temperature, layers, [dict(top=.1)], physics=dict(generation=source), controls=dict(fields=True))
+    f = r.fields()
+    charge = f["charge_density"] * f["silicon_volume"]
+    electrodes = sum(r.charge(k)[0] for k in r.contacts)
+    assert abs(charge.sum()+electrodes) < 1e-6*np.abs(charge).sum()
+    collected = Q*np.sum((f["generation"]-f["recombination"])*f["transport_volume"])
+    for carrier,sign in [("electron",1.),("hole",-1.)]:
+        boundary = sum(r.carrier_current(k,carrier) for k in r.contacts)
+        np.testing.assert_allclose(boundary, sign*collected, rtol=1e-6, atol=0.)
+    if temperature < 100.:
+        np.testing.assert_allclose([r.current("top")[0],-r.current("bottom")[0]], collected, rtol=1e-6, atol=0.)
+
+
+def test_volume_potential_agrees_inside_the_illuminated_wire_on_the_selected_adapter():
+    backend = os.environ.get("ELECTRONSIM_TEST_DEVICE")
+    if not backend:
+        pytest.skip("requires a selected Vulkan adapter")
+    args = dict(temperature=300., bias=[dict(drain=.01,gate=.55)], physics=dict(generation=1e18))
+    controls = dict(fields=True, linear_solver="gmres", profile=True)
+    reference = device.wire(**args, controls=dict(controls, device="cpu"))
+    selected = device.wire(**args, controls=dict(controls, device=backend))
+    assert selected.run_profile()["device"] == backend and selected.linear_profile()[0]["device_submissions"] > 0
+    np.testing.assert_allclose(selected.fields()["potential"], reference.fields()["potential"], rtol=0., atol=1e-8)
+
+
+def test_an_oxide_capacitor_exports_dielectric_voltage_and_silicon_charge():
+    layers = [dict(material="oxide",thickness=7e-7),dict(material="si",thickness=3e-5,donors=1e16)]
+    result = device.stack(300.,layers,[dict(top=.25)],controls=dict(fields=True))
+    f = result.fields()
+    silicon = f["silicon_volume"] > 0.
+    assert (~silicon).any() and np.isfinite(f["potential"]).all()
+    for name in ("electron_density","hole_density","electron_quasi_fermi","hole_quasi_fermi","charge_density"):
+        assert np.isnan(f[name][~silicon]).all() and np.isfinite(f[name][silicon]).all()
+    charge = np.sum(f["silicon_volume"][silicon]*f["charge_density"][silicon])
+    electrodes = sum(result.charge(k)[0] for k in result.contacts)
+    assert abs(charge)>1e-12 and abs(charge+electrodes)<1e-6*abs(charge)

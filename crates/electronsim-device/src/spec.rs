@@ -46,6 +46,8 @@ pub struct Spec {
 pub struct Point {
     #[serde(flatten,skip_serializing_if="Option::is_none")]
     pub dot:Option<crate::solve::dot::DotPoint>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub fields:Option<crate::solve::fields::Fields>,
     /// The voltage of every contact.
     pub bias: BTreeMap<String, f64>,
     pub terminals: Vec<Terminal>,
@@ -171,6 +173,7 @@ fn prepare(spec:&Spec) -> Result<(Simulation,Option<RunProfile>)> {
 
 /// Solve every bias point of a specification.
 pub fn run(spec: &Spec) -> Result<Output> {
+    spec.controls.fields.validate(spec.bias.len())?;
     let (mut sim,mut profile)=prepare(spec)?;
     let names: Vec<String> = sim.device.contacts.iter().map(|c| c.name.clone()).collect();
     let mut points = vec![];
@@ -207,7 +210,9 @@ pub fn run(spec: &Spec) -> Result<Output> {
             trace=Some(times);
         }
         let dot=if let Structure::QuantumDot(dot)=&spec.structure {Some(sim.dot_observables(dot)?)} else {None};
-        points.push(Point { dot,bias: names.iter().cloned().zip(to).collect(), terminals: sim.terminals(), charges: sim.contact_charges(),
+        let terminals=sim.terminal_currents(spec.controls.fields.at(k));
+        let fields=spec.controls.fields.at(k).then(||sim.fields());
+        points.push(Point { dot,fields,bias: names.iter().cloned().zip(to).collect(), terminals, charges: sim.contact_charges(),
             effective_mobility, effective_field, capacitance, spectrum, cutoff_frequency, heat:sim.heat.clone(), effort,linear_profile:spec.controls.profile.then(|| sim.take_linear_profile()) });
         if let Some(p)=&mut profile {p.observables_seconds+=start.elapsed().as_secs_f64();}
     }
@@ -219,7 +224,7 @@ pub fn run(spec: &Spec) -> Result<Output> {
         p.device_reason=sim.device_reason.clone();
         p.device_buffers=sim.device_buffers();
     }
-    let axes=matches!(spec.structure,Structure::QuantumDot(_)).then(||[sim.device.x.clone(),sim.device.y.clone(),sim.device.z.clone()]);
+    let axes=(matches!(spec.structure,Structure::QuantumDot(_)) || points.iter().any(|p|p.fields.is_some())).then(||[sim.device.x.clone(),sim.device.y.clone(),sim.device.z.clone()]);
     drop(sim);
     if let Some(p)=&mut profile {p.release_seconds=start.elapsed().as_secs_f64();}
     Ok(Output { axes, run_profile:profile, temperature:spec.temperature, grid, points, transient:trace })

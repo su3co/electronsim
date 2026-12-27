@@ -162,5 +162,7 @@ if __name__ == "__main__":
     junction = [dict(material="si", thickness=2e-5, donors=1e17),
                 dict(material="si", thickness=4e-4),
                 dict(material="si", thickness=2e-5, acceptors=1e17)]
-    photo = device.stack(77., junction, [{"top": .1}], physics={"generation": 1e20})
+    photo = device.stack(77., junction, [{"top": .1}], physics={"generation": 1e20}, controls={"fields": True})
     print("77 K illuminated junction current (A/cm²)", photo.current("top")[0])
+    field = photo.fields()
+    print("77 K junction peak electric field (V/cm)", np.nanmax(abs(field["electric_field"][1])))

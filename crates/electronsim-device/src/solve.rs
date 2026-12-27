@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use electronsim_wgpu::volume::{VolumeBudget,VolumeDevice,VolumeMatrix};
 
 pub mod dot;
+pub mod fields;
 mod krylov;
 pub mod dynamics;
 pub mod thermal;
@@ -79,6 +80,7 @@ pub struct Controls {
     pub patch_size:usize,
     pub profile:bool,
     pub light:Option<crate::generation::Light>,
+    pub fields:fields::FieldSelection,
     /// Report quasi-static differential contact charges at each requested bias.
     pub capacitance: bool,
     pub frequencies: Vec<f64>,
@@ -107,7 +109,7 @@ impl Controls {
 
 impl Default for Controls {
     fn default() -> Controls {
-        Controls { device:"auto".into(),patch_size:8,linear_solver:LinearSolver::Auto,profile:false,light:None,carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
+        Controls { device:"auto".into(),patch_size:8,linear_solver:LinearSolver::Auto,profile:false,light:None,fields:fields::FieldSelection::All(false),carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
     }
 }
 
@@ -315,6 +317,9 @@ pub struct Terminal {
     pub contact: String,
     /// Amperes (for the width of the device; per cm^2 for a stack).
     pub current: f64,
+    /// Conventional electrode current due to electrons and holes, separately.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub carrier_currents:Option<[f64;2]>,
     /// The natural logarithm of its size, which exists where the current
     /// itself is below the smallest double, and its sign.
     pub ln_current: f64,
@@ -902,18 +907,22 @@ impl Simulation {
         mobile + ionised(0, self.device.donors[i]) - ionised(1, self.device.acceptors[i])
     }
 
-    /// Number of elementary charges per unit depth in a silicon box,
-    /// including its share of each adjoining Si/oxide face.
-    fn box_charge(&self, i: usize, psi: f64) -> Dual<3> {
-        let mut charge = self.charge(i, psi) * self.geometry.area[i];
+    fn sheet_electrons(&self,i:usize,psi:f64) -> Dual<3> {
         if self.sheet_reservoir && self.contact_of[i]==NONE && !self.empty_dot[i] && self.geometry.interface_length[i]>0. {
             let energy=Dual::var(psi,0)-Dual::var(self.state.phi[0][i],1);
             let vt=self.material.vt;
             let eta=energy.v/vt;
             let density=energy.v.max(0.)+vt*(-eta.abs()).exp().ln_1p();
             let states=crate::quantum::subband_dos(0)*self.geometry.interface_length[i];
-            charge=charge-energy.chain(density,occupation(-eta).0)*states;
-        }
+            energy.chain(density,occupation(-eta).0)*states
+        } else {Dual::c(0.)}
+    }
+
+    /// Number of elementary charges per unit depth in a silicon box,
+    /// including its share of each adjoining Si/oxide face.
+    fn box_charge(&self, i: usize, psi: f64) -> Dual<3> {
+        let mut charge = self.charge(i, psi) * self.geometry.area[i];
+        if self.sheet_reservoir {charge=charge-self.sheet_electrons(i,psi);}
         charge=charge+self.fixed_interface_charge*self.geometry.interface_length[i];
         if let Some(count)=self.fixed_electrons.get(i) {charge=charge-*count/self.device.width;}
         if let Some(traps) = self.material.physics.interface_traps {
@@ -1953,6 +1962,10 @@ impl Simulation {
     /// less than the last digit of the potential; at that surface it is a
     /// logarithm and a factor of order one, whatever its size.
     pub fn terminals(&self) -> Vec<Terminal> {
+        self.terminal_currents(false)
+    }
+
+    pub(crate) fn terminal_currents(&self, split:bool) -> Vec<Terminal> {
         let nn = self.device.nodes();
         let both = self.recombines();
         let edges: Vec<&Edge> = self.geometry.edges.iter().filter(|e| e.c_semi > 0.0).collect();
@@ -1965,6 +1978,7 @@ impl Simulation {
         let mut out = vec![];
         for (k, contact) in self.device.contacts.iter().enumerate() {
             let mut terms: Vec<(f64, f64)> = vec![];
+            let mut components=split.then(||[Vec::new(),Vec::new()]);
             if contact.barrier.is_none() {
                 let mut inside = [vec![false; nn], vec![false; nn]];
                 for c in 0..2 {
@@ -1988,29 +2002,45 @@ impl Simulation {
                     for e in &edges {
                         if inside[c][e.a] != inside[c][e.b] {
                             let (ln, m) = self.flux(c, e);
-                            terms.push((ln.v, if inside[c][e.a] { charge * m.v } else { -charge * m.v }));
+                            let term=(ln.v, if inside[c][e.a] { charge * m.v } else { -charge * m.v });
+                            terms.push(term);
+                            if let Some(parts)=&mut components {parts[c].push(term);}
                         }
                     }
                 }
+                // A pair created inside both surfaces cancels in the total
+                // charge current but contributes once to each carrier flux.
+                let mut pair_term=|i:usize,ln:f64,net:f64| {
+                    if inside[0][i]!=inside[1][i] {terms.push((ln,if inside[0][i] {net} else {-net}));}
+                    if let Some(parts)=&mut components {
+                        if inside[0][i] {parts[0].push((ln,net));}
+                        if inside[1][i] {parts[1].push((ln,-net));}
+                    }
+                };
                 for (i,&pairs) in self.log_pairs.iter().enumerate() {
-                    if pairs.is_finite() && self.log_light.is_finite() && self.phi_index[i]!=NONE && inside[0][i]!=inside[1][i] {
-                        terms.push((pairs+self.log_light,if inside[0][i] {1.} else {-1.}));
+                    if pairs.is_finite() && self.log_light.is_finite() && self.phi_index[i]!=NONE {
+                        pair_term(i,pairs+self.log_light,1.);
                     }
                 }
                 if both {
-                    // (inside both surfaces an electron and a hole go together)
                     for i in 0..nn {
-                        if self.phi_index[i] != NONE && inside[0][i] != inside[1][i] {
-                            let (ln, m) = self.recombination(i);
-                            terms.push((ln.v, if inside[1][i] { m.v } else { -m.v }));
+                        let needed=if split {inside[0][i] || inside[1][i]} else {inside[0][i]!=inside[1][i]};
+                        if self.phi_index[i]!=NONE && needed {
+                            let (ln,m)=self.recombination(i);
+                            pair_term(i,ln.v,-m.v);
                         }
                     }
                 }
             }
-            let top = terms.iter().fold(f64::NEG_INFINITY, |m, x| m.max(x.0));
-            let sum: f64 = terms.iter().map(|(ln, m)| (ln - top).exp() * m).sum();
-            let ln_current = if sum == 0.0 || top == f64::NEG_INFINITY { f64::NEG_INFINITY } else { unit.ln() + top + sum.abs().ln() };
-            out.push(Terminal { contact: contact.name.clone(), current: if ln_current == f64::NEG_INFINITY { 0.0 } else { sum.signum() * ln_current.exp() }, ln_current, sign: sum.signum() });
+            let current = |terms:&[(f64,f64)]| {
+                let top=terms.iter().fold(f64::NEG_INFINITY, |m,x|m.max(x.0));
+                let sum:f64=terms.iter().map(|(ln,m)|(ln-top).exp()*m).sum();
+                let ln=if sum==0. || top==f64::NEG_INFINITY {f64::NEG_INFINITY} else {unit.ln()+top+sum.abs().ln()};
+                (if ln==f64::NEG_INFINITY {0.} else {sum.signum()*ln.exp()},ln,sum.signum())
+            };
+            let carrier_currents=components.map(|by_carrier|by_carrier.map(|terms|current(&terms).0));
+            let (current,ln_current,sign)=current(&terms);
+            out.push(Terminal {contact:contact.name.clone(),current,ln_current,sign,carrier_currents});
         }
         out
     }
