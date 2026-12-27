@@ -511,6 +511,60 @@ impl Module {
     }
 }
 
+/// A row of the table of levels: the compiled module that stands for a
+/// `.model` card of a SPICE type (`nmos`, `pmos`, `npn`, `pnp`) and of a
+/// level that has no built-in model.
+///
+/// Kits written for the models a SPICE has built in give a transistor as
+/// `.model NAME nmos level=54 ...` on an `M` element. With a row for
+/// (`nmos`, 54) such a card is a model of the row's module once a library
+/// that holds the module is loaded: the parameters of the card go to the
+/// module by name, after those of the row (the type word of the card
+/// becomes a parameter there: `type=1` for `nmos`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Level {
+    /// The type of the card: `nmos`, `pmos`, `npn` or `pnp`.
+    pub kind: String,
+    pub level: i64,
+    /// Name of the module (case does not matter).
+    pub module: String,
+    /// Parameters of the module the row sets; the card's own stand over them.
+    pub params: Vec<(String, f64)>,
+}
+
+/// The types of model card a row of the table of levels can be for.
+pub const LEVEL_KINDS: [&str; 4] = ["nmos", "pmos", "npn", "pnp"];
+
+/// The rows every netlist starts with, for the public Verilog-A sources of
+/// models that ngspice has built in under these levels (the netlist adds
+/// rows with `.osdi_level`):
+///
+/// * BSIM4, MOSFET levels 14 and 54: the module `bsim4va` (BSIM4 4.8.0 in
+///   Verilog-A). That source takes 1 for the selectors `gidlmod` and
+///   `cvchargemod` when a card does not give them; BSIM4 itself (the
+///   manual of 4.8.0, and the C code that ngspice has) takes 0, so the
+///   rows set both to 0.
+/// * VBIC, bipolar levels 4 and 9: the modules `vbic13` (three terminals),
+///   `vbic13_4t` (with the substrate) and `vbic13_5t` (with the thermal
+///   node) of VBIC 1.3; of those loaded, the first with as many terminals
+///   as the device line has nodes is taken.
+pub fn levels() -> Vec<Level> {
+    let mut rows = vec![];
+    for (kind, ty) in [("nmos", 1.0), ("pmos", -1.0)] {
+        for level in [14, 54] {
+            rows.push(Level { kind: kind.into(), level, module: "bsim4va".into(), params: vec![("type".into(), ty), ("gidlmod".into(), 0.0), ("cvchargemod".into(), 0.0)] });
+        }
+    }
+    for (kind, ty) in [("npn", 1.0), ("pnp", -1.0)] {
+        for level in [4, 9] {
+            for module in ["vbic13", "vbic13_4t", "vbic13_5t"] {
+                rows.push(Level { kind: kind.into(), level, module: module.into(), params: vec![("type".into(), ty)] });
+            }
+        }
+    }
+    rows
+}
+
 /// What a library holds, as JSON: per module its name, terminals, nodes,
 /// parameters (of the instance and of the model) and operating-point
 /// variables.
