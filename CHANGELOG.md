@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The current-controlled switch is read: `Wname n+ n- Vname model [on]` with `.model name csw (it=.. ih=.. ron=.. roff=..)`, which follows the current through the voltage source `Vname`. See the [switch](docs/reference/models.md#switch-model-name-sw-).
+
+- Changed results. A switch with hysteresis (a positive `vh`) took its state from every trial solution of the iterations. A switch that senses a node it drives (a relaxation oscillator, a switch controlled by its own voltage as an ideal diode, the switches of a converter) then had no operating point ("did not converge") or stopped the transient at a time step below the minimum. Now a time step starts in the state of the last accepted point; the state changes at the accepted point at which the control has passed the threshold, and the step is cut to end at that crossing; a control that jumps at the start of a step, because another switch has changed, changes the state within the step. In an operating point the switch follows its control and takes the state of its line (`on` or `off`) inside the window, as in ngspice. An operating point or DC sweep of a circuit in which the switch undoes its own state stops with the name of the switch; a transient analysis of it starts with the switch in the state of its line. A switch with `vh=0` or a negative `vh` is the same smooth step as before.
+
 - Resistor, capacitor and inductor lines read the parameters of ngspice: `tce`, `tc=first, second`, `scale`, `temp`, `dtemp`, `noisy=0` (or `noise=0`) and `ac` on a resistor, `scale`, `temp` and `dtemp` on a capacitor, `tc1`, `tc2`, `scale`, `temp` and `dtemp` on an inductor; the semiconductor resistor `.model name r (rsh=.. narrow=.. short=..)` with `Rname n1 n2 model l=.. w=..`; and `tnom` of a capacitor model. See the [parameters](docs/guide/netlists.md#resistors-capacitors-and-inductors).
 
 - Changed results. A resistor written as a formula of voltages or currents makes thermal noise, `4 k T / R(v)` at the operating point. It was noiseless, so an RC filter with such a resistor had no kT/C noise.

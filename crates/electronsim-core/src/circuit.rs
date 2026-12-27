@@ -602,7 +602,8 @@ impl MosModel {
     }
 }
 
-/// Voltage-controlled switch. A positive vh selects hysteresis.
+/// A switch, controlled by a voltage or (`Kind::CSwitch`: `vt` and `vh` in
+/// amperes) by a current. A positive vh selects hysteresis.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SwitchModel {
     pub ron: f64,
@@ -612,6 +613,8 @@ pub struct SwitchModel {
 }
 
 pub const SWITCH_KEYS: &[&str] = &["ron", "roff", "vt", "vh"];
+/// The model of a current-controlled switch: threshold and hysteresis currents.
+pub const CSWITCH_KEYS: &[&str] = &["ron", "roff", "it", "ih"];
 /// A capacitor model: capacitance per area and per perimeter, default and
 /// lost dimensions, or the capacitance itself; temperature coefficients.
 pub const CAPACITOR_KEYS: &[&str] = &["cj", "cjsw", "defw", "defl", "narrow", "short", "cap", "tc1", "tc2", "tnom"];
@@ -672,6 +675,11 @@ impl SwitchModel {
     pub fn from_params(p: &HashMap<String, f64>) -> SwitchModel {
         SwitchModel { ron: get(p, "ron", 1.0), roff: get(p, "roff", 1e12), vt: get(p, "vt", 0.0), vh: get(p, "vh", 0.0) }
     }
+
+    /// The model of a current-controlled switch (`it`, `ih`).
+    pub fn from_current_params(p: &HashMap<String, f64>) -> SwitchModel {
+        SwitchModel { ron: get(p, "ron", 1.0), roff: get(p, "roff", 1e12), vt: get(p, "it", 0.0), vh: get(p, "ih", 0.0) }
+    }
 }
 
 /// What a behavioural source sets between its terminals.
@@ -717,6 +725,10 @@ pub enum Kind {
     CryoEkv { nodes: [Node; 4], card: Box<crate::models::cryo_ekv::Card>, scale: f64 },
     Mosfet { d: Node, g: Node, s: Node, b: Node, model: MosModel, w: f64, l: f64, ad: f64, as_: f64, pd: f64, ps: f64, m: f64 },
     Switch { p: Node, n: Node, cp: Node, cn: Node, model: SwitchModel, #[serde(default)] initially_on: bool },
+    /// A switch controlled by the current through a voltage source (device
+    /// index): `vt` and `vh` of its model are the threshold current and the
+    /// hysteresis current.
+    CSwitch { p: Node, n: Node, ctrl: usize, model: SwitchModel, #[serde(default)] initially_on: bool },
     /// A source given by a formula of voltages, currents and time (`B`
     /// elements, `E` and `G` sources with `value =`, `POLY` and `TABLE`).
     Behav { p: Node, n: Node, mode: BMode, prog: Program },

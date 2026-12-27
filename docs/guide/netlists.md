@@ -35,7 +35,7 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Diode | `Dname anode cathode model [area] [pj=..] [m=..] [off]` (`pj`: the perimeter of the junction, for the side-wall terms; `off`: the search for the operating point starts with no voltage across it) |
 | Bipolar transistor | `Qname c b e [s] model [area]` |
 | MOSFET | `Mname d g s b model [w=..] [l=..] [ad= as= pd= ps=] [m=..]` |
-| Switch | `Sname n+ n- nc+ nc- model` |
+| Switch | `Sname n+ n- nc+ nc- model [on]` (controlled by a voltage), `Wname n+ n- Vname model [on]` (by the current through the voltage source `Vname`); [models](../reference/models.md#switch-model-name-sw-) |
 | Source by formula | `Bname n+ n- V = expr`, `I = expr`, or `Q = expr` (a nonlinear charge) |
 | Controlled source by formula | `Ename n+ n- value = {expr}` (also `vol =`), `Gname n+ n- value = {expr}` (also `cur =`) |
 | Polynomial source | `Ename n+ n- poly(n) nc1+ nc1- ... p0 p1 ...`, the same for `G`; `Fname n+ n- poly(n) V1 ... p0 p1 ...`, the same for `H` |

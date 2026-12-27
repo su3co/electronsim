@@ -559,7 +559,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         let is_l = matches!(ctx.circuit.devices[target].kind, Kind::Inductor { .. });
         let dname = ctx.circuit.devices[dev].name.clone();
         match &mut ctx.circuit.devices[dev].kind {
-            Kind::Cccs { ctrl, .. } | Kind::Ccvs { ctrl, .. } => {
+            Kind::Cccs { ctrl, .. } | Kind::Ccvs { ctrl, .. } | Kind::CSwitch { ctrl, .. } => {
                 if !is_v {
                     bail!("{dname}: the controlling element {name:?} must be a voltage source");
                 }
@@ -1379,6 +1379,18 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 let p = model_params(&m, scope, SWITCH_KEYS, &[], &pos[5], &mut ctx.circuit.warnings)?;
                 ctx.circuit.add(&name, Kind::Switch { p: n[0], n: n[1], cp: n[2], cn: n[3], initially_on: pos.get(6).is_some_and(|s| s=="on"), model: SwitchModel::from_params(&p) });
             }
+            // a switch controlled by the current through a voltage source: `W1 n+ n- Vname model [on|off]`
+            'w' => {
+                need(5)?;
+                let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
+                let m = ctx.models.get(&pos[4]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[4]))?;
+                if m.kind != "csw" && m.kind != "iswitch" {
+                    bail!("{line}: model {:?} is not a model of a current-controlled switch (csw)", pos[4]);
+                }
+                let model = SwitchModel::from_current_params(&model_params(&m, scope, CSWITCH_KEYS, &[], &pos[4], &mut ctx.circuit.warnings)?);
+                let d = ctx.circuit.add(&name, Kind::CSwitch { p, n, ctrl: usize::MAX, initially_on: pos.get(5).is_some_and(|s| s == "on"), model });
+                ctx.pending.push((d, pos[3].clone(), prefix.to_string()));
+            }
             'x' => {
                 need(2)?;
                 let pos: Vec<String> = pos.into_iter().filter(|p| p != "params:").collect();
@@ -1478,7 +1490,7 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 }
                 ctx.circuit.add(&name, Kind::Osdi(osdi::Device { module, nodes, model_params, inst_params }));
             }
-            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q M S X, and N for a model of an OSDI library)"),
+            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q M S W X, and N for a model of an OSDI library)"),
         }
     }
     Ok(())

@@ -257,5 +257,42 @@ the resistor) and `bv_max` (a netlist that sets them gets a warning).
 | `ron`, `roff` | on and off resistance (ohm) | 1, 1e12 |
 | `vt` | threshold of the control voltage (V) | 0 |
 | `vh` | hysteresis half-width (V) | 0 |
+| `it`, `ih` | in `.model name csw (...)`, the model of a current-controlled switch: threshold and hysteresis half-width of the control current (A) | 0, 0 |
 
-For positive vh, control above vt+vh turns the switch on and control below vt−vh turns it off. Between the thresholds it holds the state of the last accepted point. Append `on` to the instance for an initially conducting switch. Zero vh uses a smooth 1 mV half-width. Negative vh selects a smooth transition of half-width |vh|.
+A voltage-controlled switch `Sname n+ n- nc+ nc- model` takes a `sw` model, a
+current-controlled one `Wname n+ n- Vname model` a `csw` model and follows the
+current through the voltage source `Vname`.
+
+With a positive `vh` (a `csw` model: `ih` of zero or more) the switch has a
+state, as in SPICE: a control above `vt+vh` turns it on, a control below
+`vt−vh` turns it off, and between the two it stays as it is. `on` at the end
+of its line makes it start conducting (`off`, the default, open).
+
+- In a transient analysis a time step starts in the state of the last accepted
+  time point. A control that passes the threshold in the course of a step
+  changes the state at the end of that step, once the point is accepted, and
+  the step is cut to end at the crossing (found from the last two points of
+  the control): the switch changes on time and not a step late.
+- A control that jumps past the threshold at the start of a step, because
+  another switch has just changed, changes the state within that step, so
+  that the switch conducts from the instant of the jump. The freewheeling
+  switch of a converter, controlled by its own voltage, takes the inductor
+  current over in the step in which the main switch has opened. (The rule: on
+  the straight line from the accepted point to the solution of the step, the
+  crossing lies in the first half of the step.) A switch that undoes such a
+  change within the same step keeps the state of the last accepted point for
+  that step.
+- In an operating point and a DC sweep the state follows the control: outside
+  the window whatever the line says, inside it the state of the line (in a
+  sweep: of the point before).
+- A circuit in which the switch undoes its own state has no DC solution (a
+  relaxation oscillator: the switch discharges the node it senses). `.op` and
+  `.dc` stop there and name the switch. A transient analysis starts with the
+  switch in the state of its line and lets it change from time zero on.
+
+With `vh=0` (the default) a voltage-controlled switch has no state: the
+logarithm of its conductance is a smooth step of half-width 1 mV about the
+threshold, `ln g = ln goff + (ln gon − ln goff) (1/2 + 3x/4 − x³/4)` with
+`x = (control − vt) / width` held within −1 and 1. A negative `vh` (or `ih`)
+selects the same step with the half-width |vh| (|ih|). ngspice switches
+abruptly at `vt` when `vh=0`; a small positive `vh` gives that.

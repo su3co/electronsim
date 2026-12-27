@@ -97,7 +97,11 @@ enum Elem {
     Bjt { op: BjtOp, br: Vec<Branch>, res: Vec<([usize; 4], f64)>, vbe: f64, vbc: f64, cs: Option<Branch> },
     Cryo(Box<CryoElem>),
     Mos { op: MosOp, br: Vec<Branch>, meyer: Vec<Meyer>, res: Vec<([usize; 4], f64)>, vgs: f64, vds: f64, vbs: f64, ev: MosEval },
-    Switch { br: Branch, model: SwitchModel, on: bool },
+    /// `width`: the half-width of the smooth step of a switch without a state (`None`: a switch with a state). `on`
+    /// and `at`: the state and the control at the last accepted point; `now` and `flips`: the state in the
+    /// iterations of the solution in hand and how often it changed there; `seen`: time and control at the last
+    /// accepted time point.
+    Switch { br: Branch, model: SwitchModel, on: bool, at: f64, now: bool, flips: u32, seen: Option<(f64, f64)>, width: Option<f64> },
     /// A formula source. `br` holds the terminals and, as its controls, the
     /// variables of the formula. `vs` is set for a voltage: the branch
     /// unknown, the slots of the source and those of the formula's
@@ -460,6 +464,8 @@ pub struct Engine {
     pub temp: f64,
     /// Time of the last load.
     pub time: f64,
+    /// Its coefficient of the charges (the reciprocal of the step, or twice that).
+    a0: f64,
     /// Times at which an element asked for a time point (a corner of a wave
     /// arriving at the end of a transmission line); the transient analysis
     /// takes them with [`Engine::take_breakpoints`].
@@ -693,7 +699,17 @@ impl Engine {
                 Kind::Switch { p, n, cp, cn, model, initially_on } => {
                     let (p, n, cp, cn) = (idx(*p), idx(*n), idx(*cp), idx(*cn));
                     let br = Branch { p, n, ctrl: vec![Ctrl { cp: p, cn: n, s: quad(&mut pat, p, n, p, n) }, Ctrl { cp, cn, s: quad(&mut pat, p, n, cp, cn) }], charge: None };
-                    Elem::Switch { br, model: model.clone(), on:*initially_on }
+                    // a positive hysteresis gives the switch a state; without one it is a smooth step of 1 mV, or of |vh|
+                    let width = (model.vh <= 0.0).then(|| model.vh.abs().max(1e-3));
+                    Elem::Switch { br, model: model.clone(), on: *initially_on, at: f64::NAN, now: *initially_on, flips: 0, seen: None, width }
+                }
+                Kind::CSwitch { p, n, ctrl, model, initially_on } => {
+                    let (p, n) = (idx(*p), idx(*n));
+                    let cbr = branch_of(*ctrl)? as i32;
+                    let br = Branch { p, n, ctrl: vec![Ctrl { cp: p, cn: n, s: quad(&mut pat, p, n, p, n) }, Ctrl { cp: cbr, cn: -1, s: quad(&mut pat, p, n, cbr, -1) }], charge: None };
+                    // the control is the current of the source; a negative hysteresis asks for a smooth step of |ih|
+                    let width = (model.vh < 0.0).then(|| model.vh.abs());
+                    Elem::Switch { br, model: model.clone(), on: *initially_on, at: f64::NAN, now: *initially_on, flips: 0, seen: None, width }
                 }
                 Kind::Behav { p, n, mode, prog } => {
                     let (p, n) = (idx(*p), idx(*n));
@@ -782,8 +798,8 @@ impl Engine {
         let mut solver = solver;
         solver.reuse = linear;
         solver.method = ckt.options.solver;
-        let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {model,..} if model.vh>0.).then_some(i)).collect();
-        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, bp_req: vec![], fault: None, batch: None })
+        let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:None,..}).then_some(i)).collect();
+        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, a0: 0.0, bp_req: vec![], fault: None, batch: None })
     }
 
     #[inline]
@@ -841,8 +857,12 @@ impl Engine {
         self.solver.clear();
         self.rhs.iter_mut().for_each(|v| *v = 0.0);
         self.noncon = false;
+        // (a time step solved anew: at another time, or with another length or rule)
+        let fresh = !ld.dc && (ld.time != self.time || ld.a0 != self.a0);
         self.time = ld.time;
+        self.a0 = ld.a0;
         let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
+        let mut astable = false;
         let mut elems = std::mem::take(&mut self.elems);
         // the compiled models first: each evaluates from its own voltages into its own memory
         {
@@ -1088,10 +1108,50 @@ impl Engine {
                         self.stamp(&br, q, &[c], &[volts[k]], ld);
                     }
                 }
-                Elem::Switch { br, model, on } => {
+                Elem::Switch { br, model, on, at, now, flips, width, .. } => {
                     let vsw = v(br.p) - v(br.n);
                     let vctl = v(br.ctrl[1].cp) - v(br.ctrl[1].cn);
-                    let (g, dg) = switch_state_g(model, vctl,*on);
+                    // A switch with a state is on above its upper threshold, off below its lower one, and between
+                    // them as it was.
+                    //
+                    // In a DC solution it is, as in SPICE, in the state it came with at the first iterate (a
+                    // guess, not a solution) and then follows its control, between the thresholds as in the
+                    // iteration before. Where no state agrees with its own effect on the control (a relaxation
+                    // oscillator that senses its own node) the iterations would turn it on and off without end:
+                    // after `SWITCH_FLIPS` changes the point a transient starts from holds the state it came
+                    // with, and a DC analysis, which has no answer, stops with the name of the switch.
+                    //
+                    // A time step starts in the state of the last accepted point, and a control that passes
+                    // the threshold in the course of the step changes the state at the end of it, once the
+                    // point is accepted (`foresee_switching` cuts the step to end there). A control that the
+                    // step takes past the threshold by more than it had to go (the crossing, on the straight
+                    // line from the accepted point, lies in the first half of the step) has jumped at the
+                    // start of the step, as the voltage across a freewheeling switch does when the other
+                    // switch of a converter opens: the state then changes in the iterations, for the whole
+                    // step. A switch that undoes that change within the step holds its accepted state after
+                    // `STEP_FLIPS` changes.
+                    if width.is_none() {
+                        // (the first iterate of a solution is a guess: nothing is read from it)
+                        let guess = ld.init || fresh;
+                        if guess {
+                            (*now, *flips) = (*on, 0);
+                        }
+                        let want = switch_on(model, vctl, *now);
+                        if want != *now && !guess {
+                            let threshold = if *on { model.vt - model.vh } else { model.vt + model.vh };
+                            if ld.dc || want == *on || (threshold - *at).abs() < 0.5 * (vctl - *at).abs() {
+                                let limit = if ld.dc { SWITCH_FLIPS } else { STEP_FLIPS };
+                                *flips = flips.saturating_add(1);
+                                let to = if *flips <= limit { want } else { *on };
+                                if to != *now {
+                                    *now = to;
+                                    self.noncon = true;
+                                }
+                                astable |= ld.dc && !ld.tran_op && *flips > limit;
+                            }
+                        }
+                    }
+                    let (g, dg) = switch_conductance(model, *width, vctl, *now);
                     self.stamp(br, g * vsw, &[g, dg * vsw], &[vsw, vctl], ld);
                 }
                 Elem::Behav { br, vs, prog, work, grad, xv, res } => {
@@ -1233,6 +1293,11 @@ impl Engine {
             }
         }
         self.elems = elems;
+        if astable && self.fault.is_none() {
+            let names = self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).map(|d| d.name.as_str());
+            let name = self.elems.iter().zip(names).find_map(|(e, name)| matches!(e, Elem::Switch { flips, .. } if *flips > SWITCH_FLIPS).then_some(name)).unwrap_or("a switch");
+            self.fault = Some(format!("the switch {name} has no state in a DC solution: on, it takes its control below its lower threshold, and off, above its upper one (a transient analysis starts it in its initial state)"));
+        }
         if ld.gshunt > 0.0 {
             for i in 0..self.n {
                 let s = self.diag[i];
@@ -1245,8 +1310,34 @@ impl Engine {
     pub(crate) fn accept_switches(&mut self,x:&[f64]) {
         let v=|i:i32| if i<0 {0.} else {x[i as usize]};
         for &i in &self.hysteretic {
-            if let Elem::Switch {br,model,on}=&mut self.elems[i] {
-                *on=switch_on(model,v(br.ctrl[1].cp)-v(br.ctrl[1].cn),*on);
+            if let Elem::Switch {br,model,on,at,now,flips,..}=&mut self.elems[i] {
+                // (`now`: the state the solution settled in)
+                *at=v(br.ctrl[1].cp)-v(br.ctrl[1].cn);
+                *on=switch_on(model,*at,*now);
+                (*now,*flips)=(*on,0);
+            }
+        }
+    }
+
+    /// A switch with a state changes it at an accepted time point. Where its
+    /// control heads for the threshold and would reach it within the next
+    /// step or two, the analysis is asked for a time point there, so that
+    /// the step ends at the crossing and the switch changes on time.
+    fn foresee_switching(&mut self,x:&[f64]) {
+        let v=|i:i32| if i<0 {0.} else {x[i as usize]};
+        let time=self.time;
+        for &i in &self.hysteretic {
+            if let Elem::Switch {br,model,on,seen,..}=&mut self.elems[i] {
+                let vc=v(br.ctrl[1].cp)-v(br.ctrl[1].cn);
+                if let Some((t0,v0))=*seen && time>t0 {
+                    let threshold=if *on {model.vt-model.vh} else {model.vt+model.vh};
+                    // (a millionth beyond the crossing of the straight line, to land past the threshold)
+                    let dt=(threshold-vc)*(time-t0)/(vc-v0)*(1.+1e-6);
+                    if dt>0. && dt<=2.1*(time-t0) {
+                        self.bp_req.push(time+dt);
+                    }
+                }
+                *seen=Some((time,vc));
             }
         }
     }
@@ -1255,6 +1346,7 @@ impl Engine {
     /// become the history of the next step.
     pub fn accept(&mut self, x: &[f64]) {
         self.accept_switches(x);
+        self.foresee_switching(x);
         std::mem::swap(&mut self.q2, &mut self.q1);
         self.q1.copy_from_slice(&self.q0);
         self.i1.copy_from_slice(&self.i0);
@@ -1414,7 +1506,7 @@ impl Engine {
         let charge_history=matches!(analysis,"PSS"|"transient noise moment");
         for (element, device) in self.elems.iter().zip(self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. }))) {
             let why = match element {
-                Elem::Switch {model,..} if analysis=="HB" && model.vh>0. => "its switching thresholds depend on the previous state",
+                Elem::Switch {width:None,..} if analysis=="HB" => "its switching thresholds depend on the previous state",
                 Elem::Tline { .. } if charge_history => "the propagating wave has a delay history outside the lumped state",
                 Elem::Nport(_) if charge_history => "the Touchstone small-signal table and transient rational fit have different states",
                 Elem::Mos { op, .. } if op.cox != 0.0 && !op.conserved_charge => "Meyer gate charge is path dependent and has no terminal charge Jacobian",
@@ -1641,9 +1733,9 @@ impl Engine {
                         quadc(solver, &m.s, j * (2.0 * half + m.overlap));
                     }
                 }
-                Elem::Switch { br, model, on } => {
+                Elem::Switch { br, model, on, width, .. } => {
                     let vsw = v(br.p) - v(br.n);
-                    let (g, dg) = switch_state_g(model, v(br.ctrl[1].cp) - v(br.ctrl[1].cn),*on);
+                    let (g, dg) = switch_conductance(model, *width, v(br.ctrl[1].cp) - v(br.ctrl[1].cn), *on);
                     branch(solver, br, &[g, dg * vsw]);
                 }
                 Elem::Behav { br, vs, grad, .. } => match vs {
@@ -1764,7 +1856,7 @@ impl Engine {
                         out.push(NoiseSource { device: name.into(), kind, p: o.glob[nb.p], n: o.glob[nb.n], white: 0.0, flicker: 0.0, exponent:1., model: Some((ei, k)) });
                     }
                 }
-                Elem::Switch { br, model, on } => thermal(&mut out,name,"thermal",br.p,br.n,switch_state_g(model,v(br.ctrl[1].cp)-v(br.ctrl[1].cn),*on).0),
+                Elem::Switch { br, model, on, width, .. } => thermal(&mut out,name,"thermal",br.p,br.n,switch_conductance(model,*width,v(br.ctrl[1].cp)-v(br.ctrl[1].cn),*on).0),
                 // (ngspice's density too is that of the resistance of the operating point where `ac=` gives another)
                 Elem::Res { a, b, g, kt4, .. } => {
                     if *kt4 > 0.0 {
@@ -1952,7 +2044,22 @@ fn switch_state_g(m:&SwitchModel,vc:f64,on:bool) -> (f64,f64) {
     if m.vh>0. {
         return (if switch_on(m,vc,on) {1./m.ron} else {1./m.roff},0.);
     }
-    let w = m.vh.abs().max(1e-3);
+    switch_conductance(m,Some(m.vh.abs().max(1e-3)),vc,on)
+}
+
+/// How often a switch with a state may change in the iterations of one DC
+/// solution before it holds the state it came with.
+const SWITCH_FLIPS: u32 = 10;
+/// The same in the iterations of one time step (which are fewer).
+const STEP_FLIPS: u32 = 3;
+
+/// Conductance of a switch and its derivative in the control: in the state
+/// `on` (a switch with a state: `width` is `None`), or a smooth step of the
+/// logarithm of the conductance, of half-width `width`, about the threshold.
+fn switch_conductance(m:&SwitchModel,width:Option<f64>,vc:f64,on:bool) -> (f64,f64) {
+    let Some(w)=width else {
+        return (if on {1./m.ron} else {1./m.roff},0.);
+    };
     let x = ((vc - m.vt) / w).clamp(-1.0, 1.0);
     let s = 0.5 + 0.75 * x - 0.25 * x * x * x;
     let ds = if x.abs() < 1.0 { (0.75 - 0.75 * x * x) / w } else { 0.0 };
@@ -2431,5 +2538,149 @@ mod tests {
         assert!(close(part(&r, "r1", "thermal")[0], 4.0 * BOLTZMANN * 400.15 * 1e4, 1e-6));
         let r = noise("formula\nV1 in 0 dc 0 ac 1\nR1 in out r='10k*(1+0.05*v(in,out))' noisy=0\nR2 out 0 10k\n", "v1", 1e3, 1e3);
         assert!(!r.contributions.iter().any(|(d, _, _)| d == "r1"));
+    }
+
+    /// Instants at which the unknown `name` of a transient passes `level` (linear interpolation).
+    fn passes(e: &Engine, r: &crate::analysis::TranResult, name: &str, level: f64) -> Vec<f64> {
+        let i = e.unknown(name).unwrap();
+        let steps = r.time.windows(2).zip(r.x.windows(2)).filter(|(_, x)| (x[0][i] < level) != (x[1][i] < level));
+        steps.map(|(t, x)| t[0] + (level - x[0][i]) * (t[1] - t[0]) / (x[1][i] - x[0][i])).collect()
+    }
+
+    /// The switch example of the ngspice manual ("Switch test": `vt=1 vh=0.2 ron=1 roff=10k`, and its
+    /// current-controlled switch with `it=1m ih=0.2m`). By the definition of the model a switch closes
+    /// when its control passes vt + vh = 1.2 V and opens when it falls below vt - vh = 0.8 V. `v1` (0 to
+    /// 2 V in 2 ms and back in 2 ms) is there at 1.2 and 3.2 ms; `v2` (0.9 V to 2 V in 2 ms, then to
+    /// 0.4 V in 2 ms) at 2 ms x 0.3 / 1.1 = 0.54545 ms and at 2 ms + 1.2 V / (0.8 V/ms) = 3.5 ms. `s2`
+    /// and `s3` start with their control inside the window, `s2` open and `s3` (`on`) closed, so `s3`
+    /// only opens, at 3.5 ms. The current of `vm3` is that of `i3` (0 to 2 mA and back): 1.2 mA at
+    /// 1.2 ms, 0.8 mA at 3.2 ms. A closed switch leaves 2 V x 1 / 10001 across it, an open one 1 V.
+    #[test]
+    fn switches_with_hysteresis_turn_at_their_thresholds() {
+        let mut e = engine(
+            "manual\nv1 1 0 dc 0 pwl(0 0 2e-3 2 4e-3 0)\nv2 2 0 dc 0 pwl(0 0.9 2e-3 2 4e-3 0.4)\nv4 4 0 dc 2\n\
+             r10 4 10 10k\nr20 4 20 10k\nr30 4 30 10k\ns1 10 0 1 0 switch1 OFF\ns2 20 0 2 0 switch1 OFF\ns3 30 0 2 0 switch1 ON\n\
+             i3 3 0 dc 0 pwl(0 0 2e-3 2m 4e-3 0)\nr3 3 33 10k\nvm3 0 33 dc 0\nr40 4 40 10k\nw1 40 0 vm3 wswitch1 off\n\
+             .model switch1 sw vt=1 vh=0.2 ron=1 roff=10k\n.model wswitch1 csw it=1m ih=0.2m ron=1 roff=10k\n",
+        );
+        assert!(e.ckt.warnings.is_empty(), "{:?}", e.ckt.warnings);
+        let r = e.tran(2e-6, 5e-3, 0.0, None, false).unwrap();
+        let (open, closed) = (1.0, 2.0 / 10001.0);
+        let cases: [(&str, f64, &[f64]); 4] = [("v(10)", open, &[1.2e-3, 3.2e-3]), ("v(20)", open, &[2e-3 * 0.3 / 1.1, 3.5e-3]), ("v(30)", closed, &[3.5e-3]), ("v(40)", open, &[1.2e-3, 3.2e-3])];
+        for (node, first, turns) in cases {
+            assert!(close(r.x[0][e.unknown(node).unwrap()], first, 1e-9), "{node} at the start");
+            let got = passes(&e, &r, node, 0.5);
+            // (within one of the 2 us steps)
+            assert!(got.len() == turns.len() && got.iter().zip(turns).all(|(g, w)| (g - w).abs() < 2e-6), "{node}: {got:?}, expected {turns:?}");
+        }
+    }
+
+    /// The state of a switch with hysteresis in an operating point, as ngspice 45.2 gives it: outside
+    /// the window it follows its control whatever its line says, inside it is in the state of its line.
+    ///
+    ///   vc c 0 <0.5|1.0|1.5>
+    ///   v4 4 0 2
+    ///   r10 4 10 10k
+    ///   s1 10 0 c 0 sw1 <OFF|ON|>
+    ///   .model sw1 sw vt=1 vh=0.2 ron=1 roff=10k
+    ///   .op                      -> v(10) = 1.000000e+00 (open) or 1.999800e-04 (closed)
+    #[test]
+    fn a_switch_follows_its_control_in_the_operating_point() {
+        let (open, closed) = (1.0, 1.9998e-4);
+        for (control, states) in [(0.5, [open, open, open]), (1.0, [open, closed, open]), (1.5, [closed, closed, closed])] {
+            for (word, want) in ["OFF", "ON", ""].into_iter().zip(states) {
+                let mut e = engine(&format!("state\nvc c 0 {control}\nv4 4 0 2\nr10 4 10 10k\ns1 10 0 c 0 sw1 {word}\n.model sw1 sw vt=1 vh=0.2 ron=1 roff=10k\n"));
+                let x = e.op().unwrap().x;
+                assert!(close(x[e.unknown("v(10)").unwrap()], want, 1e-6), "control {control} V, {word:?}");
+            }
+        }
+    }
+
+    /// A relaxation oscillator: a capacitor charged through R1 and discharged by a switch that senses
+    /// the capacitor's own voltage. The switch has no state that agrees with itself (open, the node
+    /// rises above vt + vh; closed, it falls below vt - vh): the transient starts it open, runs to the
+    /// end and oscillates between 1.5 V and 3.5 V with the period of the two exponentials,
+    ///   charge:    Roff' C ln((Voff - 1.5) / (Voff - 3.5)),  Voff = 5 (Roff + R2) / (R1 + Roff + R2),  Roff' = R1 || (Roff + R2)
+    ///   discharge: Ron' C ln((3.5 - Von) / (1.5 - Von)),     Von = 5 (Ron + R2) / (R1 + Ron + R2),    Ron' = R1 || (Ron + R2)
+    /// (855.976 us). An operating-point analysis of it has no answer and says which switch is the reason.
+    #[test]
+    fn a_relaxation_oscillator_on_a_switch_runs_at_its_period() {
+        let net = "oscillator\nVdd vdd 0 5\nR1 vdd x 10k\nC1 x 0 100n\nS1 x y x 0 swo\nR2 y 0 100\n.model swo sw (vt=2.5 vh=1 ron=1 roff=1e9)\n";
+        let (r1, r2, c, ron, roff) = (1e4, 100.0, 100e-9, 1.0, 1e9);
+        let state = |r: f64| (5.0 * (r + r2) / (r1 + r + r2), r1 * (r + r2) / (r1 + r + r2));
+        let ((voff, rc), (von, rd)) = (state(roff), state(ron));
+        let period = rc * c * ((voff - 1.5) / (voff - 3.5)).ln() + rd * c * ((3.5 - von) / (1.5 - von)).ln();
+        assert!(close(period, 855.976e-6, 1e-6));
+        let mut e = engine(net);
+        let r = e.tran(1e-6, 5e-3, 0.0, None, false).unwrap();
+        let x = e.unknown("v(x)").unwrap();
+        let up: Vec<f64> = r.time.windows(2).zip(r.x.windows(2)).filter(|(_, v)| v[0][x] < 2.5 && v[1][x] >= 2.5).map(|(t, v)| t[0] + (2.5 - v[0][x]) * (t[1] - t[0]) / (v[1][x] - v[0][x])).collect();
+        assert!(up.len() >= 5, "{up:?}");
+        let mean = (up[up.len() - 1] - up[1]) / (up.len() - 2) as f64;
+        assert!(close(mean, period, 1e-3), "period {mean} s, expected {period} s");
+        let late = r.time.iter().zip(&r.x).filter(|(t, _)| **t > 1e-3).map(|(_, v)| v[x]);
+        let (low, high) = late.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+        assert!((high - 3.5).abs() < 2e-3 && (low - 1.5).abs() < 2e-3, "between {low} V and {high} V");
+        let refusal = engine(net).op().unwrap_err().to_string();
+        assert!(refusal.contains("the switch s1 has no state"), "{refusal}");
+    }
+
+    /// A switch that opens under an inductor's current, and a second one, controlled by its own voltage, that
+    /// has to take the current over at the same instant (the freewheeling path of a converter). The inductor
+    /// (100 uH) carries 12 V / (10 ohm + 1 mohm) through the first switch, which opens when its control
+    /// falls below vt - vh = 0.4 V, at 5.003 us. The node then goes negative, the second switch (on below
+    /// -10 mV) closes, and the current decays through it and the load: `I exp(-(t - 5.003 us) (R + ron) / L)`.
+    /// A second switch that closed one time step late would leave the current to its off resistance for
+    /// that step: megavolts on the node and part of the current lost.
+    #[test]
+    fn a_freewheeling_switch_takes_over_the_inductor_current() {
+        let mut e = engine(
+            "freewheel\nV1 in 0 12\nVc c 0 pwl(0 1 5u 1 5.005u 0)\nS1 in sw c 0 main\nS2 0 sw 0 sw free\nL1 sw out 100u\nR1 out 0 10\n\
+             .model main sw (ron=1m roff=1e9 vt=0.5 vh=0.1)\n.model free sw (ron=1m roff=1e6 vh=10m)\n",
+        );
+        let r = e.tran(0.1e-6, 15e-6, 0.0, None, false).unwrap();
+        let (il, sw) = (e.unknown("i(l1)").unwrap(), e.unknown("v(sw)").unwrap());
+        let start = 12.0 / 10.001;
+        assert!(close(r.x[0][il], start, 1e-9));
+        let lowest = r.x.iter().map(|x| x[sw]).fold(f64::INFINITY, f64::min);
+        assert!(lowest > -0.1, "v(sw) falls to {lowest} V");
+        for (t, x) in r.time.iter().zip(&r.x).filter(|(t, _)| **t > 5.1e-6) {
+            let want = start * (-(t - 5.003e-6) * 10.001 / 100e-6).exp();
+            assert!(close(x[il], want, 1e-3), "i(l1) = {} A at {t} s, expected {want} A", x[il]);
+        }
+    }
+
+    /// A switch without hysteresis is a smooth step of the logarithm of its conductance, of half-width
+    /// 1 mV (`vh=0`) or |vh| (negative `vh`; a current-controlled one: |ih|) about the threshold:
+    /// `ln g = ln goff + (ln gon - ln goff) (1/2 + 3x/4 - x^3/4)`, `x = (control - vt) / width` within
+    /// -1 and 1. With ron = 1 ohm and roff = 1 Mohm the resistance at x = -1, -1/2, 0, 1/2, 1 is
+    /// 1e6, 1e6^(1 - 0.15625), 1e3, 1e6^0.15625 and 1 ohm; under 1 kohm from 2 V it leaves 2 R / (1k + R).
+    #[test]
+    fn a_switch_without_hysteresis_is_a_smooth_step() {
+        let steps = [(-1.0, 1e6), (-0.5, 1e6f64.powf(0.84375)), (0.0, 1e3), (0.5, 1e6f64.powf(0.15625)), (1.0, 1.0), (40.0, 1.0), (-40.0, 1e6)];
+        for (card, width) in [("sw vt=0.5 vh=0", 1e-3), ("sw vt=0.5", 1e-3), ("sw vt=0.5 vh=-0.1", 0.1)] {
+            for (x, r) in steps {
+                let mut e = engine(&format!("smooth\nvc c 0 {}\nv4 4 0 2\nr10 4 10 1k\ns1 10 0 c 0 sw1\n.model sw1 {card} ron=1 roff=1e6\n", 0.5 + x * width));
+                let got = e.op().unwrap().x[e.unknown("v(10)").unwrap()];
+                assert!(close(got, 2.0 * r / (1e3 + r), 1e-9), "{card}, x = {x}: {got}");
+            }
+        }
+        for (x, r) in steps {
+            let mut e = engine(&format!("smooth\nic 0 c {}\nvm c 0 0\nv4 4 0 2\nr10 4 10 1k\nw1 10 0 vm sw1\n.model sw1 csw it=1m ih=-0.2m ron=1 roff=1e6\n", 1e-3 + x * 0.2e-3));
+            let got = e.op().unwrap().x[e.unknown("v(10)").unwrap()];
+            assert!(close(got, 2.0 * r / (1e3 + r), 1e-9), "current-controlled, x = {x}: {got}");
+        }
+    }
+
+    /// What the reader refuses of a current-controlled switch: a model of the wrong kind, an element
+    /// that is not a voltage source as its control.
+    #[test]
+    fn a_current_controlled_switch_needs_its_model_and_a_voltage_source() {
+        let net = |model: &str, control: &str| format!("w\nv1 a 0 1\nr1 a b 1k\nvm b 0 0\nr2 a c 1k\nw1 c 0 {control} m1\n.model m1 {model}\n");
+        assert!(parse(&net("csw it=1m", "vm")).is_ok());
+        let e = parse(&net("sw vt=1", "vm")).unwrap_err().to_string();
+        assert!(e.contains("current-controlled switch"), "{e}");
+        let e = parse(&net("csw it=1m", "r1")).unwrap_err().to_string();
+        assert!(e.contains("must be a voltage source"), "{e}");
     }
 }
