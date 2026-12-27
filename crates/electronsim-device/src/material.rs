@@ -249,6 +249,11 @@ impl Material {
         (1.0 - (n / mott).cbrt()).max(0.0)
     }
 
+    /// The width (eV) of the band tail the carriers move in, or zero.
+    pub fn mobile_tail(&self) -> f64 {
+        if self.physics.tail_mobile { self.physics.tail_width } else { 0.0 }
+    }
+
     /// The logarithm of the degeneracy of a dopant level.
     pub fn ln_degeneracy(&self, carrier: Carrier) -> f64 {
         match carrier {

@@ -664,8 +664,8 @@ impl Simulation {
             // the physical section depth for the finite-size ceiling.
             let length = self.device.y.last().unwrap() - self.device.y[0];
             let floor = std::f64::consts::PI * mobility::HBAR / (Q * length * length);
-            let host = mobility::Host::new(m.t, m.eps, dop, [0, 1].map(|c| m.isolated(kinds[c], dop[c])), floor);
-            let among = [0, 1].map(|c| mobility::Scattering::new(c, m.t, m.eps));
+            let among = [0, 1].map(|c| mobility::Scattering::new(c, m.t, m.eps, m.mobile_tail()));
+            let host = mobility::Host::new(&among, dop, [0, 1].map(|c| m.isolated(kinds[c], dop[c])), floor);
             self.hosts[i] = host;
             self.bulk_rate[i] = match m.physics.mobility_model {
                 MobilityModel::Constant => m.mobility.map(|mu| 1.0 / mu),

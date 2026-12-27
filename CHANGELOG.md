@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Changed results of the device solver. The mobility of doped silicon follows Klaassen's model: donors, acceptors and the other carrier scatter with their own strength, carriers screen, and neutral dopants add Sclar's rate. A degenerate gas keeps its mobility on cooling. Bulk resistivity at 300 K is within 10% of the standard relation at every decade from 10¹⁴ to 10²⁰ cm⁻³, where the earlier model was up to a factor of two off. `examples/silicon_mobility.py` compares it with measurements from 1.5 to 500 K.
+- Changed results of the device solver. The mobility of doped silicon follows Klaassen's model: donors, acceptors and the other carrier scatter with their own strength, carriers screen, and neutral dopants add Sclar's rate. A degenerate gas keeps its mobility on cooling, and in a mobile band tail wider than kT the swing levels off. Bulk resistivity at 300 K is within 10% of the standard relation at every decade from 10¹⁴ to 10²⁰ cm⁻³, where the earlier model was up to a factor of two off. `examples/silicon_mobility.py` compares it with measurements from 1.5 to 500 K.
 
 - Heat and current in thin films: `electronsim.thermoelectric` solves conduction, the Seebeck voltage, Peltier and Thomson heat, Johnson noise, gas and radiation losses on a plan view, steady, in time and against frequency. It includes doped silicon, polysilicon, aluminium, oxide and nitride with their sources. `electronsim.thermopile` draws a thermopile and gives its responsivity, noise and time constant. Three examples compare silicon with its measured Seebeck coefficient, reproduce a published detector and follow an Earth horizon sensor to the error of its angle.
 

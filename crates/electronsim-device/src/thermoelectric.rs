@@ -907,7 +907,7 @@ pub fn silicon(d: &Doped) -> Result<Transport> {
             .map(|(c, kind)| m.isolated(kind, total[c]) * (total[c] - ionised[c])).sum();
         let mobility = match d.physics.mobility_model {
             crate::mobility::MobilityModel::Constant => m.mobility,
-            _ => [0, 1].map(|c| 1. / crate::mobility::Scattering::new(c, t, m.eps).rate(ionised, neutral, free)),
+            _ => [0, 1].map(|c| 1. / crate::mobility::Scattering::new(c, t, m.eps, m.mobile_tail()).rate(ionised, neutral, free)),
         };
         // S/cm of each band, and the thermopower of each weighted by it
         let sigma = [0, 1].map(|c| Q * free[c] * mobility[c]);

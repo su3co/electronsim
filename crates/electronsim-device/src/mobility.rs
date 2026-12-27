@@ -22,11 +22,13 @@ pub(crate) const M0: f64 = 9.109_383_713_9e-31;
 /// stands for the energy of the carriers. Here it is the ratio of
 /// `hypot(3 k T, E_F)`, with the Fermi energy of the density at hand, to the
 /// same at 300 K: nothing changes at 300 K, and a degenerate gas keeps its
-/// mobility down to zero temperature.
+/// mobility down to zero temperature. Carriers that move in a band tail spread
+/// over its width once k T is less, and the width then stands for k T.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Scattering {
     c: usize,
     kt: f64,
+    room: f64,
     lattice: f64,
     neutral: f64,
 }
@@ -72,17 +74,20 @@ fn moving(ratio: f64, p: f64) -> f64 {
 }
 
 impl Scattering {
-    pub fn new(c: usize, t: f64, eps: f64) -> Self {
+    /// `tail` is the width (eV) of the band tail the carriers move in.
+    pub fn new(c: usize, t: f64, eps: f64, tail: f64) -> Self {
+        let kt = (KB * t).max(tail);
         let mass = [0.26, 0.39][c];
         // Erginsoy (1950), Phys. Rev. 79, 1013, with the dependence on the
         // energy of Sclar (1956), Phys. Rev. 104, 1559, as Eqs. (2.11)-(2.13)
         // of Li (1977), NBS Special Publication 400-33.
         let bohr = 4.0*PI*(100.0*eps)*HBAR.powi(2)/(mass*M0*Q*Q);
         let bound = 1.136e-19 / Q * mass * (EPS0 / eps).powi(2);
-        let x = (KB * t / bound).sqrt();
+        let x = (kt / bound).sqrt();
         Self {
             c,
-            kt: KB * t,
+            kt,
+            room: (KB * 300.0).max(tail),
             lattice: (t / 300.0).powf(LATTICE[c]) / LARGEST[c],
             neutral: 20.0 * 1e2 * bohr * HBAR / Q / (0.82 * (2.0 * x + 1.0 / x) / 3.0),
         }
@@ -91,7 +96,7 @@ impl Scattering {
     /// The energy of carriers of a kind over what it is at 300 K.
     fn energy(&self, c: usize, density: f64) -> f64 {
         let ef = HBAR * HBAR * (3.0 * PI * PI * 1e6 * density).cbrt().powi(2) / (2.0 * STATES[c] * M0 * Q);
-        (3.0 * self.kt).hypot(ef) / (3.0 * KB * 300.0).hypot(ef)
+        (3.0 * self.kt).hypot(ef) / (3.0 * self.room).hypot(ef)
     }
 
     /// Among ionized donors and acceptors, `neutral` dopants that hold their
@@ -130,8 +135,8 @@ pub(crate) struct Host {
 impl Host {
     /// `isolated`: how much of the level of a lone dopant is left at the
     /// density of each kind, 0 from the metal-insulator transition on.
-    pub fn new(t: f64, eps: f64, dopants: [f64; 2], isolated: [f64; 2], floor: f64) -> Self {
-        Self { minority: Scattering::new(usize::from(dopants[0] > dopants[1]), t, eps), dopants, isolated, floor }
+    pub fn new(among: &[Scattering; 2], dopants: [f64; 2], isolated: [f64; 2], floor: f64) -> Self {
+        Self { minority: among[usize::from(dopants[0] > dopants[1])], dopants, isolated, floor }
     }
 
     /// Ionized donors and acceptors, and the weight of the neutral ones, at
@@ -211,10 +216,10 @@ mod tests {
 
     #[test]
     fn an_undoped_host_scatters_only_from_the_lattice() {
-        let rate = Scattering::new(0, 300., EPS).rate([0.; 2], 0., [0.; 2]);
+        let rate = Scattering::new(0, 300., EPS, 0.).rate([0.; 2], 0., [0.; 2]);
         assert_eq!(rate, 1. / 1414.);
         // Carriers of one kind alone do not slow each other down.
-        assert_eq!(Scattering::new(0, 300., EPS).rate([0.; 2], 0., [1e18, 0.]), rate);
+        assert_eq!(Scattering::new(0, 300., EPS, 0.).rate([0.; 2], 0., [1e18, 0.]), rate);
     }
 
     #[test]
@@ -241,7 +246,7 @@ mod tests {
 
     #[test]
     fn acceptors_and_holes_scatter_electrons_with_their_own_strength() {
-        let s = Scattering::new(0, 300., EPS);
+        let s = Scattering::new(0, 300., EPS, 0.);
         let impurity = |ion, free| 1. / (s.rate(ion, 0., free) - s.lattice);
         let (majority, minority) = (impurity([1e18, 0.], [1e18, 0.]), impurity([0., 1e18], [0., 1e18]));
         let (repelled, alone) = (impurity([0., 1e18], [1e18, 0.]), impurity([0., 1e18], [1e10, 0.]));
@@ -255,19 +260,33 @@ mod tests {
     }
 
     #[test]
+    fn a_band_tail_sets_the_energy_of_cold_dilute_carriers() {
+        let rate = |t, tail, n| Scattering::new(0, t, EPS, tail).rate([0., 5e17], 0., [n, 0.]);
+        // As mobile at 1 K as at 4.2 K, and as in a sharp band at the
+        // temperature the width stands for.
+        assert!((rate(1., 0.0035, 1e12) / rate(4.2, 0.0035, 1e12) - 1.).abs() < 1e-3);
+        let warm = 0.0035 / KB;
+        let lattice = |t: f64| (t / 300.).powf(LATTICE[0]) / LARGEST[0];
+        assert!(((rate(1., 0.0035, 1e12) - lattice(1.)) / (rate(warm, 0., 1e12) - lattice(warm)) - 1.).abs() < 1e-9);
+        // Not in a warm band, nor for a metal.
+        assert_eq!(rate(77., 0.0035, 1e12), rate(77., 0., 1e12));
+        assert!((rate(4.2, 0.0035, 1e20) / rate(4.2, 0., 1e20) - 1.).abs() < 0.03);
+    }
+
+    #[test]
     fn the_ionized_share_goes_to_the_dopants_that_can_hold_a_carrier() {
-        let host = Host::new(300., EPS, [1e17, 2e16], [1., 1.], 0.);
+        let among = [0, 1].map(|c| Scattering::new(c, 300., EPS, 0.));
+        let host = Host::new(&among, [1e17, 2e16], [1., 1.], 0.);
         for (share, donors, acceptors, neutral) in [(1., 1e17, 2e16, 0.), (0.5, 4e16, 2e16, 6e16), (0.1, 0., 1.2e16, 1.08e17)] {
             let (ion, rest) = host.split(share);
             for (value, want) in [(ion[0], donors), (ion[1], acceptors), (rest, neutral)] {
                 assert!((value - want).abs() < 1e3, "{share}: {value} {want}");
             }
         }
-        let among = [0, 1].map(|c| Scattering::new(c, 300., EPS));
         let direct = among.map(|s| s.rate([4e16, 2e16], 6e16, [2e16, 0.]));
         for (a, b) in host.neutral_rates(&among, 0.5).into_iter().zip(direct) { assert!((a / b - 1.).abs() < 1e-9); }
         // The electrons of a layer under a p-type surface.
-        let host = Host::new(300., EPS, [0., 1e17], [1., 1.], 0.);
+        let host = Host::new(&among, [0., 1e17], [1., 1.], 0.);
         assert_eq!(host.inversion_rate(1., 1e18), among[0].rate([0., 1e17], 0., [1e18, 0.]));
     }
 }

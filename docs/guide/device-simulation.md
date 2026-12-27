@@ -14,9 +14,9 @@ cold = device.mosfet(
     physics={"tail_width": 0.0035},
     bias=[{"drain": 0.05}] + device.sweep("gate", np.linspace(0, 1.2, 61)),
 )
-print(cold.swing())                     # 8.8 mV per decade below threshold
+print(cold.swing())                     # 9.1 mV per decade below threshold
 print(cold.log10_current("drain")[1])   # -40.8 at 0 V on the gate
-print(cold.current("drain")[-1])        # 1.09e-4 A at 1.2 V
+print(cold.current("drain")[-1])        # 1.21e-4 A at 1.2 V
 ```
 
 Lengths are in cm, densities in cm^-3, energies in eV, voltages in V and
@@ -75,14 +75,14 @@ drain, 61 bias points on a grid of 3330 points:
 
 ```text
     T (K)  tail (meV)  log10 Id(0 V)  swing (mV/dec)  Id(1.2 V) (µA/µm)
-    300.0         0.0           -8.8           71.33              58.61
-     77.0         0.0          -24.1           16.64              89.96
-      4.2         0.0         -336.2            0.95             108.67
-    300.0         3.5           -8.8           71.35              58.68
-     77.0         3.5          -23.8           17.19              90.17
-      4.2         3.5          -40.8            8.83             109.17
-      1.0         3.5          -40.6            8.95             110.97
-      0.1         3.5          -40.4            9.09             111.57
+    300.0         0.0           -9.0           71.23              56.60
+     77.0         0.0          -24.0           17.27              99.47
+      4.2         0.0         -336.7            0.95             122.51
+    300.0         3.5           -9.0           71.25              56.65
+     77.0         3.5          -23.8           17.51              99.60
+      4.2         3.5          -40.8            9.14             120.51
+      1.0         3.5          -40.8            9.13             121.54
+      0.1         3.5          -40.8            9.12             121.83
 ```
 
 Without band tails, the swing follows the temperature down to 0.95 mV per
@@ -196,9 +196,10 @@ iterations while the subband energies and Poisson potential settle.
 
 Lattice vibrations, ionised dopants, carriers of the other kind and neutral dopants each add a scattering rate. The first three follow Klaassen's model with his constants for phosphorus and boron. Donors and acceptors scatter electrons with different strength, all carriers screen them, and electrons and holes scatter each other. [Klaassen (1992)](https://doi.org/10.1016/0038-1101(92)90325-7), [his open summary](https://in4.iue.tuwien.ac.at/pdfs/sisdep1991/pdfs/Klaassen_2.pdf), [the constants](https://www.osti.gov/servlets/purl/1871374)
 
-Three parts are not Klaassen's:
+Four parts are not Klaassen's:
 
 - His formulas use T/300 K for the energy of the carriers, so a metal would scatter without limit towards zero temperature. The solver uses `hypot(3kT, E_F)` over its value at 300 K, with the Fermi energy at the local density. Nothing changes at 300 K, and degenerate silicon keeps its mobility when cold.
+- In a mobile band tail wider than kT, its width takes the place of kT. Carriers spread over the tail, however cold it is, and the swing then levels off as [measured in 28 nm films](https://arxiv.org/abs/1903.05409) at 4 K. Below 1 K [some transistors](https://arxiv.org/abs/2410.09276) become steeper again, which this does not describe.
 - The ratio between a repelling and an attracting centre is held at its smallest 300 K value, about 0.1. The published fit turns negative below about 75 K.
 - Neutral dopants scatter by [Sclar's formula](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nbsspecialpublication400-33.pdf), Eqs. 2.11–2.13. The rate is multiplied by the part of the dopant level that is left at that doping, which ends at the metallic density. This weight was chosen with the data below in view. No constant was fitted to them.
 
