@@ -13,7 +13,8 @@ use rayon::prelude::*;
 pub struct OpPoint {
     pub x: Vec<f64>,
     pub iterations: usize,
-    /// How it was reached: `newton`, `gmin stepping` or `source stepping`.
+    /// How it was reached: `newton`, `gmin stepping`, `device gmin stepping`,
+    /// `source stepping` or `pseudo-transient`.
     pub method: &'static str,
 }
 
@@ -334,56 +335,198 @@ pub fn ac_points(kind: SweepKind, points: usize, start: f64, stop: f64) -> Resul
     })
 }
 
+/// What kept Newton's iteration from converging, for its message.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Stall {
+    Start,
+    /// A device limited the step of its voltages.
+    Limiting,
+    /// An unknown changed by more than its tolerance (unknown, change, tolerance).
+    Change(usize, f64, f64),
+    /// An equation did not hold (unknown, residual, tolerance).
+    Balance((usize, f64, f64)),
+}
+
+/// The conductance gmin stepping starts from (S), and the largest factor
+/// between two of its steps: ngspice's.
+const GMIN_START: f64 = 1e-2;
+const GMIN_FACTOR: f64 = 10.0;
+/// The factor below which a failed step of gmin stepping is not divided
+/// again (ngspice's).
+const LEAST_FACTOR: f64 = 1.00005;
+/// The first step of the pseudo-transient, as a part of the ramp of the
+/// sources, and the part of it below which a step is not divided again
+/// (SPICE gives up a transient when its step is 1e-9 of the largest).
+const RAMP_STEP: f64 = 1e-3;
+const LEAST_STEP: f64 = 1e-9;
+/// The iterations one method of the operating point may take, in units of
+/// `itl1`: a search whose steps keep succeeding without getting anywhere
+/// ends.
+const BUDGET: usize = 100;
+/// Of the unknowns that never stand still in a solve, how many are asked
+/// whether rounding explains it (the ones furthest above their tolerances).
+const RESTLESS: usize = 100;
+
 impl Engine {
     /// Newton iteration from `x`. Returns the iteration count.
     pub(crate) fn newton(&mut self, x: &mut Vec<f64>, ld: Load, maxit: usize) -> Result<usize> {
         self.newton_with_current(x,ld,maxit,&[])
     }
 
+    /// Newton's iteration from `x`, with `current` added to the right-hand
+    /// side. Returns the number of solutions of the linearised equations.
+    ///
+    /// The iteration has converged when two things hold, as in SPICE and in
+    /// Spectre. The last solution changed every unknown by less than
+    /// `reltol` of its value plus `vntol` (a voltage) or `abstol` (a
+    /// current), with no device limiting its voltages. And, in a DC
+    /// solution, the equations themselves hold at the result: Kirchhoff's
+    /// current law at every node, within `reltol` of the largest current
+    /// into it plus `abstol` (see [`Engine::unbalanced`]). The first alone
+    /// is met far from a solution where a large value makes its own
+    /// tolerance large, or where a high gain makes every step short.
+    ///
+    /// Where the second cannot be met (the current of a model has a step at
+    /// the solution, or `abstol` is below what its arithmetic resolves) the
+    /// iteration comes to rest: a second solution in a row passes the first
+    /// test with the equations no nearer to holding. It is accepted then,
+    /// and [`Engine::rested`] says with what left. The same goes for the
+    /// first test where the unknowns that fail it go on changing, twice in a
+    /// row no less than before, by what the rounding of the equations moves
+    /// them ([`Engine::rounding_of`]): a current that is the difference of two
+    /// large ones, the node between two transistors that are off.
+    ///
+    /// Each solution of the linearised equations of a DC solve is refined
+    /// (see [`Engine::refine`]).
     pub(crate) fn newton_with_current(&mut self, x:&mut Vec<f64>, ld:Load, maxit:usize, current:&[f64]) -> Result<usize> {
         let o = self.ckt.options.clone();
         let mut ld = ld;
         // linear equations are solved by their first solution: no second one to confirm it
         let exact = self.linear && !ld.uic;
-        for it in 0..maxit {
+        // (a time step is judged by its changes and by its truncation error)
+        let balance = ld.dc && !exact;
+        // the last solution changed nothing by more than its tolerance: the next load says whether the equations hold there
+        let mut candidate = false;
+        // (how far the equations were from holding there, for the next solution to be compared with)
+        let mut rest: Option<f64> = None;
+        // (the largest change of the solution before, relative to its tolerance, and how many times in a row it has not become less)
+        let mut flicker: Option<(f64, usize)> = None;
+        let mut stall = Stall::Start;
+        self.rested = None;
+        self.solver.strict = ld.dc;
+        self.begin_solve();
+        let mut it = 0;
+        loop {
             self.load(x, &ld);
             if let Some(f) = self.fault.take() {
                 bail!(f);
             }
             ld.init = false;
+            let before = rest.take();
+            if candidate {
+                if self.noncon {
+                    self.rested = None;
+                    stall = Stall::Limiting;
+                } else {
+                    match self.unbalanced(x, current) {
+                        None => return Ok(it),
+                        Some(off) => {
+                            // The iteration has come to rest above the tolerance: two solutions in a row
+                            // within the tolerances of the one before, and the equations no nearer to
+                            // holding at the second. The current of a device has a step there (a compiled
+                            // model that takes another branch across zero volts), or `abstol` is below
+                            // what the arithmetic of a model resolves: no iterate does better. (An
+                            // iteration that is only slow, each step short against a high gain, brings
+                            // the equations nearer at every step and goes on.)
+                            let over = (off.1 / off.2).abs();
+                            if before.is_some_and(|before| over >= before) {
+                                self.rested = Some(Stall::Balance(off));
+                                return Ok(it);
+                            }
+                            self.rested = None;
+                            rest = Some(over);
+                            stall = Stall::Balance(off);
+                        }
+                    }
+                }
+            }
+            if it == maxit {
+                break;
+            }
             self.solver.factor()?;
+            self.factored = true;
             let mut xn = self.rhs.clone();
             for (v,b) in xn.iter_mut().zip(current) { *v+=b; }
             self.solver.solve(&mut xn);
             if xn.iter().any(|v| !v.is_finite()) {
                 bail!("the iteration diverged (non-finite solution)");
             }
-            let mut conv = !self.noncon && (it > 0 || exact);
+            if ld.dc {
+                self.refine(&mut xn, current);
+            }
+            it += 1;
+            self.solves += 1;
+            let mut conv = !self.noncon && (it > 1 || exact);
+            if self.noncon {
+                stall = Stall::Limiting;
+            }
             // (`settled`: the last change is a tenth of what convergence asks, or less)
             let mut settled = !exact;
+            let before = flicker.take();
             if conv && !exact {
+                // (the unknowns that changed by more than their tolerance)
+                let mut moved: Vec<(usize, f64, f64)> = Vec::new();
                 for i in 0..self.n {
                     let tol = o.reltol * xn[i].abs().max(x[i].abs()) + if self.is_voltage[i] { o.vntol } else { o.abstol };
                     let d = (xn[i] - x[i]).abs();
                     if d > tol {
                         conv = false;
-                        break;
+                        moved.push((i, d, tol));
+                        if !balance {
+                            break;
+                        }
                     }
                     settled &= d <= 0.1 * tol;
                 }
+                if !moved.is_empty() {
+                    moved.sort_by(|a, b| (b.1 / b.2).total_cmp(&(a.1 / a.2)));
+                    let (i, d, tol) = moved[0];
+                    stall = Stall::Change(i, d, tol);
+                    let times = before.map_or(0, |(before, times)| if d / tol >= before { times + 1 } else { 0 });
+                    // (each takes a solution with the matrix: in a large circuit the ones that moved the most stand for all)
+                    if balance && times >= 2 && moved.iter().take(RESTLESS).all(|(i, d, tol)| *d <= tol + 2.0 * self.rounding_of(*i)) {
+                        self.rested = Some(Stall::Change(i, if self.is_voltage[i] { d.max(self.rounding_of(i)) } else { d }, tol));
+                        conv = true;
+                    }
+                    flicker = Some((d / tol, times));
+                }
             }
-            *x = xn;
-            if conv {
+            if conv && !balance {
+                *x = xn;
                 // Make the stored charges those of the solution. Where the last iteration moved the
                 // solution by a tenth of the tolerance or less, the charges of the iterate before it are
                 // that close too, and the devices are not evaluated once more for them.
                 if !settled {
                     self.load(x, &ld);
                 }
-                return Ok(it + 1);
+                return Ok(it);
             }
+            // (the same saving in a DC solution: the equations held at the iterate before, a tenth of the tolerance away)
+            if conv && settled && self.unbalanced(x, current).is_none() {
+                *x = xn;
+                return Ok(it);
+            }
+            candidate = conv;
+            *x = xn;
         }
-        bail!("no convergence in {maxit} iterations")
+        let why = match stall {
+            Stall::Limiting => self.blame.clone().unwrap_or_else(|| "a device still limits the step of its voltages".into()),
+            Stall::Change(i, d, tol) => format!("{} still changes by {d:.3e} (tolerance {tol:.3e})", self.names[i]),
+            Stall::Balance((i, r, tol)) if self.is_voltage[i] => format!("the currents into {} do not sum to zero: {r:.3e} A is left (tolerance {tol:.3e} A)", self.names[i].trim_start_matches("v(").trim_end_matches(')')),
+            Stall::Balance((i, r, tol)) => format!("the equation of {} is off by {r:.3e} (tolerance {tol:.3e})", self.names[i]),
+            Stall::Start => "no iteration was allowed".into(),
+        };
+        bail!("no convergence in {maxit} iterations: {why}")
     }
 
     /// A solver of the small-signal equations: the pattern of the circuit
@@ -407,83 +550,373 @@ impl Engine {
 
     /// The operating point of a DC analysis, or (with `tran`) the one a
     /// transient starts from: sources at the value of their waveform at
-    /// time zero.
+    /// time zero, and the nodes of `.ic` held at their voltages, as SPICE
+    /// holds them, through a large conductance that the transient removes.
+    ///
+    /// The search is the one of SPICE, in its order (ngspice's `CKTop`):
+    /// Newton's iteration from the starting point (`itl1` iterations); gmin
+    /// stepping, a conductance from every node to ground that is removed in
+    /// steps whose size follows the iterations each step takes, a failed
+    /// step being repeated from the last solution with a smaller one; the
+    /// same on the conductance across the junctions of the devices; source
+    /// stepping, the independent sources raised from zero by the same rule;
+    /// and a pseudo-transient (see [`Engine::pseudo_transient`]). Every one
+    /// starts from the same state and ends with Newton's iteration on the
+    /// circuit as it is, so the answer of any of them passes the test of
+    /// the first.
     pub fn op_for(&mut self, tran: bool) -> Result<OpPoint> {
+        self.held = if tran { self.ckt.ics.iter().filter(|(node, _)| *node > 0).map(|(node, v)| (*node - 1, *v)).collect() } else { vec![] };
+        let found = self.find_op(tran);
+        self.held.clear();
+        self.anchor = None;
+        let op = found?;
+        self.accept_switches(&op.x);
+        let uncertain = self.note_rounding(&op.x);
+        self.note_rest(uncertain);
+        Ok(op)
+    }
+
+    fn find_op(&mut self, tran: bool) -> Result<OpPoint> {
         let o = self.ckt.options.clone();
-        let dc = |gmin: f64| Load { tran_op: tran, ..Load::dc(gmin) };
-        let start = |e: &Engine| {
-            let mut x = vec![0.0; e.n];
-            for (node, v) in &e.ckt.nodesets {
-                if *node > 0 {
-                    x[*node - 1] = *v;
+        let dc = Load { tran_op: tran, ..Load::dc(o.gmin) };
+        let nodesets: Vec<(usize, f64)> = self.ckt.nodesets.iter().filter(|(node, _)| *node > 0).map(|(node, v)| (*node - 1, *v)).collect();
+        let mut failed: Vec<(&'static str, String)> = vec![];
+        // (the iterations reported are those of the whole search)
+        let begun = self.solves;
+        // A solution in which a device sits far outside the sources is kept aside while the other methods
+        // are asked: the equations of a compact model can hold at voltages that no circuit reaches, and
+        // what tells the two apart is that the continuation from a quiet circuit ends at the other. (Only
+        // a method that starts there can confirm it. Gmin stepping starts where Newton's iteration does,
+        // from the voltages of `.nodeset`, and its first conductance is nothing beside the amperes such a
+        // state draws: it can end in the same place for the same reason.)
+        let mut aside: Option<(OpPoint, String)> = None;
+        let mut x = self.cold_start(&nodesets);
+        match self.first_solve(&mut x, dc, o.itl1, &nodesets) {
+            Ok(iterations) => {
+                let op = OpPoint { x, iterations, method: "newton" };
+                match self.outside(&op.x) {
+                    None => return Ok(op),
+                    Some(what) => aside = Some((op, what)),
                 }
             }
-            x
-        };
-        let mut x = start(self);
-        let base = Load { init: true, ..dc(o.gmin) };
-        if let Ok(it) = self.newton(&mut x, base, o.itl1) {
-            self.accept_switches(&x);
-            return Ok(OpPoint { x, iterations: it, method: "newton" });
+            // (linear equations have one solution or none: no other starting point finds another)
+            Err(e) if self.linear => bail!("the operating point did not converge: {e}"),
+            Err(e) => failed.push(("Newton's iteration", e.to_string())),
         }
-        // gmin stepping: a conductance from every node to ground, removed in decades
-        let mut x = start(self);
-        let mut total = 0;
-        let mut ok = true;
-        let mut g = 1e-2;
-        let mut first = true;
-        while g >= o.gmin * 0.999 {
-            match self.newton(&mut x, Load { gshunt: g, init: first, ..dc(o.gmin) }, o.itl1) {
-                Ok(it) => total += it,
-                Err(_) => {
-                    ok = false;
-                    break;
+        type Method = fn(&mut Engine, Load, &[(usize, f64)]) -> Result<Vec<f64>>;
+        // (the last says whether the method starts from the circuit at rest, with its sources at zero)
+        let mut methods: Vec<(&'static str, Method, bool)> = vec![];
+        if o.gminsteps >= 1 {
+            methods.push(("gmin stepping", |e, dc, sets| e.gmin_stepping(dc, sets, false), false));
+        }
+        // (the fixed schedule of SPICE3 has no second kind)
+        if o.gminsteps == 1 {
+            methods.push(("device gmin stepping", |e, dc, sets| e.gmin_stepping(dc, sets, true), false));
+        }
+        if o.srcsteps >= 1 {
+            methods.push(("source stepping", Engine::source_stepping, true));
+        }
+        methods.push(("pseudo-transient", Engine::pseudo_transient, true));
+        let mut agreed = false;
+        for (method, run, quiet) in methods {
+            let found = run(self, dc, &nodesets);
+            self.anchor = None;
+            match found {
+                Ok(x) => {
+                    let op = OpPoint { x, iterations: self.solves - begun, method };
+                    match (self.outside(&op.x), &aside) {
+                        (None, None) => return Ok(op),
+                        (None, Some((other, what))) => {
+                            self.warn(format!("the circuit equations have a second solution, with {what}: {} ended there, and the solution of {method} is returned", if other.method == "newton" { "Newton's iteration from the starting point" } else { other.method }));
+                            return Ok(op);
+                        }
+                        (Some(what), None) => aside = Some((op, what)),
+                        // the continuation from the quiet circuit ends there too: it is the circuit's own
+                        (Some(_), Some((other, _))) if quiet && self.same(&other.x, &op.x) => {
+                            agreed = true;
+                            break;
+                        }
+                        (Some(_), Some(_)) => {}
+                    }
                 }
-            }
-            first = false;
-            g /= 10.0;
-        }
-        if ok {
-            if let Ok(it) = self.newton(&mut x, dc(o.gmin), o.itl1) {
-                self.accept_switches(&x);
-                return Ok(OpPoint { x, iterations: total + it, method: "gmin stepping" });
+                Err(e) => failed.push((method, e.to_string())),
             }
         }
-        // source stepping: ramp the sources from zero
+        if let Some((op, what)) = aside {
+            // the devices as they are at that solution
+            self.restart_at(&op.x, &dc);
+            self.rested = None;
+            if !agreed {
+                self.warn(format!("the operating point has {what}, and no other solution was found: check that it is the state the circuit is meant to be in"));
+            }
+            return Ok(OpPoint { iterations: self.solves - begun, ..op });
+        }
+        // one reason for all of them (a matrix that is singular whatever the voltages) is said once
+        let cause = |why: &str| why.find("singular matrix").map(|at| why[at..].to_string()).unwrap_or_else(|| why.to_string());
+        let first = cause(&failed[0].1);
+        if failed.iter().all(|(_, why)| cause(why) == first) {
+            bail!("the operating point did not converge (Newton's iteration, gmin stepping, source stepping and the pseudo-transient all failed): {first}");
+        }
+        bail!("the operating point did not converge. {}", failed.iter().map(|(method, why)| format!("{method}: {why}")).collect::<Vec<_>>().join("; "))
+    }
+
+    /// The vector an operating point starts from: zero, with the voltages
+    /// of `.nodeset` and of the held `.ic` nodes.
+    fn cold_start(&self, nodesets: &[(usize, f64)]) -> Vec<f64> {
         let mut x = vec![0.0; self.n];
-        let mut total = 0;
-        let (mut s, mut ds) = (0.0f64, 0.1f64);
+        for (i, v) in nodesets.iter().chain(&self.held) {
+            x[*i] = *v;
+        }
+        x
+    }
+
+    /// Newton's iteration from a cold start: the junctions at their initial
+    /// voltages in the first iteration and, as in SPICE, a first pass with
+    /// the nodes of `.nodeset` held at their voltages through a large
+    /// conductance. They are then released and the iteration goes on to a
+    /// solution of the circuit's own equations: of several, the one next to
+    /// the voltages asked for.
+    fn first_solve(&mut self, x: &mut Vec<f64>, ld: Load, maxit: usize, nodesets: &[(usize, f64)]) -> Result<usize> {
+        let cold = Load { init: true, ..ld };
+        if nodesets.is_empty() {
+            return self.newton(x, cold, maxit);
+        }
+        let ics = self.held.clone();
+        // (a node with both keeps its `.ic`)
+        self.held.extend(nodesets.iter().filter(|(i, _)| !ics.iter().any(|(j, _)| j == i)));
+        let pass = self.newton(x, cold, maxit);
+        self.held = ics;
+        let first = pass.map_err(|e| anyhow!("with the nodes of .nodeset held: {e}"))?;
+        Ok(first + self.newton(x, ld, maxit.saturating_sub(first).max(1))?)
+    }
+
+    /// One solve of a continuation from `x`: the first of a method starts cold.
+    fn step(&mut self, x: &mut Vec<f64>, ld: Load, first: bool, nodesets: &[(usize, f64)]) -> Result<usize> {
+        let maxit = self.ckt.options.itl2;
+        if first { self.first_solve(x, ld, maxit, nodesets) } else { self.newton(x, ld, maxit) }
+    }
+
+    /// Gmin stepping: a conductance from every node to ground (or, with
+    /// `devices`, the conductance across the junctions of the devices) that
+    /// starts large and is removed in steps. As in ngspice the first is
+    /// 1e-3 S and each next one a factor of at most ten smaller; the factor
+    /// grows after a step that took a quarter of `itl2` iterations or
+    /// fewer, shrinks after one that took more than three quarters, and
+    /// after a step that failed the fourth root of it is tried from the
+    /// last solution, until it is no factor at all. The first attempt
+    /// starts as an operating point does, with the junctions at their
+    /// initial voltages; when it fails, the next ones start from the
+    /// circuit at rest (every voltage and every junction at zero), where a
+    /// long line of stages has no gain to multiply an error with.
+    /// `gminsteps` above one asks for SPICE3's schedule instead: that many
+    /// decades, none repeated.
+    fn gmin_stepping(&mut self, dc: Load, nodesets: &[(usize, f64)], devices: bool) -> Result<Vec<f64>> {
+        let o = self.ckt.options.clone();
+        let with = |g: f64| if devices { Load { gmin: g, ..dc } } else { Load { gshunt: g, ..dc } };
+        let begun = self.solves;
+        let mut x = self.cold_start(nodesets);
         let mut first = true;
-        let mut last_err = None;
-        while s < 1.0 {
-            let target = (s + ds).min(1.0);
-            let mut trial = x.clone();
-            match self.newton(&mut trial, Load { src_scale: target, init: first, ..dc(o.gmin) }, o.itl1) {
-                Ok(it) => {
-                    total += it;
-                    x = trial;
-                    s = target;
-                    first = false;
-                    ds = (ds * 1.5).min(0.25);
+        if o.gminsteps > 1 {
+            let mut g = o.gmin * GMIN_FACTOR.powi(o.gminsteps as i32);
+            for _ in 0..=o.gminsteps {
+                self.step(&mut x, with(g), first, nodesets).map_err(|e| anyhow!("at {g:.3e} S: {e}"))?;
+                first = false;
+                g /= GMIN_FACTOR;
+            }
+        } else {
+            let mut factor = GMIN_FACTOR;
+            let mut last = GMIN_START;
+            let mut g = last / factor;
+            loop {
+                if self.solves - begun > BUDGET * o.itl1 {
+                    bail!("the conductance is still {g:.3e} S after {} iterations", self.solves - begun);
                 }
-                Err(e) => {
-                    last_err = Some(e);
-                    ds /= 4.0;
-                    if ds < 1e-6 {
-                        break;
+                let mut trial = x.clone();
+                match self.step(&mut trial, with(g), first, nodesets) {
+                    Ok(it) => {
+                        first = false;
+                        x = trial;
+                        if g <= o.gmin {
+                            break;
+                        }
+                        if it <= o.itl2 / 4 {
+                            factor = (factor * factor.sqrt()).min(GMIN_FACTOR);
+                        }
+                        if it > 3 * o.itl2 / 4 {
+                            factor = factor.sqrt().max(LEAST_FACTOR);
+                        }
+                        last = g;
+                        if g < factor * o.gmin {
+                            factor = g / o.gmin;
+                            g = o.gmin;
+                        } else {
+                            g /= factor;
+                        }
+                    }
+                    Err(e) => {
+                        if factor < LEAST_FACTOR {
+                            bail!("no solution at {g:.3e} S, next to the one at {last:.3e} S: {e}");
+                        }
+                        factor = factor.sqrt().sqrt();
+                        g = last / factor;
+                        // (as ngspice restores its state: the last solution or, before there is one, the
+                        // circuit at rest, with no junction at its initial voltage any more)
+                        self.restart_at(&x, &with(last));
+                        first = false;
                     }
                 }
             }
         }
-        if s >= 1.0 {
-            self.accept_switches(&x);
-            return Ok(OpPoint { x, iterations: total, method: "source stepping" });
-        }
-        Err(anyhow!("the operating point did not converge (plain Newton, gmin stepping and source stepping all failed): {}", last_err.map(|e| e.to_string()).unwrap_or_default()))
+        // the circuit as it is
+        self.newton(&mut x, dc, o.itl1)?;
+        Ok(x)
     }
 
-    /// DC sweep of one or two independent sources.
+    /// Source stepping: the independent sources raised from zero. As in
+    /// ngspice (the method of Gillespie) the first step is a thousandth of
+    /// their values; a step that took a quarter of `itl2` iterations or
+    /// fewer makes the next half as long again, one that took more than
+    /// three quarters half as long, and a step that failed is repeated a
+    /// tenth as long from the last solution. It starts from the circuit at
+    /// rest; where the circuit with every source at zero does not converge
+    /// by itself (a formula that is a source of its own), a conductance
+    /// from every node to ground is added for it and removed in decades.
+    /// `srcsteps` above one asks for SPICE3's schedule instead: that many
+    /// equal steps. (`.nodeset` has no part in it: its voltages belong to
+    /// the circuit with its sources on.)
+    fn source_stepping(&mut self, dc: Load, _nodesets: &[(usize, f64)]) -> Result<Vec<f64>> {
+        let o = self.ckt.options.clone();
+        let at = |s: f64| Load { src_scale: s, ..dc };
+        let begun = self.solves;
+        // the circuit at rest: every voltage and every junction at zero, which is the solution without sources
+        let mut x = vec![0.0; self.n];
+        self.restart_at(&x, &at(0.0));
+        if o.srcsteps > 1 {
+            for i in 0..=o.srcsteps {
+                let s = i as f64 / o.srcsteps as f64;
+                self.newton(&mut x, at(s), o.itl2).map_err(|e| anyhow!("with the sources at {:.4} % of their values: {e}", 100.0 * s))?;
+            }
+            return Ok(x);
+        }
+        if self.newton(&mut x, at(0.0), o.itl2).is_err() {
+            x = vec![0.0; self.n];
+            self.restart_at(&x, &at(0.0));
+            let mut g = o.gmin * 1e10;
+            for _ in 0..=10 {
+                self.newton(&mut x, Load { gshunt: g, ..at(0.0) }, o.itl2).map_err(|e| anyhow!("with the sources at zero and {g:.1e} S from every node to ground: {e}"))?;
+                g /= 10.0;
+            }
+        }
+        let (mut done, mut raise) = (0.0f64, 0.001f64);
+        while done < 1.0 {
+            if self.solves - begun > BUDGET * o.itl1 {
+                bail!("the sources are still at {:.4} % of their values after {} iterations", 100.0 * done, self.solves - begun);
+            }
+            let s = (done + raise).min(1.0);
+            let mut trial = x.clone();
+            match self.newton(&mut trial, at(s), o.itl2) {
+                Ok(it) => {
+                    done = s;
+                    x = trial;
+                    if it <= o.itl2 / 4 {
+                        raise *= 1.5;
+                    }
+                    if it > 3 * o.itl2 / 4 {
+                        raise *= 0.5;
+                    }
+                }
+                Err(e) => {
+                    raise = (raise / 10.0).min(0.01);
+                    if raise < 1e-7 {
+                        bail!("the sources could not be raised beyond {:.4} % of their values: {e}", 100.0 * done);
+                    }
+                    self.restart_at(&x, &at(done));
+                }
+            }
+        }
+        Ok(x)
+    }
+
+    /// The pseudo-transient search of the operating point: the circuit is
+    /// given a capacitor from every node to ground and its sources are
+    /// ramped from zero, and the transient of that circuit is followed with
+    /// backward Euler steps until the capacitors carry no current. Where
+    /// gmin and source stepping change the circuit along a path that can
+    /// end at a fold (a latch at its trip point, a circuit with positive
+    /// feedback), the transient goes where the circuit itself would go.
+    ///
+    /// A step of length `h` is a DC solution with a conductance `C / h`
+    /// from every node to its voltage of the step before. The ramp takes
+    /// one unit of time and the first step is a thousandth of it (the first
+    /// step of source stepping), with `C / h` of 1e-2 S (where gmin
+    /// stepping starts). A step that took a quarter of `itl2` iterations or
+    /// fewer doubles the next, one that took more than three quarters
+    /// halves it, and a step that failed is repeated an eighth as long, the
+    /// rule of the transient analysis. Once the sources are at their values
+    /// and `C / h` is below `gmin`, Newton's iteration on the circuit as it
+    /// is ends the search.
+    fn pseudo_transient(&mut self, dc: Load, _nodesets: &[(usize, f64)]) -> Result<Vec<f64>> {
+        let o = self.ckt.options.clone();
+        let begun = self.solves;
+        // (the transient starts from the circuit at rest)
+        let mut x = vec![0.0; self.n];
+        self.restart_at(&x, &Load { src_scale: 0.0, ..dc });
+        let (mut t, mut h) = (0.0f64, RAMP_STEP);
+        loop {
+            let g = GMIN_START * RAMP_STEP / h;
+            if t >= 1.0 && g <= o.gmin {
+                break;
+            }
+            if self.solves - begun > BUDGET * o.itl1 {
+                bail!("still at {:.4} % of the ramp of the sources, with {g:.3e} S for the capacitors, after {} iterations", 100.0 * t.min(1.0), self.solves - begun);
+            }
+            let ld = Load { gshunt: g, src_scale: (t + h).min(1.0), ..dc };
+            self.anchor = Some(x.clone());
+            let mut trial = x.clone();
+            match self.newton(&mut trial, ld, o.itl2) {
+                Ok(it) => {
+                    x = trial;
+                    t += h;
+                    if it <= o.itl2 / 4 {
+                        h *= 2.0;
+                    }
+                    if it > 3 * o.itl2 / 4 {
+                        h *= 0.5;
+                    }
+                }
+                Err(e) => {
+                    h /= 8.0;
+                    if h < RAMP_STEP * LEAST_STEP {
+                        bail!("no step from {:.4} % of the ramp of the sources: {e}", 100.0 * t.min(1.0));
+                    }
+                    self.restart_at(&x, &ld);
+                }
+            }
+        }
+        self.anchor = None;
+        self.newton(&mut x, dc, o.itl1)?;
+        Ok(x)
+    }
+
+    /// DC sweep of one or two independent sources. Each point starts from
+    /// the solution of the one before (`itl2` iterations); a point that
+    /// does not converge from there, or lands far outside the sources when
+    /// the one before was not, gets the whole search of an operating point
+    /// before the sweep stops, as in SPICE. The swept sources have their own
+    /// values again afterwards.
     pub fn dc_sweep(&mut self, sweeps: &[DcSweep]) -> Result<DcResult> {
+        let mut own = vec![];
+        for s in sweeps {
+            own.push((s.source.clone(), self.source(&s.source)?));
+        }
+        let result = self.sweep_points(sweeps);
+        for (name, src) in &own {
+            self.put_source(name, src)?;
+        }
+        result
+    }
+
+    fn sweep_points(&mut self, sweeps: &[DcSweep]) -> Result<DcResult> {
         let o = self.ckt.options.clone();
         let points = |s: &DcSweep| -> Result<Vec<f64>> {
             if s.step == 0.0 || (s.stop - s.start) * s.step < 0.0 {
@@ -506,13 +939,28 @@ impl Engine {
             let mut prev: Option<Vec<f64>> = None;
             for v in &iv {
                 self.set_source(&inner.source, *v)?;
-                let x = match prev.clone() {
-                    // continuation from the previous point
-                    Some(mut x) => match self.newton(&mut x, Load::dc(o.gmin), o.itl1) {
-                        Ok(_) => x,
-                        Err(_) => self.op()?.x,
+                // continuation from the previous point (a step that takes a device from between the sources
+                // to far outside them is not one: the search of an operating point then judges, see `find_op`)
+                let near = prev.take().and_then(|before| {
+                    let mut x = before.clone();
+                    self.newton(&mut x, Load::dc(o.gmin), o.itl2).ok()?;
+                    (self.outside(&x).is_none() || self.outside(&before).is_some()).then_some(x)
+                });
+                if near.is_some() {
+                    self.note_rest(false);
+                }
+                let x = match near {
+                    Some(x) => x,
+                    None => match self.op() {
+                        Ok(op) => op.x,
+                        Err(e) => {
+                            let at = match sweeps.get(1) {
+                                Some(s) => format!("{} = {v} ({} = {ov})", inner.source, s.source),
+                                None => format!("{} = {v}", inner.source),
+                            };
+                            bail!("the DC sweep stopped at {at}, after {} of {} points: {e}", out.x.len(), iv.len() * outer_vals.len());
+                        }
                     },
-                    None => self.op()?.x,
                 };
                 self.accept_switches(&x);
                 prev = Some(x.clone());
@@ -2876,5 +3324,521 @@ D1 p2 0 dm
         assert!(r.time.len() < 2000, "{} time points", r.time.len());
         assert!((at(&r, kb, 49e-6) - 0.5).abs() < 1e-3, "{}", at(&r, kb, 49e-6));
         assert!(r.x.iter().all(|x| x[kb] > -0.01 && x[kb] < 0.51));
+    }
+    #[test]
+    fn an_operating_point_satisfies_the_equations_of_the_circuit() {
+        // An amplifier that saturates at 5 V in a loop that asks it for 5.02 V. The output is 5 V: the
+        // argument of the tanh is 34 there, and no voltage above 5 V satisfies the formula. The loop gain
+        // makes every step of Newton's iteration short near saturation, so a test of the last step alone
+        // stops at 5.018 V, where the source is 0.36 V from its own formula.
+        let mut e = engine("saturating amplifier\nVin in 0 1.825\nB1 lo 0 v = 5*tanh(2e4*(v(in)/4 - v(ln)))\nR1 lo ln 10k\nR2 ln 0 1k\n");
+        let op = e.op().unwrap();
+        let (lo, ln) = (v(&e, &op.x, "v(lo)"), v(&e, &op.x, "v(ln)"));
+        let tol = 1e-3 * 5.0 + 1e-6;
+        assert!((lo - 5.0).abs() < tol, "v(lo) = {lo}");
+        assert!((lo - 5.0 * (2e4 * (1.825 / 4.0 - ln)).tanh()).abs() < tol, "v(lo) = {lo} is not the value of its formula");
+        // Kirchhoff's current law at the node of a diode fed by a current source: the diode carries the
+        // current of the source to reltol
+        let mut e = engine("fed diode\nI1 0 a 1m\nD1 a 0 dm\n.model dm D (is=1e-14)\n");
+        let op = e.op().unwrap();
+        let id = 1e-14 * ((v(&e, &op.x, "v(a)") / (K_OVER_Q * 300.15)).exp() - 1.0);
+        assert!((id - 1e-3).abs() < 1e-3 * 1e-3, "{id}");
+        // equations without a solution (v + 1 + v^2 = 0 at the node): every method is named with what
+        // stopped it, and the first with the equation that does not hold or the unknown that still moves
+        let mut e = engine("no solution\nB1 0 a i = 1 + v(a)*v(a)\nR1 a 0 1\n");
+        let why = e.op().unwrap_err().to_string();
+        for part in ["the operating point did not converge", "Newton's iteration: no convergence in 100 iterations: ", "gmin stepping: ", "source stepping: ", "pseudo-transient: "] {
+            assert!(why.contains(part), "{part:?} is not in {why:?}");
+        }
+        assert!(why.contains("the currents into a do not sum to zero") || why.contains("v(a) still changes by"), "{why}");
+    }
+
+    #[test]
+    fn a_formula_without_a_value_at_the_starting_point() {
+        // 1 / v(3) with every node at zero in the first iteration: the source at v(3) is 1 V, and the
+        // solution is regular (v(5) = 1 / 1)
+        for formula in ["1/V(3)", "V(3)/V(3)"] {
+            let mut e = engine(&format!("ratio\nV1 3 0 1\nR3 3 0 1\nB5 5 0 V={{{formula}}}\nR5 5 0 1\n"));
+            let op = e.op().unwrap();
+            assert!((v(&e, &op.x, "v(5)") - 1.0).abs() < 1e-9, "{formula}: {}", v(&e, &op.x, "v(5)"));
+        }
+        // where the formula has no value at the solution either, the message says which source
+        let mut e = engine("pole\nV1 in 0 1\nR1 in 0 1\nB1 out 0 V = 1/(v(in)-1)\nR2 out 0 1\n");
+        let why = e.op().unwrap_err().to_string();
+        assert!(why.contains("has no finite value"), "{why}");
+    }
+
+    const LATCH: &str = "latch
+.model n nmos (vto=0.7 kp=100u lambda=0.02)
+.model p pmos (vto=-0.7 kp=50u lambda=0.02)
+Vdd vdd 0 3
+M1 a b 0 0 n w=2u l=1u
+M2 a b vdd vdd p w=4u l=1u
+M3 b a 0 0 n w=2u l=1u
+M4 b a vdd vdd p w=4u l=1u
+";
+
+    #[test]
+    fn nodeset_chooses_among_several_operating_points() {
+        // Two cross-coupled inverters have three operating points. From a symmetric start Newton's
+        // iteration stays on the symmetric one; a `.nodeset` holds its nodes at their voltages for a first
+        // pass and releases them, which ends at the state next to them (SPICE; ngspice 45.2, `op` on
+        // these lines: 1.5 V and 1.5 V without, 3.000000 V and 6.543478e-09 V with `.nodeset v(a)=3 v(b)=0`).
+        let state = |nodeset: &str| {
+            let mut e = engine(&format!("{LATCH}{nodeset}\n"));
+            let op = e.op().unwrap();
+            (v(&e, &op.x, "v(a)"), v(&e, &op.x, "v(b)"))
+        };
+        let (a, b) = state("");
+        assert!((a - 1.5).abs() < 1e-6 && (b - 1.5).abs() < 1e-6, "{a} {b}");
+        let (a, b) = state(".nodeset v(a)=3 v(b)=0");
+        assert!((a - 3.0).abs() < 1e-6 && (b - 6.543478e-9).abs() < 1e-12, "{a} {b}");
+        let (a, b) = state(".nodeset v(a)=0 v(b)=3");
+        assert!((b - 3.0).abs() < 1e-6 && (a - 6.543478e-9).abs() < 1e-12, "{a} {b}");
+        // A bipolar flip-flop. ngspice 45.2 with `.nodeset v(c1)=5 v(c2)=0`: v(c1) = 4.614471 V,
+        // v(c2) = 7.321366e-02 V; without it both collectors are at the same voltage.
+        let flip_flop = "flip-flop\nVcc vcc 0 5\nRc1 vcc c1 1k\nRc2 vcc c2 1k\nRb1 c2 b1 10k\nRb2 c1 b2 10k\nQ1 c1 b1 0 qn\nQ2 c2 b2 0 qn\n.model qn npn (is=1e-15 bf=100)\n";
+        for (nodeset, high, low) in [(".nodeset v(c1)=5 v(c2)=0", "v(c1)", "v(c2)"), (".nodeset v(c1)=0 v(c2)=5", "v(c2)", "v(c1)")] {
+            let mut e = engine(&format!("{flip_flop}{nodeset}\n"));
+            let op = e.op().unwrap();
+            let (high, low) = (v(&e, &op.x, high), v(&e, &op.x, low));
+            assert!((high - 4.614471).abs() < 1e-3 * 4.6 && (low - 7.321366e-2).abs() < 1e-3 * 0.0732 + 1e-6, "{nodeset}: {high} {low}");
+        }
+        let mut e = engine(flip_flop);
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(c1)") - v(&e, &op.x, "v(c2)")).abs() < 1e-6);
+        // without semiconductors: x = tanh(5 x) has the roots 0 and +-0.9999091 (found here by iteration)
+        let mut root = 1.0f64;
+        for _ in 0..50 {
+            root = (5.0 * root).tanh();
+        }
+        for sign in [1.0, -1.0] {
+            let mut e = engine(&format!("bistable\nB1 y 0 v=2*tanh(5*v(x))\nR1 y x 1k\nR2 x 0 1k\n.nodeset v(x)={sign}\n"));
+            let op = e.op().unwrap();
+            assert!((v(&e, &op.x, "v(x)") - sign * root).abs() < 1e-6, "{}", v(&e, &op.x, "v(x)"));
+        }
+    }
+
+    #[test]
+    fn ic_without_uic_holds_its_nodes_in_the_operating_point_of_a_transient() {
+        // SPICE: without `uic` the nodes of `.ic` are forced to their voltages while the operating point
+        // the transient starts from is solved, and released for the transient.
+        // A capacitor discharging from 1 V through 1 kohm, 1 uF: exp(-t / RC).
+        let mut e = engine("discharge\nR1 out 0 1k\nC1 out 0 1u\n.ic v(out)=1\n");
+        let r = e.tran(10e-6, 3e-3, 0.0, None, false).unwrap();
+        let k = e.unknown("v(out)").unwrap();
+        for t in [0.0, 0.25e-3, 1e-3, 3e-3] {
+            assert!((at(&r, k, t) - (-t / 1e-3f64).exp()).abs() < 1e-3, "t = {t}: {}", at(&r, k, t));
+        }
+        // the same capacitor charging to a 1 V source from 0.2 V: 1 - 0.8 exp(-t / RC)
+        let mut e = engine("charge\nV1 in 0 1\nR1 in out 1k\nC1 out 0 1u\n.ic v(out)=0.2\n");
+        let r = e.tran(10e-6, 3e-3, 0.0, None, false).unwrap();
+        let k = e.unknown("v(out)").unwrap();
+        for t in [0.0, 0.25e-3, 1e-3, 3e-3] {
+            assert!((at(&r, k, t) - (1.0 - 0.8 * (-t / 1e-3f64).exp())).abs() < 1e-3, "t = {t}: {}", at(&r, k, t));
+        }
+        // ... while the operating point of `.op` is the circuit's own
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(out)") - 1.0).abs() < 1e-9);
+        // the state of a latch: it starts in the state asked for and stays there
+        for (ic, start) in [(".ic v(a)=3 v(b)=0", 3.0), (".ic v(a)=0 v(b)=3", 0.0)] {
+            let mut e = engine(&format!("{LATCH}Ca a 0 10f\nCb b 0 10f\n{ic}\n"));
+            let r = e.tran(10e-12, 2e-9, 0.0, None, false).unwrap();
+            let k = e.unknown("v(a)").unwrap();
+            assert!((r.x[0][k] - start).abs() < 1e-3 && (r.x[r.x.len() - 1][k] - start).abs() < 1e-3, "{ic}: {} then {}", r.x[0][k], r.x[r.x.len() - 1][k]);
+        }
+        // a node that only its `.ic` defines at DC (an integrator): 0.5 V + (1 uA / 1 nF) t
+        let mut e = engine("integrator\nVin in 0 1\nG1 0 x in 0 1u\nC1 x 0 1n\n.ic v(x)=0.5\n");
+        let r = e.tran(10e-6, 1e-3, 0.0, None, false).unwrap();
+        let k = e.unknown("v(x)").unwrap();
+        for t in [0.0, 0.5e-3, 1e-3] {
+            assert!((at(&r, k, t) - (0.5 + 1e3 * t)).abs() < 1e-3, "t = {t}: {}", at(&r, k, t));
+        }
+    }
+
+    /// A line of `n` CMOS inverters from the node `n0`.
+    fn inverters(n: usize) -> String {
+        let mut net = String::from(".model nch nmos (level=1 vto=0.7 kp=110u lambda=0.04)\n.model pch pmos (level=1 vto=-0.8 kp=50u lambda=0.05)\nVdd vdd 0 3.3\n");
+        for k in 0..n {
+            net += &format!("Mn{k} n{} n{k} 0 0 nch w=2u l=1u\nMp{k} n{} n{k} vdd vdd pch w=4u l=1u\n", k + 1, k + 1);
+        }
+        net
+    }
+
+    #[test]
+    fn long_lines_of_gates_have_an_operating_point() {
+        // 1000 inverters with the input at 0 V: every node is at a rail, alternately (by inspection)
+        let mut e = engine(&format!("line\nVin n0 0 0\n{}", inverters(1000)));
+        let op = e.op().unwrap();
+        for k in 1..=1000 {
+            let rail = if k % 2 == 1 { 3.3 } else { 0.0 };
+            assert!((v(&e, &op.x, &format!("v(n{k})")) - rail).abs() < 1e-6, "n{k}: {}", v(&e, &op.x, &format!("v(n{k})")));
+        }
+        // 20 TTL inverters (the four-transistor totem pole), input high. ngspice 45.2 (`op` on the same
+        // lines, found by its dynamic gmin stepping): v(n19) = 2.193172e-02 V, v(n20) = 3.740301 V.
+        let mut net = String::from("ttl\nVcc vcc 0 5\nVin n0 0 3.5\n.model qn npn (is=1e-15 bf=100)\n.model dm d (is=1e-15)\n");
+        net += ".subckt ttl in out vcc\nR1 vcc b1 4k\nQ1 c1 b1 in qn\nQ2 c2 c1 e2 qn\nR2 vcc c2 1.6k\nR3 e2 0 1k\nR4 vcc c3 130\nQ3 c3 c2 e3 qn\nD1 e3 out dm\nQ4 out e2 0 qn\n.ends\n";
+        for k in 0..20 {
+            net += &format!("X{k} n{k} n{} vcc ttl\nRl{k} n{} 0 100k\n", k + 1, k + 1);
+        }
+        let mut e = engine(&net);
+        let op = e.op().unwrap();
+        let (low, high) = (v(&e, &op.x, "v(n19)"), v(&e, &op.x, "v(n20)"));
+        assert!((low - 2.193172e-2).abs() < 1e-3 * 0.0219 + 1e-6 && (high - 3.740301).abs() < 1e-3 * 3.74, "{low} {high}");
+        assert_ne!(op.method, "newton");
+        // the same point by source stepping
+        let mut e = engine(&format!("{net}.options gminsteps=0\n"));
+        let op = e.op().unwrap();
+        let (low, high) = (v(&e, &op.x, "v(n19)"), v(&e, &op.x, "v(n20)"));
+        assert!((low - 2.193172e-2).abs() < 1e-3 * 0.0219 + 1e-6 && (high - 3.740301).abs() < 1e-3 * 3.74, "{low} {high}");
+        assert_eq!(op.method, "source stepping");
+    }
+
+    #[test]
+    fn the_search_of_an_operating_point_follows_its_options() {
+        // Lines of inverters are beyond Newton's iteration from a cold start. Each method that the options
+        // leave in the search finds the same point, and the result says which one did.
+        let run = |n: usize, options: &str| {
+            let mut e = engine(&format!("line\nVin n0 0 0\n{}{options}\n", inverters(n)));
+            let op = e.op().unwrap();
+            let (last, before) = (v(&e, &op.x, &format!("v(n{n})")), v(&e, &op.x, &format!("v(n{})", n - 1)));
+            assert!(last.abs() < 1e-6 && (before - 3.3).abs() < 1e-6, "{n} {options}: {before} {last}");
+            op.method
+        };
+        // (ngspice 45.2 finds these decks by its dynamic gmin stepping too)
+        assert_eq!(run(300, ""), "gmin stepping");
+        assert_eq!(run(600, ""), "gmin stepping");
+        // SPICE3's schedule, ten decades and no step repeated, reaches 300 inverters and not 600
+        assert_eq!(run(300, ".options gminsteps=10"), "gmin stepping");
+        assert_ne!(run(600, ".options gminsteps=10"), "gmin stepping");
+        // without gmin stepping, and without source stepping
+        assert!(!run(300, ".options gminsteps=0").contains("gmin stepping"));
+        assert_eq!(run(300, ".options gminsteps=0 srcsteps=0"), "pseudo-transient");
+        let o = parse("options\nR1 a 0 1\n.options itl2=20 gminsteps=3 srcsteps=7\n").unwrap().options;
+        assert_eq!((o.itl2, o.gminsteps, o.srcsteps), (20, 3, 7));
+        let o = parse("defaults\nR1 a 0 1\n").unwrap().options;
+        assert_eq!((o.itl1, o.itl2, o.gminsteps, o.srcsteps), (100, 50, 1, 1));
+    }
+
+    #[test]
+    fn a_node_that_only_a_gated_table_feeds() {
+        // The pull-up of a table buffer: its current is a gate signal times a table of the voltage across
+        // it, flat beyond the ends of the table. Nothing else carries DC current at the output, so the
+        // output is at the supply, 1.8 V, where the table gives no current. With the gate at zero in the
+        // first iteration the output has no conductance at all, and gmin and source stepping swing
+        // between the flat ends of the table (ngspice 45.2 finds 1.799620 V by its transient
+        // operating point after the same three have failed).
+        let table = "-1.8,-0.0299552, -1.5,-0.0298516, -1.2,-0.0295102, -0.9,-0.0284042, -0.6,-0.0250096, -0.3,-0.0161115, 0,0, 0.3,0.0161115, 0.6,0.0250096, 0.9,0.0284042, 1.2,0.0295102, 1.5,0.0298516, 1.8,0.0299552, 2.1,0.0299865, 2.4,0.0299959, 2.7,0.0299988, 3,0.0299996, 3.3,0.0299999, 3.6,0.03";
+        let mut e = engine(&format!("table buffer\nVk k 0 1\nVdd vdd 0 1.8\nB1 vdd die I = v(k)*pwl(v(vdd)-v(die), {table})\nC1 die 0 1p\n"));
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(die)") - 1.8).abs() < 1e-6, "{}", v(&e, &op.x, "v(die)"));
+        assert_eq!(op.method, "pseudo-transient");
+    }
+
+    #[test]
+    fn a_dc_sweep_continues_and_leaves_the_circuit_as_it_was() {
+        // the sources have their own values and waveforms again after a sweep: the transient that
+        // follows sees the pulse (0 V at t = 0, then 1 V) and the RC charging curve
+        let mut e = engine("rc\nV1 in 0 dc 1 pulse(0 1 0 1u 1u 5m 10m)\nR1 in out 1k\nC1 out 0 1u\n");
+        e.dc_sweep(&[DcSweep { source: "v1".into(), start: 0.0, stop: 2.0, step: 0.5 }]).unwrap();
+        let r = e.tran(0.1e-3, 3e-3, 0.0, None, false).unwrap();
+        let (kin, kout) = (e.unknown("v(in)").unwrap(), e.unknown("v(out)").unwrap());
+        assert!(r.x[0][kin].abs() < 1e-12 && (at(&r, kin, 1e-3) - 1.0).abs() < 1e-12, "{} {}", r.x[0][kin], at(&r, kin, 1e-3));
+        for t in [1e-3, 3e-3] {
+            assert!((at(&r, kout, t) - (1.0 - (-t / 1e-3f64).exp())).abs() < 2e-3, "t = {t}: {}", at(&r, kout, t));
+        }
+        // the analyses of a netlist in sequence: the `.op` after a `.dc` is the one of the circuit as written
+        let diode = "diode\nV1 in 0 dc 0.7\nR1 in out 1k\nD1 out 0 dd\n.model dd d (is=1e-14)\n";
+        let alone = engine(&format!("{diode}.op\n")).run_all().unwrap();
+        let after = engine(&format!("{diode}.dc V1 0 2 0.5\n.op\n")).run_all().unwrap();
+        let (Outcome::Op(alone), Outcome::Op(after)) = (&alone[0], &after[1]) else { panic!("two operating points") };
+        assert_eq!(alone.x, after.x);
+        // a sweep that cannot go on says where it stopped, and the source is its own again
+        let mut e = engine("pole\nV1 in 0 0.25\nR1 in 0 1\nB1 out 0 V = 1/(v(in)-1)\nR2 out 0 1\n");
+        let why = e.dc_sweep(&[DcSweep { source: "v1".into(), start: 0.0, stop: 2.0, step: 0.5 }]).unwrap_err().to_string();
+        assert!(why.starts_with("the DC sweep stopped at v1 = 1, after 2 of 5 points: "), "{why}");
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(out)") + 1.0 / 0.75).abs() < 1e-9);
+        // A point that the solution of the one before does not lead to gets the whole search of an
+        // operating point: the input of 400 inverters swept through their threshold, where every node
+        // changes rail between two points. The last node is at the rail of the input.
+        let mut e = engine(&format!("line\nVin n0 0 0\n{}", inverters(400)));
+        let r = e.dc_sweep(&[DcSweep { source: "vin".into(), start: 0.0, stop: 3.3, step: 0.3 }]).unwrap();
+        assert_eq!(r.values.len(), 12);
+        let k = e.unknown("v(n400)").unwrap();
+        for (vin, x) in r.values.iter().zip(&r.x) {
+            let rail = if *vin < 1.65 { 0.0 } else { 3.3 };
+            assert!((x[k] - rail).abs() < 1e-6, "vin = {vin}: {}", x[k]);
+        }
+    }
+
+    #[test]
+    fn a_switch_controlled_by_its_own_voltage_is_an_ideal_diode() {
+        // A buck converter whose freewheeling diode is a switch between ground and the switched node,
+        // controlled by the voltage across itself. Both switches have 1 mohm, so the inductor always
+        // sees it in series: the mean output is D Vin R / (R + ron) with D = 1/2 (the main switch closes
+        // at 0.6 V and opens at 0.4 V of a pulse with equal edges): 5.99880 V.
+        let mut e = engine(
+            "buck
+Vg vin 0 12
+Vp g 0 pulse(0 1 0 5n 5n 4.995u 10u)
+S1 vin sw g 0 smod
+.model smod sw (ron=1m roff=1e9 vt=0.5 vh=0.1)
+S2 0 sw 0 sw ideal
+.model ideal sw (ron=1m)
+L1 sw out 100u
+C1 out 0 47u
+Rload out 0 5
+",
+        );
+        let r = e.tran(1e-7, 8e-3, 0.0, None, false).unwrap();
+        let k = e.unknown("v(out)").unwrap();
+        // the mean over the last hundred periods
+        let from = r.time.partition_point(|t| *t < 7e-3);
+        let (mut area, mut span) = (0.0, 0.0);
+        for i in from + 1..r.time.len() {
+            area += 0.5 * (r.x[i][k] + r.x[i - 1][k]) * (r.time[i] - r.time[i - 1]);
+            span += r.time[i] - r.time[i - 1];
+        }
+        let expected = 0.5 * 12.0 * 5.0 / (5.0 + 1e-3);
+        assert!((area / span - expected).abs() < 1e-3 * expected, "{} against {expected}", area / span);
+        // at DC the same switch rectifies: 1 kohm behind it sees the source when it conducts
+        // (ron in series) and the leak of roff when it does not
+        let mut e = engine("rectifier\nV1 in 0 1\nS1 in out in out ideal\n.model ideal sw (ron=1m roff=1meg)\nR1 out 0 1k\n");
+        let r = e.dc_sweep(&[DcSweep { source: "v1".into(), start: -1.0, stop: 1.0, step: 0.25 }]).unwrap();
+        let k = e.unknown("v(out)").unwrap();
+        for (vin, x) in r.values.iter().zip(&r.x) {
+            if *vin < 0.0 {
+                assert!((x[k] - vin * 1e3 / (1e6 + 1e3)).abs() < 1e-6, "{vin}: {}", x[k]);
+            }
+            if *vin >= 0.5 {
+                assert!((x[k] - vin * 1e3 / (1e3 + 1e-3)).abs() < 1e-3 * vin, "{vin}: {}", x[k]);
+            }
+        }
+        // A switch controlled by a source needs no limit: the first solution gives the control, the second
+        // the rest of a circuit that is linear with the switch closed, and the third confirms it.
+        let mut e = engine("gate\nVc c 0 1\nV1 a 0 2\nR1 a b 1k\nS1 b 0 c 0 sw\n.model sw sw (vt=0.5 ron=1 roff=1e12)\n");
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(b)") - 2.0 / 1001.0).abs() < 1e-9 && op.iterations <= 3, "{} in {}", v(&e, &op.x, "v(b)"), op.iterations);
+    }
+
+    #[test]
+    fn an_ideal_diode_jumps_open_when_its_reverse_current_grows() {
+        // A current that grows slowly in the reverse direction of a switch controlled by its own voltage.
+        // The switch still conducts just below its threshold and carries the current with a small voltage,
+        // up to the largest current of its transition; no solution is near that one beyond it, and the
+        // voltage jumps to the current times roff, with no capacitor at the node to slow it down.
+        for (model, roff, amps) in [
+            ("ron=1m roff=1meg", 1e6, 1e-6),
+            ("ron=1m roff=1meg", 1e6, 0.1),
+            ("ron=1m", 1e12, 1e-6),
+            ("ron=1m roff=1e9 vh=-10m", 1e9, 1e-6),
+            ("ron=1m roff=1e9 vh=-10m", 1e9, 1e-3),
+            ("ron=10m roff=1e7 vh=-20m", 1e7, 1e-3),
+            ("ron=1m roff=1e6 vh=-100m", 1e6, 1e-3),
+        ] {
+            let mut e = engine(&format!("ramp\nI1 0 sw pwl(0 0 1m {amps:e})\nS1 0 sw 0 sw ideal\n.model ideal sw ({model})\n"));
+            let r = e.tran(1e-5, 1e-3, 0.0, None, false).unwrap_or_else(|why| panic!("{model}, {amps} A: {why}"));
+            let k = e.unknown("v(sw)").unwrap();
+            let last = r.x.last().unwrap()[k];
+            assert!((last / (amps * roff) - 1.0).abs() < 1e-6, "{model}, {amps} A: {last} V");
+            assert!(r.x.windows(2).all(|w| w[1][k] >= w[0][k]), "{model}, {amps} A: the voltage falls");
+        }
+    }
+
+    #[test]
+    fn a_switch_inside_its_window_starts_in_the_state_of_its_line() {
+        // The control sits at 1 V, between the thresholds 0.8 V and 1.2 V, where both states are
+        // solutions: the `on` of the line chooses (ngspice manual, switches: the initial state is
+        // needed when the control starts inside the hysteresis loop; off without it). On, the
+        // divider gives 2 V x 1 / 10001; off, 2 V x 10k / 20k. The state holds into the transient
+        // until the control leaves the window: here it rises through 1.2 V at 0.5 ms, where an off
+        // switch closes, and an on switch stays as it is.
+        for (given, first, last) in [(" on", 2.0 / 10001.0, 2.0 / 10001.0), ("", 1.0, 2.0 / 10001.0), (" off", 1.0, 2.0 / 10001.0)] {
+            let net = format!("window\nVc c 0 pwl(0 1 1m 1.4)\nV2 s 0 2\nR1 s x 10k\nS1 x 0 c 0 sw{given}\n.model sw sw vt=1 vh=0.2 ron=1 roff=10k\n");
+            let mut e = engine(&net);
+            let op = e.op().unwrap();
+            assert!((v(&e, &op.x, "v(x)") - first).abs() < 1e-9, "'{given}': {}", v(&e, &op.x, "v(x)"));
+            let mut e = engine(&net);
+            let r = e.tran(1e-5, 1e-3, 0.0, None, false).unwrap();
+            let x = e.names.iter().position(|n| n == "v(x)").unwrap();
+            assert!((r.x[0][x] - first).abs() < 1e-9, "'{given}' at time zero: {}", r.x[0][x]);
+            assert!((at(&r, x, 0.4e-3) - first).abs() < 1e-9, "'{given}' at 0.4 ms: {}", at(&r, x, 0.4e-3));
+            assert!((at(&r, x, 0.6e-3) - last).abs() < 1e-9, "'{given}' at 0.6 ms: {}", at(&r, x, 0.6e-3));
+        }
+    }
+
+    #[test]
+    fn a_solution_far_outside_the_sources_is_checked_from_the_quiet_circuit() {
+        // A source that feeds its own node once the node is above 8 V gives a circuit with a 1 V supply
+        // a second solution near 15 V, as the equations of a compact model evaluated far outside its
+        // range can: (1 - v) / 1k + 7 mA (1 + tanh(v - 8)) - gmin v = 0 (the diode is off and leaves gmin).
+        let feed = |v1: f64, v: f64| (v1 - v) / 1e3 + 7e-3 * (1.0 + (v - 8.0).tanh()) - 1e-12 * v;
+        let root = |v1: f64, mut lo: f64, mut hi: f64| {
+            for _ in 0..200 {
+                let mid = 0.5 * (lo + hi);
+                if feed(v1, mid) > 0.0 { lo = mid } else { hi = mid }
+            }
+            lo
+        };
+        let net = "feed\nV1 s 0 1\nR1 s x 1k\nB1 0 x I = 7m*(1 + tanh(v(x) - 8))\nD1 0 x d\n.model d d (is=1e-20)\n";
+        let mut e = engine(net);
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(x)") - root(1.0, 0.0, 2.0)).abs() < 1e-6 && e.warnings.is_empty(), "{} {:?}", v(&e, &op.x, "v(x)"), e.warnings);
+        // Newton's iteration ends at the far solution when it starts next to it; the continuation from the
+        // quiet circuit does not, and its solution is returned with a word about the other
+        let mut e = engine(&format!("{net}.nodeset v(x)=15\n"));
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(x)") - root(1.0, 0.0, 2.0)).abs() < 1e-6 && op.method != "newton", "{} by {}", v(&e, &op.x, "v(x)"), op.method);
+        assert!(e.warnings.len() == 1 && e.warnings[0].contains("have a second solution, with v(x) = 14.9999") && e.warnings[0].contains("at d1"), "{:?}", e.warnings);
+        // With the supply at 9 V the far solution is the only one: it is found from the quiet circuit too,
+        // and returned without a warning, also by a sweep that gets there past the fold of the near branch.
+        let mut e = engine(net);
+        let r = e.dc_sweep(&[DcSweep { source: "v1".into(), start: 1.0, stop: 9.0, step: 0.5 }]).unwrap();
+        let k = e.unknown("v(x)").unwrap();
+        for (v1, x) in r.values.iter().zip(&r.x) {
+            assert!(feed(*v1, x[k]).abs() < 1e-5, "{v1} V: v(x) = {}", x[k]);
+        }
+        assert!((r.x[0][k] - 1.0).abs() < 1e-3 && (r.x[16][k] - root(9.0, 15.0, 40.0)).abs() < 1e-4, "{} {}", r.x[0][k], r.x[16][k]);
+        assert!(e.warnings.is_empty(), "{:?}", e.warnings);
+        // So is a node that a current source holds outside: 1 mA into 5 kohm beside a 1 V supply.
+        let mut e = engine("held\nV1 s 0 1\nR0 s 0 1k\nI1 0 x 1m\nR1 x 0 5k\nD1 0 x d\n.model d d (is=1e-20)\n");
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(x)") - 5.0).abs() < 1e-6 && e.warnings.is_empty(), "{} {:?}", v(&e, &op.x, "v(x)"), e.warnings);
+    }
+
+    #[test]
+    fn a_long_step_of_a_compiled_model_is_shortened_on_its_line() {
+        // A base that nothing holds yet lands at 1 MV while the other nodes of the device stay where they are,
+        // one of them a node of the model that only refers to ground. The device is evaluated between the two
+        // points: 1 V across it (twice half a volt), and the nodes that did not move have not moved.
+        use crate::engine::shorten;
+        let last = [0.0, 0.7, 0.1, 0.0, 0.0];
+        let asked = [0.0, 1e6 + 0.7, 0.1, 0.0, 0.0];
+        let mut x = asked;
+        assert!(shorten(&last, &mut x, &[1, 2, 3, 4]));
+        for (got, expected) in x.iter().zip([0.0, 1.7, 0.1, 0.0, 0.0]) {
+            assert!((got - expected).abs() < 1e-12, "{x:?}");
+        }
+        // half of what is across the device already is no long step, and a stack that rises together is none
+        let (last, asked) = ([0.0, 10.0, 0.0], [0.0, 19.9, 0.0]);
+        let mut x = asked;
+        assert!(!shorten(&last, &mut x, &[1, 2]) && x == asked);
+        let (last, asked) = ([0.0, 0.7, 0.1], [0.0, 1000.7, 1000.1]);
+        let mut x = asked;
+        assert!(!shorten(&last, &mut x, &[1, 2]) && x == asked);
+    }
+
+    #[test]
+    fn a_current_that_rounding_moves_by_more_than_its_tolerance_ends_the_iteration() {
+        // A source feeds a diode and a resistor in series through a conductance of 1 to 1000 kS that the
+        // netlist writes as a behavioural source, evaluated anew in every iteration as the series resistances
+        // inside a compact model are. The current is a difference of two terms of up to 1e6 A, whose last
+        // digit is 1e-10 A: in some of the circuits it goes on changing by more than `abstol` for ever, with
+        // every voltage at rest (about 1 in 60, and which ones depends on the last bit of the exponential).
+        // The exact current solves v1 = i/g + vd + i r with i = is (exp(vd/vt) - 1) + gmin vd.
+        let vt = 1.380649e-23 * 300.15 / 1.602176634e-19;
+        let mut seed = 1u64;
+        let mut uniform = |lo: f64, hi: f64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lo + (hi - lo) * ((seed >> 11) as f64 / (1u64 << 53) as f64)
+        };
+        let mut uncertain = 0;
+        for k in 0..2000 {
+            let (v1, g, r) = (uniform(0.3, 1.2), 10f64.powf(uniform(3.0, 6.0)), 10f64.powf(uniform(8.0, 10.0)));
+            let current = |vd: f64| 1e-14 * ((vd / vt).exp() - 1.0) + 1e-12 * vd;
+            let (mut lo, mut hi) = (0.0, v1);
+            for _ in 0..200 {
+                let vd = 0.5 * (lo + hi);
+                if vd + current(vd) * (r + 1.0 / g) < v1 { lo = vd } else { hi = vd }
+            }
+            let i = current(lo);
+            let mut e = engine(&format!("series\nV1 a 0 {v1:e}\nB1 a b I = {g:e}*(v(a) - v(b))\nD1 b m d\nR1 m 0 {r:e}\n.model d d (is=1e-14)\n"));
+            let op = e.op().unwrap_or_else(|why| panic!("circuit {k}: {why}"));
+            assert!(op.method == "newton" && op.iterations < 60, "circuit {k}: {} iterations, {}", op.iterations, op.method);
+            assert!((v(&e, &op.x, "v(m)") - i * r).abs() < 1e-3 * i * r + 1e-6, "circuit {k}: {} V, exact {}", v(&e, &op.x, "v(m)"), i * r);
+            // (the rounding of the two terms, and of the voltages the source refers to)
+            let rounding = 4.0 * f64::EPSILON * g * v1;
+            assert!((v(&e, &op.x, "i(v1)") + i).abs() < 1e-3 * i + 1e-12 + rounding, "circuit {k}: {} A, exact {i}", -v(&e, &op.x, "i(v1)"));
+            for w in &e.warnings {
+                assert!(w.starts_with("i(v1) is uncertain by about"), "circuit {k}: {w}");
+                uncertain += 1;
+            }
+        }
+        assert!((1..200).contains(&uncertain), "{uncertain}");
+    }
+
+    #[test]
+    fn a_node_that_rounding_never_lets_rest_ends_the_iteration() {
+        // Four transistors in series, all off, each a subthreshold current is (exp(-vs/u) - exp(-vd/u))
+        // between inner nodes behind the conductances of its two ends (10 to 1000 S), as inside a compact
+        // model. The nodes between them hold on to 1e-11 S or less, and the currents into them are known to
+        // the last digit of 1000 S times their voltage: they move by more than their tolerance from one
+        // iteration to the next and never stop. The exact voltages follow from the one current through all
+        // four, I = (1 - exp(-v1/u)) / sum(1/is) and exp(-v_j/u) = 1 - I sum(1/is, the transistors below j).
+        const U: f64 = 0.035;
+        let mut seed = 7u64;
+        let mut uniform = |lo: f64, hi: f64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lo + (hi - lo) * ((seed >> 11) as f64 / (1u64 << 53) as f64)
+        };
+        let (mut found, mut beyond) = (0, 0);
+        for _ in 0..1000 {
+            let v1 = uniform(0.3, 3.0);
+            let mut net = format!("stack\nV1 n0 0 {v1:e}\nV2 n4 0 0\n");
+            let mut each = vec![];
+            for k in 0..4 {
+                let (is, gd, gs) = (10f64.powf(uniform(-13.0, -10.0)), 10f64.powf(uniform(1.0, 3.0)), 10f64.powf(uniform(1.0, 3.0)));
+                let (d, s) = (format!("n{k}"), format!("n{}", k + 1));
+                net += &format!("Bd{k} {d} d{k} I = {gd:e}*(v({d}) - v(d{k}))\nBs{k} s{k} {s} I = {gs:e}*(v(s{k}) - v({s}))\n");
+                net += &format!("Bc{k} d{k} s{k} I = {is:e}*(exp(-v(s{k})/{U}) - exp(-v(d{k})/{U}))\n");
+                each.push(1.0 / is);
+            }
+            let through = (1.0 - (-v1 / U).exp()) / each.iter().sum::<f64>();
+            let mut e = engine(&net);
+            // (the matrix can also be singular to rounding, and the message says so)
+            let op = match e.op() {
+                Ok(op) => op,
+                Err(why) => {
+                    assert!(why.to_string().contains("singular matrix"), "{net}{why}");
+                    continue;
+                }
+            };
+            found += 1;
+            let says = |w: &String| w.split("is uncertain by about ").nth(1).and_then(|t| t.split_once(" V")).and_then(|(d, _)| d.parse::<f64>().ok()).unwrap_or(0.0);
+            let uncertain = e.warnings.iter().map(says).fold(0.0, f64::max);
+            let far = (1..4).any(|j| {
+                let exact = -U * (1.0 - through * each[j..].iter().sum::<f64>()).ln();
+                (v(&e, &op.x, &format!("v(n{j})")) - exact).abs() > 1e-3 * exact + 1e-6 + uncertain
+            });
+            assert!(!far || uncertain > 0.0, "a wrong voltage without a warning\n{net}");
+            beyond += far as usize;
+        }
+        // (the size of the uncertainty is an estimate, and close to a bound)
+        assert!(found >= 990 && beyond <= 10, "{found} found, {beyond} further off than said");
+    }
+
+    #[test]
+    fn a_solution_that_rounding_leaves_uncertain_is_said_to_be() {
+        // 1 pA into three nodes tied by resistors of r, with 1 Tohm to ground at one of them: v(c) = 1 V
+        // for any r. The conductance to ground is 1e-15 of the others at r = 1 mohm, and is rounded away
+        // when the matrix is filled: no solver of the nodal equations in double precision has the answer
+        // (ngspice 45.2 gives 1.099512 V). The answer comes with a warning then, or not at all.
+        for (r, sure) in [("1k", true), ("1", false), ("10m", false), ("1m", false), ("10u", false)] {
+            let mut e = engine(&format!("leak\nI1 0 a 1p\nR1 a b {r}\nR2 b c {r}\nR3 c a {r}\nR4 c 0 1T\n"));
+            match e.op() {
+                Ok(op) => {
+                    let vc = v(&e, &op.x, "v(c)");
+                    let right = (vc - 1.0).abs() < 1e-3 * 1.0 + 1e-6;
+                    assert_eq!(e.warnings.is_empty(), sure, "r = {r}: {:?}", e.warnings);
+                    assert!(right || e.warnings.iter().any(|w| w.contains("is uncertain by about")), "r = {r}: {vc} without a warning");
+                }
+                Err(why) => assert!(!sure && why.to_string().contains("singular matrix"), "r = {r}: {why}"),
+            }
+        }
+        // an ordinary circuit with milliohm wires has no such warning
+        let mut e = engine("wires\nV1 in 0 12\nR1 in a 1m\nR2 a b 1m\nC1 b 0 1u\nR3 b 0 1meg\n");
+        e.op().unwrap();
+        assert!(e.warnings.is_empty(), "{:?}", e.warnings);
     }
 }

@@ -4,10 +4,57 @@
 
 `.op`, `ckt.op()`. Newton's method on the circuit equations with the voltage
 limiting of SPICE on every junction and gate. When it does not converge from
-the start, electronsim tries gmin stepping (a conductance from every node to
-ground, removed decade by decade), then source stepping (the sources ramped
-from zero); the result says which one succeeded. `.nodeset` gives a first
-guess.
+the start (`itl1` iterations, 100), the search goes on as in SPICE, in the
+order of ngspice:
+
+| Method (`res.meta["method"]`) | What is stepped |
+|---|---|
+| `newton` | nothing: the iteration from the starting point |
+| `gmin stepping` | a conductance from every node to ground, from 1e-3 S down to none |
+| `device gmin stepping` | the conductance across the junctions of the devices, from 1e-3 S down to `gmin` |
+| `source stepping` | the independent sources, from zero to their values |
+| `pseudo-transient` | time: the sources ramp up with a capacitor from every node to ground, until the circuit is at rest |
+
+The length of a step follows the iterations the one before took (`itl2`, 50,
+is the most a step may take): it grows after an easy step, shrinks after a
+hard one, and a step that fails is repeated from the last solution with a
+shorter one. Every method ends with Newton's iteration on the circuit as it
+is, so the answer of any of them passes the same test. The result gives the
+method and the iterations of the whole search; a failure says where each
+method stopped. `.options gminsteps=0` and `srcsteps=0` leave a method out;
+a value above 1 asks for the fixed schedule of SPICE3 (that many decades of
+conductance, that many equal steps of the sources).
+
+A solution is accepted when two things hold: the last iteration changed
+every unknown by less than its tolerance ([tolerances](#tolerances)), and
+Kirchhoff's current law holds at it, the currents into every node summing
+to less than `reltol` of the largest of them plus `abstol`. The second
+keeps the search from ending far from a solution where a high gain makes
+every step short. Where no iterate meets it (the current of a model has a
+step there, or `abstol` is below what the model's arithmetic resolves) the
+iteration comes to rest: the point is returned, and a warning names the node
+and the current that is left. Some unknowns never stand still, because
+rounding alone moves them by more than their tolerance: a current that is
+the difference of two currents through large conductances (the wires and the
+inner resistances of a compact model), or the voltage of the node between
+two transistors that are off. The point is returned when their changes have
+stopped becoming smaller and are no larger than the rounding of the
+equations explains, and a warning names the unknown and how uncertain it is.
+
+`.nodeset v(node)=value` picks among several operating points (a latch, a
+flip-flop): its nodes are held at their voltages in a first pass and then
+released, and the iteration ends at the solution next to them. Without it
+a symmetric latch is found at its balance point.
+
+The warnings of an analysis are in `ckt.warnings` after the run: an
+iteration that came to rest, a node voltage that rounding alone can move by
+more than its tolerance (conductances many orders of magnitude apart at one
+node), and a solution with a transistor far outside the voltages of the
+sources. The equations of a compact model can hold at voltages no circuit
+reaches, so such a solution is checked with the other methods: one that ends
+between the sources is returned instead, with a warning about the first, and
+it stands without a warning only when a method that starts from the circuit
+at rest (source stepping, the pseudo-transient) ends there too.
 
 After `op()`, `res.devices` holds, for every transistor and diode, its bias,
 currents, transconductances and capacitances: for a MOSFET `vgs vds vbs id
@@ -21,7 +68,12 @@ mesh, say, reshaped to a map), after any analysis.
 
 `.dc source start stop step [source2 start stop step]`,
 `ckt.dc(source, start, stop, step, source2=(...))`. Each point starts from the
-solution of the previous one.
+solution of the previous one (`itl2` iterations). A point that does not
+converge from there gets the whole search of an operating point; when that
+fails too the sweep stops, and the message gives the value it stopped at and
+the number of points before it. The swept sources have their own values
+again afterwards: an analysis that follows a `.dc` in the same netlist sees
+the circuit as it is written.
 
 ## AC
 
@@ -58,8 +110,10 @@ step and the first step after a source corner use backward Euler. For example,
 discharges a capacitor for one time constant.
 
 The run starts from the operating point with the sources at their value at
-time zero; with `uic` it starts from `.ic` and the `ic=` of capacitors and
-inductors instead.
+time zero. The nodes of `.ic` are held at their voltages in that operating
+point and released when time starts, as in SPICE. With `uic` there is no
+operating point: the run starts from `.ic` and the `ic=` of capacitors and
+inductors.
 
 ![An inverter: transfer curve and switching](../img/inverter.svg)
 
@@ -307,7 +361,11 @@ the S-parameters a field solver computed.
 `reltol` (0.001), `vntol` (1 uV) and `abstol` (1 pA) bound the Newton
 updates, `trtol` (7) scales the accepted time-step error, `gmin` (1e-12 S) is
 the conductance across every junction: the SPICE options, with the SPICE
-defaults.
+defaults. In a DC solution `reltol` and `abstol` also bound what the
+currents into a node may sum to ([operating point](#operating-point)).
+`itl1` (100) and `itl2` (50) are the iterations of an operating point and of
+one step of its search or one point of a DC sweep, `itl4` (10) those of a
+time step.
 
 ## Periodic steady state
 

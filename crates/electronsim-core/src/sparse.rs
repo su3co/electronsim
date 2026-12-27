@@ -189,6 +189,16 @@ pub struct Lu {
     /// Per step: the slot each update lands in, `l` entries x `u` entries.
     pub tstart: Vec<u32>,
     pub tslot: Vec<u32>,
+    /// Per step: the updates that went into its pivot, as the slots of
+    /// their two factors (an entry below an earlier pivot and one of that
+    /// pivot's row). [`Lu::factor`] reads from them what the pivot may have
+    /// cancelled from.
+    pub cstart: Vec<u32>,
+    pub cl: Vec<u32>,
+    pub cu: Vec<u32>,
+    /// The analysis found no better pivot at some step than one that had
+    /// lost the digits [`CANCELLED`] asks for.
+    pub weak: bool,
 }
 
 /// A pivot fell below the tolerance during [`Lu::factor`]: analyse again
@@ -204,9 +214,21 @@ const THRESHOLD: f64 = 1e-3;
 const SEARCH: usize = 4;
 /// A pivot this far below its row is a failed refactorisation.
 const REFACTOR_TOL: f64 = 1e-11;
-/// An entry smaller than this fraction of the largest term that went into
-/// it has cancelled to rounding.
+/// An entry smaller than this fraction of the largest update that went into
+/// it has lost thirteen of its sixteen digits to cancellation: the pivot
+/// search passes it over while another entry offers itself, and a recorded
+/// pivot that falls to it asks for a new analysis.
 const CANCELLED: f64 = 1e-13;
+/// What rounding can leave of an entry that has cancelled altogether, as a
+/// fraction of the sum of the sizes of the updates that went into it: each
+/// update rounds its product and its difference and carries the rounding of
+/// its two factors, four units of rounding (two of the machine precision)
+/// in all. An entry within this of zero is no pivot at all, and a matrix
+/// that offers nothing else is singular. An entry above it is a number,
+/// with few digits. SPICE takes such pivots (it tests against a fixed
+/// 1e-13 S), and the iteration that uses the solution corrects what the
+/// digits leave.
+const ROUNDING: f64 = 2.0 * f64::EPSILON;
 /// Updates per matrix entry (as [`Pattern::predicted_updates`] counts them)
 /// above which the recorded program gives way to faer's supernodal
 /// factorisation. Measured with `examples/lu_bench.rs` on resistor meshes:
@@ -243,15 +265,17 @@ impl Lu {
             rows[r as usize].insert(c, s as u32);
             cols[c as usize].insert(r, s as u32);
         }
-        let mut lu = Lu { n, nslots: 0, prow: vec![], pcol: vec![], pslot: vec![], lstart: vec![0], lslot: vec![], lrow: vec![], ustart: vec![0], uslot: vec![], ucol: vec![], tstart: vec![0], tslot: vec![] };
+        let mut lu = Lu { n, nslots: 0, prow: vec![], pcol: vec![], pslot: vec![], lstart: vec![0], lslot: vec![], lrow: vec![], ustart: vec![0], uslot: vec![], ucol: vec![], tstart: vec![0], tslot: vec![], cstart: vec![0], cl: vec![], cu: vec![], weak: false };
         let mut row_done = vec![false; n];
         let mut col_done = vec![false; n];
-        // An entry that has cancelled to rounding offers no pivot, and a column with only such entries
-        // left is singular. What an entry may have cancelled from is the largest term that went into it
-        // (its own value, and every update): the entries of one column can differ by more than 13 orders
-        // of magnitude without any cancellation (a compiled model's internal equations beside a
-        // capacitance at a low frequency), so the scale is kept per entry and not per column.
-        let mut scale: Vec<f64> = v.iter().map(|x| x.mag()).collect();
+        // An entry that has cancelled offers no pivot while another entry does, and a matrix whose
+        // remaining entries are all within rounding of zero is singular. What an entry may have cancelled
+        // from is the largest update that went into it: the entries of one column can differ by more
+        // than 13 orders of magnitude without any cancellation (a compiled model's internal equations
+        // beside a capacitance at a low frequency), so the scale is kept per entry and not per column.
+        let mut scale: Vec<f64> = vec![0.0; v.len()];
+        // (and the sum of the sizes of those updates, for the test against rounding)
+        let mut total: Vec<f64> = vec![0.0; v.len()];
         let carries = |m: f64, scale: f64| m > CANCELLED * scale;
         // the largest remaining entry of each column that carries a value, kept up to date: the pivot search asks for it per candidate
         let mut colmax = vec![0.0f64; n];
@@ -319,7 +343,26 @@ impl Lu {
                     break;
                 }
             }
-            let best = best.0;
+            let mut best = best.0;
+            if best.is_none() {
+                // Every entry left has cancelled below `CANCELLED`. One that is still more than rounding
+                // is a pivot with few digits (conductances thirteen orders of magnitude apart at one
+                // node): the largest of its column among those, at the least fill-in.
+                let mut found: (Option<(usize, usize, u32)>, usize, f64) = (None, usize::MAX, 0.0);
+                for c in (0..n).filter(|c| !col_done[*c]) {
+                    let real = |s: &u32| v[*s as usize].mag() > ROUNDING * total[*s as usize];
+                    let cmax = cols[c].values().filter(|s| real(s)).map(|s| v[*s as usize].mag()).fold(0.0f64, f64::max);
+                    for (&r, &s) in cols[c].iter().filter(|(_, s)| real(s)) {
+                        let m = v[s as usize].mag();
+                        let cost = (rows[r as usize].len() - 1) * (cols[c].len() - 1);
+                        if m >= THRESHOLD * cmax && (cost < found.1 || (cost == found.1 && m > found.2)) {
+                            found = (Some((r as usize, c, s)), cost, m);
+                        }
+                    }
+                }
+                best = found.0;
+                lu.weak |= best.is_some();
+            }
             let Some((r, c, ps)) = best else {
                 // no usable pivot: name an unknown that is left without an equation
                 let who = (0..n).find(|c| !col_done[*c]).map(names).unwrap_or_default();
@@ -367,6 +410,7 @@ impl Lu {
                             let t = v.len() as u32;
                             v.push(T::default());
                             scale.push(0.0);
+                            total.push(0.0);
                             rows[*rr as usize].insert(*cc, t);
                             cols[*cc as usize].insert(*rr, t);
                             t
@@ -375,6 +419,7 @@ impl Lu {
                     let upd = m * v[*us as usize];
                     v[t as usize] -= upd;
                     scale[t as usize] = scale[t as usize].max(upd.mag());
+                    total[t as usize] += upd.mag();
                     lu.tslot.push(t);
                 }
             }
@@ -393,6 +438,32 @@ impl Lu {
             lu.tstart.push(lu.tslot.len() as u32);
         }
         lu.nslots = v.len();
+        // the updates that went into each pivot, for the same test when the program is replayed
+        let mut step_of = vec![u32::MAX; v.len()];
+        for (k, s) in lu.pslot.iter().enumerate() {
+            step_of[*s as usize] = k as u32;
+        }
+        let mut into: Vec<Vec<(u32, u32)>> = vec![vec![]; n];
+        for k in 0..n {
+            let (u0, u1) = (lu.ustart[k] as usize, lu.ustart[k + 1] as usize);
+            let mut t = lu.tstart[k] as usize;
+            for l in lu.lstart[k] as usize..lu.lstart[k + 1] as usize {
+                for u in u0..u1 {
+                    let step = step_of[lu.tslot[t] as usize];
+                    if step != u32::MAX {
+                        into[step as usize].push((lu.lslot[l], lu.uslot[u]));
+                    }
+                    t += 1;
+                }
+            }
+        }
+        for pairs in &into {
+            for (l, u) in pairs {
+                lu.cl.push(*l);
+                lu.cu.push(*u);
+            }
+            lu.cstart.push(lu.cl.len() as u32);
+        }
         Ok(Some((lu, v)))
     }
 
@@ -400,6 +471,12 @@ impl Lu {
     /// holds the matrix entries in the first slots; the fill-in slots must be
     /// zero.
     pub fn factor<T: Num>(&self, v: &mut [T]) -> Result<(), SmallPivot> {
+        self.replay(v, false)
+    }
+
+    /// The same, with the test of cancellation of the analysis when `strict`
+    /// (see [`Solver::strict`]).
+    fn replay<T: Num>(&self, v: &mut [T], strict: bool) -> Result<(), SmallPivot> {
         debug_assert_eq!(v.len(), self.nslots);
         for k in 0..self.n {
             let piv = v[self.pslot[k] as usize];
@@ -414,6 +491,22 @@ impl Lu {
             }
             if !(piv.mag() > REFACTOR_TOL * big) || piv.mag() == 0.0 {
                 return Err(SmallPivot { step: k });
+            }
+            // The same test of cancellation as in the analysis: a pivot within rounding of zero, or (when
+            // the analysis found pivots with all their digits) one that has lost them, sends the matrix
+            // to a new analysis.
+            let (c0, c1) = (self.cstart[k] as usize, self.cstart[k + 1] as usize);
+            if strict && c1 > c0 {
+                let (mut scale, mut total) = (0.0f64, 0.0f64);
+                for c in c0..c1 {
+                    let upd = (v[self.cl[c] as usize] * v[self.cu[c] as usize]).mag();
+                    scale = scale.max(upd);
+                    total += upd;
+                }
+                let left = piv.mag();
+                if left.is_nan() || left <= ROUNDING * total || (!self.weak && left <= CANCELLED * scale) {
+                    return Err(SmallPivot { step: k });
+                }
             }
             let nu = u1 - u0;
             let mut t = self.tstart[k] as usize;
@@ -645,6 +738,16 @@ pub struct Solver<T: Num> {
     /// time step only, and comparing the numbers costs far less than
     /// factorising them.
     pub reuse: bool,
+    /// Apply the test of cancellation of the analysis to a replayed
+    /// elimination as well, so that what is called singular does not depend
+    /// on the matrices solved before. The equations of a DC solution ask for
+    /// it: a node they do not determine has no voltage. In a time step such
+    /// a node is ordinary (the two plates of a capacitor between open
+    /// switches: `C / h` in every entry, and beside it a leak that rounding
+    /// swallows when `h` is short), what the step needs of it is the charge
+    /// on the capacitor, which is determined, and shortening the step makes
+    /// the pivot only smaller.
+    pub strict: bool,
     lu: Option<std::sync::Arc<Lu>>,
     factored: Vec<T>,
     /// faer's factorisation, and whether it is by supernodes.
@@ -694,7 +797,7 @@ impl Solver<f64> {
 impl<T: Num> Solver<T> {
     pub fn new(pattern: Pattern, names: Vec<String>) -> Solver<T> {
         let len = pattern.len();
-        Solver { pattern, values: vec![T::default(); len], method: Method::Auto, reuse: false, lu: None, factored: vec![], general: None, last: vec![], names, analyses: 0, factorisations: 0 }
+        Solver { pattern, values: vec![T::default(); len], method: Method::Auto, reuse: false, strict: false, lu: None, factored: vec![], general: None, last: vec![], names, analyses: 0, factorisations: 0 }
     }
     pub fn n(&self) -> usize {
         self.pattern.n
@@ -753,7 +856,7 @@ impl<T: Num> Solver<T> {
                 self.factored.clear();
                 self.factored.extend_from_slice(&self.values);
                 self.factored.resize(lu.nslots, T::default());
-                if lu.factor(&mut self.factored).is_ok() {
+                if lu.replay(&mut self.factored, self.strict).is_ok() {
                     return Ok(());
                 }
             }
@@ -981,6 +1084,62 @@ mod tests {
         let p = pattern(&[(0, 0), (0, 1), (1, 0), (1, 1)]);
         let e = solver(&p, &[1.0, 1e6, 1e-6, 1.0], Method::Program).factor().unwrap_err().to_string();
         assert!(e.contains("singular matrix"), "{e}");
+    }
+
+    #[test]
+    fn a_pivot_with_few_digits_is_one_and_rounding_is_not() {
+        // x0 + x1 = b0 and x0 + (1 + d) x1 = b1: the second pivot is what is left of 1 + d - 1. With
+        // d = 1e-14 it has two digits left, and they are the matrix's own: the system has the solution
+        // x1 = (b1 - b0) / d. With d of one unit of rounding, or none, nothing is left to divide by.
+        let mut p = Pattern::new(2);
+        for (r, c) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            p.slot(r, c);
+        }
+        let corner = 1.0 + 1e-14;
+        let d = corner - 1.0;
+        let mut s = solver(&p, &[1.0, 1.0, 1.0, corner], Method::Program);
+        s.factor().unwrap();
+        let mut x = vec![0.0, d];
+        s.solve(&mut x);
+        assert!((x[1] - 1.0).abs() < 1e-12 && (x[0] + 1.0).abs() < 1e-12, "{x:?}");
+        for corner in [1.0, 1.0 + f64::EPSILON] {
+            let e = solver(&p, &[1.0, 1.0, 1.0, corner], Method::Program).factor().unwrap_err().to_string();
+            assert!(e.contains("singular matrix") && e.contains("cannot be determined"), "{corner:e}: {e}");
+        }
+        // The same answers from a strict solver when the matrix follows another one through the recorded
+        // program, whatever that one was: what is singular does not depend on the matrices solved before.
+        for before in [3.0, corner] {
+            let mut sol = Solver::<f64>::new(p.clone(), vec!["x0".into(), "x1".into()]);
+            sol.strict = true;
+            let fill = |sol: &mut Solver<f64>, corner: f64| {
+                sol.clear();
+                for (k, x) in [1.0, 1.0, 1.0, corner].iter().enumerate() {
+                    sol.add(k, *x);
+                }
+            };
+            fill(&mut sol, before);
+            sol.factor().unwrap();
+            fill(&mut sol, corner);
+            sol.factor().unwrap();
+            let mut x = vec![0.0, d];
+            sol.solve(&mut x);
+            assert!((x[1] - 1.0).abs() < 1e-12 && (x[0] + 1.0).abs() < 1e-12, "after {before}: {x:?}");
+            fill(&mut sol, 1.0);
+            let e = sol.factor().unwrap_err().to_string();
+            assert!(e.contains("singular matrix"), "after {before}: {e}");
+        }
+        // Without `strict` a replayed pivot of one unit of rounding is taken, as in a time step that leaves
+        // two plates of a capacitor floating: what the equations do determine, x0 + x1 = 1, is right.
+        let mut sol = solver(&p, &[1.0, 1.0, 1.0, 3.0], Method::Program);
+        sol.factor().unwrap();
+        sol.clear();
+        for (k, x) in [1.0, 1.0, 1.0, 1.0 + f64::EPSILON].iter().enumerate() {
+            sol.add(k, *x);
+        }
+        sol.factor().unwrap();
+        let mut x = vec![1.0, 1.0];
+        sol.solve(&mut x);
+        assert!((x[0] + x[1] - 1.0).abs() < 1e-12, "{x:?}");
     }
 
     #[test]

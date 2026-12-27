@@ -67,7 +67,8 @@ fn table_to_py<'py>(py: Python<'py>, t: Table) -> PyResult<Bound<'py, PyDict>> {
 }
 
 /// Run a netlist: its own analyses, or those of `requests` (JSON list).
-/// Returns the tables (dicts) and the warnings of the parser.
+/// Returns the tables (dicts) and the warnings of the parser and of the
+/// analyses.
 /// `added_title`: the first line of the text is a title the caller added
 /// (the line numbers of messages then count the lines after it).
 #[pyfunction]

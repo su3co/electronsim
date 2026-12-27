@@ -296,7 +296,8 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
 }
 
 /// Parse a netlist and run its analyses, or the requested ones when given.
-/// Returns the tables and the warnings of the parser.
+/// Returns the tables and the warnings: those of the parser, then those of
+/// the analyses.
 pub fn simulate(netlist: &str, requests: &[Request], opts: &ParseOptions) -> Result<(Vec<Table>, Vec<String>)> {
     simulate_on(netlist, requests, opts, None)
 }
@@ -335,6 +336,8 @@ pub fn simulate_on(netlist: &str, requests: &[Request], opts: &ParseOptions, dev
         e.ckt.analyses.push(Analysis::Op);
     }
     let outcomes = e.run_all()?;
+    let mut warnings = warnings;
+    warnings.extend(e.warnings.iter().cloned());
     Ok((outcomes.iter().map(|o| table(&e, o)).collect(), warnings))
 }
 
