@@ -22,6 +22,11 @@ Chr hr 0 4p
 Chs hs 0 4p"""
 
 
+def _integral(y, x):
+    """The trapezoidal rule; numpy has it under this name only from 2.0 on."""
+    return float((np.diff(x)*(y[1:]+y[:-1])/2).sum())
+
+
 @dataclass
 class PixelCard:
     """Pixel-level quantities in SI, except populations in electrons."""
@@ -187,7 +192,7 @@ def noise_budget(card, *, pdk=None, steps=2048, points=48, min_frequency=2e3, tr
     def integrated(result, name):
         f, density = result.frequency, result[name]
         # Far below the slowest pole the finite-bank spectrum is flat.
-        return float(np.trapezoid(density, f) + (f[0]*density[0] if transient_band else 0.))
+        return _integral(density, f) + (float(f[0]*density[0]) if transient_band else 0.)
     gain, fd, single = column_gain(card, pdk=pdk, steps=steps)
     results, sources = {}, {}
     for double, label in [(False, "single"), (True, "cds")]:
@@ -320,7 +325,7 @@ Cwhite col 0 {cap}
     else:
         correlation = (tau*np.exp(-delta/tau)-aperture*np.exp(-delta/aperture))/(tau-aperture)
     expected = 2*unit*tau/(tau+aperture)*(1-correlation)
-    area = lambda key: float(np.trapezoid(n[f"onoise({key}:thermal)"], n.frequency))
+    area = lambda key: _integral(n[f"onoise({key}:thermal)"], n.frequency)
     return dict(instantaneous=ideal, finite_aperture=expected, sampled=area("rwhite"),
                 switches=area("sr")+area("ss"), switches_expected=2*k*temperature/4e-12)
 
