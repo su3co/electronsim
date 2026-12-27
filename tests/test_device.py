@@ -1571,3 +1571,20 @@ def test_an_illuminated_floating_junction_conserves_charge_after_reset():
     assert -.2 < trace["bias"][released, 1][-1] < -.1999
     assert trace["bias"][-1, 1] == -.2
     assert max(abs(trace["transferred"][released, 1])) < 1e-5 * max(abs(trace["injected"][released, 1]))
+
+
+def test_transient_probes_partition_a_graded_bar_at_each_hold():
+    width, depth = 1e-4, 3e-5
+    region = dict(material="si", x=[0, width], y=[0, depth], donors=1e16)
+    contacts = [{"name": name, "from": [0, y], "to": [width, y]} for name, y in [("a", 0), ("b", depth)]]
+    probes = {name: dict(x=[left, right], y=[0, depth])
+              for name, left, right in [("all", 0, width), ("left", 0, .37*width), ("right", .37*width, width)]}
+    r = device.regions(300, [{}], contacts=contacts, regions=[region], width=width, physics=TEXTBOOK,
+                       x=[0, .29*width, width], y=[0, depth/4, depth], controls=dict(
+                           transient=dict(duration=1e-12, tolerance=1e-4), carrier_probes=probes,
+                           waveform=[dict(duration=1e-12, bias={"a": .001}), dict(duration=2e-12, bias={"a": 0.})]))
+    trace = r.transient()
+    n = trace["carrier_counts"]
+    np.testing.assert_allclose(n["left"] + n["right"], n["all"], rtol=2e-14)
+    assert n["all"][0, 0] == pytest.approx(1e16*width**2*depth, rel=1e-9)
+    assert len(r.points) == 1 and trace["time"][-1] == pytest.approx(3e-12, abs=1e-22)

@@ -4,6 +4,16 @@
 use super::*;
 pub mod noise;
 mod ac;
+pub mod probes;
+use std::collections::BTreeMap;
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hold {
+    pub duration:f64,
+    #[serde(default)] pub bias:BTreeMap<String,f64>,
+    #[serde(default)] pub floating:Vec<String>,
+}
 use anyhow::ensure;
 use num_complex::Complex64 as Complex;
 use std::f64::consts::TAU;
@@ -299,6 +309,8 @@ impl Simulation {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TimePoint {
+    #[serde(skip_serializing_if="BTreeMap::is_empty")]
+    pub carrier_counts:BTreeMap<String,[f64;2]>,
     pub time: f64,
     #[serde(skip_serializing_if="Option::is_none")]
     pub light_scale: Option<f64>,
@@ -575,7 +587,7 @@ impl Simulation {
         // Measure potentials from the initial voltage of a released reservoir.
         // The relative quasi-Fermi gradients carrying its tiny ohmic current
         // would otherwise lose bits to the common reset voltage.
-        let gauge=if let Some(name)=self.controls.floating.iter().flatten().next() {
+        let gauge=if let Some(name)=self.controls.floating.iter().flatten().chain(self.controls.waveform.iter().flat_map(|hold|&hold.floating)).next() {
             self.bias[self.device.contact(name)?]
         } else {0.};
         if gauge!=0. {
@@ -596,11 +608,12 @@ impl Simulation {
         let mut solver=TimeSolver {jacobian:SmallSignal {lift:vec![],rhs:vec![],matrix},
             profile:TransientProfile {device:self.selected_device.clone(),device_reason:self.device_reason.clone(),seconds:0.,
                 accepted_steps:0,rejected_steps:0,linear:LinearProfile::default()}};
+        let probes=probes::Probes::new(&sim)?;
         let zeros = vec![0.0; self.bias.len()];
         let mut old = History { bias:sim.bias.clone(),state:sim.state.clone(),pop:sim.populations(),charge:sim.contact_charges(),h:0.,displacement:zeros.clone(),injection:zeros.clone(),injected:zeros.clone(),transferred:zeros.clone() };
         let mut time = 0.0;
         let light=self.controls.light.as_ref();
-        let mut trace = vec![TimePoint { time,light_scale:light.map(|l|l.dc),bias:self.bias.clone(),charge:old.charge.clone(),current:self.terminals().iter().map(|t|t.current).collect(),injected:zeros.clone(),transferred:zeros }];
+        let mut trace = vec![TimePoint { carrier_counts:probes.counts(&old.pop),time,light_scale:light.map(|l|l.dc),bias:self.bias.clone(),charge:old.charge.clone(),current:self.terminals().iter().map(|t|t.current).collect(),injected:zeros.clone(),transferred:zeros }];
         let fixed_bias;
         let levels=if levels.is_empty() && light.is_some_and(|l|!l.levels.is_empty() || l.sine.is_some()) {
             fixed_bias=vec![self.bias.clone();light.unwrap().levels.len().max(1)];
@@ -615,14 +628,17 @@ impl Simulation {
                 shifted=bias.iter().map(|v|v-gauge).collect(); &shifted
             };
             let released=old.transferred.clone();
-            let free=self.floating_at(if self.controls.floating.len()==1 {0} else {plateau+1})?;
+            let hold=self.controls.waveform.get(plateau);
+            let duration=hold.map_or(controls.duration,|h|h.duration);
+            let free=if let Some(hold)=hold {self.floating_names(&hold.floating,false)?}
+                else {self.floating_at(if self.controls.floating.len()==1 {0} else {plateau+1})?};
             ensure!(bias.len()==self.bias.len() && bias.iter().all(|v| v.is_finite()),"invalid transient bias");
-            let end = time+controls.duration;
+            let end = time+duration;
             ensure!(end.is_finite() && end>time,"transient end time is outside floating-point resolution");
             let mut older = None;
             // An ideal voltage edge can excite fast dielectric and diffusion
             // modes even when the requested hold spans many decades longer.
-            let mut h = controls.duration/16.0;
+            let mut h = duration/16.0;
             for e in sim.geometry.edges.iter().filter(|e| e.c_semi>0.) {
                 for c in 0..2 {
                     if sim.solved[c] {
@@ -661,7 +677,7 @@ impl Simulation {
                         time += h;
                         let mut voltage=driven.clone();
                         for &k in &free {voltage[k]=next.bias[k]+gauge;}
-                        trace.push(TimePoint { time,light_scale:light.map(|l|l.scale(plateau,time)),bias:voltage,charge:next.charge.clone(),current,injected:next.injected.clone(),transferred:next.transferred.clone() });
+                        trace.push(TimePoint { carrier_counts:probes.counts(&next.pop),time,light_scale:light.map(|l|l.scale(plateau,time)),bias:voltage,charge:next.charge.clone(),current,injected:next.injected.clone(),transferred:next.transferred.clone() });
                         older = Some(std::mem::replace(&mut old,next));
                         // Round the proposed growth so roundoff in equivalent meshes
                         // does not drift into different output times. Each trial still

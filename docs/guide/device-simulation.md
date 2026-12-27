@@ -244,6 +244,8 @@ a second drain bias is supplied. Rust exposes the same extraction in
 | `result.cutoff_frequency()` | First downward crossing of unit short-circuit current gain, interpolated in log frequency and log gain. NaN if the grid misses the crossing. |
 | `physics.interface_traps.time_constant` | Default interface occupation time in seconds. Zero gives instantaneous occupation. |
 | `controls.transient` | `{"duration": 2e-10, "tolerance": 2e-5}`. For a planar section or classical isothermal volume, the first bias is the DC initial condition. Subsequent bias vectors are ideal steps, each held for the specified number of seconds. Tolerance is the local potential error in volts. |
+| `controls.waveform` | Hold sequence from one initial DC bias. Each dictionary has `duration` in seconds, optional `bias` updates and optional `floating` contact names. Each accepted sample reports the actual terminal voltages. |
+| `controls.carrier_probes` | Mapping of names to rectangles (`x`, `y` in cm). `transient()["carrier_counts"][name]` contains electron and hole numbers in two columns at every accepted time. The integral clips silicon control volumes to the rectangle. |
 | `result.transient()` | Accepted times, voltages, Gauss-law charges, instantaneous terminal currents and cumulative transferred charges. For each terminal, `transferred` includes the initial displacement impulse and equals the Gauss charge change plus cumulative conducting-reservoir charge (`injected`). |
 
 At equilibrium, subtracting nearly equal carrier fluxes at a cold contact
@@ -1569,7 +1571,7 @@ initial charge condition.
 
 The photodiode circuit card models junction charge and low-frequency optical gain over its characterised bias range. Use the device AC response for carrier transit and diffusion roll-off. Each table represents the extraction temperature.
 
-Spatial fields are sampled at settled DC bias points. The transient API records terminal waveforms. At a dielectric interface, the reported nodal electric field averages the adjacent slopes. Use the potential drop on each side for a one-sided interface field.
+Spatial fields are sampled at settled DC bias points. The transient API records terminal waveforms and carrier counts over named rectangular apertures. At a dielectric interface, the reported nodal electric field averages the adjacent slopes. Use the potential drop on each side for a one-sided interface field.
 
 The face illumination model assumes straight rays, transparent insulators and one pair per absorbed photon. Interference, multiple reflections and parasitic optical loss require an external generation map.
 

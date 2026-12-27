@@ -349,6 +349,9 @@ class Result:
             raise ValueError("request time evolution with controls.transient")
         fields = ("time", "bias", "charge", "current", "transferred")
         trace = {key: np.asarray([p[key] for p in self._transient]) for key in fields}
+        if self._transient and "carrier_counts" in self._transient[0]:
+            trace["carrier_counts"] = {name: np.array([p["carrier_counts"][name] for p in self._transient])
+                                       for name in self._transient[0]["carrier_counts"]}
         if self._transient and "light_scale" in self._transient[0]:
             trace["light_scale"] = np.array([p["light_scale"] for p in self._transient])
         if self._transient and "injected" not in self._transient[0]:

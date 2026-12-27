@@ -178,6 +178,9 @@ fn prepare(spec:&Spec) -> Result<(Simulation,Option<RunProfile>)> {
 pub fn run(spec: &Spec) -> Result<Output> {
     spec.controls.fields.validate(spec.bias.len())?;
     anyhow::ensure!(spec.controls.floating.is_empty() || spec.controls.floating.len()==spec.bias.len(), "floating needs one list of contact names per bias point");
+    anyhow::ensure!(spec.controls.waveform.is_empty() || (spec.bias.len()==1 && spec.controls.transient.is_some()),
+        "a transient waveform needs one initial DC bias and transient controls");
+    anyhow::ensure!(spec.controls.carrier_probes.is_empty() || spec.controls.transient.is_some(),"carrier probes require a transient");
     let (mut sim,mut profile)=prepare(spec)?;
     let names: Vec<String> = sim.device.contacts.iter().map(|c| c.name.clone()).collect();
     let mut points = vec![];
@@ -208,6 +211,10 @@ pub fn run(spec: &Spec) -> Result<Output> {
             let mut levels = vec![];
             for point in &spec.bias[1..] {
                 for (name,v) in point { target[sim.device.contact(name)?] = *v; }
+                levels.push(target.clone());
+            }
+            for hold in &spec.controls.waveform {
+                for (name,v) in &hold.bias {target[sim.device.contact(name)?]=*v;}
                 levels.push(target.clone());
             }
             let (times,effort)=sim.profiled_transient(&levels,control)?;

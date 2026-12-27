@@ -43,10 +43,15 @@ pub(super) fn open_circuit<T>(initial:&[f64],free:&[usize],vt:f64,tol:f64,
 impl Simulation {
     pub(crate) fn floating_at(&self,point:usize) -> Result<Vec<usize>> {
         let Some(names)=self.controls.floating.get(point) else {return Ok(vec![]);};
+        self.floating_names(names,true)
+    }
+
+    pub(crate) fn floating_names(&self,names:&[String],dc:bool) -> Result<Vec<usize>> {
+        if names.is_empty() {return Ok(vec![]);}
         let mut free=vec![];
         for name in names {
             let k=self.device.contact(name)?;
-            ensure!(self.device.contacts[k].barrier.is_none(),"floating DC potential of an insulated gate is undetermined by zero current");
+            ensure!(!dc || self.device.contacts[k].barrier.is_none(),"floating DC potential of an insulated gate is undetermined by zero current");
             ensure!(!free.contains(&k),"duplicate floating contact {name}");
             free.push(k);
         }

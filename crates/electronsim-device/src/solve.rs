@@ -83,6 +83,8 @@ pub struct Controls {
     pub light:Option<crate::generation::Light>,
     #[serde(skip_serializing_if="Vec::is_empty")]
     pub floating:Vec<Vec<String>>,
+    pub waveform:Vec<dynamics::Hold>,
+    pub carrier_probes:std::collections::BTreeMap<String,dynamics::probes::Aperture>,
     pub fields:fields::FieldSelection,
     /// Report quasi-static differential contact charges at each requested bias.
     pub capacitance: bool,
@@ -112,7 +114,7 @@ impl Controls {
 
 impl Default for Controls {
     fn default() -> Controls {
-        Controls { device:"auto".into(),patch_size:8,linear_solver:LinearSolver::Auto,profile:false,light:None,floating:vec![],fields:fields::FieldSelection::All(false),carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
+        Controls { device:"auto".into(),patch_size:8,linear_solver:LinearSolver::Auto,profile:false,light:None,floating:vec![],waveform:vec![],carrier_probes:Default::default(),fields:fields::FieldSelection::All(false),carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
     }
 }
 
