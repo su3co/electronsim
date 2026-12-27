@@ -587,6 +587,73 @@ def test_harmonic_balance_cards_and_api_agree_on_a_charge_mixer():
         c.hb(1.7,3)
 
 
+@pytest.mark.parametrize("spacing", [1e6, 1.])
+def test_two_tones_a_hertz_apart_keep_their_own_sources(spacing):
+    # i = a1 v + a3 v^3 into R with two tones of amplitude A: the line of
+    # each tone is R (a1 A + (9/4) a3 A^3) and the third-order products at
+    # 2 f1 - f2 and 2 f2 - f1 are (3/4) R a3 A^3, whatever the spacing.
+    f1, a1, a3, amp, load = 2.4e9, 10e-3, -5e-3, .1, 1e3
+    c = es.Circuit(f"V1 a 0 sin(0 {amp} {f1})\nV2 x a sin(0 {amp} {f1+spacing})\n"
+                   f"B1 0 y i={a1}*v(x)+{a3}*v(x)**3\nR1 y 0 {load}")
+    r = c.hb([f1, f1+spacing], [3, 3])
+    line = lambda m, n: 2*abs(r.coefficient("v(y)", m, n))
+    assert line(1, 0) == pytest.approx(load*abs(a1*amp+9/4*a3*amp**3), rel=1e-9)
+    assert line(0, 1) == pytest.approx(load*abs(a1*amp+9/4*a3*amp**3), rel=1e-9)
+    assert line(2, -1) == pytest.approx(.75*load*abs(a3)*amp**3, rel=1e-9)
+    assert line(-1, 2) == pytest.approx(.75*load*abs(a3)*amp**3, rel=1e-9)
+
+
+def test_a_source_between_two_close_tones_is_refused():
+    c = es.Circuit("V1 a 0 sin(0 .1 2400000001)\nR1 a 0 1k")
+    with pytest.raises(Exception, match="both HB tones"):
+        c.hb([2.4e9, 2.4e9+2.], [3, 3])
+
+
+@pytest.mark.parametrize("order", [63, 255])
+def test_harmonic_balance_of_a_chopper_into_a_capacitor(order):
+    # A source V chopped by a switch into R parallel C. While the switch is
+    # closed the output moves towards V R/(R + ron) with the time constant
+    # C (R || ron); while it is open it decays with R C. The two exponentials
+    # joined over the period give the mean. The balance takes 2 order + 1
+    # samples of a conductance that jumps, so it is right to about a sample
+    # of the duty cycle.
+    period, duty, volts, ron, load, cap = 1e-6, .35, 1., 1., 1e3, 2e-9
+    c = es.Circuit(f"""V1 in 0 {volts}
+Vg g 0 pulse(0 1 0 1n 1n {duty*period-1e-9} {period})
+S1 in out g 0 sw
+.model sw sw (ron={ron} roff=1e9 vt=.5 vh=0)
+R1 out 0 {load}
+C1 out 0 {cap}""")
+    top, fast, slow = volts*load/(load+ron), cap*load*ron/(load+ron), load*cap
+    a, b = np.exp(-duty*period/fast), np.exp(-(1-duty)*period/slow)
+    start = top*(1-a)*b/(1-a*b)
+    end = top+(start-top)*a
+    mean = (top*duty*period+(start-top)*fast*(1-a)+end*slow*(1-b))/period
+    r = c.hb([1/period], [order])
+    assert r.coefficient("v(out)", 0).real == pytest.approx(mean, rel=2/(2*order+1))
+
+
+def test_harmonic_balance_starts_from_a_transient_when_asked():
+    # A van der Pol oscillator with a current of 1 mA injected at its own
+    # frequency, w = 1 - mu^2/16 + 17 mu^4/3072 (Lindstedt). The circuit has
+    # two periodic states: the forced response about the unstable rest
+    # point, which a start from the operating point finds, and the locked
+    # oscillation, which a start from a transient finds. The fundamental of
+    # the free oscillation is 2 (1 + mu^2/128) (same series); the averaged
+    # amplitude equation mu a (a^2/4 - 1) = inj adds inj/(2 mu) in lock.
+    mu, inj = .2, 1e-3
+    w = 1-mu**2/16+17*mu**4/3072
+    net = f"C1 x 0 1\nL1 x 0 1\nB1 x 0 i={mu}*(v(x)**3/3-v(x))\nI1 0 x sin(0 {inj} {w/(2*np.pi)!r})"
+    rest = es.Circuit(net).hb([w/(2*np.pi)], [9])
+    assert 2*abs(rest.coefficient("v(x)", 1)) < 10*inj/mu
+    locked = es.Circuit(net).hb([w/(2*np.pi)], [9], tstab=400.)
+    assert 2*abs(locked.coefficient("v(x)", 1)) == pytest.approx(2*(1+mu**2/128)+inj/(2*mu), abs=1e-4)
+    card = es.Circuit(net+f"\n.hb {w/(2*np.pi)!r} 9 tstab=400").run()[0]
+    assert np.array_equal(card.coefficient("v(x)", 1), locked.coefficient("v(x)", 1))
+    with pytest.raises(Exception, match="one-tone"):
+        es.Circuit(net).hb([w/(2*np.pi), 1.], [3, 3], tstab=400.)
+
+
 @pytest.mark.skipif(not os.environ.get("IHP_PDK"),reason="set IHP_PDK for the PSP harmonic balance check")
 def test_harmonic_balance_linearizes_the_loaded_psp_transistor():
     pdk=Path(os.environ["IHP_PDK"])

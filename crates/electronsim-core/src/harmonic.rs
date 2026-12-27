@@ -5,8 +5,8 @@ use crate::circuit::{Kind,Source,Waveform};
 use crate::engine::{Engine,Load};
 use crate::run::Table;
 use crate::sparse::Solver;
-use anyhow::{Context,Result,anyhow,bail,ensure};
-use faer::{Mat,MatRef,MatMut,Par,dyn_stack::{MemStack,StackReq},matrix_free::LinOp};
+use anyhow::{Context,Result,bail,ensure};
+use faer::{Mat,MatRef,MatMut,Par,dyn_stack::{MemStack,StackReq},linalg::solvers::Solve,matrix_free::LinOp};
 use num_complex::Complex64 as Z;
 use rustfft::{Fft,FftPlanner};
 use serde::{Serialize,Deserialize};
@@ -19,6 +19,10 @@ pub struct HbOptions {
     /// Additional solved orders per tone beyond the reported band.
     #[serde(default)]
     pub guard:usize,
+    /// A transient of this length gives the start of a one-tone analysis:
+    /// its last period, in place of the operating point.
+    #[serde(default)]
+    pub tstab:f64,
 }
 
 struct Grid {
@@ -111,15 +115,22 @@ fn forcing(e:&Engine,g:&Grid,s:&HbOptions) -> Result<Vec<Vec<f64>>> {
             _ => continue,
         };
         let (axis,period,delay)=if let Some(w)=&src.wave {
-            let (p,td)=match w {
-                Waveform::Sin {freq,td,theta,..} if *theta==0. && *freq>0. => (1./freq,*td),
-                Waveform::Pulse {per,td,..} if *per>0. => (*per,*td),
+            let (rate,p,td)=match w {
+                Waveform::Sin {freq,td,theta,..} if *theta==0. && *freq>0. => (*freq,1./freq,*td),
+                Waveform::Pulse {per,td,..} if *per>0. => (1./per,*per,*td),
                 _ => bail!("HB needs a periodic waveform on {}",d.name),
             };
-            let (order,axis)=s.frequencies.iter().enumerate().filter_map(|(i,&f)| {
-                let r=1./(p*f);
-                (r.round()>=1. && (r-r.round()).abs()<1e-9).then_some((r.round() as u64,i))
-            }).min().with_context(||format!("{} is not periodic in a specified HB tone",d.name))?;
+            // A source belongs to the tone it is a harmonic of. A tone it
+            // matches to rounding comes before one it is only within 1e-9
+            // of, so two tones that close keep their own sources.
+            let mut tones:Vec<_>=s.frequencies.iter().enumerate().filter_map(|(i,&f)| {
+                let order=(rate/f).round();
+                let miss=(rate/(order*f)-1.).abs();
+                (order>=1. && miss<1e-9).then_some((miss>4.*f64::EPSILON,order as u64,i))
+            }).collect();
+            tones.sort();
+            let &(inexact,order,axis)=tones.first().with_context(||format!("{} is not periodic in a specified HB tone",d.name))?;
+            ensure!(!inexact || tones.len()==1,"the frequency of {} is within 1e-9 of a harmonic of both HB tones and equal to neither; write it as one of the two tones",d.name);
             ensure!(order<=(g.size[axis]/2) as u64,"{} drive is outside the solved HB harmonics; increase the order or guard",d.name);
             (axis,p,td)
         } else {(0,1.,0.)};
@@ -210,23 +221,58 @@ impl LinOp<f64> for Newton<'_> {
 }
 fn norm(v:&[Z]) -> f64 { v.iter().map(|z|z.norm()).fold(0.,f64::max) }
 
+/// The largest system of Newton equations solved directly when GMRES stalls.
+const DIRECT:usize=12000;
+
 impl Engine {
     /// Solve the static-current plus differentiated-charge balance in every retained Fourier bin.
     pub fn hb(&mut self,s:&HbOptions) -> Result<Table> {
         self.check_periodic_devices("HB")?;
         let mut grid=Grid::new(s,self.n)?;
-        let dc=self.op_for(false)?.x;
+        ensure!(s.tstab.is_finite() && s.tstab>=0.,"HB needs a nonnegative tstab");
+        let n=self.n;
+        let start=if s.tstab>0. {
+            ensure!(s.frequencies.len()==1,"tstab starts a one-tone HB: a transient has no place on the grid of two independent phases");
+            // The last period of the transient, ending on a multiple of the
+            // period: the sample times of the grid.
+            let (period,samples)=(1./s.frequencies[0],grid.size[0]);
+            let stop=(s.tstab/period*(1.-1e-12)).ceil()*period;
+            // (steps no longer than those of a default shooting analysis, however few the samples of the grid)
+            let h=period/samples.max(256) as f64;
+            let tr=self.tran(h,stop,(stop-period-h).max(0.),Some(h),false).context("HB, the transient of tstab")?;
+            let mut x=Vec::with_capacity(samples*n);
+            for k in 0..samples { x.extend(crate::periodic::interpolate(&tr,stop-period+k as f64*period/samples as f64).into_iter().map(Z::from)); }
+            grid.transform(&mut x,false);
+            x
+        } else {
+            let mut x=vec![Z::default();grid.omega.len()*n];
+            for (v,dc) in x.iter_mut().zip(self.op_for(false)?.x) { *v=Z::from(dc); }
+            x
+        };
         self.with_harmonic_networks(&grid.omega.clone(),|e,blocks| {
             grid.fixed=blocks;
-            e.solve_balance(s,&grid,&dc)
+            e.solve_balance(s,&grid,start)
         })
     }
 
-    fn solve_balance(&mut self,s:&HbOptions,grid:&Grid,dc:&[f64]) -> Result<Table> {
+    fn solve_balance(&mut self,s:&HbOptions,grid:&Grid,mut x:Vec<Z>) -> Result<Table> {
         let rhs=forcing(self,grid,s)?;
         let n=self.n; let bins=grid.omega.len(); let m=bins*n;
-        let mut x=vec![Z::default();m];
-        for (v,dc) in x.iter_mut().zip(dc) { *v=Z::from(*dc); }
+        let (reltol,vntol,abstol)=(self.ckt.options.reltol,self.ckt.options.vntol,self.ckt.options.abstol);
+        let is_voltage=self.is_voltage.clone();
+        // The largest value a waveform with these coefficients can take, for each unknown.
+        let swing=|v:&[Z]| (0..n).map(|j| (0..bins).map(|k| v[k*n+j].norm()).sum::<f64>()).collect::<Vec<_>>();
+        let table=|e:&Engine,x:&[Z],iteration:usize,mismatch:f64| -> Result<Table> {
+            ensure!(x.iter().all(|z| z.is_finite()),"the HB solution is not finite");
+            let band:Vec<_>=grid.indices.iter().enumerate().filter(|(_,idx)| idx.iter().zip(&s.harmonics)
+                .all(|(k,h)|k.unsigned_abs()<=*h)).map(|(k,_)|k).collect();
+            let modes:Vec<_>=band.iter().map(|&k|&grid.indices[k]).collect();
+            Ok(Table {kind:"hb".into(),sweep_name:"frequency".into(),sweep:band.iter().map(|&k|grid.omega[k]/TAU).collect(),
+                names:e.names.clone(),data:(0..n).map(|j|band.iter().map(|&k|x[k*n+j].re).collect()).collect(),
+                imag:Some((0..n).map(|j|band.iter().map(|&k|x[k*n+j].im).collect()).collect()),
+                meta:serde_json::json!({"indices":modes,"frequencies":s.frequencies,"harmonics":s.harmonics,"guard":s.guard,
+                    "iterations":iteration,"mismatch":mismatch})})
+        };
         let scale:Vec<_>=self.is_voltage.iter().map(|v| if *v {1.} else {1e-3}).collect();
         let mut eval=evaluate(self,grid,s,&x,&rhs)?;
         for iteration in 0..80 {
@@ -245,21 +291,33 @@ impl Engine {
             jac.precondition(&mut residual);
             let mismatch=norm(&residual);
             ensure!(residual.iter().all(|v| v.is_finite()),"nonfinite HB residual");
-            if mismatch<1e-13 {
-                let band:Vec<_>=grid.indices.iter().enumerate().filter(|(_,idx)| idx.iter().zip(&s.harmonics)
-                    .all(|(k,h)|k.unsigned_abs()<=*h)).map(|(k,_)|k).collect();
-                let modes:Vec<_>=band.iter().map(|&k|&grid.indices[k]).collect();
-                return Ok(Table {kind:"hb".into(),sweep_name:"frequency".into(),sweep:band.iter().map(|&k|grid.omega[k]/TAU).collect(),
-                    names:self.names.clone(),data:(0..n).map(|j|band.iter().map(|&k|x[k*n+j].re).collect()).collect(),
-                    imag:Some((0..n).map(|j|band.iter().map(|&k|x[k*n+j].im).collect()).collect()),
-                    meta:serde_json::json!({"indices":modes,"frequencies":s.frequencies,"harmonics":s.harmonics,"guard":s.guard,
-                        "iterations":iteration,"mismatch":mismatch})});
-            }
+            if mismatch<1e-13 { return table(self,&x,iteration,mismatch); }
             let b=Mat::from_fn(m,1,|i,_|-residual[i].re-residual[i].im);
             let mut dx=Mat::zeros(m,1);
-            faer_gmres::restarted_gmres(&jac,b.as_ref(),dx.as_mut(),m.min(40),10,1e-10,1e-15,None,Par::Seq)
-                .map_err(|e|anyhow!("HB GMRES: {e}"))?;
+            if let Err(stalled)=faer_gmres::restarted_gmres(&jac,b.as_ref(),dx.as_mut(),m.min(40),10,1e-10,1e-15,None,Par::Seq) {
+                // The preconditioner holds each conductance at its mean over
+                // the cycle. Where a conductance changes by orders of
+                // magnitude within the cycle (a switch, a device driven far
+                // into compression) the iteration stalls, and the Newton
+                // equations are solved directly.
+                ensure!(m<=DIRECT,"HB GMRES: {stalled}; the {m} unknowns of this grid are more than the {DIRECT} a direct solve of the Newton equations takes");
+                let mut a=Mat::<f64>::zeros(m,m);
+                let mut unit=vec![0.;m];
+                for c in 0..m {
+                    unit[c]=1.;
+                    let v=(0..m).map(|i|grid.unpack(&unit,i)).collect();
+                    for (i,z) in jac.product(v).iter().enumerate() { a[(i,c)]=z.re+z.im; }
+                    unit[c]=0.;
+                }
+                dx=a.partial_piv_lu().solve(&b);
+                ensure!((0..m).all(|i| dx[(i,0)].is_finite()),"singular HB Newton equations (an undetermined periodic state)");
+            }
             let packed:Vec<_>=(0..m).map(|i|dx[(i,0)]).collect();
+            // The Newton update within a thousandth of the tolerance of each
+            // unknown: where rounding keeps the residual from falling
+            // further, the balance is solved.
+            let update:Vec<Z>=(0..m).map(|i| scale[i%n]*grid.unpack(&packed,i)).collect();
+            let settled=swing(&update).iter().zip(swing(&x)).zip(&is_voltage).all(|((d,a),v)| *d<=1e-3*(reltol*a+if *v {vntol} else {abstol}));
             // Use the same preconditioner for the trial and the current residual.
             let mut fraction=1.;
             let accepted=loop {
@@ -270,7 +328,10 @@ impl Engine {
                     if test.iter().all(|z|z.is_finite()) && norm(&test)<mismatch {break (trial,candidate);}
                 }
                 fraction*=0.5;
-                ensure!(fraction>=1./65536.,"HB line search failed at iteration {iteration}, scaled residual {mismatch:.3e}");
+                if fraction<1./65536. {
+                    ensure!(settled,"HB line search failed at iteration {iteration}, scaled residual {mismatch:.3e}");
+                    return table(self,&x,iteration,mismatch);
+                }
             };
             (x,eval)=accepted;
         }
@@ -286,7 +347,7 @@ mod tests {
     #[test]
     fn the_resistor_and_capacitor_balance_at_the_signed_drive_frequencies() {
         let mut e=Engine::new(parse("RC\nV1 in 0 sin(0 1 2)\nR1 in x 1\nC1 x 0 1\n").unwrap()).unwrap();
-        let t=e.hb(&HbOptions {frequencies:vec![2.],harmonics:vec![3],guard:0}).unwrap();
+        let t=e.hb(&HbOptions {frequencies:vec![2.],harmonics:vec![3],guard:0,tstab:0.}).unwrap();
         let j=e.unknown("v(x)").unwrap();
         let x=Z::new(t.data[j][1],t.imag.as_ref().unwrap()[j][1]);
         assert!((x-Z::new(0.,-0.5)/Z::new(1.,2.*TAU)).norm()<1e-12);
@@ -296,7 +357,7 @@ mod tests {
     #[test]
     fn the_two_tone_cubic_has_both_intermodulation_lines() {
         let mut e=Engine::new(parse("cubic\nV1 a 0 sin(0 .1 2)\nV2 x a sin(0 .2 3.7)\nB1 y 0 i=v(x)**3\nR1 y 0 1\n").unwrap()).unwrap();
-        let t=e.hb(&HbOptions {frequencies:vec![2.,3.7],harmonics:vec![4,4],guard:0}).unwrap();
+        let t=e.hb(&HbOptions {frequencies:vec![2.,3.7],harmonics:vec![4,4],guard:0,tstab:0.}).unwrap();
         for (mode,a,b) in [([2,-1],0.1,0.2),([-1,2],0.2,0.1)] {
             let k=t.meta["indices"].as_array().unwrap().iter().position(|idx|*idx==serde_json::json!(mode)).unwrap();
             let y=e.unknown("v(y)").unwrap();

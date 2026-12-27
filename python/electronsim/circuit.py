@@ -314,10 +314,12 @@ class Circuit:
         S-parameter block, a mesh)."""
         return self._run({"type": "ac", "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop}, device=device)
 
-    def hb(self, frequencies, harmonics, guard=0):
-        """Driven harmonic balance. Solve guard extra orders beyond each reporting band."""
+    def hb(self, frequencies, harmonics, guard=0, tstab=0.):
+        """Driven harmonic balance. Solve guard extra orders beyond each reporting band.
+        With tstab, a one-tone analysis starts from the last period of a transient
+        of that length instead of the operating point."""
         return self._run({"type": "hb", "frequencies": np.atleast_1d(frequencies).tolist(),
-                          "harmonics": np.atleast_1d(harmonics).tolist(), "guard": guard})
+                          "harmonics": np.atleast_1d(harmonics).tolist(), "guard": guard, "tstab": tstab})
 
     def pss(self, period=None, steps=256, tstab=0., oscillator=False, phase=None, method="gear"):
         """Shoot a driven circuit or find an oscillator period from a startup transient.

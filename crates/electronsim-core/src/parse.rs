@@ -1457,18 +1457,21 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                 anyhow::ensure!(n>=0. && n<usize::MAX as f64 && n.fract()==0.,"HB orders must be nonnegative integers");
                 Ok(n as usize)
             };
-            let mut guard=0;
+            let (mut guard,mut tstab)=(0,0.);
             for (key,v) in pairs {
-                anyhow::ensure!(key=="guard","unknown HB option {key}");
-                guard=count(value(&v,scope)?)?;
+                match key.as_str() {
+                    "guard" => guard=count(value(&v,scope)?)?,
+                    "tstab" => tstab=value(&v,scope)?,
+                    _ => anyhow::bail!("unknown HB option {key}"),
+                }
             }
-            anyhow::ensure!(matches!(tones.len(),2|4), ".hb frequency harmonics [frequency2 harmonics2] [guard=N]");
+            anyhow::ensure!(matches!(tones.len(),2|4), ".hb frequency harmonics [frequency2 harmonics2] [guard=N] [tstab=T]");
             let mut frequencies=vec![]; let mut harmonics=vec![];
             for tone in tones.chunks_exact(2) {
                 frequencies.push(value(&tone[0],scope)?);
                 harmonics.push(count(value(&tone[1],scope)?)?);
             }
-            ctx.circuit.analyses.push(Analysis::Hb(crate::harmonic::HbOptions {frequencies,harmonics,guard}));
+            ctx.circuit.analyses.push(Analysis::Hb(crate::harmonic::HbOptions {frequencies,harmonics,guard,tstab}));
         }
         ".pss" => {
             let (pos,pairs) = split_pairs(toks);
