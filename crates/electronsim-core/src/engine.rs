@@ -2162,6 +2162,38 @@ mod tests {
         }
     }
 
+    /// A broad breakdown (a large `nbv`) leaks below the breakdown voltage as in SPICE: the card's
+    /// leakage was fitted with it. ngspice 45.2, `op`, `print i(v1)`:
+    ///
+    /// ```text
+    /// V1 k 0 <v>
+    /// D1 0 k darea area=35
+    /// .model darea D (tnom=27 is=2.315E-019 n=1.009 rs=2.193E+005 bv=11.64 ibv=3.458E-007 nbv=48.9 tcv=-1e-3)
+    /// .options reltol=1e-6
+    /// .temp <temp>
+    /// ```
+    ///
+    /// ngspice's current jumps by 3.7e-11 A at `-3 n vt` (78 mV at 27 C), where it goes from the
+    /// junction's exponential to the breakdown's; here the jump is spread over the next `3 n vt`,
+    /// and the current is ngspice's from there on.
+    #[test]
+    fn a_broad_breakdown_leaks_as_in_spice_below_the_breakdown_voltage() {
+        let current = |v: f64, temp: f64| {
+            let mut e = engine(&format!("broad\nV1 k 0 {v}\nD1 0 k darea area=35\n.model darea D (tnom=27 is=2.315E-019 n=1.009 rs=2.193E+005 bv=11.64 ibv=3.458E-007 nbv=48.9 tcv=-1e-3)\n.options reltol=1e-6\n.temp {temp}\n"));
+            let x = e.op().unwrap().x;
+            x[e.unknown("i(v1)").unwrap()]
+        };
+        for (v, want) in [(0.07, -7.00075477651e-14), (0.2, -4.09994101867e-11), (1.0, -7.77982068341e-11), (3.3, -4.76565542082e-10), (8.0, -1.94575937228e-08), (11.64, -3.45220761260e-07), (13.0, -1.00843137775e-06)] {
+            assert!(close(current(v, 27.0), want, 1e-5), "{v} V at 27 C: {} against {want}", current(v, 27.0));
+        }
+        for (v, want) in [(0.07, -6.43273892787e-13), (1.0, -5.75769741612e-10), (3.3, -2.26719810258e-09), (8.0, -3.72829434392e-08), (11.64, -3.25983203900e-07), (13.0, -7.32101137111e-07)] {
+            assert!(close(current(v, 125.0), want, 1e-5), "{v} V at 125 C: {} against {want}", current(v, 125.0));
+        }
+        // between -3 n vt and -6 n vt the current rises steadily from the one to the other
+        let steps: Vec<f64> = (0..=40).map(|k| current(0.078 + 0.002 * k as f64, 27.0)).collect();
+        assert!(steps.windows(2).all(|w| w[1] < w[0]), "{steps:?}");
+    }
+
     /// The junctions of a bipolar transistor (base-emitter, base-collector, substrate) follow the
     /// temperature as in SPICE: their potentials with the energy gap, their capacitances with the
     /// potentials. ngspice 45.2:

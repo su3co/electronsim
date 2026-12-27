@@ -366,21 +366,27 @@ impl DiodeOp {
         let df = -self.m * u / self.vj * t1.powf(self.m / 2.0 - 1.0);
         (r * f, gr * f + r * df)
     }
+    /// The breakdown exponential of SPICE below `-3 n vt`: `-is exp(-(bvt +
+    /// v) / (nbv vt))`.
+    ///
+    /// A broad breakdown (a large `nbv`) starts from a voltage `bvt` inside
+    /// `-3 n vt`, where the exponential already exceeds the reverse
+    /// saturation current by orders of magnitude: SPICE's current jumps
+    /// there, and with it the stored diffusion charge. The jump is taken
+    /// out over the next `3 n vt` (a cubic step, so that the current stays
+    /// continuous and rising); beyond them the current is SPICE's, which is
+    /// what a card's leakage below the breakdown voltage was fitted with.
     fn breakdown(&self, v:f64, is:f64, vte:f64) -> (f64,f64) {
-        let knee=3.*vte;
-        if self.bvt<knee && self.bv>knee {
-            // A broad breakdown exponential can already exceed the reverse
-            // saturation current at the forward/reverse branch boundary.
-            // Match its offset and amplitude at -3 n Vt and -BV. A jump in
-            // current here would also be a jump in stored diffusion charge.
-            let start=junction(-knee,is,vte).0;
-            let end=-is*((self.bv-self.bvt)/self.vtebrk).min(MAX_EXP).exp();
-            let amplitude=(end-start)/-((knee-self.bv)/self.vtebrk).exp_m1();
-            let exp=((-self.bv-v)/self.vtebrk).min(MAX_EXP).exp();
-            return (start-amplitude*exp*((v+knee)/self.vtebrk).exp_m1(), -amplitude*exp/self.vtebrk);
-        }
         let exp=(-(self.bvt+v)/self.vtebrk).min(MAX_EXP).exp();
-        (-is*exp,is*exp/self.vtebrk)
+        let (mut i,mut g)=(-is*exp,is*exp/self.vtebrk);
+        let knee=3.*vte;
+        let s=2.+v/knee; // 1 at -3 n vt, 0 at -6 n vt
+        if self.bvt<knee && s>0. {
+            let jump=-is*((knee-self.bvt)/self.vtebrk).min(MAX_EXP).exp()-junction(-knee,is,vte).0;
+            i-=jump*s*s*(3.-2.*s);
+            g-=jump*6.*s*(1.-s)/knee;
+        }
+        (i,g)
     }
     /// Current and conductance at the junction voltage `v`, gmin included.
     #[inline]

@@ -39,6 +39,14 @@ the voltage at which the current at `-bv` is `ibv`. Charge: the depletion
 charges of bottom and side wall, each linearised beyond `fc vj`, plus `tt`
 times the current.
 
+A broad breakdown (a large `nbv`) leaks below `bv` as in ngspice, which is
+what the leakage of such a card was fitted with. Its exponential starts
+inside `-3 n vt`, where SPICE changes from the junction's exponential to the
+breakdown's, and ngspice's current jumps there (and with `tt` the stored
+charge). Here the jump is taken out over the next `3 n vt` (a cubic step:
+the current is continuous and rises steadily), and the current is ngspice's
+beyond `-6 n vt`.
+
 Temperature (`dT` is the temperature of the device less `tnom`), as in
 ngspice. The saturation currents `is`, `jsw` and `isr` carry `(T / Tnom)^(xti
 / n) exp((T / Tnom - 1) eg / (n vt))` with their own emission coefficients.
