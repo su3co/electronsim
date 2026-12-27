@@ -85,11 +85,22 @@ def simulate(temperature, bias, *, refine=1, pinned=True, pair=False, threshold_
 
 def transfer(high, duration, *, refine=1, temperature=300., low=-.5, reset=2.5,
              device_name="cpu", tolerance=.005, generation=None, edge=1e-10, settling=None, threshold_implant=False):
-    """Release the diffusion, raise the transfer gate, then return it low for the same duration."""
+    """Release the diffusion, pulse the gate and allow charge under the gate to settle.
+
+    The initial DC solution includes the specified generation profile. The
+    exposure ends on release. Both gate edges are linear and the final
+    low hold defaults to the high hold duration. Times are in seconds.
+    """
     probes = {name: dict(x=[left*UM, right*UM], y=[0, 4.25*UM]) for name, left, right in
               [("well", 0, 2.80), ("channel", 2.80, 3.12), ("diffusion", 3.12, 4.5)]}
-    if edge <= 0:
-        raise ValueError("transfer-gate edge time must be positive")
+    # The gate implant straddles both reservoirs. The low-gate potential
+    # saddle fixes their dividing plane independently of the pulse result.
+    empty = empty_well(temperature, low=low, reset=reset, refine=refine, threshold_implant=threshold_implant)
+    divide = escape_saddle(empty)[0]
+    probes["storage"] = dict(x=[0., divide], y=[0., 4.25*UM])
+    probes["sense"] = dict(x=[divide, PITCH], y=[0., 4.25*UM])
+    if any(not np.isfinite(t) or t <= 0 for t in (edge, duration, duration if settling is None else settling)):
+        raise ValueError("transfer-gate edge, high and settling times must be finite and positive")
     pulse = []
     for level, hold in [(high, duration), (low, duration if settling is None else settling)]:
         pulse.append(dict(duration=edge, ramp=True, bias=dict(tg=level), floating=["fd"]))
@@ -100,8 +111,7 @@ def transfer(high, duration, *, refine=1, temperature=300., low=-.5, reset=2.5,
                     device=device_name, profile=True)
 
 
-def escape_barrier(result, point=0):
-    """Return the midwell potential and the least barrier along any silicon path to the FD, in V."""
+def _escape_path(result, point):
     x, y = result.axes
     fields = result.fields(point)
     potential = fields["potential"]
@@ -112,19 +122,32 @@ def escape_barrier(result, point=0):
     fd = (np.argmin(abs(y)), np.argmin(abs(x - 3.45*UM)))
     # A path can only carry charge over its lowest potential. Visit the path
     # with the highest such minimum first; the first arrival at the FD wins.
-    queue, visited = [(-potential[start], start)], set()
+    # Carry the node setting each path's lowest potential. The coordinate
+    # is used to partition the gate channel between its two reservoirs.
+    queue, visited = [(-potential[start], start, start)], set()
     while queue:
-        cost, node = heapq.heappop(queue)
+        cost, node, saddle = heapq.heappop(queue)
         if node == fd:
-            return potential[start], potential[start] + cost
+            return potential[start], potential[start] + cost, (x[saddle[1]], y[saddle[0]])
         if node in visited:
             continue
         visited.add(node)
         j, i = node
         for ny, nx in [(j+1, i), (j-1, i), (j, i+1), (j, i-1)]:
             if 0 <= ny < len(y) and 0 <= nx < len(x) and silicon[ny, nx] and (ny, nx) not in visited:
-                heapq.heappush(queue, (max(cost, -potential[ny, nx]), (ny, nx)))
+                below = -potential[ny, nx] > cost
+                heapq.heappush(queue, (max(cost, -potential[ny, nx]), (ny, nx), (ny, nx) if below else saddle))
     raise ValueError("no silicon path connects the storage well to the diffusion")
+
+
+def escape_barrier(result, point=0):
+    """Return the midwell potential and the least escape barrier to the FD, in V."""
+    return _escape_path(result, point)[:2]
+
+
+def escape_saddle(result, point=0):
+    """Return (x, y) in cm at the bottleneck of the least-barrier silicon path."""
+    return _escape_path(result, point)[2]
 
 
 def spectrum(wavelength_nm, transmission, *, temperature=300., refine=1, pair=False,
@@ -206,13 +229,26 @@ def dark_current(temperature, *, pinned=True, refine=1, collecting=False, thresh
     return float(result.current("fd")[0] / Q)
 
 
+def diffusion_capacitance(voltages, *, frequency=1e5, temperature=300., low=-.5, refine=1, threshold_implant=False):
+    """Return the biased diffusion's Im(Yfd,fd)/ω in farads with the gate low."""
+    bias = [dict(tg=low, fd=float(v)) for v in voltages]
+    if not bias or not np.isfinite(frequency) or frequency <= 0:
+        raise ValueError("diffusion capacitance requires at least one bias and a positive finite frequency")
+    result = simulate(temperature, bias, refine=refine, threshold_implant=threshold_implant,
+                      frequencies=[frequency])
+    return result.gate_capacitance("fd", "fd")[:, 0]
+
+
 def transfer_charge(result):
     """Account for a transferred electron packet at each accepted time.
 
     The three probes tile the silicon. The FD column includes the electron
     charge delivered to its ohmic metal. A positive conventional current
     into an n+ reservoir's silicon corresponds to electrons leaving for
-    the metal. Both gate-edge displacement and channel storage are retained.
+    the metal. The n+ electron contact is assumed hole-blocking. The
+    difference between loss from the buried well and loss across the FD
+    boundary is the change in channel storage. After the light turns off,
+    the remaining imbalance includes recombination and substrate exchange.
     """
     trace = result.transient()
     counts = trace["carrier_counts"]
@@ -225,5 +261,15 @@ def transfer_charge(result):
     departed = -change("well")
     channel = change("channel")
     arrived = change("diffusion") + trace["injected"][:, fd]/Q
-    return dict(time=trace["time"], voltage=trace["bias"][:, fd], remaining=counts["well"][:, 0],
-                departed=departed, channel=channel, arrived=arrived, imbalance=departed-channel-arrived)
+    upstream_loss = departed - channel
+    ledger = dict(time=trace["time"], voltage=trace["bias"][:, fd], remaining=counts["well"][:, 0],
+                  departed=departed, channel=channel, upstream_loss=upstream_loss,
+                  arrived=arrived, imbalance=upstream_loss-arrived)
+    if "storage" in counts and "sense" in counts:
+        # These are independent volume integrals with a common boundary.
+        # Include conduction into the FD metal in the readout reservoir.
+        ledger["storage_loss"] = -change("storage")
+        ledger["sense_gain"] = change("sense") + trace["injected"][:, fd]/Q
+        ledger["storage_remaining"] = counts["storage"][:, 0]
+        ledger["sense_imbalance"] = ledger["storage_loss"] - ledger["sense_gain"]
+    return ledger

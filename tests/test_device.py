@@ -1619,5 +1619,16 @@ def test_an_empty_storage_well_generates_dark_charge_at_the_off_gate_bias():
 def test_threshold_adjustment_opens_the_transfer_path_and_retains_an_off_barrier():
     from electronsim import pixel
     high = pixel.escape_barrier(pixel.empty_well(low=3.3, threshold_implant=True))[1]
-    low = pixel.escape_barrier(pixel.empty_well(threshold_implant=True))[1]
+    off = pixel.empty_well(threshold_implant=True)
+    low = pixel.escape_barrier(off)[1]
     assert high < .06 and low > .7
+    x, y = pixel.escape_saddle(off)
+    assert 2.80*pixel.UM < x < 3.12*pixel.UM and 0 < y < .30*pixel.UM
+
+
+def test_diffusion_capacitance_includes_depletion_of_the_sense_node():
+    from electronsim import pixel
+    capacitance = pixel.diffusion_capacitance([1.2, 2.5], threshold_implant=True)
+    assert capacitance.shape == (2,)
+    assert capacitance[0] > capacitance[1] > 1e-15
+    assert 75 < pixel.Q/capacitance[1]*1e6 < 95
