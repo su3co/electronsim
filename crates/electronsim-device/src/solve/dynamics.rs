@@ -401,7 +401,12 @@ impl Simulation {
     fn terminal_step(&mut self, solver:&mut TimeSolver, old:&History, older:Option<&History>, h:f64, bias:&[f64], free:&[usize], released:&[f64]) -> Result<(History,Vec<f64>)> {
         if free.is_empty() {return self.time_step(solver,old,older,h,bias,false);}
         let mut start=bias.to_vec();
-        for &k in free {start[k]=old.bias[k];}
+        for &k in free {
+            start[k]=old.bias[k];
+            if let Some(previous)=older.filter(|_|!self.controls.waveform.is_empty()) {
+                start[k]+=(h/old.h).min(2.)*(old.bias[k]-previous.bias[k]);
+            }
+        }
         let mut warm=false;
         let vt=self.material.vt;
         let tolerance=vt*self.controls.tolerance;
@@ -489,12 +494,25 @@ impl Simulation {
                 }
             }
             if change>3. && !self.controls.waveform.is_empty() {
-                // A depleted minority population can need a huge formal
-                // Fermi-voltage update. Apply its density ratio locally,
-                // as for DC, without reducing every other node's update.
+                // Damp large density changes in their own box. A trial
+                // that removes more carriers than are present must leave
+                // a positive population for the next linearization.
                 let potential=self.psi_index.iter().filter_map(|&j|residual.get(j)).fold(0.0f64,|a,v|a.max(v.abs()));
-                let base=self.state.clone();
-                self.apply(&base,&residual,(3.*self.material.vt/potential).min(1.));
+                let relax=(3.*self.material.vt/potential).min(1.);
+                for (i,col) in self.columns.iter().enumerate() {
+                    let dpsi=residual.get(col[0]).copied().unwrap_or(0.)*relax;
+                    self.state.psi[i]+=dpsi;
+                    for c in 0..2 {
+                        if let Some(v)=residual.get(col[c+1]) {
+                            let slope=(pop[i][c].slope-pop[i][c].free).exp();
+                            let diff=(dpsi-relax*v)*slope;
+                            self.state.phi[c][i]+=if diff.abs()>1. {
+                                let bounded=(1.+diff.abs().ln()).min(3.).copysign(diff);
+                                dpsi-bounded/slope
+                            } else {relax*v};
+                        }
+                    }
+                }
                 continue;
             }
             let step = (3.0/change).min(1.0);
