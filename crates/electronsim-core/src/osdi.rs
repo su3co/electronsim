@@ -307,6 +307,8 @@ pub struct Library {
     descs: Vec<*const abi::Descriptor>,
     /// Parameter names of each module, lower case, to identifier and flags.
     params: Vec<HashMap<String, (u32, u32)>>,
+    /// Of each module, the parameter that `m` on a device line sets.
+    multipliers: Vec<Option<u32>>,
     _lib: libloading::Library,
 }
 
@@ -371,19 +373,31 @@ impl Library {
                     };
                 }
             }
-            let mut params = vec![];
+            let (mut params, mut multipliers) = (vec![], vec![]);
             for d in &descs {
                 let d = &**d;
                 let mut map = HashMap::new();
+                // a parameter spelled `m`, the `$mfactor` of the compiler, a parameter that is `m` but for its case
+                let (mut spelled_m, mut mfactor, mut other_case) = (None, None, None);
                 for id in 0..(d.num_params + d.num_opvars) {
                     let p = &*d.param_opvar.add(id as usize);
                     for a in 0..=p.num_alias as usize {
-                        map.entry(text(*p.name.add(a)).to_ascii_lowercase()).or_insert((id, p.flags));
+                        let name = text(*p.name.add(a));
+                        if id < d.num_params {
+                            match name.as_str() {
+                                "m" => spelled_m = spelled_m.or(Some(id)),
+                                "$mfactor" => mfactor = mfactor.or(Some(id)),
+                                n if n.eq_ignore_ascii_case("m") => other_case = other_case.or(Some(id)),
+                                _ => {}
+                            }
+                        }
+                        map.entry(name.to_ascii_lowercase()).or_insert((id, p.flags));
                     }
                 }
                 params.push(map);
+                multipliers.push(spelled_m.or(mfactor).or(other_case));
             }
-            Ok(Library { path: path.to_path_buf(), version, descs, params, _lib: lib })
+            Ok(Library { path: path.to_path_buf(), version, descs, params, multipliers, _lib: lib })
         }
     }
 
@@ -484,6 +498,16 @@ impl Module {
     pub fn param(&self, name: &str) -> Option<Param> {
         let (id, flags) = *self.lib.params[self.index].get(&name.to_ascii_lowercase())?;
         (flags & abi::PARA_KIND_MASK != abi::PARA_KIND_OPVAR).then(|| self.describe(id))
+    }
+    /// The parameter that `m` on a device line sets: the number of devices
+    /// in parallel, which a compiled module has as `$mfactor` (it scales
+    /// every current, charge and noise power of the device). A module that
+    /// declares a parameter spelled `m` has taken the name for it, as in
+    /// ngspice, whose rule this is. A parameter of the module that is `m`
+    /// but for its case (`M`) has not: a netlist does not tell the two
+    /// apart, and there `m` is the multiplier.
+    pub fn multiplier(&self) -> Option<Param> {
+        self.lib.multipliers[self.index].map(|id| self.describe(id))
     }
 }
 

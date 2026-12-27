@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: `m=` on the line of a compiled (OSDI) device is the number of devices in parallel also when the Verilog-A module has a parameter of its own named `M`. Before, `m=2` on an EKV 2.6 transistor set that parameter and the drain current stayed that of one device. A module that declares `m` in lower case keeps the name, as in ngspice. A warning names the module's parameter that `m=` does not set.
+
 - Fixed: an instance parameter given on the `.model` line of a compiled model reaches the model's equations with OSDI 0.3 libraries too. Libraries written by OpenVAF 23.5 read it as zero in the evaluation, which gave wrong currents or singular matrices for cards that set `TFIN`, `RGATEMOD`, `SHMOD` or `MULT` on the model.
 
 - The pixel converter's range, an ideal gain ahead of it and its zero-signal code are settings of the pixel card and of `camera_record`. The range can be set from the simulated full-well signal with a stated margin. The camera record now includes the zero-signal code as `pedestal`. The defaults give the earlier numbers.

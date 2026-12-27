@@ -30,6 +30,16 @@ N2 out in vdd vdd pch w=2u l=0.13u
 | Operating point | the variables the model computes (`gm`, `vth`, ...) are listed with the operating point |
 | Noise | the model's sources, by the names it gives them: `onoise(device:name)` |
 
+`m=` on a device line is the number of devices in parallel, as everywhere in
+SPICE: it sets the module's `$mfactor`, by which a compiled model scales its
+currents, charges and noise. That also holds for a module with a parameter of
+its own that is `m` but for its case (EKV 2.6 has `M`, which scales its
+junctions and overlaps only): a netlist does not tell the two apart, the
+multiplier takes the name, and a warning says so. Such a parameter can be
+given on the `.model` line. A module that declares `m` in lower case has
+taken the name: `m=` sets that parameter, and `$mfactor=` the multiplier.
+This is ngspice's rule.
+
 A parameter of the instance given on the `.model` line is passed to every
 device of the model that does not give it itself, with libraries of both
 versions of the interface (a library written by OpenVAF 23.5 does not copy

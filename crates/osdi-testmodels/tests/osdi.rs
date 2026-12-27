@@ -325,6 +325,49 @@ fn libraries_named_in_the_netlist_and_conditional_blocks() {
     assert!(e.contains(".if without .endif"), "{e}");
 }
 
+/// The imaginary part of a signal of a small-signal table.
+fn imag(t: &Table, name: &str) -> Vec<f64> {
+    let k = t.names.iter().position(|n| n == name).unwrap_or_else(|| panic!("no {name} in {:?}", t.names));
+    t.imag.as_ref().expect("a complex table")[k].clone()
+}
+
+#[test]
+fn m_on_a_device_line_is_the_number_of_devices_in_parallel() {
+    // `es_rc` has a parameter of its own named `M` (the parallel parts of its capacitor) beside the
+    // `$mfactor` of every module. In a netlist `m=2`, in either case, is two devices in parallel:
+    // 1 V across two resistors of 1 kOhm draws 2 mA, and the capacitance is that of two devices of 1 nF.
+    let w = 2.0 * std::f64::consts::PI * 1e3;
+    let run = |lib: &std::path::Path, model: &str, inst: &str| {
+        let (t, warnings) = run_with(lib, &format!("m\nV1 a 0 dc 1 ac 1\nN1 a 0 rc {inst}\n.model rc {model} r=1k c0=1n\n.op\n.ac lin 1 1k 1k\n"));
+        // the current that the source delivers at DC, and the capacitance seen at 1 kHz
+        (-signal(&t[0], "i(v1)")[0], -imag(&t[1], "i(v1)")[0] / w, warnings)
+    };
+    let near = |x: f64, y: f64| (x - y).abs() <= 1e-12 * y.abs();
+    for lib in libraries() {
+        let (i, c, warnings) = run(&lib, "es_rc", "");
+        assert!(near(i, 1e-3) && near(c, 1e-9) && warnings.is_empty(), "{i} {c} {warnings:?}");
+        for m in ["m=2", "M=2"] {
+            let (i, c, warnings) = run(&lib, "es_rc", m);
+            assert!(near(i, 2e-3) && near(c, 2e-9), "{m}: {i} A, {c} F");
+            // the module's parameter of nearly the same name is not what was set: that is said
+            assert!(warnings.iter().any(|w| w.contains("es_rc") && w.contains("number of devices in parallel")), "{warnings:?}");
+        }
+        // two devices written out give the same
+        let (t, _) = run_with(&lib, "m\nV1 a 0 dc 1\nN1 a 0 rc\nN2 a 0 rc\n.model rc es_rc r=1k\n.op\n");
+        assert!(near(-signal(&t[0], "i(v1)")[0], 2e-3));
+        // the module's own `M` is a parameter of the model line: three parts of the capacitor, one resistor
+        let (i, c, _) = run(&lib, "es_rc M=3", "");
+        assert!(near(i, 1e-3) && near(c, 3e-9), "{i} {c}");
+        let (i, c, _) = run(&lib, "es_rc M=3", "m=2");
+        assert!(near(i, 2e-3) && near(c, 6e-9), "{i} {c}");
+        // a module that declares `m` itself has taken the name (ngspice gives it the netlist's `m` too)
+        let (i, c, warnings) = run(&lib, "es_rc_m", "m=2");
+        assert!(near(i, 1e-3) && near(c, 2e-9) && warnings.is_empty(), "{i} {c} {warnings:?}");
+        let (i, c, _) = run(&lib, "es_rc_m", "$mfactor=2");
+        assert!(near(i, 2e-3) && near(c, 2e-9), "{i} {c}");
+    }
+}
+
 #[test]
 fn an_instance_parameter_on_the_model_line_is_the_default_of_its_devices() {
     // `r` is a parameter of the instance. Given on the model line it holds for every device that does

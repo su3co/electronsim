@@ -1385,8 +1385,14 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 }
                 let mut inst_params = vec![];
                 for (k, v) in &pairs {
-                    // `m` is the multiplier of every device
-                    let p = module.param(k).or_else(|| if k == "m" { module.param("$mfactor") } else { None }).ok_or_else(|| anyhow!("{line}: {} has no parameter {k}", module.name()))?;
+                    // `m` is the number of devices in parallel, whatever the module calls its own parameters
+                    let p = if k == "m" { module.multiplier() } else { module.param(k) }.ok_or_else(|| anyhow!("{line}: {} has no parameter {k}", module.name()))?;
+                    if k == "m" && let Some(own) = module.param(k).filter(|own| own.id != p.id) {
+                        let w = format!("{}: m on a device line is the number of devices in parallel; the module's own parameter {} is not set by it (it is a parameter of the .model line)", module.name(), own.names[0]);
+                        if !ctx.circuit.warnings.contains(&w) {
+                            ctx.circuit.warnings.push(w);
+                        }
+                    }
                     if !p.instance {
                         bail!("{line}: {k} is a parameter of the model {model_name}, not of its instances: give it on the .model line");
                     }
