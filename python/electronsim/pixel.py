@@ -1,8 +1,8 @@
 """Two-dimensional pinned-photodiode cross-section, with lengths in cm.
 
-The 2.5 µm square storage implant and 80 nm spacer follow Marcelot et al.,
-IEEE Transactions on Electron Devices 64 (2017), §§II–III. The mask depths
-and implant concentrations are assumptions. The default includes a local
+The 2.5 µm square storage implant follows Pelamatti et al., IEEE Transactions
+on Electron Devices 62 (2015), Fig. 1b. The 80 nm spacer, the mask depths
+and the implant concentrations are assumptions. The default includes a local
 threshold adjustment at the entrance to the transfer gate. All charges include the
 out-of-plane width. Voltages use the substrate contact as reference.
 """
@@ -371,7 +371,8 @@ def device_card(refine=2, *, temperature=300., transmission=None, flux=1e12):
 def cmv4000_card(refine=2):
     """Extract a green photosite surrogate at the commercial sensor's 25 °C rating.
 
-    The published pitch, optical fill and standard epi set the silicon masks.
+    The published pitch and optical fill set the silicon masks. The 5 µm
+    epitaxial thickness is read into the part code E5 and is an assumption.
     The assumed microlens focuses 90% of incident photons onto the opening.
     The assumed green filter peaks at 80% at 540 nm, with 100 nm FWHM.
     """

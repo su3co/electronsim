@@ -332,9 +332,9 @@ Each bin supplies integrated incident photons/(cm² s) or W/cm². A face is `x-`
 | `"franta"` | Float-zone silicon dispersion model, 300–1100 nm and 10–300 K. Interpolation is linear in log absorption over wavelength and temperature. [Franta et al. (2017)](https://doi.org/10.1016/j.apsusc.2017.02.021) |
 | `[[nm, alpha], ...]` | User data at the solve temperature. Give increasing wavelengths and nonnegative coefficients in cm⁻¹. Coefficients are interpolated linearly, and each bin must lie inside the table. |
 
-At the 249 K handover, α changes by −7.1% at 450 nm, +3.3% at 650 nm, −25.5% at 850 nm and −21.9% at 1100 nm. An explicit source keeps a temperature sweep on one model within its range. At 295 K, Green differs from Schinke's independent measurement by −10.8%, −1.9%, +2.0% and −7.2% at these wavelengths. [Schinke et al. (2015)](https://doi.org/10.1063/1.4923379)
+At the 249 K handover, α changes by −7.1% at 450 nm, +3.3% at 650 nm, −25.5% at 850 nm and −21.9% at 1100 nm. An explicit source keeps a temperature sweep on one model within its range. At 295 K, Green differs from Schinke's independent measurement (in the tabulation of refractiveindex.info) by −10.8%, −1.9%, +2.0% and −7.2% at these wavelengths. [Schinke et al. (2015)](https://doi.org/10.1063/1.4923379)
 
-At 78 K and 1080 nm, the photoluminescence measurement gives approximately 0.008 cm⁻¹ (read from Fig. 4, about 15% per vertical pixel). Franta gives 0.061 cm⁻¹. Extrapolating Green for this comparison gives 0.0096 cm⁻¹, closer at this wavelength. At 1100 nm the corresponding values are about 0.0022, 0.035 and 0.0030 cm⁻¹. A user-supplied table can carry a measured cold absorption edge into the simulation. [Nguyen et al. (2014), Fig. 4](https://doi.org/10.1063/1.4862912)
+At 78 K and 1080 nm, the photoluminescence measurement gives approximately 0.008 cm⁻¹ (read from Fig. 4, about 15% per vertical pixel). Franta gives 0.061 cm⁻¹. Extrapolating Green for this comparison gives 0.0096 cm⁻¹, closer at this wavelength. At 1100 nm the photoluminescence line reads about 0.0010 cm⁻¹, and the transmission data of MacFarlane et al. drawn beside it about 0.002 to 0.003. Franta gives 0.035 and the extrapolated Green 0.0030 cm⁻¹, three times the photoluminescence value and within the older transmission data. A user-supplied table can carry a measured cold absorption edge into the simulation. [Nguyen et al. (2014), Fig. 4](https://doi.org/10.1063/1.4862912)
 
 
 | Control or result | Meaning |
@@ -1406,7 +1406,8 @@ affect both currents. Removing the p+ tap makes the absorbing side contact colle
 more electrons and lowers the 0.5 V gain to 10.8. The one-dimensional
 estimate excludes that current. For a 0.1 µm base and 1e19 cm⁻³ emitter,
 the depletion layers overlap by 14.5 nm at 0.5 V and 1 V on the collector.
-The neutral-base expression then has no positive width. [Hu, *Modern Semiconductor Devices*, §§8.2–8.4, especially Eq. 8.2.9 and Fig. 8–8](https://www.chu.berkeley.edu/wp-content/uploads/2020/01/Chenming-Hu_ch8-2.pdf)
+The neutral-base expression then has no positive width. The Gummel-number
+relations are the textbook's. The high-injection closed form is derived here. [Hu, *Modern Semiconductor Devices*, §§8.2–8.4, especially Eq. 8.2.9 and Fig. 8–8](https://www.chu.berkeley.edu/wp-content/uploads/2020/01/Chenming-Hu_ch8-2.pdf)
 
 ![Base and collector currents versus forward bias and the resulting gain at 1 V collector bias](../img/bipolar-gummel.png)
 
