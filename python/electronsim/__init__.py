@@ -21,6 +21,6 @@ room temperature down to millikelvin.
 
 from . import device  # noqa: F401
 from ._core import __version__  # noqa: F401
-from .circuit import Circuit, PoleZero, Result, SParameters, devices, osdi_modules, simulate  # noqa: F401
+from .circuit import Circuit, PoleZero, Result, SParameters, devices, osdi_modules, release_gpus, simulate  # noqa: F401
 
-__all__ = ["Circuit", "Result", "SParameters", "PoleZero", "simulate", "devices", "osdi_modules", "device", "__version__"]
+__all__ = ["Circuit", "Result", "SParameters", "PoleZero", "simulate", "devices", "release_gpus", "osdi_modules", "device", "__version__"]

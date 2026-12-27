@@ -308,7 +308,8 @@ class Circuit:
 
     def ac(self, sweep, points, fstart, fstop, device=None):
         """Small-signal frequency response: `sweep` is "dec", "oct" or "lin".
-        `device` names a GPU (`"vulkan:0"`, see `electronsim.devices()`) that
+        `device` names a GPU (`"cuda:0"`, `"vulkan:0"`, see
+        `electronsim.devices()`) that
         solves the frequencies as one batch; the CPU does otherwise, and for
         a circuit whose equations are not a batch (a transmission line, an
         S-parameter block, a mesh)."""
@@ -453,9 +454,19 @@ class Circuit:
 def devices():
     """The devices of this machine: `"cpu"`, and the GPUs that can take the
     frequency sweeps of `Circuit.ac` and of Monte Carlo batches, as
-    `"vulkan:N name"`. A GPU needs double precision for that; one without
-    it (an Apple GPU) is listed with a note and not used."""
+    `"cuda:N name"` (NVIDIA, through CUDA) and `"vulkan:N name"` (any GPU
+    with double precision, through Vulkan). A GPU that cannot be used is
+    listed with a note saying why, and is refused when asked for."""
     return list(_core.devices())
+
+
+def release_gpus():
+    """Let go of the GPUs this process keeps open. A GPU is opened at its
+    first use and kept for the calls that follow (opening one takes a tenth
+    to a third of a second), so an idle process holds a few hundred megabytes
+    of the GPU's memory until it exits or calls this. The next call that
+    names a GPU opens it again. Returns how many were let go of."""
+    return int(_core.release_gpus())
 
 
 def simulate(path_or_text, params=None, osdi=()):

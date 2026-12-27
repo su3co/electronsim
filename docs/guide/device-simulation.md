@@ -1111,7 +1111,7 @@ The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.
 | `device.wire(T, bias, **structure)` | Rectangular silicon nMOS wire with an outer oxide and gate on four faces. Set `width`, `height`, `gate_length`, `extension`, `spacing` and `oxide_thickness` in cm. |
 | `controls.linear_solver` | `auto` uses sparse LU below 20,000 volume grid points and on planar sections. Volumes at or above that threshold use restarted GMRES. Set `lu` or `gmres` to select explicitly for the DC, quasi-static and transient Jacobians. |
 | `controls.patch_size` | Nodes per axis of a spatial GMRES patch (default 8). Smaller patches reduce the band-factor storage and increase the number of coarse unknowns. |
-| `controls.device` | The default `auto` selects CPU for planar grids, explicit LU and volumes below 48,000 grid points. At or above that size, iterative transport tries the first eligible discrete double-precision Vulkan adapter. A machine with no eligible GPU, including one with only integrated or software adapters, runs on the CPU. A small card falls back to the CPU when any required binding, dispatch or combined buffer allocation exceeds its limits. A large card runs the solve when its buffers fit. If opening the adapter or using it fails, the solver retries on the CPU. An explicit `vulkan:N` propagates errors. With `profile=True`, `result.run_profile()` records the final `device` and the `device_reason` for a fallback. |
+| `controls.device` | The default `auto` selects CPU for planar grids, explicit LU and volumes below 48,000 grid points. At or above that size, iterative transport tries the first eligible GPU: a CUDA device of compute capability 8.0 or later, else a discrete double-precision Vulkan adapter. A machine with no eligible GPU, including one with only integrated or software Vulkan adapters and no CUDA device, runs on the CPU. A small card falls back to the CPU when any required binding, dispatch or combined buffer allocation exceeds its limits. A large card runs the solve when its buffers fit. If opening the adapter or using it fails, the solver retries on the CPU. An explicit `cuda:N` or `vulkan:N` propagates errors, and a string that names no device of this build is refused with the string and the forms the build takes. With `profile=True`, `result.run_profile()` records the final `device` and the `device_reason` for a fallback. |
 | `controls.profile`, `result.linear_profile()` | Per-bias assembly (including the first stamp pattern), symbolic analysis, numeric factorization and solve times in seconds, with Newton and Krylov counts. `device_submissions` and `device_host_waits` count actual submissions and synchronous fences, including diagnostic readbacks when enabled. `result.run_profile()` also times construction, equilibrium, each accepted or retried ramp step, observables and teardown. Step and linear times break down the enclosing stages. |
 | `controls.frequencies`, `controls.noise` | The same Hz grid and noise specification as for a section. `admittance()`, `charge_response()` and `noise()` return full complex terminal matrices in S, F and A²/Hz. |
 | `result.run_profile()` | `ac_seconds` includes preparation of the small-signal state, branch stamps, forward solves and terminal responses. `noise_seconds` measures the adjoint and source projections. Both are subdivisions of `observables_seconds`. |
@@ -1119,7 +1119,7 @@ The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.
 | `result.run_profile()["transient"]` | Wall seconds within observables, final backend and fallback reason, accepted and rejected steps, and a `linear` profile including all full and half-step trials. |
 | `result.grid` | Returns (nx, ny, nz) for a volume. Currents are in A and capacitances in F for the complete device. |
 
-For automatic selection, the planner counts all live matrix buffers and the largest readback. It allows three quarters of the remaining device-local Vulkan heap budget when reported, or one quarter of the local heap size when only capacity is available. Without heap information it allows at most one storage binding or 256 MiB, whichever is smaller. Allocation errors can still occur when another application claims memory after the check.
+For automatic selection, the planner counts all live matrix buffers and the largest readback. On a Vulkan adapter it allows three quarters of the remaining device-local heap budget when reported, or one quarter of the local heap size when only capacity is available. Without heap information it allows at most one storage binding or 256 MiB, whichever is smaller. On a CUDA device it allows three quarters of the memory the driver reports free. Allocation errors can still occur when another application claims memory after the check.
 
 The box face areas and semiconductor volumes enter the same logarithmic
 transport equations as the cross-section. Interface traps use the areas of
@@ -1173,8 +1173,10 @@ per active field on each 8 × 8 × 8 patch. A coarse solve communicates between
 patches. Sparse LU solves on the patches correct the remaining residual and
 can run in parallel. `RAYON_NUM_THREADS` sets the available worker count.
 
-With a Vulkan build, pass `--device vulkan:0` to any volume example. DC
-assembly uses the same logarithmic host equations on both backends. The
+With a GPU build, pass `--device cuda:0` or `--device vulkan:0` to any
+volume example. The two run the same kernels, in Rust compiled to PTX for
+CUDA and in WGSL for Vulkan, on the same plan of patches, fronts and tiles.
+DC assembly uses the same logarithmic host equations on every backend. The
 adapter stores the assembled operator in compressed rows. Patch and coarse
 matrices use bandwidth ordering and band LU without pivoting. A zero or
 nonfinite pivot terminates the solve. For small direct systems, approximate minimum degree orders the pivots.
@@ -1197,6 +1199,13 @@ Each factor or backsolve includes its readback in one submission and fence.
 A backsolve estimates a restart budget from the preceding right-hand side.
 On exhaustion it continues once with the remaining budget, preserving the
 solution, tolerance and original ceiling of 24 restarts.
+
+On a CUDA device the factors live in one buffer, so the limit of four
+factor bindings does not apply: the factors must fit the card's memory. The
+host reads the status word of the iteration after every fourth Krylov
+column and after the residual column, where the Vulkan adapter decides on
+the card with indirect dispatches, and it reads solutions straight from the
+device vectors: the plan of a CUDA device has no readback buffer.
 
 To record per-dispatch counters on a particular adapter, run
 `python examples/cryo_volume.py cost --device vulkan:0 --solver gmres --target 100000 --kernel-timing timestamp`.
@@ -1225,7 +1234,8 @@ operands, but dependencies across coarse bands still limit parallelism.
 
 The cost example reports allocated buffer sizes in bytes.
 `device.volume_solver_bytes(spec)` sums the resident Poisson and
-coupled buffers and adds the larger of their synchronous readbacks. For iterative
+coupled buffers and adds the larger of their synchronous readbacks (none on
+a CUDA device). For iterative
 wire grids the planner counts repeated patch shapes and sizes the coarse
 graph from grid dimensions. Bounds on mandatory storage skip finer meshes
 whose buffers would exceed the budget or the adapter's binding limits.
@@ -1601,7 +1611,7 @@ The optional illumination `aperture` contains one interval in cm for each transv
 
 The face illumination model assumes straight rays, transparent insulators and one pair per absorbed photon. Interference, multiple reflections and parasitic optical loss require an external generation map.
 
-The complex volume forward and adjoint solves use CPU sparse LU. The Vulkan volume GMRES and its preconditioner accept real coefficients and lack complex transposed solves. An explicit Vulkan adapter can solve the real DC, quasi-static and transient systems. Volume electrothermal transport remains open. An occupancy datum fixes one common offset for a specified interface charge and gate geometry. It cannot independently determine the interface charge and metal work functions. The ideal sheet neglects finite subband depth, higher subbands and reservoir exchange. The occupied island uses linear reservoir screening and omits correlation and orbital-specific exchange. The valley calculation treats a single flat interface with a common phase. It omits atomic steps, interface disorder and interorbital valley mixing. The Yang threshold example uses a reduced electrode footprint. The experimental compensation waveforms on B and C1 are unavailable. The example moves those gates together to hold the first transition at the reservoir. Separate reservoir gates are tied and the SET sensor is represented by a biased metal. The fixed-number island still uses an orbital multiplicity, without resolving individual spin and valley occupations. Spin-orbit coupling, orbital magnetic effects, spin dynamics, microscopic exchange integrals and cotunnelling remain open. Charge stability uses the localized ground orbital on each site and neglects coherent many-body mixing. Sequential transport omits lifetime broadening and excited-state relaxation dynamics.
+The complex volume forward and adjoint solves use CPU sparse LU. The GPU volume GMRES and its preconditioner (CUDA and Vulkan) accept real coefficients and lack complex transposed solves. An explicit GPU can solve the real DC, quasi-static and transient systems. Volume electrothermal transport remains open. An occupancy datum fixes one common offset for a specified interface charge and gate geometry. It cannot independently determine the interface charge and metal work functions. The ideal sheet neglects finite subband depth, higher subbands and reservoir exchange. The occupied island uses linear reservoir screening and omits correlation and orbital-specific exchange. The valley calculation treats a single flat interface with a common phase. It omits atomic steps, interface disorder and interorbital valley mixing. The Yang threshold example uses a reduced electrode footprint. The experimental compensation waveforms on B and C1 are unavailable. The example moves those gates together to hold the first transition at the reservoir. Separate reservoir gates are tied and the SET sensor is represented by a biased metal. The fixed-number island still uses an orbital multiplicity, without resolving individual spin and valley occupations. Spin-orbit coupling, orbital magnetic effects, spin dynamics, microscopic exchange integrals and cotunnelling remain open. Charge stability uses the localized ground orbital on each site and neglects coherent many-body mixing. Sequential transport omits lifetime broadening and excited-state relaxation dynamics.
 
 The CPU device solver covers two-dimensional sections, extruded planar devices and rectangular silicon wires. Open areas
 include raised source/drain and metal interconnect thermal meshes, process-specific cold validation, multiband quantum wells, thermoelectric transport, gate-induced drain leakage, oxide tunnelling, impact ionisation, mobility-fluctuation noise and a process-calibrated model of excess cryogenic flicker noise.

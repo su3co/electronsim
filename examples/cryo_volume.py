@@ -186,7 +186,7 @@ def wire_pulse(spacing,backend,solver,duration=5e-14):
                           max_charge_balance_error_C=float(np.max(abs(balance))),
                           wall_seconds=perf_counter()-start,load_before=load,
                           load_after=os.getloadavg() if load else None,**profile)),flush=True)
-    if backend.startswith("vulkan:"):
+    if backend.startswith(("cuda:","vulkan:")):
         assert profile["device"]==backend and profile["linear"]["device_submissions"]>0
     return r
 
@@ -362,9 +362,9 @@ if __name__=="__main__":
     p.add_argument("--temperature",type=float,nargs="+")
     p.add_argument("--compare-curves",nargs=2,metavar=("CPU_CSV","DEVICE_CSV"),help="compare two saved wire transfers at 1e-8 relative above 1e-30 A")
     p.add_argument("--curve",help="write the wire transfer points to CSV")
-    p.add_argument("--device",default="auto",help="volume solver device (auto, cpu or vulkan:N)")
+    p.add_argument("--device",default="auto",help="volume solver device (auto, cpu, cuda:N or vulkan:N)")
     p.add_argument("--kernel-timing",choices=("timestamp","isolated"),
-                   help="record volume dispatch times, operand bytes and waits on the selected adapter")
+                   help="record volume dispatch times, operand bytes and waits on the selected Vulkan adapter")
     p.add_argument("--target",type=int,default=10000)
     p.add_argument("--spacing-nm",type=float,nargs="+",help="wire spacings in nm for the cost sweeps")
     p.add_argument("--largest-gib",type=float,help="size the cost wire to the device solver buffer budget")
@@ -372,7 +372,7 @@ if __name__=="__main__":
     p.add_argument("--solver",choices=("auto","lu","gmres"),default="auto")
     a=p.parse_args()
     if a.kernel_timing:
-        if a.device in ("auto","cpu"): p.error("--kernel-timing requires an explicit adapter")
+        if not a.device.startswith("vulkan"): p.error("--kernel-timing requires an explicit Vulkan adapter")
         os.environ["ELECTRONSIM_VOLUME_TIMESTAMPS"]="1" if a.kernel_timing=="timestamp" else "isolated"
     if a.compare_curves:
         if a.case!="wire": p.error("--compare-curves requires wire")

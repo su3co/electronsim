@@ -6,8 +6,8 @@ same), and builds by itself from the source (`cargo build --release -p
 electronsim-cli`).
 
 ```text
-electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...] [--device vulkan:N]
-electronsim mc NETLIST.cir --runs N [--seed N] [--param NAME=VALUE ...] [--signal NAME ...] [--osdi LIBRARY.osdi ...] [--out DIR] [--device vulkan:N]
+electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...] [--device DEVICE]
+electronsim mc NETLIST.cir --runs N [--seed N] [--param NAME=VALUE ...] [--signal NAME ...] [--osdi LIBRARY.osdi ...] [--out DIR] [--device DEVICE]
 electronsim models LIBRARY.osdi [--json]
 electronsim info
 electronsim --help | --version
@@ -38,3 +38,11 @@ programs).
 prints the mean and spread of every signal (of `--signal` when given) at the
 last point of the sweep; `--out` writes one CSV per signal with one column
 per run.
+
+`--device` gives the frequency sweeps of the netlist, and of the samples of
+`mc`, to a GPU as one batch: `cuda:N` is an NVIDIA GPU through CUDA,
+`vulkan:N` a GPU with double precision through Vulkan; `cpu`, the default,
+is the CPU. `electronsim info` lists the devices of the machine. A device
+that this build or this machine cannot serve ends the command with one line
+that names the string and the reason (no such device, no driver, a driver
+that is too old, an interface this build has not).

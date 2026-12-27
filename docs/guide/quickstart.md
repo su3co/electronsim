@@ -8,6 +8,21 @@ The package holds the Python API used below and the `electronsim` command
 ([command line](../reference/cli.md)); there are wheels for Linux, macOS and
 Windows, for Python 3.10 and newer.
 
+| Wheel | GPU backends in it |
+|---|---|
+| Linux | CUDA (NVIDIA, driver for CUDA 13) and Vulkan (AMD, NVIDIA, Intel) |
+| Windows | Vulkan (AMD, NVIDIA, Intel) |
+
+The drivers are opened at run time: a wheel also runs on a machine without a
+GPU, and nothing has to be installed for a GPU beyond its own driver. CUDA
+needs an NVIDIA GPU of compute capability 8.0 or later (Ampere, Ada, Hopper,
+Blackwell) and the driver of CUDA 13 (version 580 or later). Vulkan computes
+in double precision, so it needs a GPU whose driver offers it.
+`electronsim.devices()` and `electronsim info` list what a machine has; the
+CPU is the default everywhere, and a GPU is used when it is named
+(`device="cuda:0"`), or by the three-dimensional device simulator for large
+grids ([device simulation](device-simulation.md)).
+
 ## A circuit
 
 ```python

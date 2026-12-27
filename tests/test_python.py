@@ -136,8 +136,10 @@ def test_frequency_sweeps_on_a_gpu():
     assert listed[0] == "cpu"
     with pytest.raises(RuntimeError, match="unknown device|no GPU support"):
         ckt.ac("dec", 5, 10, 1e9, device="gpu:7")
+    es.release_gpus()                               # (what an earlier test left open)
     cpu = ckt.ac("dec", 5, 10, 1e9)
     assert np.allclose(ckt.ac("dec", 5, 10, 1e9, device="cpu")["v(c)"], cpu["v(c)"], rtol=0, atol=0)
+    assert es.release_gpus() == 0                   # the CPU keeps nothing open
     # the GPU named by ELECTRONSIM_TEST_DEVICE (a test run does not take a GPU by itself: it may be someone's)
     dev = os.environ.get("ELECTRONSIM_TEST_DEVICE")
     if not dev:
@@ -153,6 +155,9 @@ def test_frequency_sweeps_on_a_gpu():
     # a circuit with a line is not a batch: the device is passed by, the answer is the same
     line = es.Circuit("V1 in 0 dc 0 ac 1\nRs in a 50\nT1 a 0 b 0 z0=75 td=0.5n\nRl b 0 30\n")
     assert np.array_equal(line.ac("dec", 5, 1e6, 1e9, device=dev)["v(b)"], line.ac("dec", 5, 1e6, 1e9)["v(b)"])
+    # the GPU stays open between calls; let go of, it is opened again and answers the same
+    assert es.release_gpus() == 1 and es.release_gpus() == 0
+    assert np.array_equal(ckt.ac("dec", 5, 10, 1e9, device=dev).data, on.data)
 
 
 def test_many_signals_at_once():

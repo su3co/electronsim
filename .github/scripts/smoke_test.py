@@ -24,7 +24,7 @@ dc = inv.dc("vin", 0, 3.3, 0.1)
 assert dc["v(out)"][0] > 3.2 and dc["v(out)"][-1] < 0.1
 sp = es.Circuit("V1 a 0 dc 0 portnum 1\nR1 a b 50\nV2 b 0 dc 0 portnum 2\n").sparameters(None, "lin", 1, 1e6, 1e6)
 assert abs(sp["s21"][0] - 2 / 3) < 1e-9
-# the devices: the CPU, and on a GPU with double precision the frequency sweep as a batch agrees with it
+# the devices: the CPU, and on every GPU listed as usable the frequency sweep as a batch agrees with it
 listed = es.devices()
 print("devices:", listed)
 assert listed[0] == "cpu"
@@ -34,7 +34,7 @@ sweep = amp.ac("dec", 10, 10, 1e9)
 # CI runners have no GPU, and there it is what runs the GPU kernels)
 software = __import__("os").environ.get("SMOKE_SOFTWARE_GPU") == "1"
 for name in listed[1:]:
-    if "no double precision" in name or ("llvmpipe" in name and not software):
+    if "not used" in name or ("llvmpipe" in name and not software):
         continue
     on = amp.ac("dec", 10, 10, 1e9, device=name.split()[0])
     err = abs(on["v(c)"] - sweep["v(c)"]).max() / abs(sweep["v(c)"]).max()

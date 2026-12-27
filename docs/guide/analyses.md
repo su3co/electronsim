@@ -27,8 +27,8 @@ solution of the previous one.
 
 `.ac dec|oct|lin points fstart fstop`, `ckt.ac(...)`. The circuit is
 linearised at its operating point; the sources with an `ac` magnitude drive
-it. Signals are complex. `ckt.ac(..., device="vulkan:0")` solves the
-frequencies as one batch on a GPU with double precision
+it. Signals are complex. `ckt.ac(..., device="cuda:0")` (or `"vulkan:0"`)
+solves the frequencies as one batch on a GPU in double precision
 (`electronsim.devices()` lists them); the answers are the same, and on a
 CPU with many cores the CPU is the faster ([features](../features.md)).
 

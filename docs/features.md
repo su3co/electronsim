@@ -32,7 +32,7 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | MOSFET level 1 | Meyer capacitances by default, conserved terminal charges with `capmod=1` |
 | Cryogenic four-terminal MOSFET | `CRYOEKV` with JSON cards, charge-conserving transient, AC, and selectable grid or measurement-transferred channel and flicker noise for all committed library lengths and corners. Independent uniform and local meshes agree within 4.87% on the 4.2 K noise spectra at all 40 biases. [Cold circuits](guide/device-simulation.md#circuits-with-an-extracted-card) · [Mesh comparison](guide/device-simulation.md#42-k-spatial-convergence) |
 | MOSFET levels 2, 3; BSIM3, BSIM4 built in | no |
-| Three-dimensional silicon device simulation | Classical isothermal Poisson and drift–diffusion on tensor grids with CPU and double-precision Vulkan linear solvers, including interface traps, band tails, surface mobility and quasi-static contact capacitances. Extruding a planar MOSFET reproduces every signed capacitance entry within 2.30e−11 relative over the tested transfer curves. [Volume devices](guide/device-simulation.md#three-dimensional-devices) |
+| Three-dimensional silicon device simulation | Classical isothermal Poisson and drift–diffusion on tensor grids with CPU and double-precision GPU linear solvers (CUDA, Vulkan), including interface traps, band tails, surface mobility and quasi-static contact capacitances. Extruding a planar MOSFET reproduces every signed capacitance entry within 2.30e−11 relative over the tested transfer curves. [Volume devices](guide/device-simulation.md#three-dimensional-devices) |
 | Trench-isolated MOSFET and gate-all-around wire | Reducing active width from 1 µm to 150 nm lowers the simulated threshold by 25.1 mV at 300 K and 53.1 mV at 4.2 K. The gated wire with a 3.5 meV band tail gives 8.416 mV/dec at 0.1 K over a transfer with zero retried steps. [Device checks](guide/device-simulation.md#what-was-checked) |
 | Compact models compiled from Verilog-A (OSDI 0.3 and 0.4: PSP, BSIM-BULK, BSIM-CMG, BSIM-SOI, HiSIM, HICUM, ...) | yes; checked against ngspice on the IHP SG13G2 open kit, whose transistors, resistors and varactors are PSP 103, r3_cmc and MOSVAR models compiled by OpenVAF (within 0.03 % in DC, small-signal, transient and noise analyses, [validation](validation.md)), and on a hand-written library; other model families go through the same interface and have not been run |
 | Temperature dependence | partly: saturation currents, gain, mobility |
@@ -73,12 +73,12 @@ except its bipolar transistors, which are VBIC models.
 |---|---|
 | Sparse LU with recorded pivoting, for the matrices of circuits | yes |
 | Sparse LU by supernodes for meshes (power grids, extracted interconnect), from [faer](https://crates.io/crates/faer) | yes; the solver chooses from the pattern of the matrix, `.options solver=` overrides |
-| Three-dimensional drift–diffusion | Sparse LU below 20,000 volume points and two-level GMRES on larger grids. Automatic device selection uses an eligible discrete double-precision Vulkan adapter for iterative grids from 48,000 points. On a 1,012,564-point wire the card and 16 CPU threads took 16.25 and 80.10 s end to end, with 347 requested-bias iterations on both. The one-minute host load went from 31.21 to 40.28. [Cost by solver stage](guide/device-simulation.md#cost-of-a-three-dimensional-bias-point) |
+| Three-dimensional drift–diffusion | Sparse LU below 20,000 volume points and two-level GMRES on larger grids. Automatic device selection uses an eligible GPU (a CUDA device, else a discrete double-precision Vulkan adapter) for iterative grids from 48,000 points. On a 1,012,564-point wire the card through Vulkan and 16 CPU threads took 16.25 and 80.10 s end to end, with 347 requested-bias iterations on both. The one-minute host load went from 31.21 to 40.28. [Cost by solver stage](guide/device-simulation.md#cost-of-a-three-dimensional-bias-point) |
 | A circuit of linear elements solves each time step once and keeps its factorisation while the step is unchanged | yes |
 | Parallel batches | yes, one circuit per thread |
 | Parallel device evaluation within one circuit | yes for compiled models: from 48 devices on, the evaluations of one Newton iteration run on up to eight threads (`ELECTRONSIM_THREADS`), with the same numbers as on one |
 | Time step from the local error | yes: the third derivative of every node voltage (what the trapezoidal rule leaves behind), relative to the size the signal has had, with SPICE's `reltol` and `trtol` |
-| GPU for circuit analyses | frequency sweeps and Monte Carlo batches of them, as batches of systems on a GPU with double precision (Vulkan: NVIDIA, AMD, Intel); verified against the CPU, and slower than the CPU of both machines it was measured on (below); circuit operating points and transients run on the CPU |
+| GPU for circuit analyses | frequency sweeps and Monte Carlo batches of them, as batches of systems on a GPU in double precision (CUDA: NVIDIA; Vulkan: NVIDIA, AMD, Intel); verified against the CPU; a GPU does the work of a few tens of CPU threads, so it gains against few cores and not against many (below); circuit operating points and transients run on the CPU |
 | Fast-SPICE table models, partitioning | no |
 
 ### The linear solver
@@ -155,25 +155,72 @@ share one factorisation.
 
 The small-signal equations of lumped elements depend on the frequency as
 `G + j w C`. A sweep, and a Monte Carlo batch of sweeps, is therefore a set
-of systems with one pattern, and `device="vulkan:0"` (in `Circuit.ac`, in
-`Circuit.monte_carlo` with `analysis="ac"`, `--device` on the command line)
-gives them to a GPU: one thread per system fills its matrix, replays the
-recorded factorisation, solves and refines the solution once, as the CPU
-does. `electronsim.devices()` lists the GPUs;
-one needs double precision, which the Vulkan drivers of NVIDIA, AMD and
-Intel GPUs have and Metal has not (an Apple GPU is listed with that note and
-not used). A system whose recorded pivots do not hold comes back marked and
+of systems with one pattern, and `device="cuda:0"` or `device="vulkan:0"`
+(in `Circuit.ac`, in `Circuit.monte_carlo` with `analysis="ac"`, `--device`
+on the command line) gives them to a GPU: one thread per system fills its
+matrix, replays the recorded factorisation, solves and refines the solution
+once, as the CPU does, in double precision.
+
+| Device string | GPUs | Kernels |
+|---|---|---|
+| `cuda:N` | NVIDIA, of compute capability 8.0 or later (Ampere, Ada, Hopper, Blackwell), with the driver of CUDA 13 (version 580 or later) | Rust compiled to PTX (cuda-oxide), crate `electronsim-cuda` |
+| `vulkan:N` | AMD, NVIDIA and Intel, through a Vulkan driver with double precision | WGSL through wgpu, crate `electronsim-wgpu` |
+
+`electronsim.devices()` and `electronsim info` list what a machine has. The
+Linux wheels carry both backends and the Windows wheel the Vulkan one; the
+drivers are opened at run time, so a wheel also runs on a machine without a
+GPU. The kernels need double precision, which Metal has not: an Apple GPU is
+listed with that note and not used. A device string that names nothing
+usable is refused with the string and the reason: an index past the devices
+of the machine, no NVIDIA driver or one older than the kernels, a GPU older
+than the kernels' target, a GPU without double precision, an interface the
+build has not.
+
+A system whose recorded pivots do not hold comes back marked and
 is solved on the CPU with a pivot search of its own; a circuit with a
 transmission line or an S-parameter block, a mesh, and a factorisation of
-more than 100 000 updates stay on the CPU altogether.
+more than 100 000 updates stay on the CPU altogether. Both devices keep a
+dispatch short (the systems go in chunks sized from the measured time of the
+chunk before) and check that every chunk ran in full before its numbers are
+used.
 
-The GPU agrees with the CPU to rounding (tests of `electronsim-wgpu`, on an
-NVIDIA RTX PRO 6000 and an AMD Radeon 8065S; the sweep test of the Python
+A GPU is opened at its first use and kept for the calls that follow in the
+same process: opening one takes a tenth to a third of a second, which a
+sequence of short sweeps would otherwise pay each time. An idle process
+therefore holds a few hundred megabytes of the GPU's memory until it exits
+or calls `electronsim.release_gpus()`.
+
+The CUDA kernels are committed as PTX (`crates/electronsim-cuda/ptx`), so a
+build needs no kernel compiler. `scripts/build_kernels.sh` rebuilds them
+from `kernels/cuda` with the cuda-oxide toolchain (`cargo oxide`, Rust
+1.99.1 with `rustc-dev`, CUDA 13), and `kernels/tools/check_artifacts.sh`
+compares the committed PTX with a fresh build. The PTX targets `sm_80`, so
+one file serves GPUs from Ampere to Blackwell. `ELECTRONSIM_PTX` and
+`ELECTRONSIM_VOLUME_PTX` name another PTX file to load at run time without
+relinking. The WGSL kernels need no build step.
+
+The GPUs agree with the CPU to rounding (tests of `electronsim-wgpu` on an
+NVIDIA RTX PRO 6000 and an AMD Radeon 8065S, tests of `electronsim-cuda` on
+the RTX card; the sweep test of the Python
 package, with the wheels the release workflow builds, on these two and on an
-NVIDIA GB10 under arm64 Linux). It is not faster than these machines' CPUs. `cargo run --release -p electronsim-wgpu --example
-batch_bench` solves the same batches on both (an amplifier with a ladder
-behind it at three sizes, then two meshes; samples times frequencies;
-seconds, best of three, the GPU's with the transfer of the results):
+NVIDIA GB10 under arm64 Linux through Vulkan). `cargo run --release -p
+electronsim-cli --features cuda,vulkan --example batch_bench -- cuda:0
+vulkan:0` solves the same batches on the CPU and on the devices named (an
+amplifier with a ladder behind it at three sizes, then two meshes; samples
+times frequencies; seconds, best of three, a GPU's with the transfer of the
+results). With eight CPU threads and the RTX card:
+
+| Unknowns | Updates of the factorisation | Systems | 8 CPU threads | CUDA | Vulkan |
+|---|---|---|---|---|---|
+| 20 | 19 | 400 000 | 0.047 | 0.043 | 0.053 |
+| 210 | 209 | 100 000 | 0.139 | 0.018 | 0.050 |
+| 2 010 | 2 009 | 10 000 | 0.143 | 0.081 | 0.099 |
+| 146 (mesh) | 6 891 | 20 000 | 0.056 | 0.018 | 0.043 |
+| 578 (mesh) | 93 329 | 10 000 | 0.214 | 0.236 | 0.329 |
+
+Against all the threads of the two machines, before the kernels refined
+their solutions (a refinement adds a residual and a second substitution to
+every system, on the CPU and on the GPU alike), through Vulkan:
 
 | Unknowns | Updates of the factorisation | Systems | 128 CPU threads | RTX PRO 6000 | 32 CPU threads | Radeon 8065S |
 |---|---|---|---|---|---|---|
@@ -184,9 +231,11 @@ seconds, best of three, the GPU's with the transfer of the results):
 | 578 (mesh) | 93 329 | 10 000 | 0.030 | 0.285 | 0.100 | 0.579 |
 
 By the time one thread takes per system, the RTX card does the work of 14
-to 48 threads of its CPU and the integrated Radeon that of 6 to 23 threads
-of its own: a machine with fewer cores than that and such a GPU gains from
-`device=`, these two do not. The CPU is the default for circuit analyses.
+to 48 threads of its CPU through Vulkan and the integrated Radeon that of 6
+to 23 threads of its own; through CUDA the RTX card is 1.2 to 2.8 times as
+fast as through Vulkan. A machine with fewer cores than that and such a GPU
+gains from `device=`, a workstation with more cores does not. The CPU is the
+default for circuit analyses.
 
 ### A circuit of foundry transistors
 

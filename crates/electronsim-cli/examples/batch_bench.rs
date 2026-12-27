@@ -1,18 +1,20 @@
-//! Batches of small-signal systems on the CPU and on a GPU.
+//! Batches of small-signal systems on the CPU and on GPUs.
 //!
-//!     cargo run --release -p electronsim-wgpu --example batch_bench [DEVICE]
+//!     cargo run --release -p electronsim-cli --features cuda,vulkan --example batch_bench -- [DEVICE ...] [--only UNKNOWNS]
 //!
-//! An amplifier with a ladder of RC sections behind it, at three sizes;
-//! for each, a batch of samples (the same circuit with spread values) times
-//! frequencies is solved by the cores of the CPU and by the GPU named
-//! (`vulkan:0` by default), from the same recorded factorisation. Times are
-//! the best of three; the GPU's include the transfer of the results.
+//! An amplifier with a ladder of RC sections behind it, at three sizes, then
+//! meshes; for each, a batch of samples (the same circuit with spread
+//! values) times frequencies is solved by the cores of the CPU and by every
+//! GPU named (`cuda:0`, `vulkan:0`, `metal:0`; `vulkan:0` by default), from
+//! the same recorded factorisation. Times are the best of three; a GPU's
+//! include the transfer of the results. The CPU uses the threads of
+//! `RAYON_NUM_THREADS` (all of them when it is not set).
 
+use electronsim_cli::devices::batch_device;
 use electronsim_core::batch::{Cpu, Device, SmallSignal};
 use electronsim_core::engine::Engine;
 use electronsim_core::parse::parse;
 use electronsim_core::sparse::Lu;
-use electronsim_wgpu::{Api, Gpu};
 use std::time::Instant;
 
 fn amplifier(stages: usize, spread: f64) -> String {
@@ -46,13 +48,22 @@ fn best(mut f: impl FnMut()) -> f64 {
 }
 
 fn main() {
-    let name = std::env::args().nth(1).unwrap_or_else(|| "vulkan:0".into());
-    let (api, index) = Api::parse(&name).expect("a device such as vulkan:0");
-    let gpu = Gpu::new(api, index).unwrap();
-    println!("{} against {}\n", gpu.name(), Cpu.name());
-    println!("{:>9} {:>9} {:>9} {:>12} {:>11} {:>11} {:>8}", "unknowns", "updates", "systems", "per system", "CPU (s)", "GPU (s)", "CPU/GPU");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let only: Option<usize> = args.iter().position(|a| a == "--only").and_then(|i| args.get(i + 1)).and_then(|a| a.parse().ok());
+    let mut names: Vec<&String> = args.iter().enumerate().filter(|(i, a)| a.as_str() != "--only" && (*i == 0 || args[i - 1] != "--only")).map(|(_, a)| a).collect();
+    let default = "vulkan:0".to_string();
+    if names.is_empty() {
+        names.push(&default);
+    }
+    let gpus: Vec<_> = names.iter().map(|n| batch_device(Some(n.as_str())).unwrap().unwrap_or_else(|| panic!("{n}: a GPU such as cuda:0 or vulkan:0"))).collect();
+    let threads = rayon::current_num_threads();
+    println!("{} against {}\n", gpus.iter().map(|g| g.name()).collect::<Vec<_>>().join(", "), Cpu.name());
+    print!("{:>9} {:>9} {:>9} {:>14} {:>9}", "unknowns", "updates", "systems", "thread/system", "CPU (s)");
+    for n in &names {
+        print!(" {:>12} {:>8} {:>8}", format!("{n} (s)"), "CPU/GPU", "differ");
+    }
+    println!();
     // (ladder stages or, from 10 000 on, the side of a mesh; samples; frequencies)
-    let only: Option<usize> = std::env::args().nth(2).and_then(|a| a.parse().ok());
     for (stages, nsamples, nfreq) in [(10usize, 2000usize, 200usize), (200, 500, 200), (2000, 100, 100), (10_012, 200, 100), (10_024, 100, 100), (10_040, 50, 50)] {
         if only.is_some_and(|o| o != stages) {
             continue;
@@ -75,21 +86,21 @@ fn main() {
         let (lu, _) = Lu::analyze(&pattern, &samples[0].values(omegas[nfreq / 2]), &|i| format!("x{i}")).unwrap();
         let last = if stages >= 10_000 { format!("v(n{0}_{0})", stages - 10_001) } else { format!("v(n{stages})") };
         let select = vec![e.unknown(&last).unwrap()];
-        let mut a = vec![];
-        let mut b = vec![];
-        let t_cpu = best(|| a = Cpu.solve(&lu, &pattern, &samples, &omegas, &select).unwrap());
-        if !gpu.accepts(&lu) {
-            // a factorisation this long is not given to a GPU thread
-            println!("{:>9} {:>9} {:>9} {:>9.2} us {:>11.3} {:>11} {:>8}", e.n, lu.tslot.len(), nsamples * nfreq, 1e6 * t_cpu / (nsamples * nfreq) as f64 * rayon_threads() as f64, t_cpu, "declined", "");
-            continue;
-        }
-        let t_gpu = best(|| b = gpu.solve(&lu, &pattern, &samples, &omegas, &select).unwrap());
-        let diff = a.iter().flatten().zip(b.iter().flatten()).fold(0.0f64, |m, (x, y)| m.max((x.as_ref().unwrap()[0] - y.as_ref().unwrap()[0]).norm() / x.as_ref().unwrap()[0].norm()));
         let systems = nsamples * nfreq;
-        println!("{:>9} {:>9} {:>9} {:>9.2} us {:>11.3} {:>11.3} {:>8.1}   (differ by {diff:.0e})", e.n, lu.tslot.len(), systems, 1e6 * t_cpu / systems as f64 * rayon_threads() as f64, t_cpu, t_gpu, t_cpu / t_gpu);
+        let mut a = vec![];
+        let t_cpu = best(|| a = Cpu.solve(&lu, &pattern, &samples, &omegas, &select).unwrap());
+        print!("{:>9} {:>9} {:>9} {:>11.2} us {:>9.3}", e.n, lu.tslot.len(), systems, 1e6 * t_cpu / systems as f64 * threads as f64, t_cpu);
+        for gpu in &gpus {
+            if !gpu.accepts(&lu) {
+                // a factorisation this long is not given to a GPU thread
+                print!(" {:>12} {:>8} {:>8}", "declined", "", "");
+                continue;
+            }
+            let mut b = vec![];
+            let t_gpu = best(|| b = gpu.solve(&lu, &pattern, &samples, &omegas, &select).unwrap());
+            let diff = a.iter().flatten().zip(b.iter().flatten()).fold(0.0f64, |m, (x, y)| m.max((x.as_ref().unwrap()[0] - y.as_ref().unwrap()[0]).norm() / x.as_ref().unwrap()[0].norm()));
+            print!(" {:>12.3} {:>8.1} {:>8.0e}", t_gpu, t_cpu / t_gpu, diff);
+        }
+        println!();
     }
-}
-
-fn rayon_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
 }
