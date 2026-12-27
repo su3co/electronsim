@@ -50,6 +50,75 @@ struct Branch {
     charge: Option<usize>,
 }
 
+/// The charges and fluxes of the circuit, seen from its equations.
+#[derive(Debug, Default)]
+struct Storage {
+    /// The equation each state enters with a plus and the one it enters with
+    /// a minus: the nodes of a charge, the branch equation of a flux.
+    rows: Vec<[i32; 2]>,
+    /// The controlling node pairs of the states with a branch of their own,
+    /// one state after the other from `starts`.
+    controls: Vec<[i32; 2]>,
+    starts: Vec<usize>,
+    /// The equations that hold a state.
+    held: Vec<usize>,
+}
+
+/// What an equation holds at a time point: the charge at a node or the flux
+/// of a branch, and the current (voltage) that charges it. `amount`: how much
+/// the capacitances there (the inductances) hold, whatever its sign; `least`:
+/// the smallest amount that the tolerances tell from none, `vntol` times the
+/// capacitance, `abstol` times the inductance.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Held {
+    pub(crate) charge: f64,
+    pub(crate) current: f64,
+    pub(crate) amount: f64,
+    pub(crate) least: f64,
+}
+
+impl Storage {
+    fn of(elems: &[Elem], states: usize) -> Storage {
+        let mut rows = vec![[-1; 2]; states];
+        let mut by = vec![vec![]; states];
+        for e in elems {
+            let mut branch = |b: &Branch| {
+                if let Some(st) = b.charge {
+                    rows[st] = [b.p, b.n];
+                    by[st] = b.ctrl.iter().map(|c| [c.cp, c.cn]).collect();
+                }
+            };
+            match e {
+                Elem::Cap { a, b, st, .. } => (rows[*st], by[*st]) = ([*a, *b], vec![[*a, *b]]),
+                Elem::Ind { br, st, .. } => rows[*st] = [-1, *br as i32],
+                Elem::Diode { chg, .. } => branch(chg),
+                Elem::Bjt { br, cs, cx, .. } => br.iter().chain(cs).chain(cx).for_each(branch),
+                Elem::Cryo(m) => m.charges.iter().for_each(branch),
+                Elem::Mos { br, meyer, .. } | Elem::Fet { br, meyer, .. } => {
+                    br.iter().chain(meyer.iter().map(|m| &m.br)).for_each(branch);
+                }
+                Elem::Behav { br, .. } => branch(br),
+                Elem::Osdi(o) => o.charge.iter().for_each(|&(l, st)| rows[st] = [o.glob[l], -1]),
+                Elem::Nport(np) => np.states.iter().for_each(|s| branch(&s.cap)),
+                _ => {}
+            }
+        }
+        let mut starts = vec![0; states + 1];
+        for st in 0..states {
+            starts[st + 1] = starts[st] + by[st].len();
+        }
+        let mut held: Vec<usize> = rows.iter().flatten().filter(|r| **r >= 0).map(|r| *r as usize).collect();
+        held.sort_unstable();
+        held.dedup();
+        Storage { rows, controls: by.concat(), starts, held }
+    }
+
+    /// The entries of `controls` that belong to a state.
+    fn controls(&self, st: usize) -> std::ops::Range<usize> {
+        self.starts[st]..self.starts[st + 1]
+    }
+}
+
 #[derive(Debug)]
 struct Photocurrent {
     branch: Branch,
@@ -226,6 +295,10 @@ const ROUNDING: f64 = 1e-13;
 /// solution the iteration returns to.
 const SETTLE: usize = 20;
 
+/// The iterations Newton's method gets for a time point that a shorter step
+/// did not make easier (the least of SPICE, whatever `itl4` says).
+pub(crate) const ITERATIONS: usize = 100;
+
 /// The most corrections iterative refinement makes to one solution (LAPACK's
 /// `ITMAX`).
 const REFINEMENTS: usize = 5;
@@ -313,8 +386,8 @@ impl OsdiElem {
         let mut flags = CALC_RESIST_RESIDUAL | CALC_RESIST_JACOBIAN | CALC_RESIST_LIM_RHS | ENABLE_LIM;
         // The load that starts a transient from initial conditions (`uic`): no operating point is solved,
         // and the charges at the given voltages are the history of the first step.
-        let from_ic = ld.dc && ld.uic && ld.init;
-        if from_ic {
+        let from_ic = ld.dc && ld.uic;
+        if from_ic && ld.init {
             // the limiting functions start from their initial values, as before the first iteration of an
             // operating point; the model is then evaluated at the voltages themselves (ngspice does the
             // same in two loads: one that initialises the junctions, and the first of the transient, which
@@ -510,6 +583,16 @@ pub struct Load {
 }
 
 impl Load {
+    /// A time step of the length `h` that ends at `time`: backward Euler,
+    /// and the trapezoidal rule.
+    pub(crate) fn euler(h: f64, time: f64, gmin: f64) -> Load {
+        Load { dc: false, a0: 1.0 / h, time, ..Load::dc(gmin) }
+    }
+
+    pub(crate) fn trap(h: f64, time: f64, gmin: f64) -> Load {
+        Load { dc: false, a0: 2.0 / h, trap: true, time, ..Load::dc(gmin) }
+    }
+
     pub(crate) fn gear(h: f64, previous: f64, time: f64, gmin: f64) -> Load {
         let fraction = h / (h + previous);
         Load { dc: false, a0: (1.0 + fraction) / h, a2: fraction / previous, time, ..Load::dc(gmin) }
@@ -558,12 +641,23 @@ pub struct Engine {
     pub solver: Solver<f64>,
     pub rhs: Vec<f64>,
     /// Charge (or flux) of each storage branch: this iteration, previous step.
-    q0: Vec<f64>,
-    q1: Vec<f64>,
+    pub(crate) q0: Vec<f64>,
+    pub(crate) q1: Vec<f64>,
     q2: Vec<f64>,
     /// Current (or inductor voltage) of each storage branch.
-    i0: Vec<f64>,
-    i1: Vec<f64>,
+    pub(crate) i0: Vec<f64>,
+    pub(crate) i1: Vec<f64>,
+    /// Where the charges and fluxes stand in the equations and what controls
+    /// them, and for each of the controls the derivative of the charge and
+    /// the voltage it was taken at in the last load.
+    storage: Storage,
+    tangent: Vec<[f64; 2]>,
+    /// The magnitude of each charge or flux in the last load, and the
+    /// smallest one that counts.
+    size: Vec<[f64; 2]>,
+    /// The nodes whose equation holds the current of a source that sets a
+    /// voltage (or of a line): that current may jump.
+    pub(crate) closed: Vec<bool>,
     diag: Vec<usize>,
     /// A device limited its voltages in the last load.
     pub noncon: bool,
@@ -877,7 +971,7 @@ impl Engine {
                         for p in [g,dint,b] {
                             br.push(mk(p,sint,&[(g,sint),(dint,sint),(b,sint)],Some(state())));
                         }
-                    } else {
+                    } else if op.cox != 0.0 || op.cgso != 0.0 || op.cgdo != 0.0 || op.cgbo != 0.0 {
                         for (p, n, overlap) in [(g, sint, op.cgso), (g, dint, op.cgdo), (g, b, op.cgbo)] {
                             let st = state();
                             meyer.push(Meyer { br: mk(p, n, &[(g, sint), (dint, sint), (b, sint)], Some(st)), s: mk(p, n, &[(p, n)], None).ctrl[0].s, st, half1: 0.0, half0: 0.0, v1: 0.0, overlap });
@@ -988,8 +1082,17 @@ impl Engine {
         solver.reuse = linear;
         solver.method = ckt.options.solver;
         let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:None,..}).then_some(i)).collect();
+        let storage = Storage::of(&elems, nstate);
+        let tangent = vec![[0.0; 2]; storage.controls.len()];
+        // the equations of nodes that the current of a source closes: it may jump, and the currents of the charges there with it
+        let mut jumps: Vec<bool> = is_voltage.iter().map(|v| !v).collect();
+        elems.iter().for_each(|e| if let Elem::Ind { br, .. } = e { jumps[*br] = false });
+        let mut closed = vec![false; n];
+        for (r, c) in &solver.pattern.entries {
+            closed[*r as usize] |= is_voltage[*r as usize] && jumps[*c as usize];
+        }
         let smooth=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:Some(_),..}).then_some(i)).collect();
-        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], crossings: vec![], landing: 1.0, fault: None, batch: None })
+        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], storage, tangent, size: vec![[0.0; 2]; nstate], closed, diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], crossings: vec![], landing: 1.0, fault: None, batch: None })
     }
 
     #[inline]
@@ -1040,6 +1143,12 @@ impl Engine {
                     self.i0[st] = 0.0;
                     return;
                 }
+                let mut c = 0.0;
+                for (t, (d, v)) in self.tangent[self.storage.controls(st)].iter_mut().zip(der.iter().zip(vc)) {
+                    *t = [*d, *v];
+                    c += d.abs();
+                }
+                self.size[st] = [value.abs(), self.ckt.options.vntol * c];
                 let i = self.derivative(ld, st, value);
                 self.i0[st] = i;
                 (i, ld.a0)
@@ -1054,6 +1163,103 @@ impl Engine {
         }
         self.radd(b.p, -ieq);
         self.radd(b.n, ieq);
+    }
+
+    /// The same for a charge `q` between two nodes that their own voltage
+    /// `v` controls, with the capacitance `c`.
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_charge(&mut self, p: i32, n: i32, st: usize, s: &[usize; 4], c: f64, q: f64, v: f64, ld: &Load) {
+        self.q0[st] = q;
+        if ld.dc {
+            self.i0[st] = 0.0;
+            return;
+        }
+        self.tangent[self.storage.starts[st]] = [c, v];
+        self.size[st] = [q.abs(), self.ckt.options.vntol * c.abs()];
+        let i = self.derivative(ld, st, q);
+        self.i0[st] = i;
+        self.carry(p, n, i);
+        let g = ld.a0 * c;
+        self.quad_add(s, g);
+        self.radd(p, g * v - i);
+        self.radd(n, i - g * v);
+    }
+
+    /// Bring what is stored at a time point to the solution `x` of the
+    /// equations as the last load, at `at`, linearised them: the charges and
+    /// fluxes and their currents, and the waves of transmission lines. These
+    /// are the charges of the solution up to the square of the last
+    /// correction, and they are the ones that satisfy Kirchhoff's current
+    /// law there to the last digit: a node without a path for a current
+    /// keeps its charge over any number of steps, however loose the
+    /// tolerances of the iteration. (With the charges of the iterate
+    /// before the solution, as SPICE keeps them, it gains or loses the
+    /// capacitance times the last correction in every step.)
+    pub(crate) fn settle(&mut self, at: &[f64], x: &[f64], ld: &Load) {
+        let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
+        for st in 0..self.q0.len() {
+            let mut dq = 0.0;
+            for k in self.storage.controls(st) {
+                let ([p, n], [c, was]) = (self.storage.controls[k], self.tangent[k]);
+                dq += c * (v(p) - v(n) - was);
+            }
+            self.q0[st] += dq;
+            self.i0[st] += ld.a0 * dq;
+        }
+        for e in self.elems.iter_mut() {
+            match e {
+                Elem::Ind { a, b, br, l, st, coupled, .. } => {
+                    self.q0[*st] = *l * x[*br] + coupled.iter().map(|(ob, m, _)| m * x[*ob]).sum::<f64>();
+                    self.i0[*st] = v(*a) - v(*b);
+                }
+                Elem::Osdi(o) if !o.charge.is_empty() => {
+                    let inst = &mut o.state.get_mut().inst;
+                    inst.load_capacitances();
+                    // (each local node: the change of its charge, and its capacitance)
+                    let mut change = vec![[0.0f64; 2]; inst.nlocal];
+                    for ((r, c), jac) in inst.entries.iter().zip(&inst.jac_react) {
+                        if o.glob[*c] >= 0 {
+                            let g = o.glob[*c] as usize;
+                            change[*r][0] += jac * (x[g] - at[g]);
+                        }
+                        if r == c {
+                            change[*r][1] += jac.abs();
+                        }
+                    }
+                    for (l, st) in &o.charge {
+                        let [dq, c] = change[*l];
+                        self.q0[*st] += dq;
+                        self.i0[*st] += ld.a0 * dq;
+                        self.size[*st] = [self.q0[*st].abs(), self.ckt.options.vntol * c];
+                    }
+                }
+                Elem::Tline { ports, b1, b2, z0, w, .. } => *w = [v(ports[0]) - v(ports[1]) + *z0 * x[*b1], v(ports[2]) - v(ports[3]) + *z0 * x[*b2]],
+                _ => {}
+            }
+        }
+    }
+
+    /// The equations that hold a charge or a flux.
+    pub(crate) fn holding(&self) -> &[usize] {
+        &self.storage.held
+    }
+
+    /// What each equation holds, at the end of the step in hand (`now`) or at
+    /// the last accepted point.
+    pub(crate) fn held(&self, now: bool, sum: &mut [Held]) {
+        sum.fill(Held::default());
+        let (charges, currents) = if now { (&self.q0, &self.i0) } else { (&self.q1, &self.i1) };
+        for (((q, i), [amount, least]), rows) in charges.iter().zip(currents).zip(&self.size).zip(&self.storage.rows) {
+            for (row, sign) in rows.iter().zip([1.0, -1.0]) {
+                if *row >= 0 {
+                    let to = &mut sum[*row as usize];
+                    to.charge += sign * q;
+                    to.current += sign * i;
+                    to.amount += amount;
+                    to.least += least;
+                }
+            }
+        }
     }
 
     /// Fill the matrix and the right-hand side for the iterate `x`.
@@ -1093,9 +1299,8 @@ impl Engine {
                     self.carry(*a, *b, *g * (v(*a) - v(*b)));
                 }
                 Elem::Cap { a, b, s, c, st, ic } => {
-                    let vab = if ld.uic && ld.init { ic.unwrap_or(v(*a) - v(*b)) } else { v(*a) - v(*b) };
-                    let br = Branch { p: *a, n: *b, ctrl: vec![Ctrl { cp: *a, cn: *b, s: *s }], charge: Some(*st) };
-                    self.stamp(&br, *c * vab, &[*c], &[vab], ld);
+                    let vab = if ld.uic { ic.unwrap_or(v(*a) - v(*b)) } else { v(*a) - v(*b) };
+                    self.stamp_charge(*a, *b, *st, s, *c, *c * vab, vab, ld);
                 }
                 Elem::Ind { a, b, br, s, sbb, l, st, coupled, .. } => {
                     // current a -> b through the branch
@@ -1104,9 +1309,12 @@ impl Engine {
                     self.add(s[2], 1.0);
                     self.add(s[3], -1.0);
                     let mut flux = *l * x[*br];
+                    let mut size = flux.abs();
                     for (ob, m, _) in coupled.iter() {
                         flux += m * x[*ob];
+                        size += (m * x[*ob]).abs();
                     }
+                    self.size[*st] = [size, self.ckt.options.abstol * *l];
                     self.q0[*st] = flux;
                     self.carry(*a, *b, x[*br]);
                     if ld.dc {
@@ -1276,6 +1484,7 @@ impl Engine {
                         let mut der = e.slopes[k].map(|d| 0.5 * pol * d * since);
                         der[k] += c;
                         self.stamp(&m.br, self.q1[m.st] + c * since, &der, &volts, ld);
+                        self.size[m.st][0] = (c * volts[k]).abs();
                     }
                 }
                 Elem::Cryo(m) => {
@@ -1382,6 +1591,8 @@ impl Engine {
                             der[k] -= c;
                         }
                         self.stamp(&m.br, self.q1[m.st] + c * since, &der, &by, ld);
+                        // (the charge sums what has flowed: it says nothing of what the capacitance holds)
+                        self.size[m.st][0] = (c * volts).abs();
                     }
                 }
                 Elem::Switch { br, model, on, at, now, flips, during, width, vc, rise, answers, .. } => {
@@ -1715,7 +1926,7 @@ impl Engine {
 
     /// The residual of every equation of the last load at `x`, and the sum
     /// of the sizes of its terms.
-    fn residuals(&mut self, x: &[f64], current: &[f64]) {
+    pub(crate) fn residuals(&mut self, x: &[f64], current: &[f64]) {
         for (i, r) in self.rhs.iter().enumerate() {
             let b = *r + current.get(i).copied().unwrap_or(0.0);
             self.residual[i] = -b;
@@ -2127,37 +2338,60 @@ impl Engine {
         self.i1.iter_mut().for_each(|v| *v = 0.0);
     }
 
-    /// Start a transient from initial conditions (`uic`): node voltages
-    /// from `.ic`, element `ic=` values where given, zero elsewhere.
-    pub fn start_uic(&mut self) -> Vec<f64> {
+    /// Start a transient from initial conditions (`uic`), as SPICE does,
+    /// without an operating point: the capacitances of the circuit are
+    /// charged to the voltages of `.ic`, zero at the other nodes, a capacitor
+    /// with a voltage of its own (`ic=`) to that one, and an inductor carries
+    /// its `ic=` or nothing. Returns the solution of the circuit at time
+    /// zero with these charges: the sources have their values, and
+    /// capacitances in parallel have shared their charges, as they do in the
+    /// first step of SPICE. It is found with a time step that is too short
+    /// for a current to change a charge, `instant`. (Where that has no
+    /// solution, the voltages themselves are returned.)
+    pub fn start_uic(&mut self, instant: f64) -> Vec<f64> {
         let mut x = vec![0.0; self.n];
-        for (node, val) in self.ckt.ics.clone() {
-            if node > 0 {
-                x[node - 1] = val;
+        for (node, val) in &self.ckt.ics {
+            if *node > 0 {
+                x[*node - 1] = *val;
             }
         }
-        // inductor currents, and the voltage of a node held by a grounded
-        // capacitor with an initial condition (unless `.ic` already set it)
-        let set: Vec<bool> = (0..self.n).map(|i| self.ckt.ics.iter().any(|(node, _)| *node == i + 1)).collect();
         for e in self.elems.iter() {
-            match e {
-                Elem::Ind { br, ic: Some(i), .. } => x[*br] = *i,
-                Elem::Cap { a, b, ic: Some(v), .. } => {
-                    if *b < 0 && *a >= 0 && !set[*a as usize] {
-                        x[*a as usize] = *v;
-                    } else if *a < 0 && *b >= 0 && !set[*b as usize] {
-                        x[*b as usize] = -*v;
-                    }
-                }
-                _ => {}
+            if let Elem::Ind { br, ic: Some(i), .. } = e {
+                x[*br] = *i;
             }
         }
-        let ld = Load { init: true, uic: true, ..Load::dc(self.ckt.options.gmin) };
-        self.load(&x, &ld);
+        self.charge_to(&x, instant);
+        let mut solution = x.clone();
+        if self.newton(&mut solution, Load::euler(instant, 0.0, self.ckt.options.gmin), ITERATIONS).is_err() {
+            self.charge_to(&x, 0.0);
+            self.i1.iter_mut().for_each(|v| *v = 0.0);
+            return x;
+        }
+        self.accept(&solution);
+        // the waves that the first instant sent out arrive a delay later
+        for e in &self.elems {
+            if let Elem::Tline { hist, td, .. } = e && let [.., then, now] = hist[..] && then[1..] != now[1..] {
+                self.bp_req.extend([(*td - instant, false), (*td, false)]);
+            }
+        }
+        self.currents_at(&mut solution, instant);
+        solution
+    }
+
+    /// The charges of the voltages `x` as the point before a transient.
+    fn charge_to(&mut self, x: &[f64], before: f64) {
+        let ld = Load { init: true, uic: true, time: -before, ..Load::dc(self.ckt.options.gmin) };
+        let states: Vec<bool> = self.hysteretic.iter().map(|&i| matches!(self.elems[i], Elem::Switch { on: true, .. })).collect();
+        self.load(x, &ld);
+        for _ in 0..SETTLE {
+            self.load(x, &Load { init: false, ..ld });
+            if !self.noncon {
+                break;
+            }
+        }
         self.bp_req.clear();
         self.crossings.clear();
-        let states: Vec<bool> = self.hysteretic.iter().map(|&i| matches!(self.elems[i], Elem::Switch { on: true, .. })).collect();
-        self.accept(&x);
+        self.accept(x);
         // these voltages are no solution (a source has not given its own yet): a switch keeps the state it
         // comes with, and in the first step it follows its control
         for (&i, state) in self.hysteretic.iter().zip(states) {
@@ -2165,8 +2399,20 @@ impl Engine {
                 (*on, *now, *at, *seen) = (state, state, f64::NAN, None);
             }
         }
-        self.i1.iter_mut().for_each(|v| *v = 0.0);
-        x
+    }
+
+    /// Give the charges of the last accepted point the currents that flow
+    /// into them there, from a time step too short to change anything:
+    /// where a transient does not start from a steady state these are not
+    /// zero. Brings `x` to the solution with them. Returns whether it has one.
+    pub(crate) fn currents_at(&mut self, x: &mut Vec<f64>, instant: f64) -> bool {
+        // (twice the step, so that it differs from the one before)
+        let found = self.newton(x, Load::euler(2.0 * instant, 0.0, self.ckt.options.gmin), ITERATIONS).is_ok();
+        self.i1.copy_from_slice(&self.i0);
+        if !found {
+            self.i1.iter_mut().for_each(|v| *v = 0.0);
+        }
+        found
     }
 
     /// Change the value of an independent source (DC sweeps, source stepping).

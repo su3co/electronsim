@@ -96,12 +96,36 @@ of 2^(1/points) from `fstart`, up to the last one that is not above `fstop`
 ## Transient
 
 `.tran tstep tstop [tstart [tmax]] [uic]`, `ckt.tran(tstep, tstop, ...)`.
-Trapezoidal integration with a variable step: the step follows the local
-error, estimated from the distance between the solution and its
-extrapolation, and lands on every corner of a source waveform, after which it
-restarts with a short backward-Euler step. `tmax` bounds the step (by default
-the smaller of `tstep` and a fiftieth of the run). The result holds the time
-points the integrator chose.
+Trapezoidal integration with a variable step. The step follows the local
+error, as in SPICE: what one step leaves in the charge at each node and in the
+flux of each inductor, `h^3 q''' / 12`, may be `trtol` times `reltol` of the
+largest charge the capacitances of the node have held (plus the charge of
+`vntol` on them, or the flux of `abstol`). A node without a capacitance follows
+the others at every time point and is not tested. Steps land on every corner of
+a source waveform; after one, and at the start, the integration restarts with a
+short backward-Euler step, which is checked by its own error, `h^2 q'' / 2`.
+`tmax` bounds the step (by default the smaller of `tstep` and a fiftieth of the
+run). The result holds the time points the integrator chose.
+
+The error of a run is larger than that of a step where the circuit remembers
+it: a tank or a line made of many sections adds up the delays of all steps. At
+the default tolerances a tank runs 1.6 % slow (14 steps per period), and a pulse
+on a ladder of 50 sections is 10 % off after it has crossed it four times;
+with `reltol=1e-6` the tank is 0.02 % slow and the pulse 0.4 % off. The error
+falls as `reltol` to the power 2/3. `tmax` bounds it directly: at the angular
+frequency `w` a step `h` is late by the part `(w h)^2 / 12` of itself, 0.03 %
+with 100 steps per period.
+
+The trapezoidal rule lets a current ring about its right value, from one step
+to the next, where a charge settles within a step (the node between a coil and
+a diode that has stopped to conduct, a small capacitance behind a small
+resistance). The charges do not follow, and when the integrator sees the
+difference it takes one step with Gear's rule, which ends the ringing.
+
+At every time point the stored charges are the ones of the solution, and
+their currents add up to zero at each node to the last digit. So a node without
+a path for a current, a gate driven through a capacitor for example, keeps its
+charge over any number of cycles, at any tolerance.
 
 Select second-order Gear integration with `.options method=gear`. It uses two
 accepted charge or flux values and their actual step lengths. The first
@@ -112,8 +136,13 @@ discharges a capacitor for one time constant.
 The run starts from the operating point with the sources at their value at
 time zero. The nodes of `.ic` are held at their voltages in that operating
 point and released when time starts, as in SPICE. With `uic` there is no
-operating point: the run starts from `.ic` and the `ic=` of capacitors and
-inductors.
+operating point. The capacitances are charged to the voltages of `.ic`, 0 V at
+the nodes it does not name; a capacitor with an `ic=` of its own is charged to
+that voltage, and only this capacitor; an inductor carries its `ic=` or
+nothing. The first time point is the solution of the circuit with these
+charges at time zero: the sources have their values, and capacitances in
+parallel have shared their charges (20 fF with `ic=2.5` beside 20 fF without
+start at 1.25 V, as in ngspice).
 
 ![An inverter: transfer curve and switching](../img/inverter.svg)
 
@@ -361,11 +390,14 @@ the S-parameters a field solver computed.
 `reltol` (0.001), `vntol` (1 uV) and `abstol` (1 pA) bound the Newton
 updates, `trtol` (7) scales the accepted time-step error, `gmin` (1e-12 S) is
 the conductance across every junction: the SPICE options, with the SPICE
-defaults. In a DC solution `reltol` and `abstol` also bound what the
+defaults. `chgtol` is read and not used: the smallest charge that counts is
+that of `vntol` on the capacitance. In a DC solution `reltol` and `abstol` also bound what the
 currents into a node may sum to ([operating point](#operating-point)).
 `itl1` (100) and `itl2` (50) are the iterations of an operating point and of
 one step of its search or one point of a DC sweep, `itl4` (10) those of a
-time step.
+time step. When they are not enough, the step is taken again with an eighth of
+its length and up to 100 iterations. A time step also ends when rounding, and
+not the iteration, moves the solution by more than its tolerance.
 
 ## Periodic steady state
 

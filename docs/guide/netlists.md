@@ -283,7 +283,7 @@ not UTF-8 are read as Latin-1.
 | `.osdi file` | load a library of compact models compiled from Verilog-A ([compact models](compact-models.md)) |
 | `.global node ...` | nodes shared by all subcircuits |
 | `.temp celsius`, `.options key=value ...` (also `.option`, `.opt`, `.opts`) | temperature; `gmin reltol abstol vntol trtol itl1 itl2 itl4 gminsteps srcsteps tnom`, `solver`, and `scale` |
-| `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient (held in its operating point, or with `uic` its starting voltages); nodes held in a first pass of the operating point, to choose among several |
+| `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient (held in its operating point, or with `uic` the voltages its capacitances start from); nodes held in a first pass of the operating point, to choose among several |
 | `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf`, `.sens`, `.pz`, `.sp` | [analyses](analyses.md) |
 | `.print`, `.plot`, `.save`, `.probe` | accepted; every signal is kept |
 | `.end` | end of the netlist |

@@ -157,7 +157,7 @@ impl Engine {
         ensure!(low>0. && low<high && high<=0.5/h && (high/low).is_finite(),"flicker corners require 0 < fmin < fmax <= step Nyquist");
         ensure!(!self.has_delays(),"transient noise does not support delayed transmission lines");
         let gmin=self.ckt.options.gmin;
-        let mut x=if o.uic {self.start_uic()} else {
+        let mut x=if o.uic {self.start_uic(1e-8*h)} else {
             let op=self.op_for(true)?;
             self.start_transient(&op.x,gmin); op.x
         };

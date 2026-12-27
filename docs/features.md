@@ -81,7 +81,7 @@ except its bipolar transistors, which are VBIC models.
 | A circuit of linear elements solves each time step once and keeps its factorisation while the step is unchanged | yes |
 | Parallel batches | yes, one circuit per thread |
 | Parallel device evaluation within one circuit | yes for compiled models: from 48 devices on, the evaluations of one Newton iteration run on up to eight threads (`ELECTRONSIM_THREADS`), with the same numbers as on one |
-| Time step from the local error | yes: the third derivative of every node voltage (what the trapezoidal rule leaves behind), relative to the size the signal has had, with SPICE's `reltol` and `trtol` |
+| Time step from the local error | yes, as in SPICE: what a step leaves in the charge at every node and the flux of every inductor, relative to the largest charge and flux there so far, with `reltol` and `trtol`; the first step and those after a corner too |
 | GPU for circuit analyses | frequency sweeps and Monte Carlo batches of them, as batches of systems on a GPU, in double precision (CUDA: NVIDIA; Vulkan: NVIDIA, AMD, Intel) or in pairs of single-precision numbers refined in double precision (Metal: Apple); verified against the CPU; an NVIDIA or AMD GPU does the work of a few to a few tens of CPU threads, so it gains against few cores and not against many, and an Apple GPU that of a few (below); circuit operating points and transients run on the CPU |
 | Fast-SPICE table models, partitioning | no |
 

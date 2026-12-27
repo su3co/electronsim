@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- The time step of a transient follows the error of what is integrated, the charge at every node and the flux of every inductor, as in SPICE. Before, it followed the node voltages. That stopped runs whose voltages move without a charge behind them (capacitors between open switches, "v(b) cannot be determined"), took femtosecond steps in a circuit at rest with 10 A at a node of 48 V, left out the currents of inductors, and gave a signal of 1 mV beside a 5 V supply five times the error of the same signal alone. A tank is 0.02 % slow at `reltol=1e-6` (0.04 % before) and a pulse on a ladder of 50 sections 0.4 % off (1 %). Signals at nodes without a capacitance are no longer tested on their own.
+
+- The first step of a transient, and the first after every corner of a source, are checked. Before, they were always accepted: a tank could lose 9 % of its energy in the first step at any `reltol`, and a ramp that ended within the first step was integrated in one.
+
+- Where the trapezoidal rule lets a current ring from step to step about its right value, one step with Gear's rule ends it. ngspice 45.2 goes on ringing.
+
+- The stored charges of a time point are those of its solution, and add up at each node to the last digit. A gate driven through a capacitor alone keeps its charge at any tolerance; before, it drifted by up to 0.4 V in 1000 cycles at the default `reltol`.
+
+- A time step that did not converge gets 100 iterations when it is taken again, as in SPICE, and a time step ends, like an operating point, when only rounding moves the solution. Transients with tight tolerances that stopped with "no convergence in 10 iterations" run: an inverter without a load, a diode without a junction capacitance, gates that switch behind a supply inductance.
+
+- With `uic`, the first time point is a solution of the circuit: sources have their values at t = 0 (0 V and 0 A before), and `ic=` charges its own capacitor only, which shares the charge with the others at the node, as in ngspice. Before, it set the voltage of the node and charged every capacitance there. The currents at the start are those of the charges, also of the nodes that `.ic` lets go without `uic`.
+
 - A transient converges at a fast edge on the gate of a MOSFET of levels 1 to 3 or of a MESFET. The gate capacitances follow all voltages of the transistor, and Newton's iteration now knows how; before, it left that part out, which no shorter time step makes small, and a source follower driven within 100 ps stopped with "the time step fell below" (ngspice 45.2 stops there too).
 
 - Heat and current in thin films: `electronsim.thermoelectric` solves conduction, the Seebeck voltage, Peltier and Thomson heat, Johnson noise, gas and radiation losses on a plan view, steady, in time and against frequency. It includes doped silicon, polysilicon, aluminium, oxide and nitride with their sources. `electronsim.thermopile` draws a thermopile and gives its responsivity, noise and time constant. Three examples compare silicon with its measured Seebeck coefficient, reproduce a published detector and follow an Earth horizon sensor to the error of its angle.
