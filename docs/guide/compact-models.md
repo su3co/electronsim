@@ -30,6 +30,13 @@ N2 out in vdd vdd pch w=2u l=0.13u
 | Operating point | the variables the model computes (`gm`, `vth`, ...) are listed with the operating point |
 | Noise | the model's sources, by the names it gives them: `onoise(device:name)` |
 
+A parameter of the instance given on the `.model` line is passed to every
+device of the model that does not give it itself, with libraries of both
+versions of the interface (a library written by OpenVAF 23.5 does not copy
+such a value from the model into the instance by itself). ngspice does the
+same, except that it drops `m` on a `.model` line; here `m` on a `.model`
+line names a parameter of the module, if it has one.
+
 `electronsim models LIBRARY.osdi` lists what a library holds: the modules,
 their terminals, and every parameter with its unit and description
 (`es.osdi_modules(path)` gives the same as a dict).

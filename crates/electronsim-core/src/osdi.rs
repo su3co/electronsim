@@ -691,6 +691,16 @@ impl Instance {
             me.set(*id, v, false)?;
         }
         me.setup_model()?;
+        // A parameter of the instance that the model line gives is the default of the model's devices:
+        // it is given to the instance, before what the device line gives itself. (The model's memory has
+        // a place for it too, but a library need not copy it from there into the instance, where the
+        // evaluation reads it: OpenVAF 23.5, which writes OSDI 0.3, does not. ngspice sets such values on
+        // every instance as well.)
+        for (id, v) in &dev.model_params {
+            if me.module.describe(*id).instance {
+                me.set(*id, v, true)?;
+            }
+        }
         for (id, v) in &dev.inst_params {
             me.set(*id, v, true)?;
         }

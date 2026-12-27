@@ -1,4 +1,4 @@
-//! The two models of `osdi-testmodels`, as a library that says it is OSDI
+//! The models of `osdi-testmodels`, as a library that says it is OSDI
 //! 0.4: its descriptors carry the fields that version added (left empty)
 //! and the library exports their size, which is how a simulator steps
 //! through them.

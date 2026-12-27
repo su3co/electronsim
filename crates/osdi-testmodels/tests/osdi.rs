@@ -1,6 +1,9 @@
-//! electronsim's OSDI loader, on the two hand-written models of this crate.
-//! Each model keeps to equations that a built-in device also has, so every
-//! circuit is run twice: with the OSDI device and with the built-in one.
+//! electronsim's OSDI loader, on the hand-written models of this crate.
+//! The diode and the MOSFET keep to equations that a built-in device also
+//! has, so every circuit of theirs is run twice: with the OSDI device and
+//! with the built-in one. The resistor with a capacitor (`es_rc`) has what
+//! published models and their compilers do at the edges of the interface;
+//! its circuits have closed forms.
 
 use electronsim_core::parse::ParseOptions;
 use electronsim_core::run::{Table, simulate};
@@ -29,6 +32,16 @@ fn run(netlist: &str) -> Vec<Table> {
 fn try_run(netlist: &str) -> anyhow::Result<Vec<Table>> {
     let opts = ParseOptions { osdi: vec![library()], ..Default::default() };
     Ok(simulate(netlist, &[], &opts)?.0)
+}
+
+/// The library as OSDI 0.3 and as OSDI 0.4.
+fn libraries() -> [PathBuf; 2] {
+    [library(), built("osdi_testmodels_v04")]
+}
+
+/// The tables and the warnings of a netlist with one of the libraries.
+fn run_with(lib: &std::path::Path, netlist: &str) -> (Vec<Table>, Vec<String>) {
+    simulate(netlist, &[], &ParseOptions { osdi: vec![lib.to_path_buf()], ..Default::default() }).unwrap_or_else(|e| panic!("{e:#}\n{netlist}"))
 }
 
 fn signal<'a>(t: &'a Table, name: &str) -> &'a [f64] {
@@ -61,7 +74,7 @@ fn the_library_describes_its_modules() {
     let lib = electronsim_core::osdi::load(&library()).unwrap();
     assert_eq!(lib.version, (0, 3));
     let names: Vec<String> = lib.modules().iter().map(|m| m.name()).collect();
-    assert_eq!(names, ["es_diode", "es_mos"]);
+    assert_eq!(names, ["es_diode", "es_mos", "es_rc", "es_rc_m"]);
     let d = lib.module("ES_DIODE").unwrap();
     assert_eq!((d.terminals(), d.node_names()), (2, vec!["A".to_string(), "C".into(), "CI".into()]));
     let p = d.param("RS").unwrap();
@@ -83,7 +96,7 @@ fn a_library_of_version_0_4_is_read_through_the_size_it_exports() {
     assert_eq!(lib.version, (0, 4));
     // the second module is found past the fields that version added
     let names: Vec<String> = lib.modules().iter().map(|m| m.name()).collect();
-    assert_eq!(names, ["es_diode", "es_mos"]);
+    assert_eq!(names, ["es_diode", "es_mos", "es_rc", "es_rc_m"]);
     let net = format!("x\nV1 a 0 1\nR1 a b 1k\nN1 b 0 dx\nR2 a c 1k\nD1 c 0 dr\n.model dx es_diode is=2e-14 rs=3\n.model dr d (is=2e-14 rs=3)\n.options reltol=1e-7\n.dc V1 0 2 0.1\n");
     let t = simulate(&net, &[], &ParseOptions { osdi: vec![built("osdi_testmodels_v04")], ..Default::default() }).unwrap().0;
     same(&t[0], "v(b)", "v(c)", 1e-6);
@@ -310,4 +323,25 @@ fn libraries_named_in_the_netlist_and_conditional_blocks() {
     assert!((top(1) - 1.0 / 3.0).abs() < 1e-12 && (top(0) - 0.5).abs() < 1e-12);
     let e = format!("{:#}", try_run("x\n.if (1)\nV1 a 0 1\nR1 a 0 1\n.op\n").unwrap_err());
     assert!(e.contains(".if without .endif"), "{e}");
+}
+
+#[test]
+fn an_instance_parameter_on_the_model_line_is_the_default_of_its_devices() {
+    // `r` is a parameter of the instance. Given on the model line it holds for every device that does
+    // not give its own: 1 V across 500 Ohm draws 2 mA. With the library of version 0.3 the set-up of an
+    // instance does not copy the model's value into the instance (as OpenVAF 23.5 compiles it): the
+    // simulator has to give it to the instance, as ngspice does.
+    for lib in libraries() {
+        let current = |model: &str, inst: &str| -signal(&run_with(&lib, &format!("p\nV1 a 0 1\nN1 a 0 rc {inst}\n.model rc es_rc {model}\n.op\n")).0[0], "i(v1)")[0];
+        let near = |x: f64, y: f64| (x - y).abs() <= 1e-12 * y.abs();
+        assert!(near(current("", ""), 1e-3), "{}", current("", ""));
+        assert!(near(current("r=500", ""), 2e-3), "{}", current("r=500", ""));
+        assert!(near(current("", "r=500"), 2e-3), "{}", current("", "r=500"));
+        // the device's own value stands over the model's
+        assert!(near(current("r=500", "r=250"), 4e-3), "{}", current("r=500", "r=250"));
+        // a value outside the range is refused wherever it is given
+        let opts = ParseOptions { osdi: vec![lib.clone()], ..Default::default() };
+        let e = format!("{:#}", simulate("p\nV1 a 0 1\nN1 a 0 rc\n.model rc es_rc r=-1\n.op\n", &[], &opts).unwrap_err());
+        assert!(e.contains("parameter r is outside its range"), "{e}");
+    }
 }
