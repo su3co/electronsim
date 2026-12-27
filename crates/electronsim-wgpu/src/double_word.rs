@@ -218,16 +218,22 @@ impl Progress {
     }
 }
 
+/// Per sample and frequency, the selected unknowns, or `None` for a system
+/// that is left to the CPU: what [`Device::solve`] returns.
+///
+/// [`Device::solve`]: electronsim_core::batch::Device::solve
+pub type Solutions = Vec<Vec<Option<Vec<Complex64>>>>;
+
 impl Gpu {
     /// A batch on a GPU opened with [`Gpu::new_double_word`] (or on Metal),
     /// as [`Device::solve`] gives it, and how the refinement went.
     ///
     /// [`Device::solve`]: electronsim_core::batch::Device::solve
-    pub fn solve_double_word(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<(Vec<Vec<Option<Vec<Complex64>>>>, Refinement)> {
+    pub fn solve_double_word(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<(Solutions, Refinement)> {
         on_own_threads(|| self.replay_and_refine(lu, pattern, samples, omegas, select))
     }
 
-    fn replay_and_refine(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<(Vec<Vec<Option<Vec<Complex64>>>>, Refinement)> {
+    fn replay_and_refine(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<(Solutions, Refinement)> {
         let Kernels::DoubleWord { factor, solve } = &self.kernels else { bail!("{} has the kernels in double precision", self.info.name) };
         let (n, nnz, nslots, nfreq) = (lu.n, pattern.len(), lu.nslots, omegas.len());
         let systems = samples.len() * nfreq;
@@ -284,7 +290,7 @@ impl Gpu {
         };
 
         let mut done = Refinement { systems, ..Refinement::default() };
-        let mut out: Vec<Vec<Option<Vec<Complex64>>>> = samples.iter().map(|_| Vec::with_capacity(nfreq)).collect();
+        let mut out: Solutions = samples.iter().map(|_| Vec::with_capacity(nfreq)).collect();
         let mut x: Vec<Complex64> = vec![];
         // (the rate of one circuit says little about another: every batch starts small)
         let mut budget = WORK_FIRST;

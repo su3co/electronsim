@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 mod double_word;
 pub mod volume;
-pub use double_word::Refinement;
+pub use double_word::{Refinement, Solutions};
 
 const KERNEL: &str = include_str!("kernels.wgsl");
 const DOUBLE_WORD: &str = include_str!("double_word.wgsl");
