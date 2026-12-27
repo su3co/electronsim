@@ -272,7 +272,8 @@ class Circuit:
         self.params = {k: float(v) for k, v in (params or {}).items()}
         self.base_dir = None if base_dir is None else str(base_dir)
         self.osdi = [str(p) for p in ([osdi] if isinstance(osdi, (str, Path)) else osdi)]
-        self.nodes, self.devices, self.warnings = _core.inspect(self.netlist, self.params, self.base_dir, self.osdi)
+        self._added_title = bool(title)     # messages count the lines of the text as given
+        self.nodes, self.devices, self.warnings = _core.inspect(self.netlist, self.params, self.base_dir, self.osdi, self._added_title)
 
     @classmethod
     def from_file(cls, path, params=None, osdi=()):
@@ -283,18 +284,18 @@ class Circuit:
     def with_params(self, **params):
         """A copy with parameter values changed."""
         c = Circuit.__new__(Circuit)
-        c.netlist, c.base_dir, c.osdi = self.netlist, self.base_dir, self.osdi
+        c.netlist, c.base_dir, c.osdi, c._added_title = self.netlist, self.base_dir, self.osdi, self._added_title
         c.params = {**self.params, **{k: float(v) for k, v in params.items()}}
-        c.nodes, c.devices, c.warnings = _core.inspect(c.netlist, c.params, c.base_dir, c.osdi)
+        c.nodes, c.devices, c.warnings = _core.inspect(c.netlist, c.params, c.base_dir, c.osdi, c._added_title)
         return c
 
     def _run(self, request, seed=None, device=None):
-        tables, _ = _core.simulate(self.netlist, json.dumps([request]), self.params, seed, self.base_dir, self.osdi, device)
+        tables, _ = _core.simulate(self.netlist, json.dumps([request]), self.params, seed, self.base_dir, self.osdi, device, self._added_title)
         return _result(tables[0])
 
     def run(self):
         """Run the analyses written in the netlist (`.op`, `.tran`, ...)."""
-        tables, _ = _core.simulate(self.netlist, "[]", self.params, None, self.base_dir, self.osdi)
+        tables, _ = _core.simulate(self.netlist, "[]", self.params, None, self.base_dir, self.osdi, None, self._added_title)
         return [_result(t) for t in tables]
 
     def op(self, seed=None):
@@ -445,9 +446,11 @@ class Circuit:
         arguments of that method as keywords. Transient signals come on the
         uniform grid of `tstep`. With `analysis="ac"`, `device` names a GPU
         that solves every sample at every frequency as one batch (the
-        operating points stay on the CPU)."""
+        operating points stay on the CPU). Sample `k` uses the seed
+        `seed + k`: batches that are to be independent need seeds that
+        differ by at least `runs`."""
         request = {"type": analysis, **kwargs}
-        return Batch(_core.monte_carlo(self.netlist, json.dumps(request), int(runs), int(seed), [s for s in signals], self.params, self.base_dir, self.osdi, device))
+        return Batch(_core.monte_carlo(self.netlist, json.dumps(request), int(runs), int(seed), [s for s in signals], self.params, self.base_dir, self.osdi, device, self._added_title))
 
 
 def devices():

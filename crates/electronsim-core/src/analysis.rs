@@ -182,6 +182,23 @@ pub fn sweep_points(kind: SweepKind, points: usize, start: f64, stop: f64) -> Re
     })
 }
 
+/// Frequencies of the AC analysis: the grid of ngspice, so that the two can be compared point by point.
+/// Per decade, as many steps as whole `points` per decade fit between the two ends, spread evenly so that
+/// the last point is the stop frequency; per octave, steps of 2^(1/points) from the start up to the last
+/// one that is not above the stop frequency. A linear sweep is that of `sweep_points`.
+pub fn ac_points(kind: SweepKind, points: usize, start: f64, stop: f64) -> Result<Vec<f64>> {
+    let lin = sweep_points(kind, points, start, stop)?;
+    let steps = |per_unit: f64| (per_unit * points as f64 + 1e-9).floor() as usize;
+    Ok(match kind {
+        SweepKind::Lin => lin,
+        SweepKind::Dec => {
+            let n = steps((stop / start).log10());
+            (0..=n).map(|i| if i == n && n > 0 { stop } else { start * (stop / start).powf(i as f64 / n.max(1) as f64) }).collect()
+        }
+        SweepKind::Oct => (0..=steps((stop / start).log2())).map(|i| start * 2f64.powf(i as f64 / points as f64)).collect(),
+    })
+}
+
 impl Engine {
     /// Newton iteration from `x`. Returns the iteration count.
     pub(crate) fn newton(&mut self, x: &mut Vec<f64>, ld: Load, maxit: usize) -> Result<usize> {
@@ -377,7 +394,7 @@ impl Engine {
     /// Small-signal frequency response around the operating point.
     pub fn ac(&mut self, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<AcResult> {
         let op = self.op()?;
-        let freqs = sweep_points(kind, points, fstart, fstop)?;
+        let freqs = ac_points(kind, points, fstart, fstop)?;
         // On a batch device: every frequency as one system of a batch, when
         // the equations have the form for it and the recorded program serves
         // the matrix (not a mesh).
@@ -411,6 +428,8 @@ impl Engine {
             bail!("a transient analysis needs positive tstep and tstop");
         }
         let o = self.ckt.options.clone();
+        // (the waveform parameters that the netlist leaves out take their defaults from tstep and tstop)
+        self.source_defaults(Some((tstep, tstop)));
         let x = if uic {
             self.start_uic()
         } else {
@@ -418,7 +437,9 @@ impl Engine {
             self.start_transient(&op.x, o.gmin);
             op.x
         };
-        self.integrate(tstep,tstop,tstart,tmax,x)
+        let r = self.integrate(tstep,tstop,tstart,tmax,x);
+        self.source_defaults(None);
+        r
     }
 
     /// Same topology, DC sources, and temperature as the cached solution.
@@ -946,6 +967,33 @@ mod tests {
     }
     fn v(e: &Engine, x: &[f64], name: &str) -> f64 {
         x[e.unknown(name).unwrap_or_else(|| panic!("{name} missing in {:?}", e.names))]
+    }
+
+    #[test]
+    fn the_frequencies_of_an_ac_sweep_are_those_of_ngspice() {
+        // ngspice 45.2, `ac dec 10 10k 5g`: 57 points, the second 12640.59 Hz, the last two 3.955512e9 and 5e9;
+        // `ac oct 100 250k 10meg`: 533 points, the last 9.986644e6; `ac oct 3 1k 10k`: 10 points, the last two
+        // 6349.604 and 8000; `ac dec 10 1 1meg`: 61 points; `ac dec 3 1k 1.5k`: 1 point; `ac lin 5 1 2`: 5 points
+        let close = |a: f64, b: f64| (a / b - 1.0).abs() < 1e-6;
+        let f = ac_points(SweepKind::Dec, 10, 1e4, 5e9).unwrap();
+        assert!(f.len() == 57 && f[0] == 1e4 && close(f[1], 12640.59) && close(f[55], 3.955512e9) && f[56] == 5e9, "{f:?}");
+        let f = ac_points(SweepKind::Oct, 100, 250e3, 10e6).unwrap();
+        assert!(f.len() == 533 && close(f[532], 9.986644e6), "{}", f.len());
+        let f = ac_points(SweepKind::Oct, 3, 1e3, 10e3).unwrap();
+        assert!(f.len() == 10 && close(f[8], 6349.604) && close(f[9], 8000.0), "{f:?}");
+        let f = ac_points(SweepKind::Dec, 10, 1.0, 1e6).unwrap();
+        assert!(f.len() == 61 && close(f[10], 10.0) && f[60] == 1e6, "{f:?}");
+        let f = ac_points(SweepKind::Lin, 5, 1.0, 2.0).unwrap();
+        assert!(f.len() == 5 && f[1] == 1.25);
+        assert_eq!(ac_points(SweepKind::Dec, 3, 1e3, 1.5e3).unwrap(), [1e3]);
+        // the analysis itself runs on that grid
+        let mut e = engine("a low-pass\nV1 a 0 ac 1\nR1 a b 1k\nC1 b 0 1n");
+        let ac = e.ac(SweepKind::Dec, 10, 1e4, 5e9).unwrap();
+        assert!(ac.freqs.len() == 57 && close(ac.freqs[1], 12640.59), "{:?}", ac.freqs);
+        // the sweeps of the noise and the S-parameter analyses keep steps of exactly 10^(1/points) and end
+        // on the stop frequency, so that a band is covered whole
+        let f = sweep_points(SweepKind::Dec, 10, 1e4, 5e9).unwrap();
+        assert!(f.len() == 58 && close(f[1], 12589.25) && f[57] == 5e9, "{f:?}");
     }
 
     #[test]

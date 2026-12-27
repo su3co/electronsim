@@ -12,8 +12,8 @@ fn err(e: anyhow::Error) -> PyErr {
     PyRuntimeError::new_err(format!("{e:#}"))
 }
 
-fn options(params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<String>, osdi: Vec<String>) -> ParseOptions {
-    ParseOptions { base_dir: base_dir.map(std::path::PathBuf::from), overrides: params.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect(), seed, osdi: osdi.into_iter().map(std::path::PathBuf::from).collect() }
+fn options(params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<String>, osdi: Vec<String>, added_title: bool) -> ParseOptions {
+    ParseOptions { base_dir: base_dir.map(std::path::PathBuf::from), overrides: params.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect(), seed, osdi: osdi.into_iter().map(std::path::PathBuf::from).collect(), added_title }
 }
 
 /// The batch device a string names: none for the CPU, a GPU for `vulkan:N`.
@@ -68,12 +68,14 @@ fn table_to_py<'py>(py: Python<'py>, t: Table) -> PyResult<Bound<'py, PyDict>> {
 
 /// Run a netlist: its own analyses, or those of `requests` (JSON list).
 /// Returns the tables (dicts) and the warnings of the parser.
+/// `added_title`: the first line of the text is a title the caller added
+/// (the line numbers of messages then count the lines after it).
 #[pyfunction]
-#[pyo3(signature = (netlist, requests_json="[]", params=HashMap::new(), seed=None, base_dir=None, osdi=vec![], device=None))]
+#[pyo3(signature = (netlist, requests_json="[]", params=HashMap::new(), seed=None, base_dir=None, osdi=vec![], device=None, added_title=false))]
 #[allow(clippy::too_many_arguments)]
-fn simulate<'py>(py: Python<'py>, netlist: &str, requests_json: &str, params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<String>, osdi: Vec<String>, device: Option<&str>) -> PyResult<(Bound<'py, PyList>, Vec<String>)> {
+fn simulate<'py>(py: Python<'py>, netlist: &str, requests_json: &str, params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<String>, osdi: Vec<String>, device: Option<&str>, added_title: bool) -> PyResult<(Bound<'py, PyList>, Vec<String>)> {
     let req = requests(requests_json)?;
-    let o = options(params, seed, base_dir, osdi);
+    let o = options(params, seed, base_dir, osdi, added_title);
     let dev = batch_device(device).map_err(err)?;
     let (tables, warnings) = py.detach(|| electronsim_core::run::simulate_on(netlist, &req, &o, dev)).map_err(err)?;
     let out = PyList::empty(py);
@@ -86,11 +88,11 @@ fn simulate<'py>(py: Python<'py>, netlist: &str, requests_json: &str, params: Ha
 /// Monte Carlo: one analysis for `runs` samples of the statistical
 /// parameters. Returns a dict with `data[signal, run, point]`.
 #[pyfunction]
-#[pyo3(signature = (netlist, request_json, runs, seed=1, signals=vec![], params=HashMap::new(), base_dir=None, osdi=vec![], device=None))]
+#[pyo3(signature = (netlist, request_json, runs, seed=1, signals=vec![], params=HashMap::new(), base_dir=None, osdi=vec![], device=None, added_title=false))]
 #[allow(clippy::too_many_arguments)]
-fn monte_carlo<'py>(py: Python<'py>, netlist: &str, request_json: &str, runs: usize, seed: u64, signals: Vec<String>, params: HashMap<String, f64>, base_dir: Option<String>, osdi: Vec<String>, device: Option<&str>) -> PyResult<Bound<'py, PyDict>> {
+fn monte_carlo<'py>(py: Python<'py>, netlist: &str, request_json: &str, runs: usize, seed: u64, signals: Vec<String>, params: HashMap<String, f64>, base_dir: Option<String>, osdi: Vec<String>, device: Option<&str>, added_title: bool) -> PyResult<Bound<'py, PyDict>> {
     let req: Request = serde_json::from_str(request_json).map_err(|e| PyValueError::new_err(format!("bad analysis request: {e}")))?;
-    let o = options(params, None, base_dir, osdi);
+    let o = options(params, None, base_dir, osdi, added_title);
     let dev = batch_device(device).map_err(err)?;
     let b = py.detach(|| electronsim_core::run::monte_carlo_on(netlist, &req, runs, seed, &signals, &o, dev)).map_err(err)?;
     let d = PyDict::new(py);
@@ -116,9 +118,9 @@ fn devices() -> Vec<String> {
 
 /// Check a netlist: the nodes, the devices and the warnings of the parser.
 #[pyfunction]
-#[pyo3(signature = (netlist, params=HashMap::new(), base_dir=None, osdi=vec![]))]
-fn inspect(netlist: &str, params: HashMap<String, f64>, base_dir: Option<String>, osdi: Vec<String>) -> PyResult<(Vec<String>, Vec<String>, Vec<String>)> {
-    let c = electronsim_core::parse::parse_with(netlist, &options(params, None, base_dir, osdi)).map_err(err)?;
+#[pyo3(signature = (netlist, params=HashMap::new(), base_dir=None, osdi=vec![], added_title=false))]
+fn inspect(netlist: &str, params: HashMap<String, f64>, base_dir: Option<String>, osdi: Vec<String>, added_title: bool) -> PyResult<(Vec<String>, Vec<String>, Vec<String>)> {
+    let c = electronsim_core::parse::parse_with(netlist, &options(params, None, base_dir, osdi, added_title)).map_err(err)?;
     Ok((c.nodes, c.devices.iter().map(|d| d.name.clone()).collect(), c.warnings))
 }
 
@@ -248,7 +250,7 @@ fn device_evaluate_ekv(py:Python<'_>, card:&str, t:f64, volts:Vec<[f64;4]>) -> P
 
 #[pyfunction]
 fn characterize_batch(py:Python<'_>, jobs:&str, osdi:Vec<String>, threads:usize) -> PyResult<String> {
-    let opts = options(HashMap::new(),None,None,osdi);
+    let opts = options(HashMap::new(),None,None,osdi,false);
     py.detach(|| electronsim_core::characterize::run(jobs,&opts,threads)).map_err(err)
 }
 

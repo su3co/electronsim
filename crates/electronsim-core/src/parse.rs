@@ -19,7 +19,7 @@
 
 use crate::behav::{self, BVar, Funcs, Program, VarText};
 use crate::circuit::*;
-use crate::expr::{Rng, Scope, value};
+use crate::expr::{Rng, Scope, UnknownName, value, value_any};
 use crate::osdi;
 use crate::models::cryo_ekv::Card;
 use anyhow::{Context, Result, anyhow, bail};
@@ -39,6 +39,34 @@ pub struct ParseOptions {
     /// OSDI libraries (compact models compiled from Verilog-A) to load
     /// besides those the netlist names with `.osdi`.
     pub osdi: Vec<PathBuf>,
+    /// The first line of the text is a title the caller put in front of a
+    /// text that has none: the line numbers of messages count the lines
+    /// after it.
+    pub added_title: bool,
+}
+
+/// A logical line of a netlist (comments removed, continuation lines
+/// joined, lower case) and where it is written.
+#[derive(Clone, Debug)]
+struct Line {
+    text: String,
+    /// The file: an index into the files of the [`Deck`] (0: the netlist itself).
+    file: u32,
+    /// Its first line in that file, counted from 1.
+    no: u32,
+}
+
+impl std::ops::Deref for Line {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::fmt::Display for Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -46,7 +74,9 @@ struct Subckt {
     ports: Vec<String>,
     /// default parameters, in order (name, raw value)
     params: Vec<(String, String)>,
-    lines: Vec<String>,
+    lines: Vec<Line>,
+    /// where the `.subckt` line is: (file, line number)
+    at: (u32, u32),
 }
 
 #[derive(Clone, Debug)]
@@ -54,28 +84,150 @@ struct RawModel {
     card: Option<std::sync::Arc<Card>>,
     kind: String,
     params: Vec<(String, String)>,
+    /// where the `.model` line is: (file, line number)
+    at: (u32, u32),
+}
+
+/// The definitions of one block: the netlist itself, or the body of one
+/// subcircuit instance. A name is looked up in the block being read, then
+/// in the block that holds the definition of its subcircuit, and so on
+/// outwards: a model or a subcircuit defined inside a subcircuit is local
+/// to it.
+#[derive(Default)]
+struct Block {
+    models: HashMap<String, RawModel>,
+    subckts: HashMap<String, std::rc::Rc<Subckt>>,
+    /// The block that holds the definition of this block's subcircuit.
+    outer: Option<usize>,
+    /// The functions (`.func`) the block sees: its own and those around it.
+    funcs: std::sync::Arc<Funcs>,
+    /// The parameters of the block, kept when it places subcircuits: the
+    /// expressions of its models are evaluated with them wherever the
+    /// models are used.
+    params: Option<HashMap<String, f64>>,
 }
 
 struct Ctx {
     circuit: Circuit,
-    subckts: HashMap<String, Subckt>,
-    models: HashMap<String, RawModel>,
+    /// The blocks being read, innermost last; the first is the netlist itself.
+    blocks: Vec<Block>,
+    /// The block being read.
+    block: usize,
     globals: HashSet<String>,
     /// controlled sources and couplings to resolve by name at the end:
-    /// (device index, referenced name, prefix it was used under)
-    pending: Vec<(usize, String, String)>,
+    /// (device index, referenced name, prefix it was used under, how many
+    /// times the block of the device stands in parallel)
+    pending: Vec<(usize, String, String, f64)>,
     rng: Option<Rng>,
-    /// user functions (`.func`)
-    funcs: Funcs,
     /// currents named in formulas: (name under the instance's prefix, name as written)
     pending_cur: Vec<(String, String)>,
     /// folder that file names are relative to
     base: PathBuf,
     /// modules of the loaded OSDI libraries, by lower-case name
     osdi: HashMap<String, osdi::Module>,
+    /// the files of the netlist, for messages (the first is the netlist itself)
+    files: Vec<String>,
+    /// the line being read: (file, line number)
+    here: (u32, u32),
+    /// the elements and subcircuit instances read so far, by their full name, with their line
+    names: HashMap<String, (u32, u32)>,
+    /// `.options scale`: the unit of the lengths written on element lines
+    scale: f64,
+    /// parameters and words that an element does not take: (first letter of the element, the word, the
+    /// warning about its first line, how many more lines have it)
+    unused: Vec<(char, String, usize, usize)>,
+    /// how many times the block being read stands in parallel: the product
+    /// of the `m` of the subcircuit instances around it
+    mult: f64,
+    /// formula sources placed in a block that stands several times in
+    /// parallel: (device index, that number)
+    multiplied: Vec<(usize, f64)>,
 }
 
 impl Ctx {
+    /// Where the line being read stands: `line 12`, or `models.lib, line 12`.
+    fn place(&self) -> String {
+        place(&self.files, self.here.0, self.here.1)
+    }
+    /// The model `name` as the block being read sees it, and the block that defines it.
+    fn find_model(&self, name: &str) -> Option<(usize, &RawModel)> {
+        let mut at = Some(self.block);
+        while let Some(b) = at {
+            if let Some(m) = self.blocks[b].models.get(name) {
+                return Some((b, m));
+            }
+            at = self.blocks[b].outer;
+        }
+        None
+    }
+    /// The subcircuit `name` as the block being read sees it, and the block that defines it.
+    fn find_subckt(&self, name: &str) -> Option<(usize, std::rc::Rc<Subckt>)> {
+        let mut at = Some(self.block);
+        while let Some(b) = at {
+            if let Some(s) = self.blocks[b].subckts.get(name) {
+                return Some((b, s.clone()));
+            }
+            at = self.blocks[b].outer;
+        }
+        None
+    }
+    /// A warning about the line being read, once.
+    fn warn(&mut self, message: impl std::fmt::Display) {
+        let w = format!("{}: {message}", self.place());
+        if !self.circuit.warnings.contains(&w) {
+            self.circuit.warnings.push(w);
+        }
+    }
+    /// Keep the subcircuit `name` in the block `block`. Of two definitions
+    /// of one name in a block the first stands, as in ngspice, and a warning says so.
+    fn add_subckt(&mut self, block: usize, name: String, sub: Subckt) {
+        match self.blocks[block].subckts.get(&name) {
+            Some(first) => {
+                let (first, second) = (place(&self.files, first.at.0, first.at.1), place(&self.files, sub.at.0, sub.at.1));
+                let w = format!("{second}: the subcircuit {name} is defined a second time; this definition is not used, the first one is ({first}), as in ngspice");
+                if !self.circuit.warnings.contains(&w) {
+                    self.circuit.warnings.push(w);
+                }
+            }
+            None => {
+                self.blocks[block].subckts.insert(name, std::rc::Rc::new(sub));
+            }
+        }
+    }
+    /// A parameter (`is_pair`) or a word of the line of the element `name`
+    /// that this kind of element does not take: a warning at the first line
+    /// that has it, which says at the end how many more lines have it.
+    fn not_used(&mut self, kind: char, word: &str, name: &str, is_pair: bool) {
+        if let Some(u) = self.unused.iter_mut().find(|u| u.0 == kind && u.1 == word) {
+            u.3 += 1;
+            return;
+        }
+        let element = match kind {
+            'r' => "a resistor",
+            'c' => "a capacitor",
+            'l' => "an inductor",
+            't' => "a transmission line",
+            'd' => "a diode",
+            'q' => "a bipolar transistor",
+            'm' => "a MOSFET",
+            's' => "a switch",
+            'e' | 'g' | 'f' | 'h' => "a controlled source",
+            'y' => "an S-parameter block",
+            _ => "this element",
+        };
+        let what = if is_pair { format!("the parameter {word}") } else { format!("the word {word:?}") };
+        self.circuit.warnings.push(format!("{}: {name}: {what} is not known for {element} and is not used", self.place()));
+        self.unused.push((kind, word.to_string(), self.circuit.warnings.len() - 1, 0));
+    }
+    /// The remarks of the expression evaluator (a number that another
+    /// dialect reads otherwise) as warnings; those without a place are about
+    /// the line being read.
+    fn take_notes(&mut self, scope: &Scope) {
+        scope.notes.stamp(self.here.0, self.here.1);
+        for ((file, no), note) in scope.notes.take().into_iter().filter_map(|(at, n)| at.map(|at| (at, n))) {
+            self.circuit.warnings.push(format!("{}: {note}", place(&self.files, file, no)));
+        }
+    }
     /// Load an OSDI library and make its modules known as model types.
     fn load_osdi(&mut self, file: &str) -> Result<()> {
         let file = file.trim().trim_matches(|c| c == '"' || c == '\'');
@@ -91,16 +243,20 @@ impl Ctx {
 /// `.elseif (expr)`, `.else`, `.endif`, nested. The parameters defined
 /// outside the conditions are resolved first (`overrides` replace them),
 /// then those inside the branches that are kept.
-fn active_lines(lines: &[String], scope: &mut Scope, overrides: &HashMap<String, f64>) -> Result<Vec<String>> {
+///
+/// `here` is left at the line that was being read when an error is returned
+/// (its file number and line).
+fn active_lines(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String, f64>, here: &mut (u32, u32)) -> Result<Vec<Line>> {
     let cond = |l: &str| l.starts_with(".if") || l.starts_with(".elseif") || l.starts_with(".else") || l.starts_with(".endif");
     if !lines.iter().any(|l| cond(l)) {
-        resolve_params(lines, scope, overrides)?;
+        resolve_params(lines, scope, overrides, here)?;
         return Ok(lines.to_vec());
     }
     // parameters outside every condition, and outside nested subcircuits
     let (mut depth, mut sub) = (0usize, 0usize);
     let mut outer = vec![];
     for l in lines {
+        *here = (l.file, l.no);
         if l.starts_with(".subckt") {
             sub += 1;
         } else if l.starts_with(".ends") {
@@ -116,7 +272,7 @@ fn active_lines(lines: &[String], scope: &mut Scope, overrides: &HashMap<String,
     if depth != 0 {
         bail!(".if without .endif");
     }
-    resolve_params(&outer, scope, overrides)?;
+    resolve_params(&outer, scope, overrides, here)?;
     // one entry per open .if: (this branch is kept, a branch was already kept, the enclosing block is kept)
     let mut stack: Vec<(bool, bool, bool)> = vec![];
     let mut out = vec![];
@@ -128,7 +284,12 @@ fn active_lines(lines: &[String], scope: &mut Scope, overrides: &HashMap<String,
         } else if l.starts_with(".ends") {
             sub = sub.saturating_sub(1);
         } else if sub == 0 && cond(l) {
-            let test = |text: &str, scope: &mut Scope| -> Result<bool> { Ok(value(&format!("{{{}}}", text.trim()), scope).with_context(|| l.to_string())? != 0.0) };
+            *here = (l.file, l.no);
+            let test = |text: &str, scope: &mut Scope| -> Result<bool> {
+                let v = value(&format!("{{{}}}", text.trim()), scope).with_context(|| l.to_string());
+                scope.notes.stamp(l.file, l.no);
+                Ok(v? != 0.0)
+            };
             if let Some(rest) = l.strip_prefix(".if") {
                 let on = live && test(rest, scope)?;
                 stack.push((on, on, live));
@@ -147,12 +308,31 @@ fn active_lines(lines: &[String], scope: &mut Scope, overrides: &HashMap<String,
         if live {
             if sub == 0 && !stack.is_empty() && l.starts_with(".param") {
                 // a parameter of a kept branch: it may decide a later condition
-                resolve_params(std::slice::from_ref(l), scope, overrides)?;
+                resolve_params(std::slice::from_ref(l), scope, overrides, here)?;
             }
             out.push(l.clone());
         }
     }
     Ok(out)
+}
+
+/// The directives that have several spellings, in the one the reader
+/// knows: `.parameter` and `.parameters` (and any `.para...`) are `.param`,
+/// and `.opt`, `.opts`, `.optio` and `.option` are `.options`, as in ngspice.
+fn full_directive(line: &mut String) {
+    if !line.starts_with(".para") && !line.starts_with(".opt") {
+        return;
+    }
+    let end = line.find(|c: char| c.is_whitespace()).unwrap_or(line.len());
+    let head = &line[..end];
+    let full = if head != ".param" && (".parameters".starts_with(head) || head == ".params") {
+        ".param"
+    } else if head != ".options" && (".options".starts_with(head) || head == ".opts") {
+        ".options"
+    } else {
+        return;
+    };
+    *line = format!("{full}{}", &line[end..]);
 }
 
 /// Lower case, except inside double quotes (file names keep their case).
@@ -185,9 +365,16 @@ fn rest_after(line: &str, n: usize) -> &str {
     r
 }
 
+/// The formula `text` times `k` (a current or a charge of a block that
+/// stands `k` times in parallel).
+fn times_formula(k: f64, text: &str) -> String {
+    let t = text.trim();
+    let t = t.strip_prefix('{').and_then(|s| s.strip_suffix('}')).or_else(|| t.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))).unwrap_or(t);
+    format!("({k:e})*({t})")
+}
+
 /// Compile a formula written inside the subcircuit instance `prefix`.
 fn formula(text: &str, scope: &Scope, prefix: &str, map: &HashMap<String, String>, ctx: &mut Ctx, line: &str) -> Result<Program> {
-    let funcs = std::mem::take(&mut ctx.funcs);
     let mut cur = vec![];
     let r = {
         let mut resolve = |v: &VarText| -> Result<BVar> {
@@ -199,15 +386,18 @@ fn formula(text: &str, scope: &Scope, prefix: &str, map: &HashMap<String, String
                 }
             })
         };
-        behav::compile(text, scope, &funcs, &mut resolve).with_context(|| line.to_string())
+        behav::compile(text, scope, &scope.funcs, &mut resolve).with_context(|| line.to_string())
     };
-    ctx.funcs = funcs;
     ctx.pending_cur.extend(cur);
     r
 }
 
-/// Read `.func name(a, b) = expr` (or with the body in braces).
-fn read_func(line: &str, ctx: &mut Ctx) -> Result<()> {
+/// A function of the netlist: its name, the names of its arguments and its body.
+type Func = (String, (Vec<String>, String));
+
+/// Read `.func name(a, b) = expr` (or with the body in braces): the name,
+/// the arguments and the body.
+fn read_func(line: &str) -> Result<Func> {
     let r = rest_after(line, 1);
     let open = r.find('(').ok_or_else(|| anyhow!("{line}: .func takes name(arguments) = expression"))?;
     let close = r.find(')').ok_or_else(|| anyhow!("{line}: missing ')'"))?;
@@ -215,10 +405,112 @@ fn read_func(line: &str, ctx: &mut Ctx) -> Result<()> {
     let args: Vec<String> = r[open + 1..close].split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
     let body = r[close + 1..].trim().trim_start_matches('=').trim();
     let body = body.strip_prefix('{').and_then(|b| b.strip_suffix('}')).unwrap_or(body);
+    let body = body.strip_prefix('\'').and_then(|b| b.strip_suffix('\'')).unwrap_or(body);
     if name.is_empty() || body.is_empty() {
         bail!("{line}: .func takes name(arguments) = expression");
     }
-    ctx.funcs.insert(name, (args, body.to_string()));
+    Ok((name, (args, body.to_string())))
+}
+
+/// A `.param` line without the functions it defines, and those functions:
+/// HSPICE writes a function as a parameter with arguments,
+/// `.param f(a, b) = 'a*b' g(d) = sqrt(d)`. The body is a group in quotes or
+/// braces, or runs to the next blank or comma outside parentheses.
+fn param_functions(line: &str) -> (String, Vec<Func>) {
+    let c: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut funcs = vec![];
+    // the end of the group that starts at `i` with a brace or a quote
+    let group_end = |i: usize| -> usize {
+        match c[i] {
+            '{' => {
+                let (mut depth, mut k) = (0i32, i);
+                while k < c.len() {
+                    match c[k] {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    k += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                k
+            }
+            q => (i + 1..c.len()).find(|k| c[*k] == q).map(|k| k + 1).unwrap_or(c.len()),
+        }
+    };
+    let blank = |mut i: usize| -> usize {
+        while i < c.len() && c[i].is_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let mut i = 0;
+    while i < c.len() {
+        if matches!(c[i], '{' | '\'' | '"') {
+            let end = group_end(i);
+            out.extend(c[i..end].iter());
+            i = end;
+            continue;
+        }
+        let word = c[i].is_ascii_alphabetic() || c[i] == '_';
+        let start = i;
+        while i < c.len() && (c[i].is_ascii_alphanumeric() || matches!(c[i], '_' | '.' | '#' | '!')) {
+            i += 1;
+        }
+        // name ( arguments ) = , not `==`
+        let open = blank(i);
+        let close = if word && i > start && open < c.len() && c[open] == '(' { (open..c.len()).find(|k| c[*k] == ')') } else { None };
+        let eq = close.map(|k| blank(k + 1)).filter(|k| *k < c.len() && c[*k] == '=' && c.get(*k + 1) != Some(&'='));
+        if let (Some(close), Some(eq)) = (close, eq) {
+            let from = blank(eq + 1);
+            let (body, end): (String, usize) = if from < c.len() && matches!(c[from], '{' | '\'' | '"') {
+                let end = group_end(from);
+                (c[from + 1..end.saturating_sub(1).max(from + 1)].iter().collect(), end)
+            } else {
+                let (mut k, mut depth) = (from, 0i32);
+                while k < c.len() {
+                    match c[k] {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        x if depth <= 0 && (x.is_whitespace() || x == ',') => break,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                (c[from..k].iter().collect(), k)
+            };
+            let name: String = c[start..i].iter().collect();
+            let args: Vec<String> = c[open + 1..close].iter().collect::<String>().split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
+            funcs.push((name, (args, body)));
+            i = end;
+            continue;
+        }
+        if i == start {
+            i += 1;
+        }
+        out.extend(c[start..i].iter());
+    }
+    (out, funcs)
+}
+
+/// Put the functions that a block defines into the scope: its `.func`
+/// lines and the functions of its `.param` lines. They are known in the
+/// whole block, above their definition too.
+fn block_funcs(lines: &[Line], scope: &mut Scope, here: &mut (u32, u32)) -> Result<()> {
+    for l in lines {
+        if l.starts_with(".func") {
+            *here = (l.file, l.no);
+            let (name, f) = read_func(l)?;
+            std::sync::Arc::make_mut(&mut scope.funcs).insert(name, f);
+        } else if l.starts_with(".param") && l.contains('(') {
+            for (name, f) in param_functions(l).1 {
+                std::sync::Arc::make_mut(&mut scope.funcs).insert(name, f);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -390,80 +682,195 @@ fn split_pairs(toks: &[String]) -> (Vec<String>, Vec<(String, String)>) {
     (pos, pairs)
 }
 
-/// Logical lines of a netlist text: comments removed, continuations joined,
-/// lower case. The first line (the title) is returned apart.
-fn logical_lines(text: &str, with_title: bool) -> (String, Vec<String>) {
-    let mut title = String::new();
-    let mut out: Vec<String> = vec![];
-    for (i, raw) in text.lines().enumerate() {
-        if i == 0 && with_title {
-            title = raw.trim().to_string();
-            continue;
-        }
-        let mut line = raw.trim().to_string();
-        if line.is_empty() || line.starts_with('*') {
-            continue;
-        }
-        if let Some(p) = line.find(';') {
-            line.truncate(p);
-        }
-        if let Some(p) = line.find(" $ ") {
-            line.truncate(p);
-        }
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix('+') {
-            if let Some(last) = out.last_mut() {
-                last.push(' ');
-                last.push_str(rest.trim());
-                continue;
-            }
-        }
-        out.push(line.to_string());
+/// A physical line without its comment. `*` in the first column makes the
+/// whole line a comment, and so does `$` there (HSPICE). A comment at the
+/// end of a line starts with `;`, with `//`, with `$` after a blank or a
+/// comma, or with `$` directly after a number (`1k$comment`, as HSPICE has
+/// it). Nothing inside double quotes (a file name) starts a comment.
+fn without_comment(raw: &str) -> &str {
+    let line = raw.trim();
+    if line.starts_with('*') || line.starts_with('$') {
+        return "";
     }
-    (title, out)
+    // (a file name may hold `//`)
+    let head = line.get(..4).unwrap_or("").to_ascii_lowercase();
+    let file_line = head == ".inc" || head == ".lib";
+    let b = line.as_bytes();
+    let mut quoted = false;
+    let mut end = b.len();
+    for i in 0..b.len() {
+        match b[i] {
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b';' => {
+                end = i;
+                break;
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') && !file_line => {
+                end = i;
+                break;
+            }
+            b'$' => {
+                let start = b[..i].iter().rposition(|c| c.is_ascii_whitespace() || matches!(c, b'=' | b',' | b'(' | b')' | b'\'' | b'{')).map_or(0, |k| k + 1);
+                if matches!(b[i - 1], b' ' | b'\t' | b',') || crate::expr::parse_number(&line[start..i]).is_some() {
+                    end = i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    line[..end].trim_end()
 }
 
-/// Expand `.include` and `.lib` into the lines they stand for.
-fn expand_includes(lines: Vec<String>, base: &Path, depth: usize) -> Result<Vec<String>> {
-    if depth > 20 {
-        bail!(".include nesting is deeper than 20 files: a file includes itself");
-    }
-    let mut out = vec![];
-    for line in lines {
-        let low = line.to_ascii_lowercase();
-        if low.starts_with(".include") || low.starts_with(".inc ") || (low.starts_with(".lib") && line.split_whitespace().count() >= 3) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            let file = parts.get(1).ok_or_else(|| anyhow!("{line}: a file name is missing"))?.trim_matches(|c| c == '"' || c == '\'');
-            let path = if Path::new(file).is_absolute() { PathBuf::from(file) } else { base.join(file) };
-            let text = read_text(&path).with_context(|| format!("reading {} (from {line:?})", path.display()))?;
-            let (_, mut inner) = logical_lines(&text, false);
-            if low.starts_with(".lib") {
-                // the section between `.lib name` and `.endl`
-                let section = parts[2].to_ascii_lowercase();
-                let mut keep = vec![];
-                let mut inside = false;
-                for l in inner {
-                    let ll = l.to_ascii_lowercase();
-                    let w: Vec<&str> = ll.split_whitespace().collect();
-                    if w.first() == Some(&".lib") && w.len() == 2 {
-                        inside = w[1] == section;
-                    } else if w.first() == Some(&".endl") {
-                        inside = false;
-                    } else if inside {
-                        keep.push(l);
-                    }
-                }
-                inner = keep;
-            }
-            out.extend(expand_includes(inner, path.parent().unwrap_or(base), depth + 1)?);
-        } else {
-            out.push(line);
+/// The first argument of a line (a file name), which may be in quotes and
+/// then hold blanks, and what follows it.
+fn file_argument(rest: &str) -> (&str, &str) {
+    let rest = rest.trim_start();
+    for q in ['"', '\''] {
+        if let Some(r) = rest.strip_prefix(q) {
+            return match r.find(q) {
+                Some(k) => (&r[..k], &r[k + 1..]),
+                None => (r, ""),
+            };
         }
     }
-    Ok(out)
+    match rest.find(char::is_whitespace) {
+        Some(k) => (&rest[..k], &rest[k..]),
+        None => (rest, ""),
+    }
+}
+
+/// A place in the files of a netlist, for messages: `line 12`, or
+/// `models.lib, line 12` in an included file.
+fn place(files: &[String], file: u32, no: u32) -> String {
+    match file {
+        0 => format!("line {no}"),
+        f => format!("{}, line {no}", files[f as usize]),
+    }
+}
+
+/// The logical lines of a netlist: the lines of included files in the place
+/// of the `.include` or `.lib` line that names them, comments removed,
+/// continuation lines joined.
+struct Deck {
+    /// The first line of the netlist.
+    title: String,
+    /// The files, for messages; the first is the netlist itself.
+    files: Vec<String>,
+    lines: Vec<Line>,
+    /// The `.end` line of the netlist was met: nothing after it is read.
+    ended: bool,
+    /// The line before ended with `\\`: the next one goes on from there.
+    open: bool,
+}
+
+impl Deck {
+    /// Read `text`, which is the file `file` (0: the netlist itself, whose
+    /// first line is its title when `title` says so). Of a library only the
+    /// lines of `section` are kept (between `.lib section` and `.endl`).
+    /// A line that starts with `+` continues the line before it, also when
+    /// that line stands in another file: an included file may hold the rest
+    /// of a statement.
+    #[allow(clippy::too_many_arguments)]
+    fn read(&mut self, text: &str, file: u32, base: &Path, depth: usize, section: Option<&str>, title: bool, offset: u32) -> Result<()> {
+        if depth > 20 {
+            bail!(".include nesting is deeper than 20 files: a file includes itself");
+        }
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut inside = section.is_none();
+        let mut sections: Vec<String> = vec![];
+        for (i, raw) in text.lines().enumerate() {
+            if i == 0 && title {
+                self.title = raw.trim().to_string();
+                continue;
+            }
+            if self.ended {
+                break;
+            }
+            let no = (i as u32 + 1).saturating_sub(offset);
+            let line = without_comment(raw);
+            if line.is_empty() {
+                continue;
+            }
+            let head = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            let rest = line[head.len()..].trim_start();
+            if let Some(wanted) = section {
+                if head == ".lib" && rest.split_whitespace().count() == 1 {
+                    let name = file_argument(rest).0.to_ascii_lowercase();
+                    inside = name == wanted;
+                    sections.push(name);
+                    continue;
+                }
+                if head == ".endl" {
+                    inside = false;
+                    continue;
+                }
+                if !inside {
+                    continue;
+                }
+            }
+            // a line that ends with two backslashes goes on in the next one
+            let (body, more) = match line.strip_suffix("\\\\") {
+                Some(b) => (b, true),
+                None => (line, false),
+            };
+            if std::mem::replace(&mut self.open, more)
+                && let Some(last) = self.lines.last_mut()
+            {
+                last.text.push_str(body);
+                continue;
+            }
+            if let Some(cont) = body.strip_prefix('+') {
+                let last = self.lines.last_mut().ok_or_else(|| anyhow!("{}: {line}: a continuation line (+) with no line before it", place(&self.files, file, no)))?;
+                last.text.push(' ');
+                last.text.push_str(if more { cont.trim_start() } else { cont.trim() });
+                continue;
+            }
+            if head == ".end" {
+                // the end of the netlist; in an included file (a model file that was written as a whole
+                // netlist) it ends nothing
+                if file == 0 {
+                    self.ended = true;
+                }
+                self.open = false;
+                continue;
+            }
+            // `.include file` (also `.inc`, `.incl`) and `.lib file section`
+            let include = head.len() >= 4 && ".include".starts_with(&head);
+            if include || head == ".lib" {
+                let (name, tail) = file_argument(rest);
+                let wanted = tail.split_whitespace().next().map(|s| s.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase());
+                if include || wanted.is_some() {
+                    let here = place(&self.files, file, no);
+                    if name.is_empty() {
+                        bail!("{here}: {line}: a file name is missing");
+                    }
+                    let path = if Path::new(name).is_absolute() { PathBuf::from(name) } else { base.join(name) };
+                    let inner = read_text(&path).map_err(|e| anyhow!("{here}: {line}: reading {}: {e}", path.display()))?;
+                    let shown = path.display().to_string();
+                    let index = match self.files.iter().position(|f| *f == shown) {
+                        Some(k) => k,
+                        None => {
+                            self.files.push(shown);
+                            self.files.len() - 1
+                        }
+                    };
+                    let wanted = if include { None } else { wanted };
+                    self.open = false;
+                    self.read(&inner, index as u32, path.parent().unwrap_or(base), depth + 1, wanted.as_deref(), false, 0).map_err(|e| anyhow!("{here}: {line}: {e:#}"))?;
+                    continue;
+                }
+            }
+            self.lines.push(Line { text: body.to_string(), file, no });
+        }
+        if let Some(wanted) = section
+            && !sections.iter().any(|s| s == wanted)
+        {
+            bail!("{} has no section {wanted:?} ({})", self.files[file as usize], if sections.is_empty() { "it has no sections: no `.lib name` lines".to_string() } else { format!("its sections: {}", sections.join(", ")) });
+        }
+        Ok(())
+    }
 }
 
 /// The text of a netlist file. Model files of process kits are not always
@@ -493,10 +900,15 @@ pub fn parse(text: &str) -> Result<Circuit> {
 }
 
 pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
-    let (title, lines) = logical_lines(text, true);
     let base = opts.base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
-    let lines: Vec<String> = expand_includes(lines, &base, 0)?.into_iter().map(|l| lower_outside_quotes(&l)).collect();
-    let mut ctx = Ctx { circuit: Circuit::new(&title), subckts: HashMap::new(), models: HashMap::new(), globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), funcs: Funcs::new(), pending_cur: vec![], base: base.clone(), osdi: HashMap::new() };
+    let mut deck = Deck { title: String::new(), files: vec![String::new()], lines: vec![], ended: false, open: false };
+    deck.read(text, 0, &base, 0, None, true, opts.added_title as u32)?;
+    let Deck { title, files, mut lines, .. } = deck;
+    for l in &mut lines {
+        l.text = lower_outside_quotes(&l.text);
+        full_directive(&mut l.text);
+    }
+    let mut ctx = Ctx { circuit: Circuit::new(&title), blocks: vec![Block::default()], block: 0, globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0), names: HashMap::new(), scale: 1.0, unused: vec![], mult: 1.0, multiplied: vec![] };
     for lib in &opts.osdi {
         ctx.load_osdi(&lib.to_string_lossy())?;
     }
@@ -507,7 +919,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         let l = &lines[i];
         if l.starts_with(".subckt") {
             let (name, sub, next) = read_subckt(&lines, i)?;
-            ctx.subckts.insert(name, sub);
+            ctx.add_subckt(0, name, sub);
             i = next;
         } else if l.starts_with(".control") {
             // of a control block, only the loading of OSDI libraries is done
@@ -525,16 +937,19 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
                 ctx.circuit.warnings.push(".control blocks are not executed (besides pre_osdi): use the command line or the Python API".into());
             }
             i += 1;
-        } else if l == ".end" {
-            break;
         } else {
             top.push(l.clone());
             i += 1;
         }
     }
-    // global parameters, models and globals first: they may be used above their definition
-    let mut scope = Scope { params: HashMap::new(), rng: ctx.rng.take() };
-    let top = active_lines(&top, &mut scope, &opts.overrides)?;
+    // global functions, parameters, models and globals first: they may be used above their definition
+    let mut scope = Scope { rng: ctx.rng.take(), ..Default::default() };
+    let top = match block_funcs(&top, &mut scope, &mut ctx.here).and_then(|_| active_lines(&top, &mut scope, &opts.overrides, &mut ctx.here)) {
+        Ok(top) => top,
+        Err(e) => bail!("{}: {e:#}", ctx.place()),
+    };
+    ctx.blocks[0].funcs = scope.funcs.clone();
+    ctx.take_notes(&scope);
     for l in &top {
         if let Some(file) = l.strip_prefix(".osdi ") {
             ctx.load_osdi(file)?;
@@ -542,28 +957,48 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     }
     for l in &top {
         if l.starts_with(".model") {
-            read_model(l, &mut ctx)?;
-        } else if l.starts_with(".func") {
-            read_func(l, &mut ctx)?;
+            ctx.here = (l.file, l.no);
+            if let Err(e) = read_model(l, &mut ctx) {
+                bail!("{}: {e:#}", ctx.place());
+            }
         } else if l.starts_with(".global") {
             for n in tokens(l).into_iter().skip(1) {
                 ctx.globals.insert(n);
             }
         }
     }
-    instantiate(&top, &mut scope, "", &HashMap::new(), &mut ctx, 0)?;
+    if let Err(e) = instantiate(&top, &mut scope, "", &HashMap::new(), &mut ctx, 0) {
+        // (one message, the place first: callers that print only the outermost message see all of it)
+        bail!("{}: {e:#}", ctx.place());
+    }
     // references by name
-    for (dev, name, prefix) in std::mem::take(&mut ctx.pending) {
-        let target = ctx.circuit.find_device(&format!("{prefix}{name}")).or_else(|| ctx.circuit.find_device(&name)).ok_or_else(|| anyhow!("{} refers to {name:?}, which does not exist", ctx.circuit.devices[dev].name))?;
+    for (dev, name, prefix, mult) in std::mem::take(&mut ctx.pending) {
+        let inside = ctx.circuit.find_device(&format!("{prefix}{name}"));
+        let target = inside.or_else(|| ctx.circuit.find_device(&name)).ok_or_else(|| anyhow!("{} refers to {name:?}, which does not exist", ctx.circuit.devices[dev].name))?;
+        // in a block that stands `mult` times in parallel, a source of the block carries the current of all
+        // of them, a source outside it that of one
+        let shared = inside.is_some() && !prefix.is_empty();
         let is_v = matches!(ctx.circuit.devices[target].kind, Kind::Vsource { .. });
         let is_l = matches!(ctx.circuit.devices[target].kind, Kind::Inductor { .. });
         let dname = ctx.circuit.devices[dev].name.clone();
         match &mut ctx.circuit.devices[dev].kind {
-            Kind::Cccs { ctrl, .. } | Kind::Ccvs { ctrl, .. } => {
+            Kind::Cccs { ctrl, gain, .. } => {
                 if !is_v {
                     bail!("{dname}: the controlling element {name:?} must be a voltage source");
                 }
                 *ctrl = target;
+                if !shared {
+                    *gain *= mult;
+                }
+            }
+            Kind::Ccvs { ctrl, r, .. } => {
+                if !is_v {
+                    bail!("{dname}: the controlling element {name:?} must be a voltage source");
+                }
+                *ctrl = target;
+                if shared {
+                    *r /= mult;
+                }
             }
             Kind::Mutual { l1, l2, .. } => {
                 if !is_l {
@@ -585,6 +1020,11 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         if let Kind::Behav { prog, .. } = &ctx.circuit.devices[di].kind {
             for (k, v) in prog.vars.iter().enumerate() {
                 if let BVar::I(name) = v {
+                    if ctx.circuit.find_device(name).is_some()
+                        && let Some((_, mult)) = ctx.multiplied.iter().find(|(d, _)| *d == di)
+                    {
+                        bail!("{}: the formula uses i({name}), a current inside a subcircuit instance that stands {mult} times in parallel (m = {mult}): that current is the sum of all of them, which a formula cannot be given yet; write the multiplier into the subcircuit", ctx.circuit.devices[di].name);
+                    }
                     if ctx.circuit.find_device(name).is_none() {
                         let bare = ctx.pending_cur.iter().find(|(full, _)| full == name).map(|(_, b)| b.clone());
                         match bare.filter(|b| ctx.circuit.find_device(b).is_some()) {
@@ -604,10 +1044,15 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     if ctx.circuit.devices.is_empty() {
         bail!("the netlist has no element (the first line of a netlist is its title)");
     }
+    for (_, _, warning, more) in &ctx.unused {
+        if *more > 0 {
+            ctx.circuit.warnings[*warning].push_str(&format!(" (the same on {more} more line{})", if *more == 1 { "" } else { "s" }));
+        }
+    }
     Ok(ctx.circuit)
 }
 
-fn read_subckt(lines: &[String], start: usize) -> Result<(String, Subckt, usize)> {
+fn read_subckt(lines: &[Line], start: usize) -> Result<(String, Subckt, usize)> {
     let toks = tokens(&whole_values(&lines[start]));
     let (pos, pairs) = split_pairs(&toks);
     if pos.len() < 2 {
@@ -624,7 +1069,7 @@ fn read_subckt(lines: &[String], start: usize) -> Result<(String, Subckt, usize)
         } else if lines[i].starts_with(".ends") {
             depth -= 1;
             if depth == 0 {
-                return Ok((name, Subckt { ports, params: pairs, lines: body }, i + 1));
+                return Ok((name, Subckt { ports, params: pairs, lines: body, at: (lines[start].file, lines[start].no) }, i + 1));
             }
         }
         body.push(lines[i].clone());
@@ -635,48 +1080,99 @@ fn read_subckt(lines: &[String], start: usize) -> Result<(String, Subckt, usize)
 
 /// Evaluate the `.param` lines of a block into the scope. Parameters may
 /// refer to each other in any order.
-fn resolve_params(lines: &[String], scope: &mut Scope, overrides: &HashMap<String, f64>) -> Result<()> {
-    let mut todo: Vec<(String, String)> = vec![];
+///
+/// A parameter may have no value (the square root of a negative number) as
+/// long as nothing uses it. `here` is left at the line of the parameter
+/// that an error is about.
+fn resolve_params(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String, f64>, here: &mut (u32, u32)) -> Result<()> {
+    // (name, expression, line, the parameter it waits for)
+    let mut todo: Vec<(String, String, &Line, String)> = vec![];
     for l in lines {
         if l.starts_with(".param") {
-            let (_, pairs) = split_pairs(&tokens(&whole_values(l)));
-            todo.extend(pairs);
+            let (_, pairs) = split_pairs(&tokens(&whole_values(&param_functions(l).0)));
+            todo.extend(pairs.into_iter().map(|(k, v)| (k, v, l, String::new())));
         }
     }
     for (k, v) in overrides {
         scope.params.insert(k.to_ascii_lowercase(), *v);
     }
-    todo.retain(|(k, _)| !overrides.contains_key(k));
+    todo.retain(|(k, ..)| !overrides.contains_key(k));
     while !todo.is_empty() {
         let before = todo.len();
         let mut rest = vec![];
-        let mut last_err = None;
-        for (k, v) in todo {
-            match value(&v, scope) {
-                Ok(x) => {
+        for (k, v, l, _) in todo {
+            let x = value_any(&v, scope);
+            scope.notes.stamp(l.file, l.no);
+            match x {
+                Ok((x, _)) => {
                     scope.params.insert(k, x);
                 }
-                Err(e) => {
-                    last_err = Some(format!("{e}"));
-                    rest.push((k, v));
-                }
+                Err(e) => match e.downcast_ref::<UnknownName>() {
+                    // a parameter that is defined further down, or not at all
+                    Some(u) => {
+                        let waits = u.name.clone();
+                        rest.push((k, v, l, waits));
+                    }
+                    // any other error is the error of this line
+                    None => {
+                        *here = (l.file, l.no);
+                        bail!(".param {k}: {e:#}");
+                    }
+                },
             }
         }
         if rest.len() == before {
-            bail!(".param {}: {}", rest[0].0, last_err.unwrap_or_default());
+            // no parameter could be evaluated: one of them uses a name that nothing defines, or they are
+            // defined by each other
+            if let Some((k, v, l, waits)) = rest.iter().find(|(_, _, _, w)| !rest.iter().any(|(k, ..)| k == w)) {
+                *here = (l.file, l.no);
+                bail!(".param {k}: unknown parameter {waits:?} in expression {:?}", v.trim_matches(|c| matches!(c, '{' | '}' | '\'')));
+            }
+            let mut chain = vec![rest[0].0.clone()];
+            loop {
+                let next = &rest.iter().find(|(k, ..)| k == chain.last().unwrap()).unwrap().3;
+                if chain.contains(next) {
+                    chain.drain(..chain.iter().position(|k| k == next).unwrap());
+                    chain.push(next.clone());
+                    break;
+                }
+                chain.push(next.clone());
+            }
+            let l = rest.iter().find(|(k, ..)| *k == chain[0]).unwrap().2;
+            *here = (l.file, l.no);
+            bail!(".param {}: a circular definition, the parameters are defined by each other ({})", chain[0], chain.join(" needs "));
         }
         todo = rest;
     }
     Ok(())
 }
 
+/// The parameters of a model card: `key = value`, or `key value` as SPICE2
+/// wrote them (`.model q1 npn bf 20 rb 100`), in any mixture.
+fn model_pairs(toks: &[String], line: &str) -> Result<Vec<(String, String)>> {
+    let mut params = vec![];
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i] == "=" {
+            bail!("{line}: an '=' without a parameter name before it");
+        }
+        let at = if toks.get(i + 1).is_some_and(|t| t == "=") { i + 2 } else { i + 1 };
+        match toks.get(at).filter(|v| *v != "=") {
+            Some(v) => params.push((toks[i].clone(), v.clone())),
+            None => bail!("{line}: the model parameter {:?} has no value", toks[i]),
+        }
+        i = at + 1;
+    }
+    Ok(params)
+}
+
 fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
     let toks = tokens(&whole_values(line));
-    let (pos, pairs) = split_pairs(&toks);
-    if pos.len() < 3 {
+    if toks.len() < 3 || toks[..3].iter().any(|t| t == "=") {
         bail!("{line}: .model needs a name and a type");
     }
-    let mut params = pairs;
+    let pos = &toks[..3];
+    let mut params = model_pairs(&toks[3..], line)?;
     let card = if pos[2]=="cryoekv" {
         let mut card = Card::default();
         if let Some(i) = params.iter().position(|(k,_)| k=="file") {
@@ -686,8 +1182,92 @@ fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
         }
         Some(std::sync::Arc::new(card))
     } else { None };
-    ctx.models.insert(pos[1].clone(), RawModel { kind: pos[2].clone(), params, card });
+    // of two cards of one name in a block the first stands, as in ngspice
+    if let Some(first) = ctx.blocks[ctx.block].models.get(&pos[1]) {
+        let first = place(&ctx.files, first.at.0, first.at.1);
+        ctx.warn(format!("the model {} is defined a second time; this card is not used, the first one is ({first}), as in ngspice", pos[1]));
+        return Ok(());
+    }
+    ctx.blocks[ctx.block].models.insert(pos[1].clone(), RawModel { kind: pos[2].clone(), params, card, at: ctx.here });
     Ok(())
+}
+
+/// The model `name` as the block being read sees it. The expressions of its
+/// parameters belong to the block that defines the model: when that is not
+/// the block being read, they are evaluated with the parameters of their
+/// own block (a parameter of the same name further inside does not change
+/// a model of the netlist).
+fn model(ctx: &mut Ctx, name: &str, scope: &mut Scope) -> Option<RawModel> {
+    let (home, m) = ctx.find_model(name)?;
+    let mut m = m.clone();
+    if home != ctx.block {
+        // (the values that are text stay as they are: file names, and the text parameters of a compiled model)
+        let module = ctx.osdi.get(&m.kind).cloned();
+        if let Some(own) = ctx.blocks[home].params.as_mut() {
+            std::mem::swap(&mut scope.params, own);
+            for (k, v) in m.params.iter_mut() {
+                let text = matches!(k.as_str(), "file" | "tstonefile" | "polarity") || module.as_ref().and_then(|md| md.param(k)).is_some_and(|p| matches!(p.ty, osdi::Type::Text));
+                if text || crate::expr::parse_number(v).is_some() {
+                    continue;
+                }
+                if let Ok(x) = value(v, scope)
+                    && x.is_finite()
+                {
+                    *v = format!("{x:e}");
+                }
+            }
+            std::mem::swap(&mut scope.params, own);
+        }
+    }
+    Some(m)
+}
+
+/// The card of a model that is given in bins (`name.1`, `name.2`, ..., each
+/// with `lmin`, `lmax`, `wmin` and `wmax`): the first whose ranges hold the
+/// length and the width of the instance, by the rule of ngspice,
+/// min <= value < max. `None` when the netlist has no card `name.N`.
+fn binned_model(ctx: &mut Ctx, name: &str, l: f64, w: f64, scope: &mut Scope) -> Result<Option<(String, RawModel)>> {
+    let family = format!("{name}.");
+    let number = |card: &str| card.strip_prefix(&family).and_then(|n| n.parse::<u64>().ok());
+    // the cards of the nearest block that has any, with the texts of their four limits
+    let mut cards: Vec<(String, [Option<String>; 4])> = vec![];
+    let mut at = Some(ctx.block);
+    while let Some(b) = at {
+        for (card, m) in ctx.blocks[b].models.iter().filter(|(card, _)| number(card).is_some()) {
+            let text = |k: &str| m.params.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+            cards.push((card.clone(), [text("lmin"), text("lmax"), text("wmin"), text("wmax")]));
+        }
+        if !cards.is_empty() {
+            // (the limits are expressions of the block that holds the cards)
+            if b != ctx.block
+                && let Some(own) = ctx.blocks[b].params.as_mut()
+            {
+                std::mem::swap(&mut scope.params, own);
+            }
+            let mut limits = vec![];
+            for (card, texts) in &cards {
+                let mut x = [f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY];
+                for (x, text) in x.iter_mut().zip(texts) {
+                    if let Some(v) = text.as_ref().and_then(|t| value(t, scope).ok()) {
+                        *x = v;
+                    }
+                }
+                limits.push((card.clone(), x));
+            }
+            if b != ctx.block
+                && let Some(own) = ctx.blocks[b].params.as_mut()
+            {
+                std::mem::swap(&mut scope.params, own);
+            }
+            limits.sort_by_key(|(card, _)| number(card));
+            return match limits.iter().find(|(_, x)| x[0] <= l && l < x[1] && x[2] <= w && w < x[3]) {
+                Some((card, _)) => Ok(model(ctx, card, scope).map(|m| (card.clone(), m))),
+                None => bail!("model {name} is given in {} bins ({} to {}), each for a range of lengths and widths (lmin, lmax, wmin, wmax): none of them holds l = {l:e} and w = {w:e}", limits.len(), limits[0].0, limits[limits.len() - 1].0),
+            };
+        }
+        at = ctx.blocks[b].outer;
+    }
+    Ok(None)
 }
 
 fn cryo_instance(model:&RawModel, base:&Card, pairs:&[(String,String)], scope:&mut Scope, nodes:[Node;4]) -> Result<Kind> {
@@ -807,12 +1387,31 @@ fn node_name(ctx: &Ctx, name: &str, prefix: &str, map: &HashMap<String, String>)
     format!("{prefix}{name}")
 }
 
-const WAVES: [&str; 4] = ["pulse", "sin", "pwl", "exp"];
+/// Waveforms of SPICE that are not read.
+const UNREAD_WAVES: &[&str] = &["trnoise", "trrandom", "external"];
+
+/// The waveform that a word of a source line names. HSPICE shortens PULSE
+/// to PU and writes PL for a piecewise-linear source with the value before
+/// the time; these short words, and AM, stand back when the netlist has a
+/// parameter of that name.
+fn waveform(word: &str, scope: &Scope) -> Option<&'static str> {
+    Some(match word {
+        "pulse" => "pulse",
+        "sin" => "sin",
+        "exp" => "exp",
+        "pwl" => "pwl",
+        "sffm" => "sffm",
+        "pu" | "pul" | "puls" if scope.get(word).is_none() => "pulse",
+        "pl" if scope.get(word).is_none() => "pl",
+        "am" if scope.get(word).is_none() => "am",
+        _ => return None,
+    })
+}
 
 fn read_source(toks: &[String], scope: &mut Scope, line: &str) -> Result<Source> {
     let mut s = Source::default();
     let mut i = 0;
-    let is_key = |t: &str| t == "dc" || t == "ac" || WAVES.contains(&t);
+    let is_key = |t: &str, scope: &Scope| t == "dc" || t == "ac" || waveform(t, scope).is_some() || UNREAD_WAVES.contains(&t);
     while i < toks.len() {
         let t = toks[i].as_str();
         if t == "dc" {
@@ -821,35 +1420,102 @@ fn read_source(toks: &[String], scope: &mut Scope, line: &str) -> Result<Source>
         } else if t == "ac" {
             i += 1;
             s.ac_mag = 1.0;
-            if i < toks.len() && !is_key(&toks[i]) {
+            if i < toks.len() && !is_key(&toks[i], scope) {
                 s.ac_mag = value(&toks[i], scope)?;
                 i += 1;
-                if i < toks.len() && !is_key(&toks[i]) {
+                if i < toks.len() && !is_key(&toks[i], scope) {
                     s.ac_phase = value(&toks[i], scope)?;
                     i += 1;
                 }
             }
-        } else if WAVES.contains(&t) {
+        } else if let Some(w) = waveform(t, scope) {
+            let pwl = matches!(w, "pwl" | "pl");
+            // the numbers of the waveform; after those of a PWL its options `r =` and `td =` may follow
+            let ends = |t: &str, scope: &Scope| is_key(t, scope) || (pwl && matches!(t, "r" | "td"));
             let mut a = vec![];
             i += 1;
-            while i < toks.len() && !is_key(&toks[i]) {
+            while i < toks.len() && !ends(&toks[i], scope) {
                 a.push(value(&toks[i], scope).with_context(|| line.to_string())?);
                 i += 1;
             }
-            let g = |k: usize, d: f64| a.get(k).copied().unwrap_or(d);
-            s.wave = Some(match t {
-                "pulse" => Waveform::Pulse { v1: g(0, 0.0), v2: g(1, 0.0), td: g(2, 0.0), tr: g(3, 0.0).max(1e-15), tf: g(4, 0.0).max(1e-15), pw: g(5, f64::INFINITY), per: g(6, 0.0) },
-                "sin" => Waveform::Sin { vo: g(0, 0.0), va: g(1, 0.0), freq: g(2, 0.0), td: g(3, 0.0), theta: g(4, 0.0), phase: g(5, 0.0) },
-                "pwl" => {
-                    if a.len() % 2 != 0 {
-                        bail!("{line}: PWL needs pairs of time and value");
+            // (a parameter that is left out is zero here: it takes its default when the waveform is evaluated)
+            let g = |k: usize| a.get(k).copied().unwrap_or(0.0);
+            let most = |n: usize| -> Result<()> {
+                if a.len() > n { bail!("{line}: {} takes at most {n} numbers, {} are given", w.to_ascii_uppercase(), a.len()) } else { Ok(()) }
+            };
+            s.wave = Some(match w {
+                "pulse" => {
+                    most(8)?;
+                    if g(7) < 0.0 || g(7).fract() != 0.0 {
+                        bail!("{line}: the eighth number of PULSE is the number of pulses, a whole number (0: without end), not {}", g(7));
                     }
-                    Waveform::Pwl { points: a.chunks(2).map(|c| (c[0], c[1])).collect() }
+                    Waveform::Pulse { v1: g(0), v2: g(1), td: g(2), tr: g(3), tf: g(4), pw: g(5), per: g(6), np: g(7) }
                 }
-                _ => Waveform::Exp { v1: g(0, 0.0), v2: g(1, 0.0), td1: g(2, 0.0), tau1: g(3, 1e-9).max(1e-18), td2: g(4, f64::INFINITY), tau2: g(5, 1e-9).max(1e-18) },
+                "sin" => {
+                    most(6)?;
+                    Waveform::Sin { vo: g(0), va: g(1), freq: g(2), td: g(3), theta: g(4), phase: g(5) }
+                }
+                "exp" => {
+                    most(6)?;
+                    Waveform::Exp { v1: g(0), v2: g(1), td1: g(2), tau1: g(3), td2: g(4), tau2: g(5) }
+                }
+                "sffm" => {
+                    most(8)?;
+                    Waveform::Sffm { vo: g(0), va: g(1), fm: g(2), mdi: a.get(3).copied().unwrap_or(90.0), fc: g(4), td: g(5), phasem: g(6), phasec: g(7) }
+                }
+                "am" => {
+                    most(8)?;
+                    Waveform::Am { vo: g(0), vmo: g(1), vma: a.get(2).copied().unwrap_or(1.0), fm: g(3), fc: g(4), td: g(5), phasem: g(6), phasec: g(7) }
+                }
+                _ => {
+                    if a.is_empty() || a.len() % 2 != 0 {
+                        bail!("{line}: {} needs pairs of time and value", w.to_ascii_uppercase());
+                    }
+                    // (PL: the value stands before its time)
+                    let mut points: Vec<(f64, f64)> = a.chunks(2).map(|c| if w == "pl" { (c[1], c[0]) } else { (c[0], c[1]) }).collect();
+                    let (mut repeat, mut delay) = (None, 0.0);
+                    while i < toks.len() && matches!(toks[i].as_str(), "r" | "td") {
+                        let key = toks[i].as_str();
+                        i += 1;
+                        let x = match toks.get(i).filter(|t| !ends(t, scope)) {
+                            Some(t) => {
+                                i += 1;
+                                Some(value(t, scope).with_context(|| line.to_string())?)
+                            }
+                            None => None,
+                        };
+                        match (key, x) {
+                            // (r without a value: the whole sequence, as HSPICE has it)
+                            ("r", x) => repeat = Some(x.unwrap_or(points[0].0)),
+                            (_, Some(x)) => delay = x,
+                            _ => bail!("{line}: td needs a value"),
+                        }
+                    }
+                    let last = points[points.len() - 1].0;
+                    // r = -1: no repetition
+                    if let Some(r) = repeat.filter(|r| *r >= 0.0)
+                        && (r >= last || (r != 0.0 && !points.iter().any(|p| (p.0 - r).abs() <= 1e-9 * last.abs())))
+                    {
+                        bail!("{line}: r = {r} is not one of the time points before the last one (the part from r to the last point is repeated; r = 0 repeats all of it)");
+                    }
+                    for p in &mut points {
+                        p.0 += delay;
+                    }
+                    match repeat.filter(|r| *r >= 0.0) {
+                        Some(r) => Waveform::PwlRepeat { points, from: r + delay },
+                        None => Waveform::Pwl { points },
+                    }
+                }
             });
+        } else if UNREAD_WAVES.contains(&t) {
+            bail!("{line}: the waveform {t} is not supported (the waveforms are pulse, sin, exp, pwl, sffm and am){}", if t == "trnoise" { "; noise in the time domain is the analysis .trannoise" } else { "" });
         } else {
-            s.dc = value(t, scope).with_context(|| line.to_string())?;
+            s.dc = match value(t, scope) {
+                Ok(v) => v,
+                // a bare word that is no parameter
+                Err(e) if e.downcast_ref::<UnknownName>().is_some_and(|u| u.name == t) => bail!("{line}: {t:?} is not a value, a parameter or a waveform (the waveforms are pulse, sin, exp, pwl, sffm and am)"),
+                Err(e) => return Err(e.context(line.to_string())),
+            };
             i += 1;
         }
     }
@@ -879,33 +1545,106 @@ fn sweep_kind(s: &str) -> Result<SweepKind> {
     })
 }
 
-fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<String, String>, ctx: &mut Ctx, depth: usize) -> Result<()> {
+/// What shows that a line is written in the Spectre netlist language, if something does.
+fn spectre(line: &str) -> Option<String> {
+    const STATEMENTS: [&str; 18] = ["simulator", "parameters", "subckt", "ends", "model", "include", "ahdl_include", "global", "save", "ic", "nodeset", "library", "endlibrary", "section", "endsection", "statistics", "inline", "real"];
+    const ANALYSES: [&str; 20] = ["dc", "ac", "tran", "noise", "sp", "xf", "stb", "pz", "pss", "pac", "pnoise", "pxf", "hb", "envlp", "sweep", "montecarlo", "options", "info", "alter", "altergroup"];
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let first = *words.first()?;
+    if STATEMENTS.contains(&first) {
+        return Some(format!("the statement `{first}`"));
+    }
+    // an instance: name (nodes) master
+    if let Some(open) = line.find('(')
+        && line[..open].split_whitespace().count() == 1
+        && let Some(close) = line[open..].find(')')
+        && let Some(master) = line[open + close + 1..].split_whitespace().next()
+        && master.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !master.contains('=')
+    {
+        return Some(format!("an instance with its nodes in parentheses and the master `{master}`"));
+    }
+    // an analysis or a control statement: name kind [parameter=value ...]
+    if words.len() >= 2 && ANALYSES.contains(&words[1]) && words[2..].iter().all(|w| w.contains('=')) {
+        return Some(format!("the statement `{}`, named {first}", words[1]));
+    }
+    None
+}
+
+/// Put the elements of a block of lines into the circuit and read its directives.
+fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, String>, ctx: &mut Ctx, depth: usize) -> Result<()> {
+    let done = block(lines, scope, prefix, map, ctx, depth);
+    // a line that cannot be read and has the form of another netlist language: say so
+    if let Err(e) = &done
+        && let Some(line) = lines.iter().find(|l| (l.file, l.no) == ctx.here)
+        && let Some(what) = spectre(line)
+        && !format!("{e:#}").contains("Spectre netlist language")
+    {
+        bail!("{line}: this looks like the Spectre netlist language ({what}), which is not read: a netlist is written in SPICE. Read as SPICE, the line gives: {e:#}");
+    }
+    done
+}
+
+fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, String>, ctx: &mut Ctx, depth: usize) -> Result<()> {
     if depth > 30 {
         bail!("subcircuits are nested deeper than 30 levels: one contains itself");
     }
+    // The lines of a netlist stand in any order. The options and the temperature are read first (the
+    // elements use them), the other directives after the elements, whose nodes and sources they name.
+    let early = |head: &str| matches!(head, ".options" | ".option" | ".temp");
+    if depth == 0 {
+        for line in lines.iter().filter(|l| l.starts_with('.')) {
+            let toks = tokens(line);
+            if toks.first().is_some_and(|h| early(h)) {
+                ctx.here = (line.file, line.no);
+                directive(line, &toks, scope, ctx)?;
+                ctx.take_notes(scope);
+            }
+        }
+    }
     for line in lines {
+        ctx.take_notes(scope);
+        ctx.here = (line.file, line.no);
         let toks = tokens(line);
         if toks.is_empty() {
             continue;
         }
         let head = toks[0].as_str();
         if head.starts_with('.') {
-            if depth == 0 {
-                directive(line, &toks, scope, ctx)?;
-            } else if head == ".model" {
-                read_model(line, ctx)?;
-            } else if head == ".func" {
-                read_func(line, ctx)?;
-            }
             continue;
+        }
+        // `simulator lang=spice` heads the SPICE part of a file written for Spectre: nothing to do
+        if head == "simulator" {
+            let compact: String = line.split_whitespace().collect();
+            if compact.starts_with("simulatorlang=spice") {
+                continue;
+            }
+            if compact.starts_with("simulatorlang=") {
+                bail!("{line}: the Spectre netlist language is not read: a netlist is written in SPICE (`simulator lang=spice` and the SPICE lines after it are read)");
+            }
         }
         let (pos, pairs) = split_pairs(&toks);
         let name = format!("{prefix}{head}");
-        let pair = |k: &str| pairs.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+        if let Some((file, no)) = ctx.names.insert(name.clone(), ctx.here) {
+            bail!("{line}: the name {name} is used a second time; the first element of that name is at {} (the names of elements are their identity: give one of them another name)", place(&ctx.files, file, no));
+        }
+        // the block stands `mult` times in parallel: every element of it does
+        let mult = ctx.mult;
+        // the `name = value` pairs that the element asks for; the others are reported below
+        let asked = std::cell::RefCell::new(vec![false; pairs.len()]);
+        let pair = |k: &str| {
+            pairs.iter().position(|(a, _)| a == k).map(|i| {
+                asked.borrow_mut()[i] = true;
+                pairs[i].1.clone()
+            })
+        };
+        // words after the last one the element takes
+        let mut ignored: Vec<String> = vec![];
         let need = |n: usize| -> Result<()> {
             if pos.len() < n { bail!("{line}: too few fields") } else { Ok(()) }
         };
         let kind = head.chars().next().unwrap();
+        'element: {
         match kind {
             'r' | 'c' | 'l' => {
                 need(3)?;
@@ -913,7 +1652,7 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 let key = kind.to_string();
                 // a capacitor given by its geometry and a model of its dielectric (`C1 a b cmim l=7u w=7u`):
                 // the area times `cj` and the perimeter times `cjsw`
-                if let Some(cm) = pos.get(3).filter(|_| kind == 'c').and_then(|n| ctx.models.get(n)).filter(|m| m.kind == "c").cloned() {
+                if let Some(cm) = pos.get(3).filter(|n| kind == 'c' && ctx.find_model(n).is_some_and(|(_, m)| m.kind == "c")).and_then(|n| model(ctx, n, scope)) {
                     let p = model_params(&cm, scope, CAPACITOR_KEYS, &[], &pos[3], &mut ctx.circuit.warnings)?;
                     let of = |k: &str, default: f64| p.get(k).copied().unwrap_or(default);
                     let mut num = |k: &str| -> Result<Option<f64>> {
@@ -922,18 +1661,35 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                             None => Ok(None),
                         }
                     };
-                    let (w, l) = (num("w")?.unwrap_or(of("defw", 10e-6)) - of("narrow", 0.0), num("l")?.unwrap_or(of("defl", 0.0)) - of("short", 0.0));
+                    // (`.options scale`: the lengths on the line are in that unit)
+                    let unit = ctx.scale;
+                    let (w, l) = (num("w")?.map(|w| w * unit).unwrap_or(of("defw", 10e-6)) - of("narrow", 0.0), num("l")?.map(|l| l * unit).unwrap_or(of("defl", 0.0)) - of("short", 0.0));
                     let c = match p.get("cap") {
                         Some(c) => *c,
                         None => of("cj", 0.0) * w * l + 2.0 * of("cjsw", 0.0) * (w + l),
                     };
-                    let c = c * num("scale")?.unwrap_or(1.0) * num("m")?.unwrap_or(1.0);
+                    let c = c * num("scale")?.unwrap_or(1.0) * num("m")?.unwrap_or(1.0) * mult;
                     if !(c > 0.0) {
                         bail!("{line}: the model {} gives this capacitor {c} F (a length l = and a width w = are needed)", pos[3]);
                     }
                     let ic = num("ic")?;
                     ctx.circuit.add(&name, Kind::Capacitor { a, b, c, ic, tc1: of("tc1", 0.0), tc2: of("tc2", 0.0) });
-                    continue;
+                    ignored.extend(pos.iter().skip(4).cloned());
+                    break 'element;
+                }
+                // a capacitor given by its charge (`C1 a b q = '1n * v(a, b)'`): the charge of a behavioural source
+                if let Some(q) = pair("q").filter(|_| kind == 'c' && pos.len() == 3) {
+                    let m = mult * match pair("m") {
+                        Some(x) => value(&x, scope).with_context(|| line.to_string())?,
+                        None => 1.0,
+                    };
+                    let q = q.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).or_else(|| q.strip_prefix('{').and_then(|t| t.strip_suffix('}'))).unwrap_or(&q);
+                    let prog = formula(&times_formula(m, q), scope, prefix, map, ctx, line)?;
+                    let d = ctx.circuit.add(&name, Kind::Behav { p: a, n: b, mode: BMode::Charge, prog });
+                    if mult != 1.0 {
+                        ctx.multiplied.push((d, mult));
+                    }
+                    break 'element;
                 }
                 let raw = pos.get(3).cloned().or_else(|| pair(&key)).or_else(|| pair("value")).ok_or_else(|| anyhow!("{line}: value missing"))?;
                 // a resistance that is a formula of voltages or currents of the circuit (`r = '1k * (1 + v(a, b))'`):
@@ -944,23 +1700,34 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                     ["v(", "i("].iter().any(|f| t.match_indices(f).any(|(at, _)| at == 0 || !t.as_bytes()[at - 1].is_ascii_alphanumeric() && t.as_bytes()[at - 1] != b'_'))
                 };
                 if kind == 'r' && probes(inner) {
-                    let m = match pair("m") {
+                    let m = mult * match pair("m") {
                         Some(x) => value(&x, scope).with_context(|| line.to_string())?,
                         None => 1.0,
                     };
                     let text = format!("({m:e})*v({},{})/({inner})", pos[1], pos[2]);
                     let prog = formula(&text, scope, prefix, map, ctx, line)?;
-                    ctx.circuit.add(&name, Kind::Behav { p: a, n: b, mode: BMode::Current, prog });
-                    continue;
+                    let d = ctx.circuit.add(&name, Kind::Behav { p: a, n: b, mode: BMode::Current, prog });
+                    if mult != 1.0 {
+                        ctx.multiplied.push((d, mult));
+                    }
+                    ignored.extend(pos.iter().skip(4).cloned());
+                    break 'element;
+                }
+                if probes(inner) {
+                    if kind == 'c' {
+                        bail!("{line}: a capacitance that is a formula of voltages or currents is not read; give the charge instead (the integral of the capacitance over the voltage): {head} {} {} q = '...', or a B source with Q = ...", pos[1], pos[2]);
+                    }
+                    bail!("{line}: an inductance that is a formula of voltages or currents is not read (a formula can give a voltage, a current or a charge, not a flux)");
                 }
                 let v = value(&raw, scope).with_context(|| line.to_string())?;
+                ignored.extend(pos.iter().skip(4).cloned());
                 let opt = |k: &str, scope: &mut Scope| -> Result<Option<f64>> {
                     match pair(k) {
                         Some(x) => Ok(Some(value(&x, scope)?)),
                         None => Ok(None),
                     }
                 };
-                let m = opt("m", scope)?.unwrap_or(1.0);
+                let m = opt("m", scope)?.unwrap_or(1.0) * mult;
                 match kind {
                     'r' => {
                         if v == 0.0 {
@@ -978,13 +1745,20 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
             }
             'k' => {
                 need(4)?;
+                // (the coefficient is the first word after the inductors)
+                if pos[3].starts_with('l') && scope.get(&pos[3]).is_none() && crate::expr::parse_number(&pos[3]).is_none() {
+                    bail!("{line}: a coupling of more than two inductors is not supported: write one K line for each pair");
+                }
+                if let Some(core) = pos.get(4) {
+                    bail!("{line}: the coupling names {core:?} after its coefficient, in other simulators the model of a magnetic core (saturation and hysteresis), which is not supported; without that word the coupling is linear");
+                }
                 let k = value(&pos[3], scope)?;
                 if !(k.abs() <= 1.0) {
                     bail!("{line}: the coupling coefficient must lie between -1 and 1");
                 }
                 let d = ctx.circuit.add(&name, Kind::Mutual { l1: usize::MAX, l2: usize::MAX, k });
-                ctx.pending.push((d, pos[1].clone(), prefix.to_string()));
-                ctx.pending.push((d, pos[2].clone(), prefix.to_string()));
+                ctx.pending.push((d, pos[1].clone(), prefix.to_string(), mult));
+                ctx.pending.push((d, pos[2].clone(), prefix.to_string(), mult));
             }
             'v' | 'i' => {
                 need(3)?;
@@ -1012,7 +1786,19 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                     }
                     port = Some((num as usize, z0));
                 }
-                let src = read_source(&words, scope, line)?;
+                // `m = `: that many current sources in parallel
+                let mut times = mult;
+                if kind == 'i'
+                    && let (Some(x), Some(at)) = (pair("m"), words.iter().position(|w| w == "m"))
+                {
+                    times *= value(&x, scope).with_context(|| line.to_string())?;
+                    words.drain(at..(at + 2).min(words.len()));
+                }
+                asked.borrow_mut().fill(true);
+                let mut src = read_source(&words, scope, line)?;
+                if kind == 'i' {
+                    src.scale(times);
+                }
                 match port {
                     Some((num, z0)) => {
                         // the source behind its reference resistance
@@ -1031,6 +1817,7 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
             }
             'b' => {
                 need(3)?;
+                asked.borrow_mut().fill(true);
                 let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
                 let rest = rest_after(line, 3);
                 let (key, text) = rest.split_once('=').ok_or_else(|| anyhow!("{line}: a B source takes V = ..., I = ... or Q = ..."))?;
@@ -1040,8 +1827,35 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                     "q" => BMode::Charge,
                     other => bail!("{line}: a B source takes V = ..., I = ... or Q = ..., not {other:?} = ..."),
                 };
-                let prog = formula(text, scope, prefix, map, ctx, line)?;
-                ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog });
+                // `tc1 = ` and `tc2 = ` after the formula: its value times 1 + tc1 (T - Tnom) + tc2 (T - Tnom)^2
+                let mut text = text.trim().to_string();
+                let mut tc = [None, None];
+                while let Some(eq) = text.rfind('=') {
+                    let before = text[..eq].trim_end();
+                    let at = before.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |k| k + 1);
+                    let which = match &before[at..] {
+                        "tc1" => 0,
+                        "tc2" => 1,
+                        _ => break,
+                    };
+                    tc[which] = Some(value(text[eq + 1..].trim(), scope).with_context(|| line.to_string())?);
+                    text.truncate(at);
+                }
+                if tc.iter().any(|t| t.is_some()) {
+                    let (tc1, tc2, tnom) = (tc[0].unwrap_or(0.0), tc[1].unwrap_or(0.0), ctx.circuit.options.tnom);
+                    text = format!("({text})*(1+({tc1:e})*(temper-({tnom:e}))+({tc2:e})*(temper-({tnom:e}))*(temper-({tnom:e})))");
+                }
+                let text = text.as_str();
+                // (a current or a charge is taken as many times as the block stands in parallel)
+                let prog = match mode {
+                    BMode::Voltage => formula(text, scope, prefix, map, ctx, line)?,
+                    _ if mult == 1.0 => formula(text, scope, prefix, map, ctx, line)?,
+                    _ => formula(&times_formula(mult, text), scope, prefix, map, ctx, line)?,
+                };
+                let d = ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog });
+                if mult != 1.0 {
+                    ctx.multiplied.push((d, mult));
+                }
             }
             't' => {
                 need(5)?;
@@ -1064,7 +1878,8 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 if !(z0 > 0.0) || !(td > 0.0) {
                     bail!("{line}: z0 and the delay of a transmission line must be positive");
                 }
-                ctx.circuit.add(&name, Kind::Tline { p1: n[0], n1: n[1], p2: n[2], n2: n[3], z0, td });
+                ctx.circuit.add(&name, Kind::Tline { p1: n[0], n1: n[1], p2: n[2], n2: n[3], z0: z0 / mult, td });
+                ignored.extend(pos.iter().skip(5).cloned());
             }
             'y' => {
                 // YLIN name p1 n1 p2 n2 ... model      with  .model model LIN TSTONEFILE="file.s2p"
@@ -1072,11 +1887,14 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 if !head.starts_with("ylin") {
                     bail!("{line}: of the Y elements, YLIN (a linear N-port given by a Touchstone file) is supported");
                 }
+                if mult != 1.0 {
+                    bail!("{line}: an S-parameter block inside a subcircuit instance with m = {mult} is not supported (the instance cannot be taken {mult} times in parallel)");
+                }
                 let mut nodes = pos[1..].to_vec();
                 let (mut file, mut tol, mut order) = (pair("file").or_else(|| pair("tstonefile")), 1e-3, 40.0);
                 if file.is_none() {
                     let mname = nodes.pop().ok_or_else(|| anyhow!("{line}: YLIN takes the port nodes, then a model name or file = \"...\""))?;
-                    let m = ctx.models.get(&mname).cloned().ok_or_else(|| anyhow!("{line}: model {mname:?} is not defined"))?;
+                    let m = model(ctx, &mname, scope).ok_or_else(|| anyhow!("{line}: model {mname:?} is not defined"))?;
                     if m.kind != "lin" {
                         bail!("{line}: model {mname:?} is not a LIN model");
                     }
@@ -1125,25 +1943,34 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
                 let mode = if kind == 'e' { BMode::Voltage } else { BMode::Current };
                 let rest = rest_after(line, 3);
-                let keyword = |k: &str| -> Option<&str> { rest.strip_prefix(k).map(str::trim_start).and_then(|r| r.strip_prefix('=')) };
+                // (`value = {...}`, or as PSpice writes it `value {...}`)
+                let keyword = |k: &str| -> Option<&str> { rest.strip_prefix(k).map(str::trim_start).and_then(|r| r.strip_prefix('=').or_else(|| r.starts_with('{').then_some(r))) };
                 if pos.get(3).map(String::as_str) == Some("poly") {
                     // POLY(n) c1+ c1- ... cn+ cn- p0 p1 ...
                     need(5)?;
+                    asked.borrow_mut().fill(true);
                     let nd = value(&pos[4], scope)? as usize;
                     if nd == 0 || pos.len() < 5 + 2 * nd + 1 {
                         bail!("{line}: POLY(n) takes n pairs of controlling nodes, then the coefficients");
                     }
                     let vars: Vec<BVar> = (0..nd).map(|k| BVar::V(node(ctx, &pos[5 + 2 * k], prefix, map), node(ctx, &pos[6 + 2 * k], prefix, map))).collect();
+                    // (a current is taken as many times as the block stands in parallel)
+                    let times = if kind == 'g' { mult } else { 1.0 };
                     let mut coeffs = vec![];
                     for c in &pos[5 + 2 * nd..] {
-                        coeffs.push(value(c, scope).with_context(|| line.to_string())?);
+                        coeffs.push(times * value(c, scope).with_context(|| line.to_string())?);
                     }
                     ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog: behav::poly(vars, &coeffs) });
                 } else if let Some(text) = keyword("value").or_else(|| keyword("vol")).or_else(|| keyword("cur")) {
-                    let prog = formula(text, scope, prefix, map, ctx, line)?;
-                    ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog });
+                    asked.borrow_mut().fill(true);
+                    let prog = if kind == 'g' && mult != 1.0 { formula(&times_formula(mult, text), scope, prefix, map, ctx, line)? } else { formula(text, scope, prefix, map, ctx, line)? };
+                    let d = ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog });
+                    if mult != 1.0 {
+                        ctx.multiplied.push((d, mult));
+                    }
                 } else if let Some(r) = rest.strip_prefix("table") {
                     // TABLE {expression} = (x1, y1) (x2, y2) ...
+                    asked.borrow_mut().fill(true);
                     let r = r.trim_start();
                     let close = r.find('}').filter(|_| r.starts_with('{')).ok_or_else(|| anyhow!("{line}: TABLE takes {{expression}} = (x1, y1) (x2, y2) ..."))?;
                     let input = formula(&r[..=close], scope, prefix, map, ctx, line)?;
@@ -1154,16 +1981,49 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                     if nums.len() < 4 || nums.len() % 2 != 0 {
                         bail!("{line}: TABLE needs at least two (x, y) points");
                     }
-                    let pts: Vec<(f64, f64)> = nums.chunks(2).map(|c| (c[0], c[1])).collect();
+                    let times = if kind == 'g' { mult } else { 1.0 };
+                    let pts: Vec<(f64, f64)> = nums.chunks(2).map(|c| (c[0], times * c[1])).collect();
                     if pts.windows(2).any(|w| w[1].0 <= w[0].0) {
                         bail!("{line}: the abscissae of a TABLE must increase");
                     }
-                    ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog: behav::table_of(input, pts) });
+                    let d = ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog: behav::table_of(input, pts) });
+                    if mult != 1.0 {
+                        ctx.multiplied.push((d, mult));
+                    }
                 } else {
-                    need(6)?;
-                    let (cp, cn) = (node(ctx, &pos[3], prefix, map), node(ctx, &pos[4], prefix, map));
-                    let v = value(&pos[5], scope).with_context(|| line.to_string())?;
-                    ctx.circuit.add(&name, if kind == 'e' { Kind::Vcvs { p, n, cp, cn, gain: v } } else { Kind::Vccs { p, n, cp, cn, gm: v } });
+                    // HSPICE may name the kind of the source before the controlling nodes: `E1 out 0 VCVS in 0 3`
+                    let at = if pos.get(3).map(String::as_str) == Some(if kind == 'e' { "vcvs" } else { "vccs" }) { 4 } else { 3 };
+                    need(at + 3)?;
+                    let v = value(&pos[at + 2], scope).with_context(|| line.to_string())?;
+                    ignored.extend(pos.iter().skip(at + 3).cloned());
+                    // `min =` and `max =` keep the output between two values (HSPICE)
+                    let mut bound = |k: &str| -> Result<Option<f64>> {
+                        match pair(k) {
+                            Some(x) => Ok(Some(value(&x, scope).with_context(|| line.to_string())?)),
+                            None => Ok(None),
+                        }
+                    };
+                    let (lo, hi) = (bound("min")?, bound("max")?);
+                    if lo.is_some() || hi.is_some() {
+                        let mut text = format!("({v:e})*v({},{})", pos[at], pos[at + 1]);
+                        if let Some(hi) = hi {
+                            text = format!("min({text}, {hi:e})");
+                        }
+                        if let Some(lo) = lo {
+                            text = format!("max({text}, {lo:e})");
+                        }
+                        if kind == 'g' && mult != 1.0 {
+                            text = times_formula(mult, &text);
+                        }
+                        let prog = formula(&text, scope, prefix, map, ctx, line)?;
+                        let d = ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog });
+                        if mult != 1.0 {
+                            ctx.multiplied.push((d, mult));
+                        }
+                    } else {
+                        let (cp, cn) = (node(ctx, &pos[at], prefix, map), node(ctx, &pos[at + 1], prefix, map));
+                        ctx.circuit.add(&name, if kind == 'e' { Kind::Vcvs { p, n, cp, cn, gain: v } } else { Kind::Vccs { p, n, cp, cn, gm: v * mult } });
+                    }
                 }
             }
             'f' | 'h' => {
@@ -1171,6 +2031,7 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 let (p, n) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
                 if pos[3] == "poly" {
                     // POLY(n) v1 ... vn p0 p1 ...: the currents of n voltage sources
+                    asked.borrow_mut().fill(true);
                     let nd = value(&pos[4], scope)? as usize;
                     if nd == 0 || pos.len() < 5 + nd + 1 {
                         bail!("{line}: POLY(n) takes n controlling voltage sources, then the coefficients");
@@ -1180,22 +2041,27 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                         ctx.pending_cur.push((format!("{prefix}{}", pos[5 + k]), pos[5 + k].clone()));
                         vars.push(BVar::I(format!("{prefix}{}", pos[5 + k])));
                     }
+                    let times = if kind == 'f' { mult } else { 1.0 };
                     let mut coeffs = vec![];
                     for c in &pos[5 + nd..] {
-                        coeffs.push(value(c, scope).with_context(|| line.to_string())?);
+                        coeffs.push(times * value(c, scope).with_context(|| line.to_string())?);
                     }
                     let mode = if kind == 'f' { BMode::Current } else { BMode::Voltage };
-                    ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog: behav::poly(vars, &coeffs) });
+                    let d = ctx.circuit.add(&name, Kind::Behav { p, n, mode, prog: behav::poly(vars, &coeffs) });
+                    if mult != 1.0 {
+                        ctx.multiplied.push((d, mult));
+                    }
                 } else {
                     let v = value(&pos[4], scope)?;
+                    ignored.extend(pos.iter().skip(5).cloned());
                     let d = ctx.circuit.add(&name, if kind == 'f' { Kind::Cccs { p, n, ctrl: usize::MAX, gain: v } } else { Kind::Ccvs { p, n, ctrl: usize::MAX, r: v } });
-                    ctx.pending.push((d, pos[3].clone(), prefix.to_string()));
+                    ctx.pending.push((d, pos[3].clone(), prefix.to_string(), mult));
                 }
             }
             'd' => {
                 need(4)?;
                 let (a, k) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
-                let mut m = ctx.models.get(&pos[3]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[3]))?;
+                let mut m = model(ctx, &pos[3], scope).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[3]))?;
                 if m.kind != "d" {
                     bail!("{line}: model {:?} is not a diode model", pos[3]);
                 }
@@ -1208,7 +2074,7 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                     Some(x) => value(&x, scope)?,
                     None => 1.0,
                 };
-                let mult = match pair("m") {
+                let mult = mult * match pair("m") {
                     Some(x) => value(&x, scope)?,
                     None => 1.0,
                 };
@@ -1222,9 +2088,9 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
             'q' => {
                 need(5)?;
                 // q c b e [s [t]] model [area]: the model is the first name after the three nodes that a .model line defines
-                let model_at = (4..pos.len().min(7)).find(|i| ctx.models.contains_key(&pos[*i])).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[4]))?;
+                let model_at = (4..pos.len().min(7)).find(|i| ctx.find_model(&pos[*i]).is_some()).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[4]))?;
                 let has_sub = model_at >= 5;
-                let m = ctx.models[&pos[model_at]].clone();
+                let m = model(ctx, &pos[model_at], scope).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[model_at]))?;
                 if m.kind != "npn" && m.kind != "pnp" {
                     bail!("{line}: model {:?} is not a bipolar transistor model", pos[model_at]);
                 }
@@ -1249,57 +2115,103 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                     Some(x) => value(&x, scope)?,
                     None => 1.0,
                 };
-                let mult = match pair("m") {
+                let mult = mult * match pair("m") {
                     Some(x) => value(&x, scope)?,
                     None => 1.0,
                 };
                 ctx.circuit.add(&name, Kind::Bjt { c, b, e, s, model: BjtModel::from_params(&p, m.kind == "npn"), area: area * mult });
             }
             'm' => {
+                need(5)?;
+                // (a VDMOS has three terminals: its model stands one word earlier)
+                if let Some(v) = pos[4..pos.len().min(6)].iter().find(|w| ctx.find_model(w).is_some_and(|(_, m)| m.kind == "vdmos")) {
+                    bail!("{line}: model {v} is a VDMOS model (a power MOSFET), which is not built in: the built-in MOSFET is level 1");
+                }
                 need(6)?;
                 let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
-                let m = ctx.models.get(&pos[5]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?;
+                // the card of that name, or of a model given in bins the card for this length and width
+                let (card_name, m) = match model(ctx, &pos[5], scope) {
+                    Some(m) => (pos[5].clone(), m),
+                    None => {
+                        let mut size = |k: &str| -> Result<f64> {
+                            match pairs.iter().find(|(a, _)| a == k) {
+                                Some((_, x)) => Ok(value(x, scope).with_context(|| line.to_string())? * ctx.scale),
+                                None => Ok(1e-4),
+                            }
+                        };
+                        let (l, w) = (size("l")?, size("w")?);
+                        binned_model(ctx, &pos[5], l, w, scope).with_context(|| line.to_string())?.ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?
+                    }
+                };
                 if let Some(card)=&m.card {
+                    asked.borrow_mut().fill(true);
                     anyhow::ensure!(pos.len()==6,"{line}: unexpected EKV instance fields");
-                    let kind=cryo_instance(&m,card,&pairs,scope,[n[0],n[1],n[2],n[3]]).map_err(|e| anyhow!("{line}: {e:#}"))?;
+                    let mut kind=cryo_instance(&m,card,&pairs,scope,[n[0],n[1],n[2],n[3]]).map_err(|e| anyhow!("{line}: {e:#}"))?;
+                    if let Kind::CryoEkv { scale, .. } = &mut kind {
+                        *scale *= mult;
+                    }
                     ctx.circuit.add(&name,kind);
-                    continue;
+                    break 'element;
                 }
                 if m.kind != "nmos" && m.kind != "pmos" {
-                    bail!("{line}: model {:?} is not a MOSFET model", pos[5]);
+                    bail!("{line}: model {card_name:?} is not a MOSFET model");
                 }
-                let p = model_params(&m, scope, MOS_KEYS, &[], &pos[5], &mut ctx.circuit.warnings)?;
+                // the level decides what the other parameters of the card mean: it is looked at before them
+                let level = match m.params.iter().find(|(k, _)| k == "level") {
+                    Some((_, v)) => value(v, scope).with_context(|| format!("{line}: the level of model {card_name}"))?,
+                    None => 1.0,
+                };
+                if level != 1.0 {
+                    let family = match level as i64 {
+                        2 | 3 | 6 | 9 => "",
+                        4 | 5 => " (BSIM1, BSIM2)",
+                        8 | 49 => " (BSIM3)",
+                        14 | 54 => " (BSIM4)",
+                        10 | 55..=58 => " (BSIM-SOI)",
+                        44 => " (EKV)",
+                        45 => " (PSP)",
+                        60 | 68 => " (HiSIM2)",
+                        61 | 62 | 73 => " (HiSIM-HV)",
+                        72 => " (BSIM-CMG)",
+                        _ => "",
+                    };
+                    let card = if card_name == pos[5] { format!("model {card_name}") } else { format!("model {card_name}, the bin of {} for this length and width,", pos[5]) };
+                    bail!("{line}: MOSFET level {level}{family} is not implemented (level 1 is): {card} cannot be used. A model that is published as Verilog-A can be compiled to OSDI and used as an N device");
+                }
+                let p = model_params(&m, scope, MOS_KEYS, &[], &card_name, &mut ctx.circuit.warnings)?;
                 anyhow::ensure!(matches!(p.get("capmod").copied().unwrap_or(0.),0. | 1.),"{line}: level 1 capmod must be 0 (Meyer) or 1 (terminal charges)");
                 anyhow::ensure!(matches!(p.get("nlev").copied().unwrap_or(3.),0.|1.|2.|3.),"{line}: MOS nlev must be 0, 1, 2 or 3");
-                let level = p.get("level").copied().unwrap_or(1.0);
-                if level != 1.0 {
-                    bail!("{line}: MOSFET level {level} is not implemented (level 1 is; see the roadmap for BSIM)");
-                }
-                let mut geom = |k: &str, d: f64| -> Result<f64> {
+                // (`.options scale`: the lengths on the line are in that unit, the areas in its square)
+                let unit = ctx.scale;
+                let mut geom = |k: &str, d: f64, power: i32| -> Result<f64> {
                     match pair(k) {
-                        Some(x) => value(&x, scope),
+                        Some(x) => Ok(value(&x, scope)? * unit.powi(power)),
                         None => Ok(d),
                     }
                 };
-                let (w, l) = (geom("w", 1e-4)?, geom("l", 1e-4)?);
-                let kind = Kind::Mosfet { d: n[0], g: n[1], s: n[2], b: n[3], model: MosModel::from_params(&p, m.kind == "nmos"), w, l, ad: geom("ad", 0.0)?, as_: geom("as", 0.0)?, pd: geom("pd", 0.0)?, ps: geom("ps", 0.0)?, m: geom("m", 1.0)? };
+                let (w, l) = (geom("w", 1e-4, 1)?, geom("l", 1e-4, 1)?);
+                let kind = Kind::Mosfet { d: n[0], g: n[1], s: n[2], b: n[3], model: MosModel::from_params(&p, m.kind == "nmos"), w, l, ad: geom("ad", 0.0, 2)?, as_: geom("as", 0.0, 2)?, pd: geom("pd", 0.0, 1)?, ps: geom("ps", 0.0, 1)?, m: geom("m", 1.0, 0)? * mult };
                 ctx.circuit.add(&name, kind);
             }
             's' => {
                 need(6)?;
                 let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
-                let m = ctx.models.get(&pos[5]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?;
+                let m = model(ctx, &pos[5], scope).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[5]))?;
                 if m.kind != "sw" && m.kind != "vswitch" {
                     bail!("{line}: model {:?} is not a switch model", pos[5]);
                 }
                 let p = model_params(&m, scope, SWITCH_KEYS, &[], &pos[5], &mut ctx.circuit.warnings)?;
-                ctx.circuit.add(&name, Kind::Switch { p: n[0], n: n[1], cp: n[2], cn: n[3], initially_on: pos.get(6).is_some_and(|s| s=="on"), model: SwitchModel::from_params(&p) });
+                let mut model = SwitchModel::from_params(&p);
+                model.ron /= mult;
+                model.roff /= mult;
+                ctx.circuit.add(&name, Kind::Switch { p: n[0], n: n[1], cp: n[2], cn: n[3], initially_on: pos.get(6).is_some_and(|s| s=="on"), model });
             }
             'x' => {
                 need(2)?;
+                asked.borrow_mut().fill(true);
                 let pos: Vec<String> = pos.into_iter().filter(|p| p != "params:").collect();
                 let sub_name = pos.last().unwrap().clone();
-                let sub = ctx.subckts.get(&sub_name).cloned().ok_or_else(|| anyhow!("{line}: subcircuit {sub_name:?} is not defined"))?;
+                let (home, sub) = ctx.find_subckt(&sub_name).ok_or_else(|| anyhow!("{line}: subcircuit {sub_name:?} is not defined"))?;
                 let actual = &pos[1..pos.len() - 1];
                 if actual.len() != sub.ports.len() {
                     bail!("{line}: subcircuit {sub_name} has {} terminals, {} given", sub.ports.len(), actual.len());
@@ -1308,11 +2220,15 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 for (formal, act) in sub.ports.iter().zip(actual) {
                     inner_map.insert(formal.clone(), node_name(ctx, act, prefix, map));
                 }
-                // parameters: instance values (evaluated here) over the defaults (evaluated inside)
-                let mut inner = Scope { params: scope.params.clone(), rng: scope.rng.take() };
+                // parameters: instance values (evaluated here) over the defaults (evaluated inside); the
+                // functions inside are those of the place the subcircuit is defined in
+                let mut inner = scope.inner();
+                inner.rng = scope.rng.take();
+                inner.funcs = ctx.blocks[home].funcs.clone();
                 let mut given = HashMap::new();
                 for (k, v) in &pairs {
-                    let mut outer = Scope { params: scope.params.clone(), rng: inner.rng.take() };
+                    let mut outer = scope.inner();
+                    outer.rng = inner.rng.take();
                     given.insert(k.clone(), value(v, &mut outer).with_context(|| line.to_string())?);
                     inner.rng = outer.rng.take();
                 }
@@ -1326,13 +2242,20 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 for (k, x) in &given {
                     inner.params.insert(k.clone(), *x);
                 }
+                // the block of this instance: what the subcircuit defines is seen inside it only, and around
+                // it stands what the block of the subcircuit's definition sees
+                if ctx.blocks[ctx.block].params.is_none() && !ctx.blocks[ctx.block].models.is_empty() {
+                    ctx.blocks[ctx.block].params = Some(scope.params.clone());
+                }
+                let block = ctx.blocks.len();
+                ctx.blocks.push(Block { outer: Some(home), ..Default::default() });
                 // nested definitions and local parameters
                 let mut body = vec![];
                 let mut i = 0;
                 while i < sub.lines.len() {
                     if sub.lines[i].starts_with(".subckt") {
                         let (n, s, next) = read_subckt(&sub.lines, i)?;
-                        ctx.subckts.insert(n, s);
+                        ctx.add_subckt(block, n, s);
                         i = next;
                     } else {
                         body.push(sub.lines[i].clone());
@@ -1341,20 +2264,39 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 }
                 // (a value given on the instance line also stands over a `.param` of that name inside the
                 // subcircuit: kits declare the parameters of a device there instead of on the `.subckt` line)
-                let body = active_lines(&body, &mut inner, &given)?;
+                block_funcs(&body, &mut inner, &mut ctx.here)?;
+                ctx.blocks[block].funcs = inner.funcs.clone();
+                let body = active_lines(&body, &mut inner, &given, &mut ctx.here).with_context(|| format!("in the subcircuit instance {name}"))?;
+                ctx.here = (line.file, line.no);
                 // the models of the block may be used above their definition
+                let around = std::mem::replace(&mut ctx.block, block);
                 for l in &body {
                     if l.starts_with(".model") {
+                        ctx.here = (l.file, l.no);
                         read_model(l, ctx)?;
                     }
                 }
+                // `m = ` on the instance line: that many instances in parallel (ngspice manual 3.2.1), unless
+                // the subcircuit has a parameter `m` of its own, which it then uses as it is written to
+                let own = sub.params.iter().any(|(k, _)| k == "m") || (given.contains_key("m") && body.iter().any(|l| l.starts_with(".param") && split_pairs(&tokens(&whole_values(l))).1.iter().any(|(k, _)| k == "m")));
+                let outer_mult = ctx.mult;
+                if let Some(m) = given.get("m").filter(|_| !own) {
+                    if m.is_nan() || *m <= 0.0 {
+                        bail!("{line}: the multiplier m of a subcircuit instance must be positive, not {m}");
+                    }
+                    ctx.mult *= m;
+                }
                 instantiate(&body, &mut inner, &format!("{name}."), &inner_map, ctx, depth + 1)?;
+                ctx.mult = outer_mult;
+                ctx.block = around;
+                ctx.blocks.truncate(block);
                 scope.rng = inner.rng.take();
             }
             'n' => {
                 need(3)?;
+                asked.borrow_mut().fill(true);
                 let model_name = pos.last().unwrap().clone();
-                let m = ctx.models.get(&model_name).cloned().ok_or_else(|| anyhow!("{line}: model {model_name:?} is not defined"))?;
+                let m = model(ctx, &model_name, scope).ok_or_else(|| anyhow!("{line}: model {model_name:?} is not defined"))?;
                 let module = ctx.osdi.get(&m.kind).cloned().ok_or_else(|| {
                     let known: Vec<&str> = ctx.osdi.keys().map(|k| k.as_str()).collect();
                     anyhow!("{line}: model {model_name:?} has the type {:?}, which is not a module of a loaded OSDI library ({}); load the library with .osdi FILE", m.kind, if known.is_empty() { "none is loaded".to_string() } else { format!("loaded: {}", known.join(", ")) })
@@ -1392,9 +2334,37 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                     }
                     inst_params.push((p.id, read(&p, v, scope).with_context(|| line.to_string())?));
                 }
+                if mult != 1.0 {
+                    // the block stands `mult` times in parallel: the multiplier of the device
+                    let p = module.param("$mfactor").ok_or_else(|| anyhow!("{line}: {} has no multiplier ($mfactor), and the subcircuit instance around it has m = {mult}", module.name()))?;
+                    match inst_params.iter_mut().find(|(id, _)| *id == p.id) {
+                        Some((_, osdi::Value::Real(x))) => *x *= mult,
+                        Some(_) => bail!("{line}: the multiplier of {} is not a number", module.name()),
+                        None => inst_params.push((p.id, osdi::Value::Real(mult))),
+                    }
+                }
                 ctx.circuit.add(&name, Kind::Osdi(osdi::Device { module, nodes, model_params, inst_params }));
             }
             other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q M S X, and N for a model of an OSDI library)"),
+        }
+        }
+        // what the line holds and the element does not take
+        for ((k, _), _) in pairs.iter().zip(asked.borrow().iter()).filter(|(_, asked)| !**asked) {
+            ctx.not_used(kind, k, &name, true);
+        }
+        for word in &ignored {
+            ctx.not_used(kind, word, &name, false);
+        }
+    }
+    ctx.take_notes(scope);
+    if depth == 0 {
+        for line in lines.iter().filter(|l| l.starts_with('.')) {
+            let toks = tokens(line);
+            if toks.first().is_some_and(|h| !early(h)) {
+                ctx.here = (line.file, line.no);
+                directive(line, &toks, scope, ctx)?;
+                ctx.take_notes(scope);
+            }
         }
     }
     Ok(())
@@ -1573,11 +2543,28 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             let (out, reference) = (ctx.circuit.find_node(&o).ok_or_else(|| anyhow!("{line}: node {o:?} does not exist"))?, ctx.circuit.find_node(&r).ok_or_else(|| anyhow!("{line}: node {r:?} does not exist"))?);
             ctx.circuit.analyses.push(Analysis::Pz { out, reference, input: t.first().cloned().ok_or_else(|| anyhow!("{line}: the input source is missing"))? });
         }
-        ".temp" => ctx.circuit.options.temp = num(1, scope)?,
+        ".temp" => {
+            let t = num(1, scope)?;
+            if t.is_nan() || t <= -273.15 {
+                bail!("{line}: the temperature {t} C is not above absolute zero (-273.15 C)");
+            }
+            ctx.circuit.options.temp = t;
+        }
         ".options" | ".option" => {
             let (pos, pairs) = split_pairs(toks);
             for (k, v) in pairs {
                 let x = value(&v, scope).unwrap_or(f64::NAN);
+                if k == "scale" {
+                    // the unit of the lengths on element lines (HSPICE, ngspice): `w=10 l=1` with scale=1u
+                    if x.is_nan() || x <= 0.0 {
+                        bail!("{line}: scale must be a positive number");
+                    }
+                    ctx.scale = x;
+                    continue;
+                }
+                if matches!(k.as_str(), "temp" | "tnom") && (x.is_nan() || x <= -273.15) {
+                    bail!("{line}: {k} = {v} is not a temperature above absolute zero (-273.15 C)");
+                }
                 let o = &mut ctx.circuit.options;
                 match k.as_str() {
                     "temp" => o.temp = x,
@@ -1600,11 +2587,11 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                             _ => bail!("{line}: solver is auto, program, general or supernodal"),
                         }
                     }
-                    _ => ctx.circuit.warnings.push(format!("option {k} is not used")),
+                    _ => ctx.warn(format!("option {k} is not used")),
                 }
             }
             for p in pos.iter().skip(1) {
-                ctx.circuit.warnings.push(format!("option {p} is not used"));
+                ctx.warn(format!("option {p} is not used"));
             }
         }
         ".ic" | ".nodeset" => {
@@ -1785,5 +2772,758 @@ R5 g 0 1k
         assert_eq!(whole_values(".param a=(b>0)*max(c,d) e = 'x(1)' f={g(2)} h=3"), ".param a={(b>0)*max(c,d)} e = 'x(1)' f={g(2)} h=3");
         // a parenthesis that closes a list is not part of a value
         assert_eq!(whole_values(".model m d (is=1e-14 n=1)"), ".model m d (is=1e-14 n=1)");
+    }
+
+    /// The operating point of a netlist: the value of one signal.
+    fn op_value(netlist: &str, signal: &str) -> f64 {
+        let (tables, _) = crate::run::simulate(netlist, &[], &ParseOptions::default()).unwrap();
+        tables[0].signal(signal).unwrap_or_else(|| panic!("no signal {signal}"))[0]
+    }
+
+    /// A folder of files for a test, removed at the end.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(tag: &str, files: &[(&str, &str)]) -> Folder {
+            let dir = std::env::temp_dir().join(format!("electronsim-parse-{tag}-{}", std::process::id()));
+            for (name, text) in files {
+                let path = dir.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            Folder(dir)
+        }
+        fn parse(&self, text: &str) -> Result<Circuit> {
+            parse_with(text, &ParseOptions { base_dir: Some(self.0.clone()), ..Default::default() })
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn names(c: &Circuit) -> Vec<&str> {
+        c.devices.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    fn resistance(c: &Circuit, name: &str) -> f64 {
+        match c.devices[c.find_device(name).unwrap()].kind {
+            Kind::Resistor { r, .. } => r,
+            _ => panic!("{name} is not a resistor"),
+        }
+    }
+
+    #[test]
+    fn an_end_line_in_an_included_file_ends_nothing() {
+        // a model file written as a whole netlist ends with .end; its lines stand in the place of the
+        // .include line (ngspice manual 2.8) and the netlist goes on
+        let f = Folder::new("end", &[("vendor.lib", ".model dvendor d (is=1e-14)\n.END\n")]);
+        let c = f.parse("an included model file that ends with .end\nV1 n 0 1\nR1 n 0 1k\n.include vendor.lib\nI1 0 a 1m\nD1 a 0 dvendor\nR2 n 0 1k\n.end\nR3 n 0 1k\n").unwrap();
+        // (R3 stands after the .end of the netlist itself: it is not read)
+        assert_eq!(names(&c), ["v1", "r1", "i1", "d1", "r2"]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        // the include first: the elements after it are in the circuit
+        let c = f.parse("t\n.include vendor.lib\nV1 n 0 1\nD1 n 0 dvendor\n").unwrap();
+        assert_eq!(names(&c), ["v1", "d1"]);
+    }
+
+    #[test]
+    fn continuation_lines_go_on_across_an_include() {
+        // the lines of an included file are put in place before continuation lines are joined: a file of
+        // `+` lines continues the statement written before the .include (HiSIM's default cards are such files)
+        let f = Folder::new("cont", &[("card.txt", "* parameters of the diode\n+ is=1e-14 n=1.5\n"), ("value.inc", "+ 600\n"), ("inst.txt", "+ tc1=0.001\n")]);
+        let c = f.parse("t\nv1 a 0 0.6\n.model dd d\n.include card.txt\n+ rs=2\nd1 a 0 dd\nR1 a 0\n.include value.inc\n.INCLUDE inst.txt\n+ tc2=1e-5\n").unwrap();
+        match &c.devices[c.find_device("d1").unwrap()].kind {
+            Kind::Diode { model, .. } => assert_eq!((model.is, model.n, model.rs), (1e-14, 1.5, 2.0)),
+            _ => panic!(),
+        }
+        assert!(matches!(c.devices[c.find_device("r1").unwrap()].kind, Kind::Resistor { r, tc1, tc2, .. } if r == 600.0 && tc1 == 1e-3 && tc2 == 1e-5));
+        // a continuation line with nothing before it is an error that says so
+        let e = f.parse("t\n.include value.inc\nR1 a 0 1k\n").unwrap_err();
+        assert!(format!("{e:#}").contains("continuation line") && format!("{e:#}").contains("value.inc, line 1"), "{e:#}");
+    }
+
+    #[test]
+    fn file_names_in_quotes_and_short_forms_of_include() {
+        let f = Folder::new("names", &[("dir with space/spaced.inc", ".param rs=800\n"), ("a b.lib", ".lib tt\n.param rt=300\n.endl\n.lib ff\n.param rt=200\n.endl\n"), ("one.inc", "R1 n 0 1k\n"), ("two.inc", "R2 n 0 2k\n"), ("three.inc", "R3 n 0 3k\n")]);
+        // a quoted name is read whole, blanks included (ngspice manual 2.8), with either kind of quote
+        for line in [".INCLUDE \"dir with space/spaced.inc\"", ".include 'dir with space/spaced.inc'"] {
+            let c = f.parse(&format!("t\n{line}\n.lib \"a b.lib\" FF\nV1 n 0 1\nR1 n 0 {{rs}}\nR2 n 0 {{rt}}\n")).unwrap();
+            assert_eq!((resistance(&c, "r1"), resistance(&c, "r2")), (800.0, 200.0));
+        }
+        // .inc, .incl and .include are one directive (ngspice and Xyce read all three)
+        let c = f.parse("t\nV1 n 0 1\n.INC one.inc\n.INCL two.inc\n.INCLUDE three.inc\n").unwrap();
+        assert_eq!(names(&c), ["v1", "r1", "r2", "r3"]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        // a file that does not exist: the message names it and the line
+        let e = f.parse("t\nV1 n 0 1\n.include nothere.inc\n").unwrap_err();
+        assert!(format!("{e:#}").contains("nothere.inc") && format!("{e:#}").contains("line 3"), "{e:#}");
+    }
+
+    #[test]
+    fn a_library_section_that_does_not_exist_is_an_error() {
+        let f = Folder::new("lib", &[("corners.lib", ".lib tt\n.param rd=400\n.endl\n.lib ff\n.param rd=350\n.endl tt\n.lib common\n.param rc=1\n.endl\n")]);
+        let net = |section: &str| format!("t\n.param rd=400\n.lib corners.lib {section}\nI1 0 n4 1m\nR4 n4 0 {{rd}}\n");
+        assert_eq!(resistance(&f.parse(&net("ff")).unwrap(), "r4"), 350.0);
+        assert_eq!(resistance(&f.parse(&net("TT")).unwrap(), "r4"), 400.0);
+        // ngspice stops with "section definition fff not found"; the defaults of the netlist are not a corner
+        let e = format!("{:#}", f.parse(&net("fff")).unwrap_err());
+        assert!(e.contains("corners.lib") && e.contains("no section \"fff\"") && e.contains("tt, ff, common") && e.contains("line 3"), "{e}");
+    }
+
+    #[test]
+    fn comments_and_continuations() {
+        // ngspice manual 2.4.4: a comment at the end of a line begins with `;`, `$ ` or `//` (and ngspice
+        // accepts the single `$`); 2.4.5: a line that ends with two backslashes goes on in the next one
+        let value = |line: &str| -> f64 {
+            let c = parse(&format!("t\n{line}\nR1 n 0 1k\n")).unwrap_or_else(|e| panic!("{line}: {e:#}"));
+            assert!(c.warnings.is_empty(), "{line}: {:?}", c.warnings);
+            match &c.devices[c.find_device("v1").unwrap()].kind {
+                Kind::Vsource { src, .. } => src.dc,
+                _ => panic!(),
+            }
+        };
+        assert_eq!(value("V1 n 0 3.3 // comment"), 3.3);
+        assert_eq!(value("V1 n 0 4.4 $comment"), 4.4);
+        assert_eq!(value("V1 n 0 1.4\t$ comment"), 1.4);
+        assert_eq!(value("V1 n 0 1.2 $"), 1.2);
+        assert_eq!(value("V1 n 0 2.2 ; comment"), 2.2);
+        assert_eq!(value("V1 n 0 \\\\\n4.5"), 4.5);
+        assert_eq!(value("V1 n 0 '1 + \\\\\n2'"), 3.0);
+        assert_eq!(value("V1 n 0\n* a comment line between\n+ 5.5 $ and one at the end"), 5.5);
+        // HSPICE: `$` in the first column is a comment line, and `$` directly after a number a comment
+        assert_eq!(value("$ V1 n 0 9\nV1 n 0 7"), 7.0);
+        assert_eq!(value("V1 n 0 1k$comment"), 1e3);
+        assert_eq!(value(".PARAM pa=1w$comment\nV1 n 0 'pa*2'"), 2.0);
+        // the annotations a layout extractor writes after an element: comments, not parameters
+        let c = parse("t\nV1 a 0 1\nr1 a 0 10.3626 $w=1.39091e-08 $l=4.95e-08 $layer=M1 $X=0.027\n+ $Y=0.234 $X2=0.027\nd1 a 0 dm area=2 $X=0.071 $Y=0.027\n.model dm d is=1e-14 $is=1e-10\n").unwrap();
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert_eq!(resistance(&c, "r1"), 10.3626);
+        assert!(matches!(&c.devices[2].kind, Kind::Diode { model, area, .. } if model.is == 1e-14 && *area == 2.0));
+        // a `$` inside a name is part of the name
+        let c = parse("t\nV1 a$1 0 1\nR1 a$1 0 1k\n").unwrap();
+        assert_eq!(c.nodes, ["0", "a$1"]);
+    }
+
+    #[test]
+    fn messages_name_the_line_and_the_file() {
+        let f = Folder::new("where", &[("sub.inc", "* a comment\n\nR9 a 0 {nosuch}\n")]);
+        let e = format!("{:#}", f.parse("t\nV1 a 0 1\n\n* comment\nR1 a 0 0\n").unwrap_err());
+        assert!(e.starts_with("line 5: r1 a 0 0:"), "{e}");
+        let e = format!("{:#}", f.parse("t\nV1 a 0 1\n.include sub.inc\n").unwrap_err());
+        assert!(e.contains("sub.inc, line 3: r9 a 0 {nosuch}") && e.contains("nosuch"), "{e}");
+        // text that was given a title by the caller counts its own lines
+        let e = format!("{:#}", parse_with("* added\nV1 a 0 1\nR1 a 0 0\n", &ParseOptions { added_title: true, ..Default::default() }).unwrap_err());
+        assert!(e.starts_with("line 2: r1 a 0 0:"), "{e}");
+    }
+
+    #[test]
+    fn a_multiplier_on_a_subcircuit_instance() {
+        // ngspice manual 3.2.1: `m` on an X line is that many instances in parallel; the elements inside get
+        // the multiplier, times their own, and nested instances multiply
+        let c = parse(
+            "m on a subcircuit instance
+.subckt cell a k
+R1 a k 1k
+C1 a k 1p m=2
+L1 a k 1m
+I1 a k 1m
+G1 a k a k 1m
+D1 a k dm 2
+M1 a a k k nm w=1u l=1u m=3
+S1 a k a k sw1
+T1 a k a k z0=50 td=1n
+.ends
+.subckt outer a k
+X1 a k cell m=2
+.ends
+.subckt own a k params: m=1
+R1 a k {1k/m}
+.ends
+.model dm d is=1e-14
+.model nm nmos vto=0.5
+.model sw1 sw ron=10 roff=1e6
+.param mm = 2
+I1 0 m1 1m
+X1 m1 0 cell
+X2 m1 0 cell m=4
+X3 m1 0 cell m={mm*5}
+X4 m1 0 outer m=5
+X5 m1 0 own m=4
+",
+        )
+        .unwrap();
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        let kind = |name: &str| &c.devices[c.find_device(name).unwrap()].kind;
+        for (x, m) in [("x1", 1.0), ("x2", 4.0), ("x3", 10.0), ("x4.x1", 10.0)] {
+            let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs();
+            assert!(close(resistance(&c, &format!("{x}.r1")), 1e3 / m), "{x}");
+            assert!(matches!(kind(&format!("{x}.c1")), Kind::Capacitor { c, .. } if close(*c, 2e-12 * m)), "{x}");
+            assert!(matches!(kind(&format!("{x}.l1")), Kind::Inductor { l, .. } if close(*l, 1e-3 / m)), "{x}");
+            assert!(matches!(kind(&format!("{x}.i1")), Kind::Isource { src, .. } if close(src.dc, 1e-3 * m)), "{x}");
+            assert!(matches!(kind(&format!("{x}.g1")), Kind::Vccs { gm, .. } if close(*gm, 1e-3 * m)), "{x}");
+            assert!(matches!(kind(&format!("{x}.d1")), Kind::Diode { area, .. } if close(*area, 2.0 * m)), "{x}");
+            assert!(matches!(kind(&format!("{x}.m1")), Kind::Mosfet { m: mm, .. } if close(*mm, 3.0 * m)), "{x}");
+            assert!(matches!(kind(&format!("{x}.s1")), Kind::Switch { model, .. } if close(model.ron, 10.0 / m) && close(model.roff, 1e6 / m)), "{x}");
+            assert!(matches!(kind(&format!("{x}.t1")), Kind::Tline { z0, td, .. } if close(*z0, 50.0 / m) && *td == 1e-9), "{x}");
+        }
+        // a subcircuit with a parameter `m` of its own uses it as it is written to: no second multiplication
+        assert_eq!(resistance(&c, "x5.r1"), 250.0);
+        // `m` on a current source
+        let c = parse("t\nI1 0 a 2m m=3\nI2 0 a pulse(0 1m 0 1n 1n 1u 2u) m=2\nR1 a 0 1k\n").unwrap();
+        assert!(matches!(&c.devices[0].kind, Kind::Isource { src, .. } if (src.dc - 6e-3).abs() < 1e-18));
+        assert!(matches!(&c.devices[1].kind, Kind::Isource { src, .. } if matches!(src.wave, Some(Waveform::Pulse { v2, .. }) if (v2 - 2e-3).abs() < 1e-18)));
+    }
+
+    #[test]
+    fn a_multiplied_instance_equals_that_many_instances_in_parallel() {
+        // a cell with an internal node, a diode, a current-controlled source on its own sense source, one on
+        // a sense source outside, and sources by formula: `m=3` against three instances side by side
+        let cell = ".subckt cell a k
+R1 a mid 1k
+Vs mid n2 0
+D1 n2 k dm
+F1 a k Vs 0.5
+F2 a k Vtop 2
+H1 h k Vs 100
+Rh h k 1k
+G1 a k mid k 2m
+B1 a k I = 1m*tanh(v(a, k))
+E1 e k a k 2
+Re e k 500
+.ends
+.model dm d is=1e-12 n=1.5
+Vtop t 0 1
+Rtop t 0 1k
+.options reltol=1e-10 vntol=1e-12 abstol=1e-15
+";
+        let one = op_value(&format!("m\n{cell}I1 0 a 30m\nX1 a 0 cell m=3\n"), "v(a)");
+        let three = op_value(&format!("m\n{cell}I1 0 a 30m\nXa a 0 cell\nXb a 0 cell\nXc a 0 cell\n"), "v(a)");
+        assert!(one > 0.1 && (one - three).abs() < 1e-9 * three.abs(), "{one} {three}");
+        // what cannot be multiplied is refused with the reason
+        let e = parse("m\n.subckt cell a k\nVs a mid 0\nR1 mid k 1k\nB1 a k I = 2*i(vs)\n.ends\nI1 0 a 1m\nX1 a 0 cell m=2\n").unwrap_err();
+        assert!(format!("{e:#}").contains("i(x1.vs)") && format!("{e:#}").contains("m = 2"), "{e:#}");
+    }
+
+    #[test]
+    fn definitions_inside_a_subcircuit_are_local() {
+        // ngspice manual 2.6.1: "any device models or subcircuit definitions included as part of a
+        // subcircuit definition are strictly local"
+        let c = parse(
+            "scope
+Vc ctl 0 5
+.model swx sw (ron=100 roff=1e9 vt=0.5)
+.subckt s a k c
+S1 a k c 0 swx
+.model swx sw (ron=700 roff=1e9 vt=0.5)
+.ends
+S1 a1 0 ctl 0 swx
+X2 a2 0 ctl s
+S3 a3 0 ctl 0 swx
+.subckt child p n
+R1 p n 100
+.ends
+.subckt par p n
+.subckt child p n
+R1 p n 700
+.ends
+X1 p n child
+.ends
+X4 b1 0 child
+X5 b2 0 par
+X6 b3 0 child
+.param ronx = 100
+.model swg sw (ron={ronx} roff=1e9 vt=0.5)
+.subckt t a k c
+.param ronx = 700
+S1 a k c 0 swg
+.ends
+S7 c1 0 ctl 0 swg
+X8 c2 0 ctl t
+.subckt deep a k c
+S1 a k c 0 swx
+X1 a k c s
+S2 a k c 0 swx
+.model swx sw (ron=300 roff=1e9 vt=0.5)
+.ends
+X9 d1 0 ctl deep
+S10 d2 0 ctl 0 swx
+",
+        )
+        .unwrap();
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        let ron = |name: &str| match &c.devices[c.find_device(name).unwrap()].kind {
+            Kind::Switch { model, .. } => model.ron,
+            _ => panic!(),
+        };
+        // the model of the netlist before and after an instance of a subcircuit with its own model of that name
+        assert_eq!((ron("s1"), ron("x2.s1"), ron("s3")), (100.0, 700.0, 100.0));
+        // the same for a subcircuit defined inside another one
+        assert_eq!((resistance(&c, "x4.r1"), resistance(&c, "x5.x1.r1"), resistance(&c, "x6.r1")), (100.0, 700.0, 100.0));
+        // the expression of a model is evaluated where the model is defined
+        assert_eq!((ron("s7"), ron("x8.s1")), (100.0, 100.0));
+        // inside a subcircuit: its model, an inner subcircuit's own, its model again; then the netlist's
+        assert_eq!((ron("x9.s1"), ron("x9.x1.s1"), ron("x9.s2"), ron("s10")), (300.0, 700.0, 300.0, 100.0));
+        // a model of a subcircuit is not known outside it
+        let e = parse("t\n.subckt s a k\nD1 a k dloc\n.model dloc d\n.ends\nX1 a 0 s\nD2 a 0 dloc\nV1 a 0 1\n").unwrap_err();
+        assert!(format!("{e:#}").contains("model \"dloc\" is not defined"), "{e:#}");
+    }
+
+    #[test]
+    fn functions_in_values_and_parameters() {
+        // ngspice 45.2 (`ngspice -b`, `print v(f1) v(f2) v(f3) v(f4) v(f5)` after `op`): 0.5, 0.75, 0.42, 0.3, 0.4
+        let net = "functions\n.param rbase = 1k\n.func twice(x) = {2*x}\n.func par(x,y) = {x*y/(x+y)}\n.param viaf = {twice(210)}\n\
+                   I1 0 f1 1m\nR1 f1 0 {twice(rbase)/4}\nI2 0 f2 1m\nR2 f2 0 {par(1k, 3k)}\nI3 0 f3 1m\nR3 f3 0 {viaf}\n\
+                   .subckt loc p n\n.func f(x) = {3*x}\nR1 p n {f(100)}\n.ends\nI4 0 f4 1m\nX4 f4 0 loc\n\
+                   Va a 0 0.2\nB5 f5 0 v = twice(v(a))\nR5 f5 0 1k\n";
+        for (signal, v) in [("v(f1)", 0.5), ("v(f2)", 0.75), ("v(f3)", 0.42), ("v(f4)", 0.3), ("v(f5)", 0.4)] {
+            assert!((op_value(net, signal) - v).abs() < 1e-9, "{signal}");
+        }
+        // the three ways of writing the body
+        for body in ["= {2*x}", "= 2*x", "{2*x}", "= '2*x'"] {
+            let c = parse(&format!("t\n.func twice(x) {body}\nI1 0 a 1\nR1 a 0 {{twice(21)}}\n")).unwrap();
+            assert_eq!(resistance(&c, "r1"), 42.0, "{body}");
+        }
+        // a function of a subcircuit is not known outside it
+        let e = parse("t\n.subckt loc p n\n.func f(x) = {3*x}\nR1 p n {f(100)}\n.ends\nX1 a 0 loc\nI1 0 a 1\nR2 a 0 {f(1)}\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 8:") && e.contains("unknown function f()"), "{e}");
+        // HSPICE user guide, "Using Algebraic Expressions / user-defined functions":
+        // .PARAM f(a,b)=POW(a,2)+a*b g(d)=SQRT(d); f(10,20) + g(9) = 100 + 200 + 3
+        let c = parse("t\n.PARAM f(a,b)=POW(a,2)+a*b g(d)=SQRT(d) k=2\nI1 0 b 1\nRx b 0 'f(10,20)+g(9)'\nRy b 0 'k*g(16)'\n").unwrap();
+        assert_eq!(resistance(&c, "rx"), 303.0);
+        assert_eq!(resistance(&c, "ry"), 8.0);
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_number_is_refused() {
+        for (line, what) in [("R1 b 0 'sqrt(-4)'", "sqrt(-4) gives NaN"), ("R1 b 0 {log(-10)}", "log(-10) gives NaN"), ("R1 b 0 '1/(2-2)'", "the division 1 / 0 gives inf"), ("C1 b 0 {acosh(0.5)}", "acosh(0.5) gives NaN")] {
+            let e = parse(&format!("t\nI1 0 b 1\n{line}\n")).unwrap_err().to_string();
+            assert!(e.starts_with("line 3: ") && e.contains(&line.to_ascii_lowercase()) && e.ends_with(what), "{e}");
+        }
+        let e = parse("t\n.param q='sqrt(-4)'\nV1 b 0 q\nR1 b 0 1k\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 3: ") && e.ends_with("the parameter q is NaN"), "{e}");
+        // a parameter without a value that nothing uses does no harm (ngspice 45.2 runs such a netlist)
+        assert!(parse("t\n.param unused='sqrt(-4)'\nV1 b 0 1\nR1 b 0 1k\n").is_ok());
+        // ngspice 45.2: pwr(-8, 1) is 8 in a value or a parameter (|x| ** y) and -8 in the formula of a B source
+        // (the power of the magnitude with the sign of x: `B1 c 0 v=100+pwr(v(a),1)` gives 92)
+        let c = parse("t\n.param m8=-8\nI1 0 b 1\nR1 b 0 '100+pwr(m8,1)'\n").unwrap();
+        assert_eq!(resistance(&c, "r1"), 108.0);
+        assert!((op_value("t\nV1 a 0 -8\nB1 c 0 v=100+pwr(v(a),1)\nR1 c 0 1k\n", "v(c)") - 92.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_error_of_a_parameter_is_reported_at_that_parameter() {
+        let msg = |net: &str| parse(net).unwrap_err().to_string();
+        // a parameter whose expression does not parse, used by another one, in either order
+        let e = msg("t\n.param ns=1\n.param bad='gauss(1, 0.1  ns)'\n.param user=bad*2\nV1 1 0 {user}\nR1 1 0 1k\n");
+        assert!(e.starts_with("line 3: .param bad: expected \",\""), "{e}");
+        let e = msg("t\n.param ns=1\n.param user=bad*2\n.param bad='gauss(1, 0.1  ns)'\nV1 1 0 {user}\nR1 1 0 1k\n");
+        assert!(e.starts_with("line 4: .param bad: expected \",\""), "{e}");
+        let e = msg("t\n.param bad='(1+'\n.param user=bad*2\nV1 1 0 1\nR1 1 0 1k\n");
+        assert!(e.starts_with("line 2: .param bad: unexpected end of expression"), "{e}");
+        // a name that nothing defines: the parameter that uses it, not one that waits for that parameter
+        let e = msg("t\n.param a=b+1\n.param b=nosuch*2\nV1 1 0 {a}\nR1 1 0 1k\n");
+        assert!(e.starts_with("line 3: .param b: unknown parameter \"nosuch\""), "{e}");
+        // parameters defined by each other
+        let e = msg("t\n.param a=b+1\n.param b=c*2\n.param c=a\nV1 1 0 {a}\nR1 1 0 1k\n");
+        assert!(e.starts_with("line 2: .param a: a circular definition, the parameters are defined by each other (a needs b needs c needs a)"), "{e}");
+        // in an included file
+        let f = Folder::new("param-error", &[("p.inc", "* parameters\n.param ok=1\n.param bad='2*(ok'\n")]);
+        let e = f.parse("t\n.include p.inc\nV1 1 0 {ok}\nR1 1 0 1k\n").unwrap_err().to_string();
+        assert!(e.contains("p.inc, line 3: .param bad: expected \")\""), "{e}");
+    }
+
+    #[test]
+    fn a_netlist_in_the_language_of_spectre_is_named_as_such() {
+        // Spectre user guide, "Spectre netlists": `simulator lang=`, `parameters`, instances `name (nodes) master`,
+        // analyses `name kind ...`. None is SPICE; the message says which language it is
+        let divider = "V1 in 0 1\nR1 in out 1k\nR2 out 0 3k\n";
+        for (line, shown) in [
+            ("simulator lang=spectre", "the Spectre netlist language is not read"),
+            ("parameters rpar=3k", "the statement `parameters`"),
+            ("R3 (out 0) resistor r=3k", "the master `resistor`"),
+            ("opPoint dc", "the statement `dc`, named oppoint"),
+            ("ac1 ac start=1k stop=1G dec=10", "the statement `ac`, named ac1"),
+            ("tran1 tran stop=10n", "the statement `tran`, named tran1"),
+            ("subckt half (a b)", "the statement `subckt`"),
+            ("model dd diode is=1e-14", "the statement `model`"),
+            ("include \"mylib.scs\" section=tt", "the statement `include`"),
+            ("global 0 vdd", "the statement `global`"),
+        ] {
+            let e = parse(&format!("t\n{line}\n{divider}")).err().unwrap_or_else(|| panic!("{line} was read")).to_string();
+            assert!(e.starts_with("line 2: ") && e.contains("Spectre netlist language") && e.contains(shown), "{line}: {e}");
+        }
+        // `simulator lang=spice` heads the SPICE part of such a file: the lines after it are read; a line
+        // that starts with // is a comment there and in ngspice
+        let c = parse(&format!("t\n// a comment line\nsimulator lang=spice\n{divider}")).unwrap();
+        assert_eq!((c.devices.len(), c.warnings.len()), (3, 0));
+        // a SPICE line that fails for its own reason and is not of that form keeps its message
+        let e = parse("t\nV1 in 0 1\nR1 in out\n").unwrap_err().to_string();
+        assert!(!e.contains("Spectre"), "{e}");
+        // a source named like a statement of Spectre is a source
+        assert!((op_value("t\nIc 0 c 1m\nR1 c 0 1k\n", "v(c)") - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_temperature_at_or_below_absolute_zero_is_refused() {
+        // 0 K is -273.15 C; `.temp -300` is a typing error
+        for net in ["t\nI1 0 a 1m\nR1 a 0 1k tc1=1e-3\n.temp -300\n", "t\nI1 0 a 1m\nR1 a 0 1k\n.temp -273.15\n", "t\nI1 0 a 1m\nR1 a 0 1k\n.options temp=-280\n", "t\nI1 0 a 1m\nR1 a 0 1k\n.options tnom=-273.15\n"] {
+            let e = parse(net).unwrap_err().to_string();
+            assert!(e.starts_with("line 4: ") && e.contains("absolute zero (-273.15 C)"), "{e}");
+        }
+        assert_eq!(parse("t\nI1 0 a 1m\nR1 a 0 1k\n.temp -272.15\n").unwrap().options.temp, -272.15);
+    }
+
+    #[test]
+    fn formulas_of_behavioural_sources_as_ngspice_evaluates_them() {
+        // ngspice 45.2 (`ngspice -b`, `op`, `print v(n)`) at 127 C with Vin = 1.975 V, Vm = -1.975 V, Vz = 0 V.
+        // Its manual: 5.1.4, pwl has "no limits outside of the tabulated x values"; 5.1.1, pwr(x, y) is
+        // -pow(-x, y) for x < 0, u(0) is 0.5, u2 is x between 0 and 1; 5.1, tc1 and tc2 scale the value
+        let head = "t\nVin in 0 1.975\nVm m 0 -1.975\nVz z 0 0\nR1 n 0 1k\n.options temp=127\n";
+        for (formula, ngspice) in [
+            ("pwl(v(in), -1,-1, 0,0, 0.5,1, 1,3)", 6.9),
+            ("pwl(v(m), -1,-1, 0,0, 0.5,1, 1,3)", -1.975),
+            ("pwl(v(in)/4, -1,-1, 0,0, 0.5,1, 1,3)", 0.9875),
+            ("pwr(v(m), 1.5)", -2.77556),
+            ("pwr(v(in), 1.5)", 2.77556),
+            ("u2(v(in)) + 10*u2(v(m)) + 100*u2(v(in)/4)", 50.375),
+            ("asinh(v(in)) + atanh(v(in)/3) + acosh(2 + v(in)*v(in))", 4.683212),
+            ("u(v(z)) + 10*u(v(in)) + 100*u(v(m))", 10.5),
+            ("v(in) tc1=0.01 tc2=1e-4", 5.925),
+            ("v(in) tc2=1e-4", 3.95),
+        ] {
+            let v = op_value(&format!("{head}B1 n 0 v = {formula}\n"), "v(n)");
+            assert!((v - ngspice).abs() <= 5e-6 * ngspice.abs(), "{formula}: {v}, ngspice {ngspice}");
+        }
+        // `table` keeps its end values outside its points (the TABLE of PSpice and of an E source)
+        assert_eq!(op_value(&format!("{head}B1 n 0 v = table(v(in), -1,-1, 0,0, 0.5,1, 1,3)\n"), "v(n)"), 3.0);
+        // the frequency of an AC analysis is not given to a formula: a warning says so
+        let c = parse(&format!("{head}B1 n 0 v = v(in)*hertz/1k\n")).unwrap();
+        assert!(c.warnings.len() == 1 && c.warnings[0].starts_with("line 7: hertz is read as 0 in a formula"), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn a_capacitor_given_by_its_charge() {
+        // ngspice manual 3.3.9: `Cxxx n+ n- q = 'expression'`. With q = C v it is the capacitor C: 1 kOhm and
+        // 1 uF charge to 1 - exp(-t / 1 ms) of a 1 V step
+        let net = |c: &str| format!("t\nV1 in 0 pulse(0 1 0 1n 1n 1 2)\nR1 in x 1k\n{c}\n.tran 10u 3m\n");
+        let at = [0.5e-3, 1e-3, 2e-3];
+        let v = tran_values(&net("C1 x 0 q='1u*v(x)'"), "v(x)", &at);
+        for (v, t) in v.iter().zip(at) {
+            assert!((v - (1.0 - (-t / 1e-3f64).exp())).abs() < 2e-3, "{v} at {t}");
+        }
+        // two in parallel by `m`
+        let v2 = tran_values(&net("C1 x 0 q='0.5u*v(x)' m=2"), "v(x)", &at);
+        assert!(v.iter().zip(&v2).all(|(a, b)| (a - b).abs() < 1e-9), "{v:?} {v2:?}");
+        // a capacitance or an inductance that depends on the circuit is not read, and the message says what to write
+        let e = parse("t\nV1 in 0 1\nR1 in x 1k\nC1 x 0 C='1n*(1 + v(x)*v(x))'\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 4: ") && e.contains("a capacitance that is a formula of voltages or currents is not read; give the charge instead") && e.contains("c1 x 0 q = '...'"), "{e}");
+        let e = parse("t\nVs in 0 1\nL1 in x L='1m*(1 + i(Vs)*i(Vs))'\nR1 x 0 1k\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 3: ") && e.contains("an inductance that is a formula of voltages or currents is not read"), "{e}");
+    }
+
+    #[test]
+    fn directives_written_in_full_or_short() {
+        // ngspice 45.2 reads .parameter as .param and .opt, .opts and .optio as .options
+        for word in [".param", ".parameter", ".parameters", ".PARAMETER"] {
+            let c = parse(&format!("t\n{word} rr=2k\nV1 1 0 1\nR1 1 0 {{rr}}\n")).unwrap();
+            assert_eq!(resistance(&c, "r1"), 2e3, "{word}");
+            assert!(c.warnings.is_empty(), "{word}: {:?}", c.warnings);
+        }
+        for word in [".options", ".option", ".opt", ".opts", ".optio", ".OPT"] {
+            let c = parse(&format!("t\nV1 1 0 1\nR1 1 0 1k\n{word} temp=127 reltol=0.003\n")).unwrap();
+            assert_eq!((c.options.temp, c.options.reltol), (127.0, 0.003), "{word}");
+            assert!(c.warnings.is_empty(), "{word}: {:?}", c.warnings);
+        }
+    }
+
+    #[test]
+    fn numbers_that_dialects_read_differently_give_a_warning() {
+        // HSPICE user guide, scale factors: X is 1e6, "20amps" is 20 A; ngspice 45.2 reads 1.5 and 20e-18
+        let c = parse("t\nI1 0 b 1\nRx b 0 1.5X\nRy b 0 2x\nRz b 0 '10+20amps'\nRm b 0 1.5meg\n").unwrap();
+        assert_eq!((resistance(&c, "rx"), resistance(&c, "ry"), resistance(&c, "rz"), resistance(&c, "rm")), (1.5e6, 2e6, 30.0, 1.5e6));
+        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        assert!(c.warnings[0].starts_with("line 3: 1.5x is read as 1500000: the letter x is mega, as in HSPICE"), "{:?}", c.warnings);
+        assert!(c.warnings[1].starts_with("line 5: 20amps is read as 20: "), "{:?}", c.warnings);
+        // in a parameter line
+        let c = parse("t\n.param big=3x\nI1 0 b 1\nRx b 0 big\n").unwrap();
+        assert!(c.warnings[0].starts_with("line 2: 3x is read as 3000000"), "{:?}", c.warnings);
+        // the D exponent and the micro sign
+        let c = parse("t\nI1 0 b 1\nRa b 0 1d3\nRb b 0 2.5D-1\nRc b 0 1.5\u{b5}\n").unwrap();
+        assert_eq!((resistance(&c, "ra"), resistance(&c, "rb")), (1000.0, 0.25));
+        assert!((resistance(&c, "rc") - 1.5e-6).abs() < 1e-20 && c.warnings.is_empty());
+        // `5A` is 5e-18 in ngspice 45.2 (`I1 0 b 5A` into 1 ohm: v(b) = 5e-18) and 5 A in Xyce: read as ngspice, with a warning
+        let c = parse("t\nI1 0 b pulse(1A 5A 1 1 1 1 9)\nR1 b 0 1\n").unwrap();
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        assert!(c.warnings[0].starts_with("line 2: 1a is read as 1e-18: the letter a is atto, as in ngspice and HSPICE (Xyce takes it for the unit ampere and reads 1)"), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn powers_in_formulas_go_from_the_left() {
+        // ngspice 45.2: 64 for each (its manual, 2.11.5: equal precedence is evaluated from the left)
+        for net in ["t\nB1 n 0 V=2**3**2\nR1 n 0 1k\n", "t\nB1 n 0 V=2^3^2\nR1 n 0 1k\n", "t\nVa a 0 2\nB1 n 0 V=v(a)**3**2\nR1 n 0 1k\n", "t\nV1 n 0 {2**3**2}\nR1 n 0 1k\n", "t\n.param p=2**3**2\nV1 n 0 p\nR1 n 0 1k\n"] {
+            assert!((op_value(net, "v(n)") - 64.0).abs() < 1e-9, "{net}");
+        }
+        // the integer division and the rounding of ngspice in a formula: 7 \ 2 = 3, nint(3.5) = 4
+        assert!((op_value("t\nVa a 0 7\nB1 n 0 V=v(a)\\2 + nint(v(a)/2)\nR1 n 0 1k\n", "v(n)") - 7.0).abs() < 1e-9);
+    }
+
+    /// The source `name` of a netlist, in a transient analysis with the print step and the end `tran`.
+    fn source(c: &Circuit, name: &str, tran: (f64, f64)) -> Source {
+        match &c.devices[c.find_device(name).unwrap()].kind {
+            Kind::Vsource { src, .. } | Kind::Isource { src, .. } => Source { tran: Some(tran), ..src.clone() },
+            _ => panic!("{name} is not a source"),
+        }
+    }
+
+    /// The transient analysis of a netlist: the value of one signal at the times `at` (linear interpolation).
+    fn tran_values(netlist: &str, signal: &str, at: &[f64]) -> Vec<f64> {
+        let (tables, _) = crate::run::simulate(netlist, &[], &ParseOptions::default()).unwrap();
+        let (t, v) = (&tables[0].sweep, tables[0].signal(signal).unwrap());
+        at.iter()
+            .map(|x| {
+                let k = t.partition_point(|y| y < x).clamp(1, t.len() - 1);
+                v[k - 1] + (v[k] - v[k - 1]) * (x - t[k - 1]) / (t[k] - t[k - 1])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn waveform_parameters_left_out_take_the_defaults_of_spice() {
+        // ngspice manual 4.1: a parameter that is left out or zero takes its default, TR = TF = TSTEP,
+        // PW = PER = TSTOP, FREQ = 1/TSTOP, TAU1 = TAU2 = TSTEP, TD2 = TD1 + TSTEP. The numbers are those of
+        // ngspice 45.2 for `.tran 10u 4m 0 0.5u` (`meas tran x find v(n) at=T`).
+        let c = parse("t\nV7 g 0 pulse(0 1 1m 0 0 1m 2m)\nV8 h 0 sin(0 1)\nV9 i 0 exp(0 1 1m)\nV10 j 0 pulse(0 1)\nRg g 0 1k\nRh h 0 1k\nRi i 0 1k\nRj j 0 1k\n").unwrap();
+        let tran = (10e-6, 4e-3);
+        let at = |name: &str, t: f64| source(&c, name, tran).at(t);
+        for (t, v) in [(0.93e-3, 0.0), (1.005e-3, 0.5), (1.02e-3, 1.0), (2.25e-3, 0.0), (3.1e-3, 1.0)] {
+            assert!((at("v7", t) - v).abs() < 1e-9, "pulse with zero edges at {t}");
+        }
+        for (t, v) in [(0.3e-3, 4.539905e-1), (0.93e-3, 9.939609e-1), (2.25e-3, -3.826834e-1), (3.7e-3, -4.539905e-1)] {
+            assert!((at("v8", t) - v).abs() < 1e-6, "sin(0 1) at {t}");
+        }
+        // (equation 4.2 of the manual with TAU1 = TAU2 = 10 us and TD2 = 1.01 ms; ngspice, which interpolates
+        // between its time points, gives 0.3932798 and 0.2326168)
+        for (t, v, ngspice) in [(0.93e-3, 0.0, 0.0), (1.005e-3, 1.0 - (-0.5f64).exp(), 3.932798e-1), (1.02e-3, (-1f64).exp() - (-2f64).exp(), 2.326168e-1), (1.3e-3, 0.0, 0.0)] {
+            assert!((at("v9", t) - v).abs() < 1e-9 && (at("v9", t) - ngspice).abs() < 3e-4, "exp(0 1 1m) at {t}: {}", at("v9", t));
+        }
+        for (t, v) in [(5e-6, 0.5), (0.3e-3, 1.0), (3.7e-3, 1.0)] {
+            assert!((at("v10", t) - v).abs() < 1e-9, "pulse(0 1) at {t}");
+        }
+        // the transient analysis itself: ngspice 45.2 with `.tran 0.1n 3n` gives 0.2, 0.5 and 0.8 V
+        let v = tran_values("t\nV1 in 0 pulse(0 1 1n 0 0 5n 10n)\nR1 in 0 1k\n.tran 0.1n 3n\n", "v(in)", &[1.02e-9, 1.05e-9, 1.08e-9, 2e-9]);
+        for (got, want) in v.iter().zip([0.2, 0.5, 0.8, 1.0]) {
+            assert!((got - want).abs() < 1e-9, "{v:?}");
+        }
+        // an edge that is written is kept as it is written, however short
+        let c = parse("t\nV1 a 0 pulse(0 1 0 1e-18 1e-18 1 2)\nR1 a 0 1\n").unwrap();
+        assert!((source(&c, "v1", (1e-16, 1e-14)).at(0.5e-18) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pulse_count_and_the_other_waveforms() {
+        // ngspice 45.2, `.tran 10u 4m 0 0.5u` and `meas tran x find v(n) at=T` (manual 4.1.1, 4.1.4 to 4.1.6)
+        let c = parse("t\nV1 a 0 sffm(0.2 1 500 4 5k 0.5m 45 30)\nV2 b 0 am(0.1 1 0.5 500 5k 0.5m 45 30)\n\
+                       V3 c 0 pwl(0 0 0.2m 1 0.5m 1 0.6m 0) r=0\nV4 d 0 pwl(0 0 0.2m 1 0.5m 1 0.6m 0 0.8m 1) r=0.2m\n\
+                       V5 e 0 pwl(0 0 0.2m 1 0.5m 1 0.6m 0) td=1m\nV6 f 0 pulse(0 1 0 0.1m 0.1m 0.3m 1m 2)\n\
+                       I7 0 g PWL 0 0 1m 2m R\nV8 h 0 PL 0 0 5V 5NS\nV9 i 0 PU 0 1 1n 1n 1n 5n 20n\n\
+                       Ra a 0 1k\nRb b 0 1k\nRc c 0 1k\nRd d 0 1k\nRe e 0 1k\nRf f 0 1k\nRg g 0 1k\nRh h 0 1k\nRi i 0 1k\n").unwrap();
+        let at = |name: &str, t: f64| source(&c, name, (10e-6, 4e-3)).at(t);
+        let check = |name: &str, tol: f64, points: &[(f64, f64)]| {
+            for (t, v) in points {
+                assert!((at(name, *t) - v).abs() < tol, "{name} at {t}: {} for {v}", at(name, *t));
+            }
+        };
+        // (ngspice interpolates between its time points: three digits for the two carriers)
+        check("v1", 1e-3, &[(0.3e-3, 0.0), (0.62e-3, 1.193855), (0.7e-3, -0.7717686), (1.3e-3, 0.09803976), (3.1e-3, 0.9187614)]);
+        check("v2", 1e-3, &[(0.3e-3, 0.0), (0.62e-3, -1.232710), (0.93e-3, 1.514329), (2.25e-3, -0.7659972), (3.7e-3, 0.3530698)]);
+        check("v3", 1e-9, &[(0.3e-3, 1.0), (0.62e-3, 0.1), (0.7e-3, 0.5), (1.3e-3, 0.5), (3.1e-3, 0.5)]);
+        check("v4", 1e-9, &[(0.62e-3, 0.1), (0.93e-3, 1.0), (1.3e-3, 0.5), (1.55e-3, 1.0), (3.7e-3, 0.5)]);
+        check("v5", 1e-9, &[(0.93e-3, 0.0), (1.005e-3, 0.025), (1.02e-3, 0.1), (1.3e-3, 1.0), (1.55e-3, 0.5), (2.25e-3, 0.0)]);
+        check("v6", 1e-9, &[(0.3e-3, 1.0), (0.62e-3, 0.0), (1.005e-3, 0.05), (1.02e-3, 0.2), (1.3e-3, 1.0), (2.25e-3, 0.0), (3.1e-3, 0.0)]);
+        // HSPICE: R without a value repeats the whole sequence, PL takes the value before the time
+        // (VIN 1 0 PL 0 0 5V 5NS), and PU is PULSE
+        check("i7", 1e-12, &[(0.5e-3, 1e-3), (1.5e-3, 1e-3), (3.25e-3, 0.5e-3)]);
+        check("v8", 1e-9, &[(2.5e-9, 2.5), (1.0, 5.0)]);
+        check("v9", 1e-9, &[(4e-9, 1.0), (1.5e-9, 0.5)]);
+        // the corners of a repeated sequence and of a counted pulse are time points of the analysis
+        let b = source(&c, "v3", (10e-6, 4e-3)).breakpoints(2e-3);
+        assert!([0.8e-3, 1.1e-3, 1.2e-3, 1.8e-3].iter().all(|t| b.iter().any(|x| (x - t).abs() < 1e-15)), "{b:?}");
+        let b = source(&c, "v6", (10e-6, 4e-3)).breakpoints(4e-3);
+        assert!(b.iter().any(|x| (x - 1.5e-3).abs() < 1e-15) && !b.iter().any(|x| *x > 1.5e-3 + 1e-12), "{b:?}");
+        // what is not read says so
+        for (line, what) in [("V1 x 0 trnoise(1m 1u 0 0)", "the waveform trnoise is not supported"), ("V1 x 0 trrandom(1 1u 0 1)", "the waveform trrandom is not supported"), ("V1 x 0 nosuch", "\"nosuch\" is not a value, a parameter or a waveform"), ("V1 x 0 pulse(0 1 0 1n 1n 5n 10n 2 7)", "PULSE takes at most 8 numbers, 9 are given"), ("V1 x 0 pwl(0 0 1m 1 2m 0) r=0.5m", "r = 0.0005 is not one of the time points"), ("V1 x 0 pwl(0 0 1m)", "PWL needs pairs of time and value")] {
+            let e = parse(&format!("t\n{line}\nR1 x 0 1k\n")).unwrap_err().to_string();
+            assert!(e.contains(what), "{e}");
+        }
+        // a parameter named like a short waveform word is a value
+        let c = parse("t\n.param am=3 pl=4\nV1 a 0 am\nV2 b 0 dc pl\nR1 a b 1k\n").unwrap();
+        assert_eq!((source(&c, "v1", (1.0, 1.0)).dc, source(&c, "v2", (1.0, 1.0)).dc), (3.0, 4.0));
+    }
+
+    #[test]
+    fn what_an_element_does_not_take_is_reported() {
+        // a loss written onto the ideal line, a misspelt parameter, a parameter of another simulator
+        let c = parse("t\nV1 a 0 1\nR1 a b 50\nT1 b 0 c 0 z0=50 td=1n r=5\nR2 c 0 50 foo=3\nC1 c 0 4u AGE=87600\nC2 c 0 1p ix=0\nR3 c 0 50 foo=4\nR4 c 0 50 foo=5 tc1=1m\nL1 c d 1n extra\nR5 d 0 1\n").unwrap();
+        assert_eq!(
+            c.warnings,
+            [
+                "line 4: t1: the parameter r is not known for a transmission line and is not used",
+                "line 5: r2: the parameter foo is not known for a resistor and is not used (the same on 2 more lines)",
+                "line 6: c1: the parameter age is not known for a capacitor and is not used",
+                "line 7: c2: the parameter ix is not known for a capacitor and is not used",
+                "line 10: l1: the word \"extra\" is not known for an inductor and is not used",
+            ]
+        );
+        // what the elements take gives no warning
+        let c = parse("t\nV1 a 0 dc 1 ac 1\nR1 a b r=50 tc1=1m tc2=1u m=2\nC1 b 0 1p ic=0.5 m=2\nL1 b c 1n ic=1m\nT1 c 0 d 0 zo=50 td=1n\nD1 d 0 dm area=2 m=3 off\n\
+                       M1 d a 0 0 nm w=1u l=1u ad=1p as=1p pd=4u ps=4u m=2\nQ1 d a 0 qm area=2 m=2\nS1 d 0 a 0 sm on\nE1 e 0 a 0 2\nG1 0 e a 0 1m\nR2 e 0 1k\n\
+                       .model dm d\n.model nm nmos\n.model qm npn\n.model sm sw\n").unwrap();
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn a_coupling_that_names_a_core_is_refused() {
+        // (the coupling of a magnetic core in Xyce and PSpice: the inductors would saturate)
+        let e = parse("t\nV1 1 0 sin(0 1 60)\nR1 1 2 1k\nL1 2 0 200\nL2 3 0 100\nR2 3 0 1k\nK1 L1 L2 1 nlcore\n.model nlcore core\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 7: k1 l1 l2 1 nlcore: the coupling names \"nlcore\"") && e.contains("magnetic core"), "{e}");
+        let e = parse("t\nV1 1 0 1\nL1 1 0 1\nL2 2 0 1\nL3 3 0 1\nK1 L1 L2 L3 0.9\n").unwrap_err().to_string();
+        assert!(e.contains("more than two inductors"), "{e}");
+        assert!(parse("t\nV1 1 0 1\nR1 1 2 1\nL1 2 0 1\nL2 3 0 1\nR2 3 0 1\nK1 L1 L2 0.9\n").is_ok());
+    }
+
+    #[test]
+    fn controlled_sources_as_hspice_writes_them() {
+        // HSPICE user guide, E and G elements: Exxx n+ n- [VCVS] in+ in- gain [MAX=val] [MIN=val],
+        // Gxxx n+ n- [VCCS] in+ in- transconductance; the output is kept between MIN and MAX
+        assert!((op_value("t\nVa a 0 1\nE1 c 0 VCVS a 0 3\nR1 c 0 1k\n", "v(c)") - 3.0).abs() < 1e-9);
+        assert!((op_value("t\nVa a 0 1\nG1 0 c VCCS a 0 2m\nRl c 0 1k\n", "v(c)") - 2.0).abs() < 1e-9);
+        assert!((op_value("t\nVa a 0 1\nE1 c 0 a 0 2 MAX=1.5\nR1 c 0 1k\n", "v(c)") - 1.5).abs() < 1e-9);
+        assert!((op_value("t\nVa a 0 1\nE1 c 0 a 0 2 MAX=2.5\nR1 c 0 1k\n", "v(c)") - 2.0).abs() < 1e-9);
+        assert!((op_value("t\nVa a 0 1\nE1 c 0 a 0 2 MIN=2.5 MAX=4\nR1 c 0 1k\n", "v(c)") - 2.5).abs() < 1e-9);
+        assert!((op_value("t\nVa a 0 -1\nG1 0 c a 0 2m MIN=-1m\nRl c 0 1k\n", "v(c)") + 1.0).abs() < 1e-9);
+        // inside a subcircuit the controlling nodes are those of the instance
+        assert!((op_value("t\n.subckt amp i o\nE1 o 0 VCVS i 0 4 MAX=3\n.ends\nVa a 0 0.5\nX1 a c amp\nR1 c 0 1k\n", "v(c)") - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn directives_may_stand_before_the_elements_they_name() {
+        // ngspice manual 2.1.1: the order of the lines is arbitrary
+        let rc = "V1 in 0 0 ac 1\nR1 in out 1k\nC1 out 0 1u\n";
+        for first in [".nodeset v(out)=0.5", ".noise v(out) v1 dec 10 1 1k", ".tf v(out) v1", ".pz v(out) v1", ".ic v(out)=1"] {
+            let c = parse(&format!("t\n{first}\n{rc}")).unwrap_or_else(|e| panic!("{first}: {e}"));
+            assert!(c.warnings.is_empty(), "{first}: {:?}", c.warnings);
+        }
+        let c = parse(&format!("t\n.nodeset v(out)=0.5\n.ic v(out)=1\n.noise v(out) v1 dec 10 1 1k\n.op\n{rc}")).unwrap();
+        assert_eq!((c.nodesets.len(), c.ics.len(), c.analyses.len()), (1, 1, 2));
+        assert!(matches!(c.analyses[0], Analysis::Noise { .. }) && matches!(c.analyses[1], Analysis::Op));
+        // the capacitor discharges from the initial condition written at the top: exp(-t / RC) with RC = 1 ms
+        let v = tran_values(&format!("t\n.ic v(out)=1\n.tran 10u 3m uic\n{rc}"), "v(out)", &[1e-3, 2e-3]);
+        assert!((v[0] - (-1f64).exp()).abs() < 2e-3 && (v[1] - (-2f64).exp()).abs() < 2e-3, "{v:?}");
+        // a node that no element makes is still an error, at the line of the directive
+        let e = parse(&format!("t\n.ic v(nosuch)=1\n{rc}")).unwrap_err().to_string();
+        assert!(e.starts_with("line 2: ") && e.contains("node \"nosuch\" does not exist"), "{e}");
+    }
+
+    #[test]
+    fn option_scale_is_the_unit_of_lengths() {
+        // level 1 in saturation: id = kp/2 w/(l - 2 ld) (vgs - vto)^2 = 50u * 10u/0.8u = 0.625 mA; ngspice 45.2
+        // gives 0.625000 mA for both ways of writing the transistor
+        let deck = |scale: &str, size: &str| format!("t\n{scale}\n.model nm nmos level=1 vto=0.5 kp=100u ld=0.1u tox=10n\nM1 d g 0 0 nm {size}\nVg g 0 1.5\nVd d 0 1.5\n");
+        for net in [deck("", "w=10u l=1u"), deck(".option scale=1u", "w=10 l=1"), deck(".OPTIONS SCALE=1u", "w=10 l=1 ad=20 pd=24")] {
+            assert!((op_value(&net, "i(vd)") + 0.625e-3).abs() < 1e-9, "{net}");
+        }
+        // the option may stand below the elements
+        let net = "t\n.model nm nmos level=1 vto=0.5 kp=100u ld=0.1u\nM1 d g 0 0 nm w=10 l=1 ad=20 as=20 pd=24 ps=24\nVg g 0 1.5\nVd d 0 1.5\n.option scale=1u\n";
+        assert!((op_value(net, "i(vd)") + 0.625e-3).abs() < 1e-9);
+        let c = parse(net).unwrap();
+        let Kind::Mosfet { w, l, ad, pd, .. } = &c.devices[c.find_device("m1").unwrap()].kind else { panic!() };
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9 * b;
+        assert!(close(*w, 10e-6) && close(*l, 1e-6) && close(*ad, 20e-12) && close(*pd, 24e-6) && c.warnings.is_empty(), "{:?}", c.warnings);
+        // an option that is not used says where it stands
+        let c = parse("t\nV1 a 0 1\nR1 a 0 1\n.opt acct reltol=0.003\n").unwrap();
+        assert_eq!((c.options.reltol, c.warnings.as_slice()), (0.003, &["line 4: option acct is not used".to_string()][..]));
+    }
+
+    #[test]
+    fn models_given_in_bins_and_models_that_are_not_built_in() {
+        // a model in bins: the card whose ranges hold l and w, min <= value < max (the rule of ngspice):
+        // id = kp/2 w/l (vgs - vto)^2 = 0.5 mA with kp = 100u at l = 1u, 0.75 mA with kp = 300u at l = 2u
+        let bins = ".model nch.1 nmos level=1 vto=0.5 kp=100u lmin=0.1u lmax=2u wmin=0.1u wmax=20u\n.model nch.2 nmos level=1 vto=0.5 kp=300u lmin=2u lmax=3u wmin=0.1u wmax=20u\n";
+        let net = format!("t\nVg g 0 1.5\nV1 d1 0 1.5\nV2 d2 0 1.5\nM1 d1 g 0 0 nch l=1u w=10u\nM2 d2 g 0 0 nch l=2u w=10u\n{bins}");
+        assert!((op_value(&net, "i(v1)") + 0.5e-3).abs() < 1e-9 && (op_value(&net, "i(v2)") + 0.75e-3).abs() < 1e-9);
+        let msg = |net: &str| parse(net).unwrap_err().to_string();
+        let e = msg(&format!("t\nVd d 0 1\nM1 d d 0 0 nch l=3u w=10u\n{bins}"));
+        assert!(e.contains("model nch is given in 2 bins (nch.1 to nch.2)") && e.contains("none of them holds l = 3e-6"), "{e}");
+        // the level is said before anything about the other parameters of the card
+        let e = msg("t\nVd d 0 1\nM1 d d 0 0 n1 w=1u l=1u\n.model n1 nmos level=8 version=3.3.0\n");
+        assert!(e.contains("MOSFET level 8 (BSIM3) is not implemented") && e.contains("OSDI"), "{e}");
+        let e = msg("t\nVd d 0 1\nM1 d d 0 0 n1 w=1u l=1u\n.model n1 nmos level=10 capmod=3\n");
+        assert!(e.contains("MOSFET level 10 (BSIM-SOI) is not implemented"), "{e}");
+        let e = msg("t\nVd d 0 1\nM1 d d 0 0 nch l=1u w=1u\n.model nch.0 nmos level=54 capmod=2 lmin=0.1u lmax=20u wmin=0.1u wmax=10u\n");
+        assert!(e.contains("MOSFET level 54 (BSIM4) is not implemented") && e.contains("model nch.0, the bin of nch for this length and width"), "{e}");
+        // a VDMOS model, with three or four terminals
+        for line in ["M1 d d 0 irf", "M1 d d 0 0 irf"] {
+            let e = msg(&format!("t\nVd d 0 1\n{line}\n.model irf vdmos(kp=2.9 vto=3)\n"));
+            assert!(e.contains("model irf is a VDMOS model"), "{e}");
+        }
+        assert!(msg("t\nVd d 0 1\nM1 d d 0 0 nosuch\n").contains("model \"nosuch\" is not defined"));
+        // the PSpice form of a source by formula, without `=`
+        assert!((op_value("t\nV1 1 0 1\nE1 2 0 value { v(1)*2 }\nR2 2 0 1k\n", "v(2)") - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_name_defined_twice() {
+        // two elements of one name: an error, as in ngspice 45.2 ("Error on line 4", no run)
+        let e = parse("t\nV1 a 0 1\nR1 a 0 1k\nR1 a 0 2k\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 4: r1 a 0 2k: the name r1 is used a second time") && e.contains("at line 3"), "{e}");
+        let e = parse("t\n.subckt s p q\nR1 p q 1k\nR1 p q 1k\n.ends\nV1 a 0 1\nX1 a 0 s\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 4: r1 p q 1k: the name x1.r1 is used a second time"), "{e}");
+        let e = parse("t\n.subckt s p q\nR1 p q 1k\n.ends\nV1 a 0 1\nX1 a 0 s\nX1 a 0 s\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 7: x1 a 0 s: the name x1 is used a second time"), "{e}");
+        // the same name in two instances is two elements
+        assert!(parse("t\n.subckt s p q\nR1 p q 1k\n.ends\nV1 a 0 1\nX1 a 0 s\nX2 a 0 s\nR1 a 0 1k\n").is_ok());
+        // two model cards of one name: the first is used, as in ngspice 45.2 (v(b) = 0.62944 V there, which
+        // is the diode with is = 1e-14), and a warning names both lines
+        let c = parse("t\nV1 a 0 1\nR1 a b 1k\nD1 b 0 dm\n.model dm d is=1e-14\n.model dm d is=1e-12\n").unwrap();
+        let Kind::Diode { model, .. } = &c.devices[c.find_device("d1").unwrap()].kind else { panic!() };
+        assert_eq!(model.is, 1e-14);
+        assert_eq!(c.warnings, ["line 6: the model dm is defined a second time; this card is not used, the first one is (line 5), as in ngspice"]);
+        // two subcircuits of one name: the first is used (ngspice 45.2: "redefinition of .subckt s, ignored")
+        let c = parse("t\n.subckt s p q\nR1 p q 1k\n.ends\n.subckt s p q\nR1 p q 2k\n.ends\nV1 a 0 1\nX1 a 0 s\n").unwrap();
+        assert_eq!(resistance(&c, "x1.r1"), 1e3);
+        assert_eq!(c.warnings, ["line 5: the subcircuit s is defined a second time; this definition is not used, the first one is (line 2), as in ngspice"]);
+    }
+
+    #[test]
+    fn model_parameters_without_equals() {
+        // SPICE2 wrote a model card as `name value` pairs; the values are those of the card
+        let c = parse("rtl inverter\nVCC 4 0 5\nRB 1 2 10K\nQ1 3 2 0 Q1\nRC 3 4 1K\nV1 1 0 0\n.MODEL Q1 NPN BF 20 RB 100 TF .1NS CJC 2PF\n").unwrap();
+        match &c.devices[c.find_device("q1").unwrap()].kind {
+            Kind::Bjt { model, .. } => {
+                assert_eq!((model.bf, model.rb, model.cjc), (20.0, 100.0, 2e-12));
+                assert!((model.tf - 1e-10).abs() < 1e-22, "{}", model.tf);
+            }
+            _ => panic!(),
+        }
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        // with and without parentheses, with and without '=', and mixed: a level 1 MOSFET in saturation
+        // carries kp/2 W/L (vgs - vto)^2 = 2e-5/2 * 5 * (3 - 1)^2 = 0.2 mA
+        for card in ["nmos(vto=1 kp=2e-5)", "nmos(vto 1 kp 2e-5)", "nmos vto 1 kp 2e-5", "nmos(vto=1 kp 2e-5)", "nmos (vto 1 kp=2e-5)"] {
+            let i = op_value(&format!("m\nvd d 0 5\nvg g 0 3\nm1 d g 0 0 nm w=10u l=2u\n.model nm {card}\n"), "i(vd)");
+            assert!((i + 2e-4).abs() < 1e-9, "{card}: {i}");
+        }
+        // a diode at 1 mA: n vt ln(i / is + 1) = 2 * 25.8520 mV * ln(1e9 + 1) = 1.0715 V at 27 C (plus gmin: 1e-12 S)
+        let v = op_value("d\ni1 0 a 1m\nd1 a 0 dm\n.model dm d(is 1e-12 n 2)\n", "v(a)");
+        let vt = K_OVER_Q * 300.15;
+        assert!((v - 2.0 * vt * (1e9f64 + 1.0).ln()).abs() < 1e-6, "{v}");
+        // the level of a card is read in this form too: a level the simulator does not have is refused
+        let e = parse("m\nvd d 0 5\nm1 d d 0 0 nm w=10u l=2u\n.model nm nmos(vto 1 kp 2e-5 level 2)\n").unwrap_err();
+        assert!(format!("{e:#}").contains("level 2"), "{e:#}");
+        // a name without a value is an error that names it
+        let e = parse("m\nvd d 0 5\nm1 d d 0 0 nm\n.model nm nmos(vto 1 kp)\n").unwrap_err();
+        assert!(format!("{e:#}").contains("\"kp\" has no value"), "{e:#}");
     }
 }

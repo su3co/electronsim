@@ -19,7 +19,8 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted rational model in the operating point and transient analyses; no noise of the block |
 | Lossy and coupled lines (`O`, `U`, `P`, W-element), JFETs, MESFETs | no |
 | `.measure`, `.four`, `.step`, `.control` scripts | no (the Python API takes their place) |
-| Spectre and HSPICE dialects | no |
+| HSPICE forms | partly: those the [netlist guide](guide/netlists.md) names (numbers such as `1.5x` and `1d3`, `$` comments, functions in `.param`, `.options scale`, `vcvs` and `vccs` with `min` and `max`, the waveforms `pu` and `pl`) |
+| Spectre netlist language | no: a line of it is refused with a message that names the language |
 
 ## Device models
 

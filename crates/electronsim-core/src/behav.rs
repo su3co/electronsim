@@ -40,7 +40,7 @@ pub enum VarText {
 }
 
 /// User functions of `.func` lines: name -> (argument names, body).
-pub type Funcs = HashMap<String, (Vec<String>, String)>;
+pub type Funcs = crate::expr::Funcs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 enum Bin {
@@ -95,6 +95,15 @@ enum Un {
     /// the argument when positive, else 0
     Ramp,
     Db,
+    /// the nearest whole number, a half to the even one
+    Nint,
+    Asinh,
+    Acosh,
+    Atanh,
+    /// `u(x)` of ngspice: 1 for a positive argument, 0 for a negative one, a half at zero
+    Unit,
+    /// `u2(x)` of ngspice: the argument kept between 0 and 1
+    Unit2,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -111,6 +120,8 @@ enum Op {
     Limit(u32, u32, u32),
     /// Piecewise-linear table of `x`, constant outside its range.
     Table(u32, Vec<(f64, f64)>),
+    /// Piecewise-linear function of `x`: its first and last segments go on outside its range.
+    Pwl(u32, Vec<(f64, f64)>),
 }
 
 /// A compiled expression.
@@ -176,6 +187,7 @@ impl Program {
                     val[*a as usize].clamp(l, h)
                 }
                 Op::Table(a, pts) => table(pts, val[*a as usize]).0,
+                Op::Pwl(a, pts) => pwl(pts, val[*a as usize]).0,
             };
         }
         grad.iter_mut().for_each(|g| *g = 0.0);
@@ -212,6 +224,7 @@ impl Program {
                     adj[j as usize] += a;
                 }
                 Op::Table(v, pts) => adj[*v as usize] += a * table(pts, val[*v as usize]).1,
+                Op::Pwl(v, pts) => adj[*v as usize] += a * pwl(pts, val[*v as usize]).1,
             }
         }
         val[n - 1]
@@ -263,9 +276,27 @@ fn un_value(u: Un, x: f64) -> f64 {
         }
         Un::Step => (x > 0.0) as u8 as f64,
         Un::Ramp => x.max(0.0),
-        Un::Db => 20.0 * x.abs().max(TINY).log10(),
+        // (with the sign of the argument, as HSPICE defines it)
+        Un::Db => 20.0 * x.abs().max(TINY).log10() * if x < 0.0 { -1.0 } else { 1.0 },
+        Un::Nint => x.round_ties_even(),
+        Un::Asinh => x.asinh(),
+        Un::Acosh => x.max(1.0).acosh(),
+        Un::Atanh => x.clamp(-ATANH_MAX, ATANH_MAX).atanh(),
+        Un::Unit => {
+            if x > 0.0 {
+                1.0
+            } else if x < 0.0 {
+                0.0
+            } else {
+                0.5
+            }
+        }
+        Un::Unit2 => x.clamp(0.0, 1.0),
     }
 }
+
+/// The largest argument of `atanh` (the function has no value at 1).
+const ATANH_MAX: f64 = 1.0 - 1e-15;
 
 /// Derivative of a unary operation at `x`, whose value is `y`.
 fn un_slope(u: Un, x: f64, y: f64) -> f64 {
@@ -310,8 +341,24 @@ fn un_slope(u: Un, x: f64, y: f64) -> f64 {
         Un::Cosh => x.sinh(),
         Un::Tanh => 1.0 - y * y,
         Un::Ramp => (x > 0.0) as u8 as f64,
-        Un::Db => 20.0 / (nonzero(x) * std::f64::consts::LN_10),
-        Un::Not | Un::Floor | Un::Ceil | Un::Trunc | Un::Sgn | Un::Step => 0.0,
+        Un::Db => 20.0 / (nonzero(x).abs() * std::f64::consts::LN_10),
+        Un::Asinh => 1.0 / (1.0 + x * x).sqrt(),
+        Un::Acosh => {
+            if x > 1.0 {
+                1.0 / (x * x - 1.0).sqrt()
+            } else {
+                0.0
+            }
+        }
+        Un::Atanh => {
+            if x.abs() < ATANH_MAX {
+                1.0 / (1.0 - x * x)
+            } else {
+                0.0
+            }
+        }
+        Un::Unit2 => (x > 0.0 && x < 1.0) as u8 as f64,
+        Un::Not | Un::Floor | Un::Ceil | Un::Trunc | Un::Sgn | Un::Step | Un::Nint | Un::Unit => 0.0,
     }
 }
 
@@ -414,6 +461,23 @@ fn table(pts: &[(f64, f64)], x: f64) -> (f64, f64) {
     (pts[pts.len() - 1].1, 0.0)
 }
 
+/// A piecewise-linear function and its slope: as [`table`] between the first and the last point, and
+/// the first and the last segment continued outside.
+fn pwl(pts: &[(f64, f64)], x: f64) -> (f64, f64) {
+    if pts.len() < 2 {
+        return table(pts, x);
+    }
+    let (a, b) = if x <= pts[0].0 {
+        (pts[0], pts[1])
+    } else if x >= pts[pts.len() - 1].0 {
+        (pts[pts.len() - 2], pts[pts.len() - 1])
+    } else {
+        return table(pts, x);
+    };
+    let s = (b.1 - a.1) / (b.0 - a.0);
+    (a.1 + s * (x - a.0), s)
+}
+
 /// Replace every `v(...)` and `i(...)` of `src` by a placeholder name and
 /// return the references in order. Node names may hold characters an
 /// expression cannot (`+`, `-`, `:`), so they are taken out before the
@@ -507,7 +571,7 @@ impl Compiler<'_> {
             bail!("functions nested deeper than 40 levels in {src:?}: one calls itself");
         }
         let (clean, refs) = take_refs(src)?;
-        let mut f = Frame { t: tokenize(&clean)?, i: 0, refs, locals, src, depth };
+        let mut f = Frame { t: tokenize(&clean, &self.scope.notes)?, i: 0, refs, locals, src, depth };
         let r = self.ternary(&mut f)?;
         if f.i != f.t.len() {
             bail!("trailing text in expression {src:?}");
@@ -599,6 +663,11 @@ impl Compiler<'_> {
             } else if Self::eat(f, "/") {
                 let b = self.unary(f)?;
                 a = self.push(Op::Bin(Bin::Div, a, b));
+            } else if Self::eat(f, "\\") {
+                // the integer division of ngspice: the whole part of the quotient
+                let b = self.unary(f)?;
+                let q = self.push(Op::Bin(Bin::Div, a, b));
+                a = self.push(Op::Un(Un::Trunc, q));
             } else if Self::eat(f, "%") {
                 let b = self.unary(f)?;
                 a = self.push(Op::Bin(Bin::Mod, a, b));
@@ -623,13 +692,30 @@ impl Compiler<'_> {
         self.power(f)
     }
 
+    /// Powers, from the left as in ngspice: `2**3**2` is `(2**3)**2`.
     fn power(&mut self, f: &mut Frame) -> Result<u32> {
-        let a = self.atom(f)?;
-        if Self::eat(f, "**") || Self::eat(f, "^") {
-            let b = self.unary(f)?;
-            return Ok(self.push(Op::Bin(Bin::Pow, a, b)));
+        let mut a = self.atom(f)?;
+        while Self::eat(f, "**") || Self::eat(f, "^") {
+            let b = self.exponent(f)?;
+            a = self.push(Op::Bin(Bin::Pow, a, b));
         }
         Ok(a)
+    }
+
+    /// The exponent of a power, which may carry a sign: `2**-1`.
+    fn exponent(&mut self, f: &mut Frame) -> Result<u32> {
+        if Self::eat(f, "-") {
+            let a = self.exponent(f)?;
+            return Ok(self.push(Op::Un(Un::Neg, a)));
+        }
+        if Self::eat(f, "+") {
+            return self.exponent(f);
+        }
+        if Self::eat(f, "!") {
+            let a = self.exponent(f)?;
+            return Ok(self.push(Op::Un(Un::Not, a)));
+        }
+        self.atom(f)
     }
 
     fn args(&mut self, f: &mut Frame) -> Result<Vec<u32>> {
@@ -664,7 +750,17 @@ impl Compiler<'_> {
                     let r = f.refs[k].clone();
                     return self.var(&r);
                 }
-                if Self::eat(f, "(") {
+                if matches!(f.t.get(f.i), Some(Tok::Op("("))) {
+                    // def(name): whether a parameter of that name is defined (HSPICE)
+                    if (name == "def" || name == "defined") && !self.funcs.contains_key(&name) {
+                        if let (Some(Tok::Ident(p)), Some(Tok::Op(")"))) = (f.t.get(f.i + 1), f.t.get(f.i + 2)) {
+                            let known = f.locals.contains_key(p) || self.scope.get(p).is_some();
+                            f.i += 3;
+                            return Ok(self.push(Op::Const(known as u8 as f64)));
+                        }
+                        bail!("{name}() takes the name of a parameter in expression {:?}", f.src);
+                    }
+                    f.i += 1;
                     let a = self.args(f)?;
                     return self.call(&name, &a, f);
                 }
@@ -677,7 +773,10 @@ impl Compiler<'_> {
                 Ok(match name.as_str() {
                     "time" => self.push(Op::Time),
                     "temper" | "temp" => self.push(Op::Temp),
-                    "hertz" => self.push(Op::Const(0.0)),
+                    "hertz" => {
+                        self.scope.notes.add("hertz", || "hertz is read as 0 in a formula: the frequency of an AC analysis is not given to formulas, which have their value of the operating point at every frequency".into());
+                        self.push(Op::Const(0.0))
+                    }
                     "pi" => self.push(Op::Const(std::f64::consts::PI)),
                     "e" => self.push(Op::Const(std::f64::consts::E)),
                     "boltz" => self.push(Op::Const(1.380649e-23)),
@@ -701,9 +800,22 @@ impl Compiler<'_> {
 
     fn call(&mut self, name: &str, a: &[u32], f: &Frame) -> Result<u32> {
         let src = f.src;
+        // a function of the netlist stands before a built-in one of the same name, as in ngspice
+        if let Some((params, body)) = self.funcs.get(name).cloned() {
+            if params.len() != a.len() {
+                bail!("{name}() takes {} argument(s), got {} in {src:?}", params.len(), a.len());
+            }
+            let locals: HashMap<String, u32> = params.into_iter().zip(a.iter().copied()).collect();
+            return self.text(&body, locals, f.depth + 1);
+        }
         let need = |n: usize| -> Result<()> {
             if a.len() == n { Ok(()) } else { bail!("{name}() takes {n} argument(s), got {} in {src:?}", a.len()) }
         };
+        if name == "sign" && a.len() == 2 {
+            // |x| with the sign of y (HSPICE)
+            let (x, s) = (self.push(Op::Un(Un::Abs, a[0])), self.push(Op::Un(Un::Sgn, a[1])));
+            return Ok(self.push(Op::Bin(Bin::Mul, x, s)));
+        }
         let un = |u: Un| -> Option<Un> { Some(u) };
         let one = match name {
             "abs" => un(Un::Abs),
@@ -723,9 +835,15 @@ impl Compiler<'_> {
             "floor" => un(Un::Floor),
             "ceil" => un(Un::Ceil),
             "int" => un(Un::Trunc),
+            "nint" => un(Un::Nint),
             "sgn" | "sign" => un(Un::Sgn),
-            "u" | "stp" => un(Un::Step),
+            "stp" => un(Un::Step),
+            "u" => un(Un::Unit),
+            "u2" => un(Un::Unit2),
             "uramp" => un(Un::Ramp),
+            "asinh" => un(Un::Asinh),
+            "acosh" => un(Un::Acosh),
+            "atanh" => un(Un::Atanh),
             "db" => un(Un::Db),
             _ => None,
         };
@@ -735,8 +853,8 @@ impl Compiler<'_> {
         }
         let two = match name {
             "pow" => Some(Bin::Pow),
-            "pwr" => Some(Bin::Pwr),
-            "pwrs" => Some(Bin::Pwrs),
+            // (of ngspice in a formula: the power of the magnitude with the sign of the base)
+            "pwr" | "pwrs" => Some(Bin::Pwrs),
             "atan2" => Some(Bin::Atan2),
             _ => None,
         };
@@ -760,7 +878,7 @@ impl Compiler<'_> {
                 need(3)?;
                 Ok(self.push(Op::Limit(a[0], a[1], a[2])))
             }
-            "if" => {
+            "if" | "ternary_fcn" => {
                 need(3)?;
                 Ok(self.select(a[0], a[1], a[2]))
             }
@@ -775,19 +893,11 @@ impl Compiler<'_> {
                 if pts.windows(2).any(|w| w[1].0 <= w[0].0) {
                     bail!("the abscissae of {name}() must increase in {src:?}");
                 }
-                Ok(self.push(Op::Table(a[0], pts)))
+                // (`pwl` of ngspice is not limited outside its points; `table` is)
+                Ok(self.push(if name == "pwl" { Op::Pwl(a[0], pts) } else { Op::Table(a[0], pts) }))
             }
             "ddt" | "idt" | "sdt" => bail!("{name}() is not supported in a formula: a charge is written `Q = ...` on a B source and integrated by the simulator ({src:?})"),
-            _ => match self.funcs.get(name).cloned() {
-                Some((params, body)) => {
-                    if params.len() != a.len() {
-                        bail!("{name}() takes {} argument(s), got {} in {src:?}", params.len(), a.len());
-                    }
-                    let locals: HashMap<String, u32> = params.into_iter().zip(a.iter().copied()).collect();
-                    self.text(&body, locals, f.depth + 1)
-                }
-                None => bail!("unknown function {name}() in expression {src:?}"),
-            },
+            _ => bail!("unknown function {name}() in expression {src:?}"),
         }
     }
 }
@@ -917,8 +1027,11 @@ mod tests {
         assert!((check("v(a) > 1 ? v(a)*v(a) : 2*v(a) - 1", &[1.5]) - 2.25).abs() < 1e-12);
         assert!((check("limit(v(a), -1, 1) + min(v(b), 3) + max(v(b), v(a))", &[0.4, 2.0]) - (0.4 + 2.0 + 2.0)).abs() < 1e-12);
         assert!((check("table(v(a), 0, 0, 1, 2, 3, 3)", &[2.0]) - 2.5).abs() < 1e-12);
-        assert!((check("pwr(v(a), 1.5) + pwrs(v(a), 2) + sqrt(v(b)) + ln(v(b)) + atan2(v(a), v(b))", &[-2.0, 4.0]) - (2f64.powf(1.5) - 4.0 + 2.0 + 4f64.ln() + (-2f64).atan2(4.0))).abs() < 1e-12);
+        assert!((check("pwr(v(a), 1.5) + pwrs(v(a), 2) + sqrt(v(b)) + ln(v(b)) + atan2(v(a), v(b))", &[-2.0, 4.0]) - (-(2f64.powf(1.5)) - 4.0 + 2.0 + 4f64.ln() + (-2f64).atan2(4.0))).abs() < 1e-12);
         assert!((check("sin(6.283185307179586*1k*time)*v(a)", &[2.0]) - (6.283185307179586e3 * 0.3f64).sin() * 2.0).abs() < 1e-9);
+        // the inverse hyperbolic functions, u2 inside its ramp, and pwl inside and beyond its points
+        let expected = 0.4f64.asinh() + 2.4f64.acosh() + 0.4f64.atanh() + 0.4 + 0.8 + (3.0 + 0.5 * (5.0 - 3.0)) + (0.0 + 2.0 * (-1.5));
+        assert!((check("asinh(v(a)) + acosh(2 + v(a)) + atanh(v(a)) + u2(v(a)) + pwl(v(a), 0, 0, 1, 2, 3, 3) + pwl(v(b), 0, 0, 1, 2, 3, 3) + pwl(v(c), 0, 0, 1, 2, 3, 3)", &[0.4, 5.0, -1.5]) - expected).abs() < 1e-12);
         check("tanh(v(a)) + cosh(v(a)) - sinh(v(a)) + tan(v(a)) + asin(v(a)) + acos(v(a)) + atan(v(a)) + abs(v(a)) + uramp(v(a)) + db(v(a))", &[0.4]);
     }
 

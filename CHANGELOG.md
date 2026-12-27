@@ -4,6 +4,66 @@
 
 - Heat and current in thin films: `electronsim.thermoelectric` solves conduction, the Seebeck voltage, Peltier and Thomson heat, Johnson noise, gas and radiation losses on a plan view, steady, in time and against frequency. It includes doped silicon, polysilicon, aluminium, oxide and nitride with their sources. `electronsim.thermopile` draws a thermopile and gives its responsivity, noise and time constant. Three examples compare silicon with its measured Seebeck coefficient, reproduce a published detector and follow an Earth horizon sensor to the error of its angle.
 
+- Formulas of B, E and G sources follow ngspice 45.2 and its manual (5.1) in four places where they did not. `pwr(x, y)` is `|x| ** y` with the sign of `x` (it was `|x| ** y`: for a negative `x` the sign changes). `pwl(x, ...)` continues its first and its last segment outside its points (it kept the end values, which `table` still does). `u(0)` is 0.5 (it was 0). `hertz` gives a warning: it is read as 0, also in an AC analysis.
+
+- New in formulas: `u2`, `asinh`, `acosh`, `atanh`, and `tc1 = ` and `tc2 = ` after the formula of a B source. A capacitor may be given by its charge, `C1 a b q = '...'`. A capacitance or an inductance that is a formula of voltages or currents is refused with a message that says what to write; before, the message was "unknown parameter" with the name of a node.
+
+- The message for parameters that are defined by each other calls it a circular definition.
+
+- A line of the Spectre netlist language (`simulator lang=spectre`, `parameters ...`, `R1 (in out) resistor r=1k`, `tran1 tran stop=10n`) is refused with a message that names the language and what shows it; before, the message was that of a SPICE element with something missing ("too few fields", "element type 'p' is not supported"). `simulator lang=spice` is passed over, so that the SPICE part of a file written for Spectre is read.
+
+- `.temp`, `.options temp=` and `.options tnom=` at or below absolute zero (-273.15 C) are refused. Before, `.temp -300` was taken and a resistor with a temperature coefficient was computed at -26.85 K.
+
+- A number followed by the letter `a` alone (`5A`, `1a`) gives a warning that names the line: it is read as atto (5e-18), as ngspice and HSPICE read it, and Xyce reads 5 amperes. The guide lists the lines of a Xyce netlist that have another meaning here.
+
+- The frequencies of a logarithmic `.ac` sweep are those of ngspice 45.2, so that results line up point for point. Per decade, the steps are spread evenly so that the last one is the stop frequency: `.ac dec 10 10k 5g` has 57 points with a ratio of 1.2641 (before: 58 points with a ratio of 10^(1/10) = 1.2589 and the stop frequency added as a closer last point). Per octave, the sweep ends on the last step that is not above the stop frequency: `.ac oct 100 250k 10meg` has 533 points and ends at 9.9866 MHz (before: 534, the last at 10 MHz). A sweep over whole decades or octaves is not changed, nor are the values at a given frequency; the sweeps of `.noise` and `.sp` are not changed.
+
+- The lines of a netlist stand in any order: `.ic`, `.nodeset`, `.noise`, `.tf` and `.pz` may be written before the elements whose nodes they name. Before, such a line was refused with "node does not exist".
+
+- `.options scale=` is applied: it is the unit of `w`, `l`, `pd`, `ps` (and, squared, of `ad`, `as`) of a MOSFET and of `w`, `l` of a capacitor given by its geometry, as in HSPICE and ngspice. Before, the option gave a warning and the dimensions were read in metres. A warning about an option that is not used names its line.
+
+- A MOSFET model given in bins (`name.1`, `name.2`, ... with `lmin lmax wmin wmax`) is found: the instance takes the card for its length and width. Before, the model was "not defined". A model card of a level that is not built in is refused with a message that names the level and its family (`MOSFET level 54 (BSIM4) is not implemented`), also when the card has a `version` or a `capmod` of that level; a VDMOS model is named as such. `value {expression}` without `=` is read on `E` and `G` sources.
+
+- A parameter or a word on an element line that the element does not take (`T1 ... r=5` on the ideal line, `ix=` for `ic=`, a parameter of another simulator) gives a warning that names the element, the word and the line. Before, it was dropped without a message.
+
+- A `K` line that names a core model after its coefficient, or more than two inductors, is refused with a message that says so. Before, the core model was dropped without a message and the coupling was linear.
+
+- `E` and `G` sources take `min=` and `max=` (the output kept between two values) and the words `vcvs` and `vccs` before the controlling nodes, as HSPICE writes them. Before, `max=` was dropped without a message and `vcvs` was taken for a node.
+
+- Source waveforms take the defaults of SPICE from the transient analysis that runs: a pulse edge that is left out or zero is one print step (it was 1 fs), a pulse width or period that is left out is the end of the analysis (it was without end and without repetition), the frequency of `sin` is 1/TSTOP (it was zero), the time constants of `exp` are the print step (they were 1 ns) and its second delay is the first plus one print step (it was never). These are the defaults of the ngspice manual, section 4.1, and what ngspice 45.2 computes; a netlist that writes all its parameters is not affected. An edge shorter than 1 fs is no longer lengthened to 1 fs.
+
+- `pulse` takes its eighth number, the number of pulses; before, it was ignored without a message. More numbers than a waveform has are an error.
+
+- New waveforms: `sffm`, `am`, and `pwl` with `r=` (repetition) and `td=` (delay); of HSPICE, `pu` and `pl`. `trnoise`, `trrandom` and `external` are refused by name, as is a word that is not a value, a parameter or a waveform.
+
+- Two elements of one name are an error that names both lines; before, both were put in the circuit without a message. Of two `.model` cards or two `.subckt` definitions of one name, the first is now used, as in ngspice, with a warning that names both lines; before, the last one was used without a message.
+
+- Expressions are evaluated as ngspice evaluates them in three places where they were not. A chain of powers goes from the left: `2**3**2` is 64 in values, parameters and formulas (it was 512). `pwr(x, y)` is `|x| ** y` in a value or a parameter (it was `x ** y`). `x ** y` with a negative `x` and a `y` that is not a whole number is `|x| ** y` in a value (it had no value). `db(x)` now carries the sign of `x`, as HSPICE defines it; for a positive `x` nothing changes.
+
+- New in expressions: the integer division `\`, `<>`, `nint`, `asinh`, `acosh`, `atanh`, `sign(x, y)`, `def(name)`, `ternary_fcn`, `limit(nominal, variation)`, an exponent written with `d` (`1d3`, `2.5D-1`), and the micro sign (`1µ`).
+
+- `1.5x` is 1.5e6 and `20amps` is 20, as the HSPICE manual defines the scale factor `X` and the unit `amps`, each with a warning that names the line: ngspice reads 1.5 and 20e-18. Before, they were read as 1.5 and 2e-17 without a message.
+
+- A function of `.func` can be used in every expression: element values, `.param` lines and model cards, not only the formulas of behavioural sources. It is known in the block it is written in (a function inside a subcircuit is local to it) and stands before a built-in function of the same name. HSPICE's `.param f(a, b) = 'a*b'` defines a function too.
+
+- A value that is not a number (`sqrt(-4)`, `log` of a negative number, a division by zero) is an error at the line that uses it, naming the expression and the operation. Before, the value went into the circuit and the operating point failed with "singular matrix" or "iteration diverged".
+
+- An error in a `.param` line is reported at that line with its own message, also when another parameter refers to it; before, it could appear as "unknown parameter" under the name of the other parameter. Parameters that are defined by each other are reported as such.
+
+- `.parameter` and `.parameters` are read as `.param` without the warning "unknown directive skipped" (the values were already used). `.opt`, `.opts` and `.optio` are read as `.options`; before, the line was skipped with a warning and its options were not applied.
+
+- A `.model` or `.subckt` defined inside a subcircuit is local to that subcircuit. Before, it replaced a definition of the same name in the netlist for every element after the first instance, without a message. The expressions of a model card are evaluated with the parameters of the place the card is written in.
+
+- `m=` on a subcircuit instance is that many instances in parallel, as in SPICE: every element of the subcircuit gets the multiplier, and nested multipliers multiply. Before, the value was ignored without a message unless the subcircuit declared a parameter `m`; a subcircuit that does still receives it as its own parameter. A current source takes `m=`.
+
+- The lines of an included file now stand in the place of the `.include` line before continuation lines are joined. A file of `+` lines continues the statement before the `.include`. A `.end` line in an included file no longer ends the netlist; before, every element after such an `.include` was dropped without a message. `.incl` is read as `.include`. A quoted file name may hold blanks. A `.lib` call for a section the file does not have is an error that lists the sections; before, it was accepted and the netlist ran without the section.
+
+- Comments: `//`, `$` after a blank, a tab or a comma, `$` directly after a number, and a line that starts with `$`. A line that ends with two backslashes continues in the next line. The `$X=.. $Y=..` annotations of extracted netlists are comments.
+
+- Messages about a line of a netlist start with its place: `line 12: ...`, or the file and the line for an included file.
+
+- A model card whose parameters are written without `=` (`.model q1 npn bf 20 rb 100`, the SPICE2 form) is read. Before, these parameters were dropped without a message and the device ran with its defaults. A parameter name without a value is an error.
+
 - The pixel converter's range, an ideal gain ahead of it and its zero-signal code are settings of the pixel card and of `camera_record`. The range can be set from the simulated full-well signal with a stated margin. The camera record now includes the zero-signal code as `pedestal`. The defaults give the earlier numbers.
 
 - The pixel example includes a 10-bit green CMV4000 reconstruction and comparisons with published full-well and spectral measurements. Pixel layouts can specify the pitch, storage and transfer-gate dimensions.

@@ -1462,14 +1462,23 @@ impl Engine {
         self.elems.iter().any(|e| matches!(e, Elem::Tline { .. }))
     }
 
+    /// Tell the independent sources which transient analysis runs: its print
+    /// step and its end are the SPICE defaults of the waveform parameters
+    /// that a netlist leaves out. `None`: no transient analysis runs.
+    pub(crate) fn source_defaults(&mut self, tran: Option<(f64, f64)>) {
+        for e in &mut self.elems {
+            if let Elem::Vsrc { src, .. } | Elem::Isrc { src, .. } = e {
+                src.tran = tran;
+            }
+        }
+    }
+
     /// Times at which a source has a corner, sorted, up to `tstop`.
     pub fn breakpoints(&self, tstop: f64) -> Vec<f64> {
         let mut b = vec![];
         for e in &self.elems {
             if let Elem::Vsrc { src, .. } | Elem::Isrc { src, .. } = e {
-                if let Some(w) = &src.wave {
-                    b.extend(w.breakpoints(tstop));
-                }
+                b.extend(src.breakpoints(tstop));
             }
         }
         b.retain(|t| *t > 0.0 && *t < tstop);

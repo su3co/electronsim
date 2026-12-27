@@ -1,17 +1,49 @@
 # Netlists
 
-electronsim reads the SPICE netlist format. Names are case-insensitive, a
-line that starts with `+` continues the previous one, `*` starts a comment
-line and `;` a trailing comment. Node `0` (or `gnd`) is ground.
+electronsim reads the SPICE netlist format. Names are case-insensitive.
+Node `0` (or `gnd`) is ground. A line that starts with `+` continues the
+line before it, and a line that ends with two backslashes goes on in the
+next one. `*` in the first column makes a line a comment (so does `$`
+there). A comment at the end of a line starts with `;`, with `//`, with `$`
+after a blank or a comma, or with `$` directly after a number
+(`1k$comment`); the `$X=.. $Y=..` annotations a layout extractor writes
+after an element are comments.
 
 ## Numbers and expressions
 
 Numbers take the SPICE suffixes `t g meg k m u n p f a` and `mil`; letters
-after the suffix are ignored (`10pF`, `5V`). An expression goes in braces or
-quotes and may use parameters, `+ - * / ** ^`, comparisons, `? :`, and the
-functions `abs sqrt exp ln log log10 sin cos tan asin acos atan atan2 sinh
-cosh tanh pow min max floor ceil int sgn limit if`, with the constants `pi`
-and `e`.
+after the suffix are ignored (`10pF`, `5V`). The exponent is written with
+`e` or with `d` (`1d3`), and the micro sign stands for `u` (`1µ`). Two
+forms are read as HSPICE reads them, with a warning, because ngspice reads
+another value: `x` is mega (`1.5x` is 1.5e6; ngspice reads 1.5), and `amps`
+is a unit (`20amps` is 20; ngspice reads the `a` as atto). A number with the
+letter `a` alone is atto, as in ngspice and HSPICE (`5A` is 5e-18), with a
+warning, because Xyce reads 5 amperes.
+
+An expression goes in braces or quotes and may use parameters, the
+functions of `.func` lines, `+ - * / % \ ** ^`, the comparisons
+`== != <> < <= > >=`, `&& || !`, `? :`, and the functions `abs sqrt exp ln
+log log10 sin cos tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh
+pow pwr pwrs min max floor ceil int nint sgn sign u uramp db limit if
+ternary_fcn def`, with the constants `pi` and `e`.
+
+Expressions are evaluated as ngspice evaluates them. Operators of equal
+precedence go from the left, powers too: `2**3**2` is 64. `\` is the
+integer division (`7\2` is 3), `log` the natural logarithm, and `nint`
+rounds a half to the even number. `x ** y` is the power of the signed `x`
+when `y` is a whole number and `|x| ** y` otherwise (ngspice takes `|x|`
+in both cases, so `(-2)**3` is -8 here and 8 there); `pow(x, y)` is the
+power function of the C library and `pwr(x, y)` is `|x| ** y` (in the
+formula of a source it has the sign of `x`: ngspice has both). Three
+functions are HSPICE's: `sign(x, y)` is `|x|` with the sign of `y`, `db(x)`
+is 20 log10 `|x|` with the sign of `x`, and `def(name)` is 1 when a
+parameter of that name is defined. Where HSPICE gives a function another
+meaning than ngspice (`pow` with a fractional exponent, the square root and
+the logarithms of a negative number), the meaning of ngspice is used.
+
+A value that is not a number (`sqrt(-4)`, a division by zero) is an error
+that names the expression and the operation. A parameter may have such a
+value as long as nothing uses it.
 
 ```text
 .param w=2u ratio=2.5
@@ -25,11 +57,11 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Resistor | `Rname n1 n2 value [tc1=..] [tc2=..]`; the value may be a formula of voltages and currents of the circuit (`r = '1k * (1 + 0.1 * v(a, b))'`) |
 | Capacitor | `Cname n1 n2 value [ic=..] [tc1=..] [tc2=..]`, or from its geometry and a model: `Cname n1 n2 model l=.. w=.. [m=..]` with `.model name c (cj=.. cjsw=..)` (area times `cj`, perimeter times `cjsw`) |
 | Inductor | `Lname n1 n2 value [ic=..]` |
-| Coupling | `Kname L1 L2 k` |
+| Coupling | `Kname L1 L2 k` (two inductors, linear: a line that names a core model is refused) |
 | Voltage source | `Vname n+ n- [dc] value [ac mag [phase]] [waveform] [portnum N [z0 R]]` (with `portnum`: an RF port, the source behind `z0`) |
-| Current source | `Iname n+ n- ...` (current flows from n+ through the source to n-) |
-| Voltage-controlled voltage source | `Ename n+ n- nc+ nc- gain` |
-| Voltage-controlled current source | `Gname n+ n- nc+ nc- gm` |
+| Current source | `Iname n+ n- ... [m=..]` (current flows from n+ through the source to n-) |
+| Voltage-controlled voltage source | `Ename n+ n- nc+ nc- gain [min=..] [max=..]` (the output kept between two values; the word `vcvs` may stand before the controlling nodes, as HSPICE writes it) |
+| Voltage-controlled current source | `Gname n+ n- nc+ nc- gm [min=..] [max=..]` (also with the word `vccs`) |
 | Current-controlled current source | `Fname n+ n- Vname gain` |
 | Current-controlled voltage source | `Hname n+ n- Vname r` |
 | Diode | `Dname anode cathode model [area] [pj=..] [m=..] [off]` (`pj`: the perimeter of the junction, for the side-wall terms; `off`: the search for the operating point starts with no voltage across it) |
@@ -45,8 +77,32 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Subcircuit instance | `Xname n1 n2 ... subckt [param=value ...]` |
 | Compiled model | `Nname n1 n2 ... model [param=value ...]`: a device of a model whose type is a module of an OSDI library ([compact models](compact-models.md)) |
 
-Waveforms: `pulse(v1 v2 td tr tf pw per)`, `sin(vo va freq td theta phase)`,
-`pwl(t1 v1 t2 v2 ...)`, `exp(v1 v2 td1 tau1 td2 tau2)`.
+A `name=value` or a word on an element line that the element does not take
+(`T1 ... r=5`, a misspelt `ix=` for `ic=`) is not used, and a warning names
+the element, the word and the first line that has it.
+
+Waveforms, with the parameters and the defaults of SPICE:
+
+| Waveform | Left out or zero |
+|---|---|
+| `pulse(v1 v2 td tr tf pw per np)` | `tr`, `tf`: TSTEP; `pw`, `per`: TSTOP; `np` (the number of pulses): without end |
+| `sin(vo va freq td theta phase)` | `freq`: 1/TSTOP |
+| `exp(v1 v2 td1 tau1 td2 tau2)` | `tau1`, `tau2`: TSTEP; `td2`: `td1` + TSTEP |
+| `pwl(t1 v1 t2 v2 ...) [r=time] [td=delay]` | `r`: the part from that time point to the last one is repeated without end (`r=0`: all of it); `td` delays the whole sequence |
+| `sffm(vo va fm mdi fc td phasem phasec)` | `fm`: 5/TSTOP; `mdi`: 90; `fc`: 500/TSTOP |
+| `am(vo vmo vma fm fc td phasem phasec)` | `vma`: 1; `fm`: 5/TSTOP; `fc`: 500/TSTOP |
+
+TSTEP and TSTOP are the print step and the end of the transient analysis
+that runs, so `pulse(0 1 1n 0 0 5n 10n)` has edges of one print step, as in
+ngspice. An edge that is written is kept as written, however short. In the
+other analyses (the operating point takes the value at time zero) a pulse
+edge that is left out takes 1 fs, a width or a period that is left out has
+no end, and a frequency that is left out is zero. `sffm` and `am` are zero
+up to their delay. Of HSPICE's forms, `pu` is `pulse`, and `pl(v1 t1 v2 t2
+...)` is a piecewise-linear source with each value before its time; `r`
+without a value repeats the whole sequence. `trnoise`, `trrandom` and
+`external` are not supported and are refused by name (noise in the time
+domain is the analysis `.trannoise`).
 
 ### Optical diode input
 
@@ -73,18 +129,33 @@ B2 a b I = 1m*tanh(3*v(a, b))
 B3 n 0 Q = 1p*v(n) + 0.2p*v(n)**3
 ```
 
-Operators: `+ - * / %`, `**` or `^`, comparisons, `&&`, `||`, `!` and
-`c ? a : b`. Functions: `abs sqrt exp ln log log10 sin cos tan asin acos atan
-atan2 sinh cosh tanh floor ceil int sgn u uramp db pow pwr pwrs min max limit
-if table`. `ln` and `log` are the natural logarithm. `x ** y` with an integer
-`y` is the power of the signed `x`; `pwr(x, y)` is `|x| ** y` and `pwrs`
-keeps the sign of `x`. The derivatives Newton needs are exact (each formula
-is differentiated when it is read), and `exp` continues linearly above an
-argument of 100 so that a poor iterate cannot overflow.
+Operators: `+ - * / %`, `\` (integer division), `**` or `^`, comparisons,
+`&&`, `||`, `!` and `c ? a : b`; a chain of powers goes from the left, as
+everywhere (`2**3**2` is 64). Functions: `abs sqrt exp ln log log10 sin cos
+tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh floor ceil int
+nint sgn sign u u2 stp uramp db pow pwr pwrs min max limit if table pwl
+def`. `ln` and `log` are the natural logarithm. `x ** y` with an integer `y`
+is the power of the signed `x`. The functions have the values ngspice gives
+them in a B source: `pwr(x, y)` is `|x| ** y` with the sign of `x` (as
+`pwrs`), `u(x)` is 1 above zero, 0 below and 0.5 at zero (`stp` is 0 there),
+`u2(x)` is `x` kept between 0 and 1, and `pwl(x, x1, y1, x2, y2, ...)`
+continues its first and its last segment outside its points, while `table`
+with the same arguments keeps the end values. `sign(x, y)` is `|x|` with the
+sign of `y`, and `db(x)` carries the sign of `x`. The derivatives Newton
+needs are exact (each formula is differentiated when it is read), and `exp`
+continues linearly above an argument of 100 so that a poor iterate cannot
+overflow.
+
+`tc1 = ` and `tc2 = ` after the formula of a B source multiply its value by
+1 + tc1 (T - Tnom) + tc2 (T - Tnom)^2. `hertz` is read as 0, with a warning:
+the frequency of an AC analysis is not given to formulas.
 
 `Q = ...` gives the charge of a nonlinear capacitor; the simulator takes its
-time derivative. Time derivatives and integrals inside a formula (`ddt`,
-`idt`) are not supported.
+time derivative. A capacitor may be written the same way, `C1 a b q =
+'1p*v(a, b) + 0.2p*v(a, b)**3'`. A capacitance or an inductance that is
+itself a formula of voltages or currents (`C1 a b c = '...v(a, b)...'`) is
+not read: give the charge. Time derivatives and integrals inside a formula
+(`ddt`, `idt`) are not supported.
 
 ### Transmission lines and S-parameter blocks
 
@@ -123,8 +194,41 @@ instance line stands over a `.param` of that name in the body, which is how
 process kits declare the parameters of their devices. The devices of an
 instance are named `x1.m1`, its internal nodes `x1.node`.
 
+A `.model` or a `.subckt` written inside a subcircuit is local to it: it is
+used inside that subcircuit (and the subcircuits defined in it) and
+nowhere else, and it stands over a definition of the same name outside.
+The expressions of a model card are evaluated where the card is written: a
+model of the netlist keeps its values when it is used in a subcircuit that
+has a parameter of the same name as one in the card.
+
+A MOSFET model may be given in bins, cards named `name.1`, `name.2`, ...
+with `lmin`, `lmax`, `wmin` and `wmax`: an instance of `name` takes the
+first card whose ranges hold its length and width (min <= value < max). A
+card of a level that is not built in is refused with a message that names
+the level, before anything is said about its other parameters.
+
+A name is defined once. Two elements of one name are an error (the name
+of an element is its identity in the results). Of two `.model` cards or two
+`.subckt` definitions of one name in the same place, the first is used, as
+in ngspice, and a warning names the lines of both.
+
+`m=` on an instance line is that many instances in parallel: every element
+of the subcircuit is taken `m` times (times its own `m`), and the `m` of
+nested instances multiply. This holds for resistors, capacitors, inductors,
+diodes, transistors, switches, transmission lines, compiled models, current
+sources and the controlled sources `G` and `F`, also those given by a
+formula, a polynomial or a table. A subcircuit that declares a parameter `m`
+of its own (on its `.subckt` line or in a `.param` line) gets the value as
+that parameter instead, and uses it as it is written to. Two things are
+refused inside an instance with `m`: a formula that uses the current
+`i(...)` of an element of the same instance, and an S-parameter block.
+
 A cryogenic MOSFET accepts `Mname d g s b model [w=..] [l=..] [m=..]`.
 Use `.model cold CRYOEKV file="card.json"` to load an extracted card relative to the netlist base directory. A declaration such as `.model cold CRYOEKV (polarity=p vth0=0.45 length_um=0.25)` takes hand-written values. Numeric parameters can use expressions. Fields on the model line override the JSON values. [EKV parameters and dimensions](../reference/models.md#cryogenic-charge-based-mosfet)
+
+The parameters of a model card are written `name=value` or, as SPICE2 wrote
+them, `name value` (`.model q1 npn bf 20 rb 100`), with or without the
+parentheses around the list.
 
 In `.param`, `.subckt` and `.model` lines a value may be an expression
 without quotes or braces as long as it has no blank outside parentheses:
@@ -135,17 +239,28 @@ not UTF-8 are read as Latin-1.
 
 | Directive | Meaning |
 |---|---|
-| `.param name=value ...` | parameters, in any order |
-| `.func name(a, b) = expression` | a function for formulas |
-| `.include file`, `.lib file section` | another file, or one section of a library |
+| `.param name=value ...` (also `.parameter`, `.parameters`) | parameters, in any order |
+| `.func name(a, b) = expression` | a function for every expression of the block it is written in (the netlist, or a subcircuit) and of the subcircuits defined there; it stands before a built-in function of the same name. HSPICE's form `.param name(a, b) = 'expression'` is read too |
+| `.include file` (also `.inc`, `.incl`), `.lib file section` | another file, or one section of a library; a file name with blanks goes in quotes |
 | `.if (expression)`, `.elseif (expression)`, `.else`, `.endif` | lines kept or left out by the value of parameters, also inside a subcircuit (where the parameters of the instance decide) |
 | `.osdi file` | load a library of compact models compiled from Verilog-A ([compact models](compact-models.md)) |
 | `.global node ...` | nodes shared by all subcircuits |
-| `.temp celsius`, `.options key=value ...` | temperature; `gmin reltol abstol vntol trtol itl1 itl4 tnom`, and `solver` |
+| `.temp celsius`, `.options key=value ...` (also `.option`, `.opt`, `.opts`) | temperature; `gmin reltol abstol vntol trtol itl1 itl4 tnom`, `solver`, and `scale` |
 | `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient; first guess of the operating point |
 | `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf`, `.pz`, `.sp` | [analyses](analyses.md) |
 | `.print`, `.plot`, `.save`, `.probe` | accepted; every signal is kept |
 | `.end` | end of the netlist |
+
+The lines of a netlist stand in any order: a `.ic`, `.nodeset`, `.noise`,
+`.tf` or `.pz` line may come before the elements whose nodes it names, and
+an option holds for the whole netlist wherever it is written.
+
+`.options scale=1u` is the unit of the lengths on element lines, as in
+HSPICE and ngspice: with it `M1 ... w=10 l=1` is a transistor of 10 um by
+1 um. It applies to `w`, `l`, `pd` and `ps` of a MOSFET, with its square to
+`ad` and `as`, and to `w` and `l` of a capacitor given by its geometry. The
+lengths of a model card (`ld`) are not scaled. An option that is not used
+gives a warning with its line.
 
 Lines that electronsim does not act on (`.measure`, `.four`, `.step`,
 `.control` blocks besides their `pre_osdi` lines) are skipped with a
@@ -159,7 +274,43 @@ faer's supernodal LU; `program` and `supernodal` ask for one of the two;
 whose recorded pivots keep failing. The results agree to rounding
 ([the linear solver](../features.md)).
 
+The lines of an included file stand in the place of the `.include` line: a
+file of `+` lines continues the statement written before the `.include`,
+and a `.end` line in an included file (a model file that was written as a
+whole netlist) ends nothing. A `.lib` call for a section the file does not
+have is an error that lists the file's sections.
+
+## Netlists written for Xyce
+
+A netlist is read with the meanings of SPICE and ngspice. Three lines of a
+Xyce netlist have another meaning there:
+
+| Line | Here, and in ngspice | In Xyce | Write |
+|---|---|---|---|
+| `I1 0 1 5A`, `R2 2 0 1a` | 5e-18 A, 1e-18 ohm (`a` is atto), with a warning | 5 A, 1 ohm | `5`, `1` |
+| `B1 4 0 V={log(v(2))}` | the natural logarithm | the logarithm to base 10 | `ln` or `log10` |
+| `C1 1 0 40u ic=1` without `uic` | not used: the operating point decides | held in the operating point | `.tran ... uic` |
+
+`.incl` is `.include`, as in both.
+
+## Netlists written for Spectre
+
+The Spectre netlist language is not read. A line of it (`simulator
+lang=spectre`, `parameters rtop=1k`, `R1 (in out) resistor r=1k`,
+`tran1 tran stop=10n`, `subckt half (a b)`) is refused with a message that
+names the language and what shows it. `simulator lang=spice`, which heads the
+SPICE part of a file written for Spectre, is passed over and the SPICE lines
+after it are read; a line that starts with `//` is a comment.
+
 ## Errors
+
+A message about a line of the netlist starts with where the line is:
+`line 12: ...`, or `models/corner.lib, line 40: ...` for a line of an
+included file. Text given to `Circuit(...)` without a title counts its own
+lines.
+
+An error in a `.param` line is reported at that line, also when another
+parameter uses it; parameters that are defined by each other (a circular definition) are named.
 
 A netlist that cannot be solved says why. A node with no DC path to ground
 gives

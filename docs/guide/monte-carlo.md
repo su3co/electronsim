@@ -46,6 +46,13 @@ the uniform grid of `tstep` so that they stack. Sample `k` uses the seed
 sample. Samples that fail to converge are listed in `batch.failed` and hold
 NaN.
 
+Because of that, two batches share samples when their seeds are closer than
+their length: `monte_carlo(1000, seed=2)` is `monte_carlo(1000, seed=1)`
+moved by one sample, with 999 samples in common. For batches that are to be
+independent (a second thousand to tighten an estimate, one batch for each
+corner or each circuit of a study), take seeds that differ by at least the
+number of runs: 1, 1001, 2001, or `seed=1 + k * runs` for batch `k`.
+
 A parameter inside a subcircuit is drawn once per instance, which is how
 device-to-device mismatch is written; a parameter at the top level is shared
 by the whole circuit (a process corner).
