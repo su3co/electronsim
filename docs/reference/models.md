@@ -416,7 +416,16 @@ of its line makes it start conducting (`off`, the default, open).
   time point. A control that passes the threshold in the course of a step
   changes the state at the end of that step, once the point is accepted, and
   the step is cut to end at the crossing (found from the last two points of
-  the control): the switch changes on time and not a step late.
+  the control): the switch changes on time and not a step late. The path
+  of a control is not straight; at the end of such a step a control within
+  `reltol` of the threshold has reached it.
+- The point at which a switch changes is a corner, as those of a source: the
+  next step is a short backward-Euler step, and no step is judged by the
+  voltages before it (a capacitor between open switches floats, and its
+  voltages to ground jump).
+- A start from initial conditions (`uic`) has no solution at time zero: a
+  switch comes in the state of its line and follows its control in the first
+  step.
 - A control that jumps past the threshold at the start of a step, because
   another switch has just changed, changes the state within that step, so
   that the switch conducts from the instant of the jump. The freewheeling

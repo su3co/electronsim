@@ -454,6 +454,8 @@ impl Engine {
         let mut trap = false;
         let use_trap = o.method != "gear" && o.method != "euler";
         let delayed = self.has_delays();
+        // a switch changed at the last point: the voltages jump within the step that follows it
+        let mut jump = false;
         // the two points before the current one, each with the step that led away from it
         let mut xprev: Option<(Vec<f64>, f64)> = None;
         let mut older: Option<(Vec<f64>, f64)> = None;
@@ -550,6 +552,9 @@ impl Engine {
                             vglob = vglob.max(vmax[i]);
                         }
                     }
+                    // the sources have a corner here, or a switch changes; not where a step was only cut to meet the
+                    // threshold of a switch and has not quite: nothing happens to the circuit there
+                    let corner = self.jumps.1 || at_bp && !self.at_crossing();
                     // time points asked for by elements (wave corners arriving at the end of a line)
                     for tb in self.take_breakpoints() {
                         if tb > t + 10.0 * hmin && tb < tstop {
@@ -576,18 +581,24 @@ impl Engine {
                     } else {
                         0.5
                     };
-                    if at_bp {
-                        // a corner of a source: restart with a short backward-Euler step (no smooth history
-                        // crosses the corner: the following steps are judged by the predictor until three
-                        // points lie behind them again)
+                    if corner {
+                        // restart with a short backward-Euler step (no smooth history crosses the corner: the
+                        // following steps are judged by the predictor until three points lie behind them again)
                         trap = false;
-                        let gap = bps.get(next_bp + 1).copied().unwrap_or(tstop) - t;
+                        let gap = bps.get(next_bp + at_bp as usize).copied().unwrap_or(tstop) - t;
                         h = h.min(0.05 * gap.max(hmin * 100.0)).min(hmax / 10.0).max(hmin * 10.0);
+                        xprev = None;
+                        older = None;
+                    } else if jump || self.jumps.0 {
+                        // the voltages before a jump say nothing about those after it
+                        trap = false;
+                        h = h.min(xprev.as_ref().unwrap().1);
                         xprev = None;
                         older = None;
                     } else {
                         trap = use_trap;
                     }
+                    jump = self.jumps.1;
                 }
             }
         }

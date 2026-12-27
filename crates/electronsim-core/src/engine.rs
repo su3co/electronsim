@@ -452,6 +452,9 @@ pub struct Engine {
     pub is_voltage: Vec<bool>,
     elems: Vec<Elem>,
     hysteretic: Vec<usize>,
+    /// Whether a switch changed its state in the step to the last accepted point, and whether one changes at
+    /// it: the voltages of the circuit jump in the one step or in the next.
+    pub(crate) jumps: (bool, bool),
     /// Every element is linear: one solution of the equations is the
     /// solution, and the matrix changes with the time step only.
     pub linear: bool,
@@ -473,9 +476,12 @@ pub struct Engine {
     /// Its coefficient of the charges (the reciprocal of the step, or twice that).
     a0: f64,
     /// Times at which an element asked for a time point (a corner of a wave
-    /// arriving at the end of a transmission line); the transient analysis
-    /// takes them with [`Engine::take_breakpoints`].
-    bp_req: Vec<f64>,
+    /// arriving at the end of a transmission line or, with `true`, the
+    /// control of a switch at its threshold); the transient analysis takes
+    /// them with [`Engine::take_breakpoints`].
+    bp_req: Vec<(f64, bool)>,
+    /// Those of the second kind that the analysis has taken.
+    crossings: Vec<f64>,
     /// A model stopped the evaluation (`$fatal`, `$finish`): the message.
     pub fault: Option<String>,
     /// What solves the systems of a frequency sweep as a batch (a GPU),
@@ -836,7 +842,7 @@ impl Engine {
         solver.reuse = linear;
         solver.method = ckt.options.solver;
         let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:None,..}).then_some(i)).collect();
-        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, a0: 0.0, bp_req: vec![], fault: None, batch: None })
+        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, jumps: (false, false), linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, a0: 0.0, bp_req: vec![], crossings: vec![], fault: None, batch: None })
     }
 
     #[inline]
@@ -1396,15 +1402,29 @@ impl Engine {
 
     // Trial Newton iterates and rejected steps cannot change switch memory.
     pub(crate) fn accept_switches(&mut self,x:&[f64]) {
+        self.jumps=(false,false);
         let v=|i:i32| if i<0 {0.} else {x[i as usize]};
+        let due=self.at_crossing();
+        let reltol=self.ckt.options.reltol;
         for &i in &self.hysteretic {
             if let Elem::Switch {br,model,on,at,now,flips,during,..}=&mut self.elems[i] {
                 let vc=v(br.ctrl[1].cp)-v(br.ctrl[1].cn);
                 // (`now`: the state the solution settled in. The points of a stored orbit come without a
                 // solution: the state in the step between two of them follows from the rule of the step.)
                 *during=if *now==*on && *flips==0 && switch_on(model,vc,*on)!=*on && switches_early(model,*at,vc,*on) {!*on} else {*now};
-                *at=vc;
+                let before=*on;
                 *on=switch_on(model,vc,*now);
+                // The end of a step that was cut to the crossing is the crossing. The path of the control is not
+                // straight and may end short of the threshold: within the relative tolerance of a voltage it is
+                // there. (Steps to what is left would be shorter by orders of magnitude each time, until the
+                // rounding of C/h hides the conductances that hold an island of capacitors.)
+                let threshold=if *now {model.vt-model.vh} else {model.vt+model.vh};
+                if due && *on==*now && (threshold-vc)*(vc-*at)>0. && (threshold-vc).abs()<reltol*threshold.abs().max(at.abs()) && switch_on(model,vc,!*now)!=*now {
+                    *on=!*now;
+                }
+                *at=vc;
+                self.jumps.0|=*during!=before;
+                self.jumps.1|=*on!=*during;
                 (*now,*flips)=(*on,0);
             }
         }
@@ -1417,6 +1437,7 @@ impl Engine {
     fn foresee_switching(&mut self,x:&[f64]) {
         let v=|i:i32| if i<0 {0.} else {x[i as usize]};
         let time=self.time;
+        let reltol=self.ckt.options.reltol;
         for &i in &self.hysteretic {
             if let Elem::Switch {br,model,on,seen,..}=&mut self.elems[i] {
                 let vc=v(br.ctrl[1].cp)-v(br.ctrl[1].cn);
@@ -1425,7 +1446,7 @@ impl Engine {
                     // (a millionth beyond the crossing of the straight line, to land past the threshold)
                     let dt=(threshold-vc)*(time-t0)/(vc-v0)*(1.+1e-6);
                     if dt>0. && dt<=2.1*(time-t0) {
-                        self.bp_req.push(time+dt);
+                        self.bp_req.push((time+dt.max(reltol*(time-t0)),true));
                     }
                 }
                 *seen=Some((time,vc));
@@ -1472,7 +1493,7 @@ impl Engine {
                             let (bend, before) = ((s2 - s1).abs(), (s1 - s0).abs());
                             let step = (p3[0] - p2[0]).min(p2[0] - p1[0]);
                             if bend > 4.0 * before && bend * step > 1e-6 * (p2[k].abs() + p3[k].abs()) + 1e-9 {
-                                self.bp_req.push(p2[0] + *td);
+                                self.bp_req.push((p2[0] + *td, false));
                             }
                         }
                     }
@@ -1494,6 +1515,8 @@ impl Engine {
         let ld = Load { tran_op: true, ..Load::dc(gmin) };
         // a load without limiting side effects: the solution is converged
         self.load(x, &ld);
+        self.bp_req.clear();
+        self.crossings.clear();
         self.accept(x);
         self.i1.iter_mut().for_each(|v| *v = 0.0);
     }
@@ -1525,7 +1548,17 @@ impl Engine {
         }
         let ld = Load { init: true, uic: true, ..Load::dc(self.ckt.options.gmin) };
         self.load(&x, &ld);
+        self.bp_req.clear();
+        self.crossings.clear();
+        let states: Vec<bool> = self.hysteretic.iter().map(|&i| matches!(self.elems[i], Elem::Switch { on: true, .. })).collect();
         self.accept(&x);
+        // these voltages are no solution (a source has not given its own yet): a switch keeps the state it
+        // comes with, and in the first step it follows its control
+        for (&i, state) in self.hysteretic.iter().zip(states) {
+            if let Elem::Switch { on, at, now, seen, .. } = &mut self.elems[i] {
+                (*on, *now, *at, *seen) = (state, state, f64::NAN, None);
+            }
+        }
         self.i1.iter_mut().for_each(|v| *v = 0.0);
         x
     }
@@ -1551,9 +1584,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether the last point is one that a switch asked for, to meet its threshold there.
+    pub(crate) fn at_crossing(&self) -> bool {
+        self.crossings.iter().any(|t| (t - self.time).abs() <= 1e-12 * self.time)
+    }
+
     /// The time points elements asked for since the last call.
     pub fn take_breakpoints(&mut self) -> Vec<f64> {
-        std::mem::take(&mut self.bp_req)
+        self.crossings.retain(|t| *t > self.time);
+        self.crossings.extend(self.bp_req.iter().filter(|b| b.1).map(|b| b.0));
+        self.bp_req.drain(..).map(|b| b.0).collect()
     }
 
     /// At an imposed voltage a junction limiter may take several loads to
@@ -2174,9 +2214,10 @@ fn switch_on(m:&SwitchModel, vc:f64, previous:bool) -> bool {
 
 /// Whether a control that goes from `at` to `vc` in one step passes the
 /// threshold of the state `on` in the first half of it, on the straight line.
+/// (Without a point to come from, `at` is not a number, it does.)
 fn switches_early(m:&SwitchModel, at:f64, vc:f64, on:bool) -> bool {
     let threshold=if on {m.vt-m.vh} else {m.vt+m.vh};
-    (threshold-at).abs()<0.5*(vc-at).abs()
+    at.is_nan() || (threshold-at).abs()<0.5*(vc-at).abs()
 }
 
 /// Conductance and control derivative for a switch starting in its off state.
@@ -2946,6 +2987,57 @@ mod tests {
         assert!((high - 3.5).abs() < 2e-3 && (low - 1.5).abs() < 2e-3, "between {low} V and {high} V");
         let refusal = engine(net).op().unwrap_err().to_string();
         assert!(refusal.contains("the switch s1 has no state"), "{refusal}");
+    }
+
+    /// A capacitor that is switched between a source and a second capacitor, and floats in the dead time of the
+    /// two clocks, hands over its charge: `C1` at `V` and an equal `C2` at `v` end at `(V + v) / 2`, so the
+    /// output is V/2, 3V/4 and 7V/8 after one, two and three transfers, whatever the switches and the clocks
+    /// do in between (`exp(-t/RC)` is below 1e-9 in a half period). The clocks are sines, whose curved
+    /// approach to a threshold a straight line does not meet, and the islands jump when a switch lets go: steps
+    /// cut ever shorter in front of a threshold, or judged by a prediction across such a jump, ended the
+    /// analysis with a singular matrix.
+    #[test]
+    fn a_flying_capacitor_shares_its_charge() {
+        for (period, step) in [(4e-6, 0.4e-6), (4e-6, 0.12e-6), (1e-6, 0.1e-6), (1e-6, 0.03e-6)] {
+            for (roff, reltol) in [("1g", 1e-3), ("1g", 1e-5), ("1t", 1e-3), ("1t", 1e-4)] {
+                let mut e = engine(&format!(
+                    "doubler\nV1 in 0 1\nVc c 0 sin(0 1 {})\nS1 in a c 0 sw\nS2 b 0 c 0 sw\nS3 b 0 0 c sw\nS4 a out 0 c sw\n\
+                     C1 a b 100p ic=0\nC2 out 0 100p ic=0\n.model sw sw (ron=100 roff={roff} vt=0.2 vh=0.1)\n.options reltol={reltol}\n",
+                    1.0 / period
+                ));
+                let r = e.tran(step, 3.0 * period, 0.0, None, true).unwrap_or_else(|err| panic!("{period} s, roff {roff}, reltol {reltol}: {err}"));
+                let out = e.unknown("v(out)").unwrap();
+                for (k, want) in [0.5, 0.75, 0.875].into_iter().enumerate() {
+                    // (at the end of the period the switches of the transfer are open again)
+                    let at = r.time.iter().position(|t| *t >= (k as f64 + 0.999) * period).unwrap();
+                    assert!((r.x[at][out] - want).abs() < 1e-3, "{period} s, roff {roff}, transfer {}: {} V", k + 1, r.x[at][out]);
+                }
+            }
+        }
+    }
+
+    /// A start from initial conditions (`uic`) has no solution at time zero. As in ngspice 45.2 a switch takes
+    /// the state of its line and then, in the first step, that of its control: closed at 1.5 V over a
+    /// threshold of 1.2 V, open at -5 V under one of -0.8 V (which the 0 V of an unsolved node would pass).
+    ///
+    ///   vc c 0 1.5
+    ///   vd d 0 -5
+    ///   v4 4 0 2
+    ///   r10 4 10 10k
+    ///   s1 10 0 c 0 sw1
+    ///   r20 4 20 10k
+    ///   s2 20 0 d 0 sw2
+    ///   .model sw1 sw vt=1 vh=0.2 ron=1 roff=10k
+    ///   .model sw2 sw vt=-1 vh=0.2 ron=1 roff=10k
+    ///   .tran 1u 10u uic         -> v(10) = 1.999800e-04, v(20) = 1.000000e+00 from the first step on
+    #[test]
+    fn a_switch_follows_its_control_from_the_first_step_of_uic() {
+        let mut e = engine("start\nvc c 0 1.5\nvd d 0 -5\nv4 4 0 2\nr10 4 10 10k\ns1 10 0 c 0 sw1\nr20 4 20 10k\ns2 20 0 d 0 sw2\n.model sw1 sw vt=1 vh=0.2 ron=1 roff=10k\n.model sw2 sw vt=-1 vh=0.2 ron=1 roff=10k\n");
+        let r = e.tran(1e-6, 1e-5, 0.0, None, true).unwrap();
+        let (closed, open) = (e.unknown("v(10)").unwrap(), e.unknown("v(20)").unwrap());
+        for (t, x) in r.time.iter().zip(&r.x).skip(1) {
+            assert!(close(x[closed], 1.9998e-4, 1e-6) && close(x[open], 1.0, 1e-6), "{t} s: {} V and {} V", x[closed], x[open]);
+        }
     }
 
     /// A switch that opens under an inductor's current, and a second one, controlled by its own voltage, that
