@@ -2118,6 +2118,28 @@ Rload out 0 5
     }
 
     #[test]
+    fn a_switch_inside_its_window_starts_in_the_state_of_its_line() {
+        // The control sits at 1 V, between the thresholds 0.8 V and 1.2 V, where both states are
+        // solutions: the `on` of the line chooses (ngspice manual, switches: the initial state is
+        // needed when the control starts inside the hysteresis loop; off without it). On, the
+        // divider gives 2 V x 1 / 10001; off, 2 V x 10k / 20k. The state holds into the transient
+        // until the control leaves the window: here it rises through 1.2 V at 0.5 ms, where an off
+        // switch closes, and an on switch stays as it is.
+        for (given, first, last) in [(" on", 2.0 / 10001.0, 2.0 / 10001.0), ("", 1.0, 2.0 / 10001.0), (" off", 1.0, 2.0 / 10001.0)] {
+            let net = format!("window\nVc c 0 pwl(0 1 1m 1.4)\nV2 s 0 2\nR1 s x 10k\nS1 x 0 c 0 sw{given}\n.model sw sw vt=1 vh=0.2 ron=1 roff=10k\n");
+            let mut e = engine(&net);
+            let op = e.op().unwrap();
+            assert!((v(&e, &op.x, "v(x)") - first).abs() < 1e-9, "'{given}': {}", v(&e, &op.x, "v(x)"));
+            let mut e = engine(&net);
+            let r = e.tran(1e-5, 1e-3, 0.0, None, false).unwrap();
+            let x = e.names.iter().position(|n| n == "v(x)").unwrap();
+            assert!((r.x[0][x] - first).abs() < 1e-9, "'{given}' at time zero: {}", r.x[0][x]);
+            assert!((at(&r, x, 0.4e-3) - first).abs() < 1e-9, "'{given}' at 0.4 ms: {}", at(&r, x, 0.4e-3));
+            assert!((at(&r, x, 0.6e-3) - last).abs() < 1e-9, "'{given}' at 0.6 ms: {}", at(&r, x, 0.6e-3));
+        }
+    }
+
+    #[test]
     fn a_solution_that_rounding_leaves_uncertain_is_said_to_be() {
         // 1 pA into three nodes tied by resistors of r, with 1 Tohm to ground at one of them: v(c) = 1 V
         // for any r. The conductance to ground is 1e-15 of the others at r = 1 mohm, and is rounded away

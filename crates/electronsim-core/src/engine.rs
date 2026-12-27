@@ -1234,8 +1234,10 @@ impl Engine {
                         // Between its thresholds a switch with hysteresis keeps the state it had at the iterate
                         // before (at the last accepted point, on the first iteration), and a change of state asks
                         // for another iteration, as in SPICE: a switch that its own voltage controls then settles
-                        // in the state that agrees with the circuit.
-                        let state = switch_on(model, vctl, *now);
+                        // in the state that agrees with the circuit. The first iteration of a cold start has no
+                        // voltages to judge by (every node is at zero): the switch is in the state of the last
+                        // accepted point, at first the `on` or `off` of its line, as SPICE has it there.
+                        let state = if ld.init { *now } else { switch_on(model, vctl, *now) };
                         self.noncon |= state != *now;
                         *now = state;
                         (if state { 1.0 / model.ron } else { 1.0 / model.roff }, 0.0)
