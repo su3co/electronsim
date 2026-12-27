@@ -244,8 +244,9 @@ def photon_transfer(card, *, pdk=None, frames=16384, seed=2731, steps=2048, budg
 
     Each exposure draws a Poisson packet, saturates the storage capacity,
     follows the nonlinear transfer, adds correlated-double-sampled analogue
-    noise and passes through the ADC. The gain fit excludes clipping and uses
-    the dimensionless curvature of the measured voltage response.
+    noise and passes through the ADC. The gain fit excludes clipping at the
+    storage capacity and at the converter's top code. It uses the
+    dimensionless curvature of the measured voltage response.
     """
     budget = budget if budget is not None else noise_budget(card, pdk=pdk, steps=steps)
     variances = budget["variance"]["cds"]
@@ -278,7 +279,9 @@ def photon_transfer(card, *, pdk=None, frames=16384, seed=2731, steps=2048, budg
     slope = np.gradient(norm_v,norm_n,edge_order=2)
     shape = np.ones_like(norm_v)
     shape[1:] = norm_n[1:]*slope[1:]**2/(norm_v[1:]*slope[0])
-    fit = means < .8*card.full_well
+    # The converter's top code can lie below the storage capacity.
+    top = np.interp(((1 << card.bits)-card.zero)*card.step, signal, electrons)
+    fit = means < .8*top
     weight = 1/(means[fit]+read**2)
     if fit.sum() < 3:
         raise ValueError("insufficient linear shot-noise region to fit photon-transfer gain")

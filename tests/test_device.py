@@ -1751,6 +1751,11 @@ def test_converter_range_matched_to_the_simulated_full_well():
     curve = photon_transfer(matched, frames=8192, **opts)
     assert abs(curve["conversion"]-record["gain"]) < 4*curve["standard_error"] < .05*record["gain"]
     assert curve["read_noise"] == pytest.approx(record["read_noise"], rel=1e-12)
+    # A converter that saturates at half the full-well signal: the fit keeps to the unclipped levels.
+    half = replace(c, adc_span=.5*full_well_span(c, 0., **opts))
+    curve = photon_transfer(half, frames=8192, **opts)
+    assert abs(curve["conversion"]-half.step/gain) < 4*curve["standard_error"] < .05*half.step/gain
+    assert curve["mean"][-1] == pytest.approx(1008-.5, abs=.05)
     with pytest.raises(ValueError):
         pixel.camera_record(c, adc_span=1., full_well_margin=0., **opts)
     with pytest.raises(ValueError):
