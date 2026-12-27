@@ -16,6 +16,22 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "examples"))
 
 
+def test_warnings_of_an_analysis_join_those_of_the_netlist():
+    # 1 pA into a leak of 1 Tohm behind wires of 1 mohm: the leak is rounded away beside the wires
+    net = "I1 0 a 1p\nR1 a b 1m\nR2 b c 1m\nR3 c a 1m\nR4 c 0 1T\n"
+    ckt = es.Circuit(net)
+    assert ckt.warnings == []
+    for _ in range(2):          # (said once, however often it is run)
+        ckt.op()
+        assert len(ckt.warnings) == 1 and "is uncertain by about" in ckt.warnings[0]
+    ckt = es.Circuit(net + ".op\n")
+    ckt.run()
+    assert len(ckt.warnings) == 1 and "is uncertain by about" in ckt.warnings[0]
+    ckt = es.Circuit("V1 a 0 1\nR1 a b 1k\nR2 b 0 1k\n")
+    ckt.op()
+    assert ckt.warnings == []
+
+
 def test_op_dc_ac_tran():
     ckt = es.Circuit("V1 in 0 dc 2 ac 1 pulse(0 2 0 1n)\nR1 in out 1k\nR2 out 0 1k\nC1 out 0 1n\n")
     assert ckt.nodes == ["0", "in", "out"]
