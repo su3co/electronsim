@@ -815,7 +815,7 @@ impl Engine {
                     // collector-substrate junction capacitance
                     let cs = if op.cjs > 0.0 { Some(mk(s, ci, &[(s, ci)], Some(state()))) } else { None };
                     let cx = if op.cjx != 0.0 { Some(mk(b, ci, &[(b, ci)], Some(state()))) } else { None };
-                    Elem::Bjt { vbe: op.vcrit, vbc: 0.0, op, br, res, cs, cx }
+                    Elem::Bjt { vbe: op.vcrit + op.lift[0] * op.vt, vbc: 0.0, op, br, res, cs, cx }
                 }
                 Kind::Fet { d: dn, g, s, model, area } => {
                     let op = FetOp::new(model, *area, temp, tnom);
@@ -1180,7 +1180,7 @@ impl Engine {
                             let (l, f) = pnjlim(-(vd + op.bvt), -(*vold + op.bvt), op.vtebrk, op.vcrit);
                             (-(l + op.bvt), f)
                         } else {
-                            pnjlim(vd, *vold, op.vlim, op.vcrit)
+                            pnjlim_from(op.vfrom, vd, *vold, op.vlim, op.vcrit)
                         };
                         vd = lim;
                         self.noncon |= limited;
@@ -1205,11 +1205,11 @@ impl Engine {
                     let (bi, ei, ci) = (br[1].p, br[1].n, br[2].n);
                     let (mut ve, mut vc) = (pol * (v(bi) - v(ei)), pol * (v(bi) - v(ci)));
                     if ld.init {
-                        ve = op.vcrit;
+                        ve = op.vcrit + op.lift[0] * op.vt;
                         vc = 0.0;
                     } else {
-                        let (l1, f1) = pnjlim(ve, *vbe, op.m.nf * op.vt, op.vcrit);
-                        let (l2, f2) = pnjlim(vc, *vbc, op.m.nr * op.vt, op.vcrit);
+                        let (l1, f1) = pnjlim_from(op.lift[0] * op.m.nf * op.vt, ve, *vbe, op.m.nf * op.vt, op.vcrit);
+                        let (l2, f2) = pnjlim_from(op.lift[0] * op.m.nr * op.vt, vc, *vbc, op.m.nr * op.vt, op.vcrit);
                         ve = l1;
                         vc = l2;
                         self.noncon |= f1 || f2;
@@ -1249,8 +1249,8 @@ impl Engine {
                         vs = -1.0;
                         vd = -1.0;
                     } else {
-                        let (l1, f1) = pnjlim(vs, *vgs, op.vte, op.vcrit);
-                        let (l2, f2) = pnjlim(vd, *vgd, op.vte, op.vcrit);
+                        let (l1, f1) = pnjlim_from(op.vfrom, vs, *vgs, op.vte, op.vcrit);
+                        let (l2, f2) = pnjlim_from(op.vfrom, vd, *vgd, op.vte, op.vcrit);
                         let (l1, l2) = (fetlim(l1, *vgs, op.vto), fetlim(l2, *vgd, op.vto));
                         self.noncon |= f1 || f2 || (l1 - vs).abs() > 1e-9 * (1.0 + vs.abs()) || (l2 - vd).abs() > 1e-9 * (1.0 + vd.abs());
                         vs = l1;
@@ -1339,7 +1339,7 @@ impl Engine {
                                 vg = vgd + vd;
                             }
                         }
-                        let (lb, f) = if vd >= 0.0 { pnjlim(vb, *vbs, op.vt, vcrit(op.iss.max(1e-30), op.vt)) } else { (pnjlim(vb - vd, *vbs - *vds, op.vt, vcrit(op.isd.max(1e-30), op.vt)).0 + vd, false) };
+                        let (lb, f) = if vd >= 0.0 { pnjlim_from(op.vfrom, vb, *vbs, op.vt, vcrit(op.iss.max(1e-30), op.vt)) } else { (pnjlim_from(op.vfrom, vb - vd, *vbs - *vds, op.vt, vcrit(op.isd.max(1e-30), op.vt)).0 + vd, false) };
                         vb = lb;
                         self.noncon |= f || (ld.dc && limited);
                     }
@@ -3281,6 +3281,46 @@ mod tests {
         let got = diode_numbers(card, temp);
         for (k, name) in ["forward current", "reverse current", "junction capacitance", "forward capacitance"].iter().enumerate() {
             assert!(close(got[k], want[k], 2e-5), "{card} at {temp} C, {name}: {} against {}", got[k], want[k]);
+        }
+    }
+
+    /// Junctions at a few kelvin, where the saturation current is below the smallest double (1e-5617 A for the
+    /// first diode at 1 K) and the voltage at a given current is not: `vt (ln I - ln Is)`, near the energy gap of
+    /// the card. A diode, one with a side wall and recombination, the gate of a JFET, the base of a transistor
+    /// and the bulk of a MOSFET carry 1 mA each.
+    #[test]
+    fn junctions_carry_their_current_at_a_few_kelvin() {
+        const TN: f64 = 300.15;
+        let ln_is = |is: f64, t: f64, eg: f64, xti: f64, n: f64| is.ln() + xti / n * (t / TN).ln() + (t / TN - 1.0) * eg / (n * K_OVER_Q * t);
+        for t in [1.0, 4.2, 6.0, 8.0, 10.0, 15.0, 20.0] {
+            let vt = K_OVER_Q * t;
+            let mut e = engine(&format!(
+                "cold\nI1 0 a 1m\nD1 a 0 dd\n.model dd d (is=1e-14 eg=1.11 xti=3)\n\
+                 I2 0 b 1m\nD2 b 0 dw pj=1\n.model dw d (is=1e-14 eg=1.2 xti=3 m=0 jsw=1e-13 ns=1.5 isr=1e-12 nr=2)\n\
+                 I3 0 g 1m\nJ1 0 g 0 jj\n.model jj njf (is=1e-14 vto=-2 eg=1.11)\n\
+                 Vc c 0 2\nI4 0 d 1m\nQ1 c d 0 qq\n.model qq npn (is=1e-16 bf=1 eg=1.11 xti=3)\n\
+                 I5 0 s 1m\nM1 0 0 0 s mm\n.model mm nmos (vto=1 is=1e-14)\n\
+                 .options reltol=1e-9 vntol=1e-12 abstol=1e-16 gmin=1e-20\n.temp {}\n", t - 273.15));
+            let x = e.op().unwrap().x;
+            let off = |name: &str, want: f64| {
+                let got = x[e.unknown(name).unwrap()];
+                assert!((got - want).abs() < 1e-9, "{name} at {t} K: {got} against {want}");
+            };
+            off("v(a)", vt * (1e-3f64.ln() - ln_is(1e-14, t, 1.11, 3.0, 1.0)));
+            // (the voltage at which the three exponentials of the second diode sum to the current, by bisection)
+            let (mut lo, mut hi) = (0.0, 2.0);
+            for _ in 0..60 {
+                let v = 0.5 * (lo + hi);
+                let i: f64 = [(1e-14, 1.0), (1e-13, 1.5), (1e-12, 2.0)].iter().map(|&(is, n)| (v / (n * vt) + ln_is(is, t, 1.2, 3.0, n)).exp()).sum();
+                if i > 1e-3 { hi = v } else { lo = v }
+            }
+            off("v(b)", lo);
+            // both junctions of the gate share the current, and both of the bulk (whose gap is silicon's, that of `silicon_gap`)
+            off("v(g)", vt * (0.5e-3f64.ln() - ln_is(1e-14, t, 1.11, 0.0, 1.0)));
+            let gap = crate::circuit::silicon_gap;
+            off("v(s)", vt * (0.5e-3f64.ln() - 1e-14f64.ln() + gap(t) / vt - gap(TN) / (K_OVER_Q * TN)));
+            // (with a gain of 1 the base current is that of the junction)
+            off("v(d)", vt * (1e-3f64.ln() - ln_is(1e-16, t, 1.11, 3.0, 1.0)));
         }
     }
 

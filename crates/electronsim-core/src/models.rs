@@ -112,6 +112,45 @@ pub fn is_at(is: f64, temp_c: f64, tnom_c: f64, eg: f64, xti: f64, n: f64) -> f6
     is * (ratio.powf(xti / n) * ((ratio - 1.0) * eg / (n * K_OVER_Q * t)).exp())
 }
 
+/// The least saturation current that is kept as it is.
+const LEAST_SATURATION: f64 = 1e-280;
+/// The saturation current that stands for one below it (A).
+const HELD_SATURATION: f64 = 1e-30;
+
+/// A saturation current as `(is, lift)`, the current of its junction being
+/// `is (exp(v / vte - lift) - 1)`. `is` is the current itself, and `lift`
+/// zero, as long as it is in the range of a double. Below about 10 K that
+/// of silicon is not (1e-5617 A at 1 K for a diode of 1e-14 A), while the
+/// current it stands for is: `vte (ln I - ln Is)` tends to the energy gap.
+/// Such a junction is given a current far below any other in a circuit, and
+/// its exponential is moved so that it passes through the same points.
+/// `is`: the current as computed, `ln_is`: its logarithm.
+fn held(is: f64, ln_is: impl FnOnce() -> f64) -> (f64, f64) {
+    if is >= LEAST_SATURATION {
+        return (is, 0.0);
+    }
+    let ln_is = ln_is();
+    // (a junction without a saturation current has none)
+    if ln_is.is_finite() { (HELD_SATURATION, HELD_SATURATION.ln() - ln_is) } else { (is, 0.0) }
+}
+
+/// [`is_at`] as a saturation current and its lift (see [`held`]).
+fn saturation_at(is: f64, temp_c: f64, tnom_c: f64, eg: f64, xti: f64, n: f64) -> (f64, f64) {
+    let (t, tn) = (temp_c + 273.15, tnom_c + 273.15);
+    held(is_at(is, temp_c, tnom_c, eg, xti, n), || is.ln() + xti / n * (t / tn).ln() + (t / tn - 1.0) * eg / (n * K_OVER_Q * t))
+}
+
+/// [`pnjlim`] for a junction whose exponential is moved by `from` volts
+/// (see [`held`]), `vcrit` counted from there.
+#[inline]
+pub fn pnjlim_from(from: f64, vnew: f64, vold: f64, vt: f64, vcrit: f64) -> (f64, bool) {
+    if from == 0.0 {
+        return pnjlim(vnew, vold, vt, vcrit);
+    }
+    let (v, limited) = pnjlim(vnew - from, vold - from, vt, vcrit);
+    if limited { (v + from, true) } else { (vnew, false) }
+}
+
 /// The temperature (K) at which SPICE's junction formulas are anchored.
 const REFTEMP: f64 = 300.15;
 
@@ -205,8 +244,14 @@ pub struct DiodeOp {
     pub(crate) dark_curve: Vec<[f64;2]>,
     capacitance_curve: Vec<[f64;2]>,
     pub is: f64,
+    /// By how much its exponential is moved (see [`held`]), and those of the side wall and of the recombination.
+    pub lift: f64,
+    pub liftsw: f64,
+    pub liftr: f64,
     pub vte: f64,
     pub vcrit: f64,
+    /// Where the exponential starts that `vcrit` and `vlim` belong to (0 but at a few kelvin).
+    pub vfrom: f64,
     pub cjo: f64,
     pub vj: f64,
     pub m: f64,
@@ -278,23 +323,27 @@ impl DiodeOp {
         // (`tlev=2`) with a gap that follows the temperature
         let sat = |is: f64, n: f64| {
             if m.tlev != 2.0 || dt.abs() < 1e-9 {
-                return is_at(is, temp, tn, m.eg, m.xti, n);
+                return saturation_at(is, temp, tn, m.eg, m.xti, n);
             }
-            is * (gap(tnk) / (n * K_OVER_Q * tnk) - gap(tk) / (n * vt) + m.xti / n * (tk / tnk).ln()).exp()
+            let exponent = gap(tnk) / (n * K_OVER_Q * tnk) - gap(tk) / (n * vt) + m.xti / n * (tk / tnk).ln();
+            held(is * exponent.exp(), || is.ln() + exponent)
         };
-        let is = sat(m.is, m.n) * area;
+        let (is, lift) = sat(m.is, m.n);
+        let is = is * area;
         let vte = m.n * vt;
         let ns = if m.ns.is_nan() { m.n } else { m.ns };
-        let (isw, vtesw) = (sat(m.jsw, ns) * m.pj, ns * vt);
-        let (isr, vter) = (sat(m.isr, m.nr) * area, m.nr * vt);
+        let ((jsw, liftsw), vtesw) = (sat(m.jsw, ns), ns * vt);
+        let isw = jsw * m.pj;
+        let ((isr, liftr), vter) = (sat(m.isr, m.nr), m.nr * vt);
+        let isr = isr * area;
         // the voltage where the current takes off, and the slope a step is limited by: those of the
         // exponential that gets there first (a side wall with a smaller emission coefficient than the bottom)
-        let (mut vc, mut vlim) = (f64::INFINITY, vte);
+        let (mut vc, mut vlim, mut vfrom) = (f64::INFINITY, vte, 0.0);
         if is > 0.0 {
-            vc = vcrit(is, vte);
+            (vc, vfrom) = (vcrit(is, vte), lift * vte);
         }
-        if isw > 0.0 && vcrit(isw, vtesw) < vc {
-            (vc, vlim) = (vcrit(isw, vtesw), vtesw);
+        if isw > 0.0 && vcrit(isw, vtesw) + liftsw * vtesw < vc + vfrom {
+            (vc, vlim, vfrom) = (vcrit(isw, vtesw), vtesw, liftsw * vtesw);
         }
         if !vc.is_finite() {
             vc = 0.0;
@@ -322,8 +371,12 @@ impl DiodeOp {
         let mut op = DiodeOp {
             dark_curve: scale(&m.dark_curve), capacitance_curve: scale(&m.capacitance_curve),
             is,
+            lift,
+            liftsw,
+            liftr,
             vte,
             vcrit: vc,
+            vfrom,
             cjo: m.cjo * area,
             vj: m.vj,
             m: m.m,
@@ -340,7 +393,7 @@ impl DiodeOp {
             mjsw: m.mjsw,
             fcs: m.fcs,
             vlim,
-            v0: if m.off { 0.0 } else { vc },
+            v0: if m.off { 0.0 } else { vc + vfrom },
             isr,
             vter,
             rec_tail: 0.0,
@@ -359,7 +412,7 @@ impl DiodeOp {
     /// the depletion region.
     #[inline]
     fn recombination(&self, v: f64) -> (f64, f64) {
-        let e = (v / self.vter).min(MAX_EXP).exp();
+        let e = (v / self.vter - self.liftr).min(MAX_EXP).exp();
         let (r, gr) = (self.isr * (e - 1.0), self.isr * e / self.vter);
         let u = 1.0 - v / self.vj;
         let t1 = u * u + 0.005;
@@ -400,7 +453,7 @@ impl DiodeOp {
         // the bottom of the junction
         let (mut i, mut g);
         if v >= -3.0 * self.vte {
-            (i, g) = junction(v, self.is, self.vte);
+            (i, g) = junction(v - self.lift * self.vte, self.is, self.vte);
             if self.isr > 0.0 {
                 let (r, gr) = self.recombination(v);
                 i += r;
@@ -430,7 +483,7 @@ impl DiodeOp {
             let (isw, gsw) = if breaks && v < -3.0 * self.vtesw {
                 self.breakdown(v,self.isw,self.vtesw)
             } else {
-                junction(v, self.isw, self.vtesw)
+                junction(v - self.liftsw * self.vtesw, self.isw, self.vtesw)
             };
             i += isw;
             g += gsw;
@@ -467,6 +520,8 @@ impl DiodeOp {
 pub struct BjtOp {
     pub polarity: f64,
     pub is: f64,
+    /// By how much the exponentials of `is`, `ise` and `isc` are moved (see [`held`]).
+    pub lift: [f64; 3],
     pub vt: f64,
     pub vcrit: f64,
     pub m: BjtModel,
@@ -515,7 +570,8 @@ impl BjtOp {
     pub fn new(m: &BjtModel, area: f64, temp: f64, tnom: f64) -> BjtOp {
         let tn = if m.tnom.is_nan() { tnom } else { m.tnom };
         let vt = thermal_voltage(temp);
-        let is = is_at(m.is, temp, tn, m.eg, m.xti, 1.0) * area;
+        let [(is, lift), (ise, lifte), (isc, liftc)] = [(m.is, 1.0), (m.ise, m.ne), (m.isc, m.nc)].map(|(is, n)| saturation_at(is, temp, tn, m.eg, m.xti, n));
+        let is = is * area;
         let ratio = (temp + 273.15) / (tn + 273.15);
         let bfac = ratio.powf(m.xtb);
         // the junction potentials and their capacitances at the device temperature
@@ -525,10 +581,11 @@ impl BjtOp {
         BjtOp {
             polarity: m.polarity,
             is,
+            lift: [lift, lifte, liftc],
             vt,
             vcrit: vcrit(is, vt),
-            ise: is_at(m.ise, temp, tn, m.eg, m.xti, m.ne) / bfac * area,
-            isc: is_at(m.isc, temp, tn, m.eg, m.xti, m.nc) / bfac * area,
+            ise: ise / bfac * area,
+            isc: isc / bfac * area,
             bf: m.bf * bfac,
             br: m.br * bfac,
             cje: m.cje * area * fe,
@@ -548,10 +605,11 @@ impl BjtOp {
     pub fn eval(&self, vbe: f64, vbc: f64, gmin: f64) -> BjtEval {
         let m = &self.m;
         let vt = self.vt;
-        let (cbe, gbe) = junction(vbe, self.is, m.nf * vt);
-        let (cbc, gbc) = junction(vbc, self.is, m.nr * vt);
-        let (cben, gben) = if self.ise > 0.0 { junction(vbe, self.ise, m.ne * vt) } else { (0.0, 0.0) };
-        let (cbcn, gbcn) = if self.isc > 0.0 { junction(vbc, self.isc, m.nc * vt) } else { (0.0, 0.0) };
+        let [lift, lifte, liftc] = self.lift;
+        let (cbe, gbe) = junction(vbe - lift * m.nf * vt, self.is, m.nf * vt);
+        let (cbc, gbc) = junction(vbc - lift * m.nr * vt, self.is, m.nr * vt);
+        let (cben, gben) = if self.ise > 0.0 { junction(vbe - lifte * m.ne * vt, self.ise, m.ne * vt) } else { (0.0, 0.0) };
+        let (cbcn, gbcn) = if self.isc > 0.0 { junction(vbc - liftc * m.nc * vt, self.isc, m.nc * vt) } else { (0.0, 0.0) };
         // base charge
         let oavf = if m.vaf > 0.0 { 1.0 / m.vaf } else { 0.0 };
         let oavr = if m.var > 0.0 { 1.0 / m.var } else { 0.0 };
@@ -619,6 +677,8 @@ pub struct FetOp {
     pub is: f64,
     pub vte: f64,
     pub vcrit: f64,
+    /// Where the exponential of the gate junctions starts (0 but at a few kelvin, see [`held`]).
+    pub vfrom: f64,
     pub cgs: f64,
     pub cgd: f64,
     pub pb: f64,
@@ -653,7 +713,7 @@ impl FetOp {
     pub fn new(m: &FetModel, area: f64, temp: f64, tnom: f64) -> FetOp {
         let (t, tn) = (temp + 273.15, m.tnom.unwrap_or(tnom) + 273.15);
         let (gd, gs) = (if m.rd > 0.0 { area / m.rd } else { 0.0 }, if m.rs > 0.0 { area / m.rs } else { 0.0 });
-        let mut op = FetOp { m: m.clone(), polarity: m.polarity, vto: m.vto, beta: m.beta * area, is: m.is * area, vte: K_OVER_Q * REFTEMP, vcrit: 0.0, cgs: m.cgs * area, cgd: m.cgd * area, pb: m.pb, bfac: 0.0, gd, gs };
+        let mut op = FetOp { m: m.clone(), polarity: m.polarity, vto: m.vto, beta: m.beta * area, is: m.is * area, vte: K_OVER_Q * REFTEMP, vcrit: 0.0, vfrom: 0.0, cgs: m.cgs * area, cgd: m.cgd * area, pb: m.pb, bfac: 0.0, gd, gs };
         if m.mesfet {
             // (the MESFET of SPICE does not follow the temperature: its junctions are at 300.15 K)
             op.vcrit = op.vte * (op.vte / (std::f64::consts::SQRT_2 * m.is)).ln();
@@ -662,8 +722,10 @@ impl FetOp {
         let vt = K_OVER_Q * t;
         let ratio = t / tn - 1.0;
         op.vte = m.n * vt;
-        let is = m.is * (ratio * m.eg / op.vte).exp() * m.xti.map_or(1.0, |x| (ratio + 1.0).powf(x));
+        let (is, lift) = held(m.is * (ratio * m.eg / op.vte).exp() * m.xti.map_or(1.0, |x| (ratio + 1.0).powf(x)),
+            || m.is.ln() + ratio * m.eg / op.vte + m.xti.unwrap_or(0.0) * (ratio + 1.0).ln());
         op.is = is * area;
+        op.vfrom = lift * op.vte;
         op.vcrit = vt * (vt / (std::f64::consts::SQRT_2 * is)).ln();
         let (pb, factor) = junction_at(m.pb, 0.5, t, tn);
         op.pb = pb;
@@ -713,9 +775,9 @@ impl FetOp {
     pub fn eval(&self, vgs: f64, vgd: f64, gmin: f64) -> FetEval {
         let m = &self.m;
         let mut e = FetEval::default();
-        let (i, g) = junction(vgs, self.is, self.vte);
+        let (i, g) = junction(vgs - self.vfrom, self.is, self.vte);
         (e.igs, e.ggs) = (i + gmin * vgs, g + gmin);
-        let (i, g) = junction(vgd, self.is, self.vte);
+        let (i, g) = junction(vgd - self.vfrom, self.is, self.vte);
         (e.igd, e.ggd) = (i + gmin * vgd, g + gmin);
         // the channel is symmetric: with the drain below the source the two change places
         let vds = vgs - vgd;
@@ -787,6 +849,8 @@ pub struct MosOp {
     pub cgbo: f64,
     pub isd: f64,
     pub iss: f64,
+    /// Where the exponential of the bulk junctions starts (0 but at a few kelvin, see [`held`]).
+    pub vfrom: f64,
     pub cbd: f64,
     pub cbs: f64,
     pub cbdsw: f64,
@@ -849,7 +913,8 @@ impl MosOp {
         let shift = if (tk - tnk).abs() < 1e-9 { 0.0 } else { m.polarity * 0.5 * (silicon_gap(tnk) - silicon_gap(tk)) + 0.5 * (tphi - phi) };
         let vbi = vto * m.polarity - gamma * phi.sqrt() + shift;
         // the junctions: saturation current with the gap, potential and capacitances as SPICE's junctions
-        let leak = if (tk - tnk).abs() < 1e-9 { 1.0 } else { (-silicon_gap(tk) / vt + silicon_gap(tnk) / (K_OVER_Q * tnk)).exp() };
+        let leak = if (tk - tnk).abs() < 1e-9 { 0.0 } else { -silicon_gap(tk) / vt + silicon_gap(tnk) / (K_OVER_Q * tnk) };
+        let (leak, lift) = held(leak.exp(), || leak);
         let sat = |area: f64| if m.js > 0.0 && area > 0.0 { m.js * area } else { m.is } * leak;
         let (pb, cfac) = junction_at(m.pb, m.mj, tk, tnk);
         let cfacsw = junction_at(m.pb, m.mjsw, tk, tnk).1;
@@ -869,6 +934,7 @@ impl MosOp {
             cgbo: m.cgbo * leff * mult,
             isd: sat(ad) * mult,
             iss: sat(as_) * mult,
+            vfrom: lift * vt,
             cbd: if m.cbd > 0.0 { m.cbd } else { m.cj * ad } * mult * cfac,
             cbs: if m.cbs > 0.0 { m.cbs } else { m.cj * as_ } * mult * cfac,
             cbdsw: m.cjsw * pd * mult * cfacsw,
@@ -1056,7 +1122,7 @@ impl MosOp {
         if v <= -3.0 * self.vt {
             (gmin * v - is, gmin)
         } else {
-            let e = (v / self.vt).min(MAX_EXP).exp();
+            let e = ((v - self.vfrom) / self.vt).min(MAX_EXP).exp();
             (is * (e - 1.0) + gmin * v, is * e / self.vt + gmin)
         }
     }

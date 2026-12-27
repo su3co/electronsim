@@ -12,6 +12,8 @@
 
 - A line of the Spectre netlist language (`simulator lang=spectre`, `parameters ...`, `R1 (in out) resistor r=1k`, `tran1 tran stop=10n`) is refused with a message that names the language and what shows it; before, the message was that of a SPICE element with something missing ("too few fields", "element type 'p' is not supported"). `simulator lang=spice` is passed over, so that the SPICE part of a file written for Spectre is read.
 
+- Diodes, bipolar transistors, the gates of JFETs and the bulk junctions of MOSFETs work below about 10 K. Their saturation current is under the smallest double there (1e-5617 A at 1 K for a diode of 1e-14 A) and was taken as zero, so a diode fed with a current had no operating point; its voltage, which tends to the energy gap of the card, is now found.
+
 - `.temp`, `.options temp=` and `.options tnom=` at or below absolute zero (-273.15 C) are refused. Before, `.temp -300` was taken and a resistor with a temperature coefficient was computed at -26.85 K.
 
 - A number followed by the letter `a` alone (`5A`, `1a`) gives a warning that names the line: it is read as atto (5e-18), as ngspice and HSPICE read it, and Xyce reads 5 amperes. The guide lists the lines of a Xyce netlist that have another meaning here.
