@@ -40,7 +40,7 @@ impl Table {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
-    TranNoiseMoment { tstep:f64, tstop:f64, fmin:f64, fmax:f64, output:String, reference:Option<String> },
+    TranNoiseMoment { tstep:f64, tstop:f64, fmin:f64, fmax:f64, output:String, reference:Option<String>, #[serde(default)] seeds:Vec<u64>, source:Option<String> },
     TranNoise { #[serde(flatten)] options:crate::transient_noise::TransientNoise },
     Phasenoise { orbit:Option<crate::periodic::PssOptions>, offsets:Vec<f64>, #[serde(default)] method:crate::periodic::PhaseMethod },
     Pac { #[serde(flatten)] rf: RfSweep, input: String },
@@ -128,8 +128,8 @@ impl Request {
                 out:node_of(e,output)?,reference:node_of(e,reference.as_deref().unwrap_or("0"))? })?,
             Request::Pnoise { rf,input,output,reference,method,sample,flicker_band } => rf.analysis(e,crate::conversion::Probe::Noise {
                 sample:*sample,flicker_band:*flicker_band,method:*method,input:input.clone(),out:node_of(e,output)?,reference:node_of(e,reference.as_deref().unwrap_or("0"))? })?,
-            Request::TranNoiseMoment { tstep,tstop,fmin,fmax,output,reference } => Analysis::TranNoiseMoment {
-                step:*tstep,stop:*tstop,low:*fmin,high:*fmax,out:node_of(e,output)?,reference:node_of(e,reference.as_deref().unwrap_or("0"))? },
+            Request::TranNoiseMoment { tstep,tstop,fmin,fmax,output,reference,seeds,source } => Analysis::TranNoiseMoment {
+                step:*tstep,stop:*tstop,low:*fmin,high:*fmax,seeds:seeds.clone(),source:source.clone(),out:node_of(e,output)?,reference:node_of(e,reference.as_deref().unwrap_or("0"))? },
             Request::TranNoise { options } => Analysis::TranNoise(options.clone()),
             Request::Hb { options } => Analysis::Hb(options.clone()),
             Request::Pss { options } => Analysis::Pss(options.clone()),

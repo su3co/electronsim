@@ -745,3 +745,12 @@ def test_transient_variance_matches_each_resistor_in_a_differential_rc_sample():
         assert r[f"white({name}:thermal)"][0] == pytest.approx(thermal, rel=.01)
         assert r[f"flicker({name}:thermal)"][0] == 0
     assert r.meta["variance"] == pytest.approx(sum(r[s][0] for s in r.names))
+
+
+def test_linear_transient_and_its_adjoint_use_the_same_white_noise_draws():
+    c = es.Circuit("R1 a 0 1k\nC1 a 0 4p\nR2 b 0 2k\nC2 b 0 2p")
+    h, stop = 2e-10, 5e-9
+    group = ["r2:thermal", "r1:thermal"]
+    ref = c.transient_noise_moment("a", h, stop, fmin=1e4, reference="b", seeds=[9, 10], source=group)
+    actual = c.noise_ensemble(2, h, stop, fmin=1e4, signals=["v(a)", "v(b)"], seed=9, source=group)
+    assert np.allclose(ref.meta["samples"], actual["v(a)"][:, -1]-actual["v(b)"][:, -1], rtol=1e-11, atol=1e-18)

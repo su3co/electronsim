@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Pinned-photodiode cross-sections expose the storage implant, transfer gate and floating diffusion. Planar carrier integrals, optical apertures and voltage ramps support charge-transfer and two-pixel collection studies.
+- Sampled spectra can use the transient generator’s finite flicker corners. A finite-time noise moment reports each source’s contribution to a differential sample along the transient trajectory.
+
 - A measured diffusion charge card drives a four-transistor pixel readout with reset and signal sampling. The pixel example reports a source-resolved noise budget, photon-transfer gain and a plain camera record.
 
 - Planar devices accept rectangular material and implant masks, named contacts, interface charge and surface generation. Ohmic contacts can float at open circuit and switch between driven and floating during time integration.

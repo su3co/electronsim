@@ -293,12 +293,14 @@ def ensemble_noise(card, *, pdk=None, steps=2048, runs=96, cycles=8, seed=5219,
         signal = b["v(hs)"][:,read]
         readings.extend(np.stack([signal, b["v(hr)"][:,read]-signal], axis=-1))
     x = np.asarray(readings)
-    x -= x.mean(axis=(0, 1))
+    # Each retained cycle has a deterministic startup pedestal. Estimate it
+    # across independent seeds, preserving the noise shared between frames.
+    x -= x.mean(axis=0)
     if converter:
         dither = np.random.default_rng(seed+17001).uniform(-.5,.5,x.shape)
         x = digitize(x,dither)*ADC_SPAN/(1<<BITS)
-        x -= x.mean(axis=(0, 1))
-    variance = np.mean(x**2, axis=1)
+        x -= x.mean(axis=0)
+    variance = np.mean(x**2, axis=1)*runs/(runs-1)
     rms = np.sqrt(variance.mean(axis=0))
     se = variance.std(axis=0, ddof=1)/(2*rms*np.sqrt(runs))
     return dict(single=float(rms[0]), cds=float(rms[1]), single_se=float(se[0]), cds_se=float(se[1]))

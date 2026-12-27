@@ -97,6 +97,21 @@ impl Generator {
     }
 }
 
+fn select_sources(sources:&[NoiseSource],names:Option<&str>) -> Result<Vec<(usize,bool,bool)>> {
+    let mut selected=Vec::new();
+    if let Some(names)=names {
+        for entry in names.split(',').map(str::trim) {
+            let (name,white,colored)=if let Some(name)=entry.strip_suffix("/white") {(name,true,false)}
+                else if let Some(name)=entry.strip_suffix("/flicker") {(name,false,true)} else {(entry,true,true)};
+            let i=sources.iter().position(|s| format!("{}:{}",s.device,s.kind).eq_ignore_ascii_case(name))
+                .ok_or_else(|| anyhow::anyhow!("unknown transient noise source {name:?}"))?;
+            ensure!(!selected.iter().any(|&(j,_,_)| j==i),"duplicate transient noise source {name:?}");
+            selected.push((i,white,colored));
+        }
+    } else {selected.extend((0..sources.len()).map(|i| (i,true,true)));}
+    Ok(selected)
+}
+
 impl Engine {
     fn transient_sources(&self,x:&[f64],low:f64,high:f64) -> Result<Vec<NoiseSource>> {
         let mut sources=self.noise_sources(x);
@@ -143,17 +158,7 @@ impl Engine {
             self.start_transient(&op.x,gmin); op.x
         };
         let mut sources=self.transient_sources(&x,low,high)?;
-        let mut selected=Vec::new();
-        if let Some(names)=&o.source {
-            for entry in names.split(',').map(str::trim) {
-                let (name,white,colored)=if let Some(name)=entry.strip_suffix("/white") {(name,true,false)}
-                    else if let Some(name)=entry.strip_suffix("/flicker") {(name,false,true)} else {(entry,true,true)};
-                let i=sources.iter().position(|s| format!("{}:{}",s.device,s.kind).eq_ignore_ascii_case(name))
-                    .ok_or_else(|| anyhow::anyhow!("unknown transient noise source {name:?}"))?;
-                ensure!(!selected.iter().any(|&(j,_,_)| j==i),"duplicate transient noise source {name:?}");
-                selected.push((i,white,colored));
-            }
-        } else {selected.extend((0..sources.len()).map(|i| (i,true,true)));}
+        let selected=select_sources(&sources,o.source.as_deref())?;
         let mut noise=Generator::new(o.seed,h,low,high,sources.len());
         let mut rhs=vec![0.;self.n];
         let mut tr=TranResult {time:vec![],x:vec![],accepted:0,rejected:0,iterations:0};
@@ -213,7 +218,7 @@ impl Engine {
     /// Finite-record variance of the linearized stochastic transient. The
     /// independent white and OU innovations have unit covariance, so the
     /// squared response to each innovation sums to the output variance.
-    pub(crate) fn transient_noise_moment(&mut self,h:f64,stop:f64,low:f64,high:f64,out:usize,reference:usize) -> Result<crate::run::Table> {
+    pub(crate) fn transient_noise_moment(&mut self,h:f64,stop:f64,low:f64,high:f64,out:usize,reference:usize,seeds:&[u64],sources:Option<&str>) -> Result<crate::run::Table> {
         use crate::sparse::StepFactor;
         struct Frame { factor:StepFactor, charge:Vec<f64>, density:Vec<[f64;3]> }
         let count=(stop/h).round();
@@ -225,6 +230,7 @@ impl Engine {
         let mut x=self.op_for(true)?.x;
         self.start_transient(&x,gmin);
         let labels=self.transient_sources(&x,low,high)?;
+        let selected=select_sources(&labels,sources)?;
         let mut ac=self.complex_solver_for_batch();
         let mut frames=Vec::new();
         for j in 1..=count as usize {
@@ -250,14 +256,18 @@ impl Engine {
         let mut earlier=cost.clone();
         if out>0 {cost[out-1]+=1.;}
         if reference>0 {cost[reference-1]-=1.;}
+        let mut projection=if seeds.is_empty() {vec![]} else {vec![vec![0.;selected.len()];frames.len()]};
         for i in (0..frames.len()).rev() {
             let frame=&frames[i];
             frame.factor.transpose(&mut cost);
-            for (k,s) in labels.iter().enumerate() {
+            for (index,&(k,use_white,use_flicker)) in selected.iter().enumerate() {
+                let s=&labels[k];
                 let at=|n:i32| if n<0 {0.} else {cost[n as usize]};
                 let z=at(s.n)-at(s.p);
                 let [sw,sf,a]=frame.density[k];
-                white[k]+=z*z*sw/(2.*h);
+                if !projection.is_empty() {projection[i][index]=z;}
+                if use_white {white[k]+=z*z*sw/(2.*h);}
+                if !use_flicker {continue;}
                 if sf>0. && ou[k].is_empty() {ou[k].resize(bank.poles.len(),0.);}
                 for (memory,p) in ou[k].iter_mut().zip(&bank.poles) {
                     if sf>0. {
@@ -279,14 +289,28 @@ impl Engine {
                 cost=earlier; earlier=older;
             }
         }
+        // Use the same draws as a noisy Newton transient to isolate the
+        // nonlinear correction without its much larger linear sampling scatter.
+        let samples:Vec<f64>=seeds.iter().map(|&seed| {
+            let mut rng=Generator::new(seed,h,low,high,labels.len());
+            let mut sample=0.;
+            for (frame,response) in frames.iter().zip(&projection) {
+                for (&(k,white,flicker),&z) in selected.iter().zip(response) {
+                    let [sw,sf,alpha]=frame.density[k];
+                    sample+=z*rng.current(k,if white {sw} else {0.},if flicker {sf} else {0.},alpha,h);
+                }
+            }
+            sample
+        }).collect();
         let mut names=vec![];
         let mut data=vec![];
-        for (i,s) in labels.iter().enumerate() {
+        for &(i,_,_) in &selected {
+            let s=&labels[i];
             colored[i]+=ou[i].iter().map(|v| v*v).sum::<f64>();
             names.push(format!("white({}:{})",s.device,s.kind)); data.push(vec![white[i]]);
             names.push(format!("flicker({}:{})",s.device,s.kind)); data.push(vec![colored[i]]);
         }
         Ok(crate::run::Table {kind:"tran_noise_moment".into(),sweep_name:"time".into(),sweep:vec![stop],
-            names,data,imag:None,meta:serde_json::json!({"variance":white.iter().sum::<f64>()+colored.iter().sum::<f64>()})})
+            names,data,imag:None,meta:serde_json::json!({"samples":samples,"variance":white.iter().sum::<f64>()+colored.iter().sum::<f64>()})})
     }
 }

@@ -272,7 +272,13 @@ With 127 sidebands the differences fall to 0.0064% and 0.634%, respectively.
 
 For a sampled output, `Circuit.sampled_noise(output, phase, sweep, points, fstart, fstop)`
 computes the voltage spectrum observed once per period. Phase is a fraction
-of a cycle. `Circuit.edge_jitter(output, threshold, sweep, points, fstart, fstop,
+of a cycle. With `flicker_band=(low, high)`, the time-domain sampled solver
+uses the same finite set of flicker poles as the stochastic transient.
+Integrate from DC to half the clock frequency to include their full sampled
+power. The two corners limit the pole distribution, so the lowest pole still
+contributes below its corner.
+
+`Circuit.edge_jitter(output, threshold, sweep, points, fstart, fstop,
 edge="rising")` locates the first crossing of that polarity and integrates the
 sampled voltage spectrum over the requested frequency interval, up to half the
 clock frequency. The two orbit points bracketing the crossing also give its
@@ -319,6 +325,16 @@ b = ckt.noise_ensemble(32, 1e-12, 2e-9, signals=["v(out)"], seed=81)
 The ensemble uses the CPU batch executor and consecutive generator seeds on a
 fixed circuit. Each retained signal has shape (runs, points). Its `failed`
 list identifies unsuccessful draws.
+
+`ckt.transient_noise_moment(output, step, stop, fmin=low, reference=node)`
+reports the variance of the final differential sample, in V². It starts at
+the DC operating point, linearizes each accepted quiet time step and sums
+the independent white and coloured innovations backwards from the sample.
+Its `white(device:kind)` and `flicker(device:kind)` results include finite
+record startup. Pass `seeds` and `source` to get the linearized voltage
+perturbation for each corresponding nonlinear noise draw in `meta["samples"]`.
+The initial capacitor voltages are deterministic and the initial flicker
+states have stationary variance.
 
 `examples/transient_noise.py` compares ensembles with closed forms and with
 the periodic analyses. Each figure is a mean over runs with its standard

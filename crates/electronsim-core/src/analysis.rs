@@ -900,7 +900,7 @@ impl Engine {
                 Analysis::Op => Outcome::Op(self.op()?),
                 Analysis::Dc { sweeps } => Outcome::Dc(self.dc_sweep(&sweeps)?),
                 Analysis::Ac { kind, points, fstart, fstop } => Outcome::Ac(self.ac(kind, points, fstart, fstop)?),
-                Analysis::TranNoiseMoment { step,stop,low,high,out,reference } => Outcome::Conversion(self.transient_noise_moment(step,stop,low,high,out,reference)?),
+                Analysis::TranNoiseMoment { step,stop,low,high,out,reference,seeds,source } => Outcome::Conversion(self.transient_noise_moment(step,stop,low,high,out,reference,&seeds,source.as_deref())?),
                 Analysis::TranNoise(options) => Outcome::Tran(self.transient_noise(&options)?),
                 Analysis::Tran { tstep, tstop, tstart, tmax, uic } => Outcome::Tran(self.tran(tstep, tstop, tstart, tmax, uic)?),
                 Analysis::Noise { out: o, reference, input, kind, points, fstart, fstop } => Outcome::Noise(self.noise(o, reference, &input, kind, points, fstart, fstop)?),

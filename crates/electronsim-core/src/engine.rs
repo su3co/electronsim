@@ -1389,11 +1389,12 @@ impl Engine {
     }
 
     pub(crate) fn check_periodic_devices(&self, analysis: &str) -> Result<()> {
+        let charge_history=matches!(analysis,"PSS"|"transient noise moment");
         for (element, device) in self.elems.iter().zip(self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. }))) {
             let why = match element {
                 Elem::Switch {model,..} if analysis=="HB" && model.vh>0. => "its switching thresholds depend on the previous state",
-                Elem::Tline { .. } if analysis=="PSS" => "the propagating wave has a delay history outside the lumped state",
-                Elem::Nport(_) if analysis=="PSS" => "the Touchstone small-signal table and transient rational fit have different states",
+                Elem::Tline { .. } if charge_history => "the propagating wave has a delay history outside the lumped state",
+                Elem::Nport(_) if charge_history => "the Touchstone small-signal table and transient rational fit have different states",
                 Elem::Mos { op, .. } if op.cox != 0.0 && !op.conserved_charge => "Meyer gate charge is path dependent and has no terminal charge Jacobian",
                 _ => continue,
             };
