@@ -1,10 +1,12 @@
 """Python API and examples."""
 
+import multiprocessing
 import os
 import shutil
 import signal
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -201,8 +203,10 @@ def test_frequency_sweeps_on_a_gpu():
     assert listed[0] == "cpu"
     with pytest.raises(RuntimeError, match="unknown device|no GPU support"):
         ckt.ac("dec", 5, 10, 1e9, device="gpu:7")
+    es.release_gpus()                               # (what an earlier test left open)
     cpu = ckt.ac("dec", 5, 10, 1e9)
     assert np.allclose(ckt.ac("dec", 5, 10, 1e9, device="cpu")["v(c)"], cpu["v(c)"], rtol=0, atol=0)
+    assert es.release_gpus() == 0                   # the CPU keeps nothing open
     # the GPU named by ELECTRONSIM_TEST_DEVICE (a test run does not take a GPU by itself: it may be someone's)
     dev = os.environ.get("ELECTRONSIM_TEST_DEVICE")
     if not dev:
@@ -215,9 +219,81 @@ def test_frequency_sweeps_on_a_gpu():
     assert a["v(c)"].shape == b["v(c)"].shape == (40, len(cpu.frequency))
     assert np.allclose(a["v(c)"], b["v(c)"], rtol=1e-9) and np.allclose(a["i(vin)"], b["i(vin)"], rtol=1e-9)
     assert abs(a["v(c)"][:, 10]).std() > 0          # the samples differ
-    # a circuit with a line is not a batch: the device is passed by, the answer is the same
+    # a circuit with a line is not a batch: the CPU gives the answer, and that is said
     line = es.Circuit("V1 in 0 dc 0 ac 1\nRs in a 50\nT1 a 0 b 0 z0=75 td=0.5n\nRl b 0 30\n")
-    assert np.array_equal(line.ac("dec", 5, 1e6, 1e9, device=dev)["v(b)"], line.ac("dec", 5, 1e6, 1e9)["v(b)"])
+    with pytest.warns(RuntimeWarning, match=f"^{dev} .* was not used and the CPU did the work"):
+        on_cpu = line.ac("dec", 5, 1e6, 1e9, device=dev)
+    assert np.array_equal(on_cpu["v(b)"], line.ac("dec", 5, 1e6, 1e9)["v(b)"])
+    # a trap that is a short at one frequency of the sweep: its recorded pivot vanishes there, the
+    # CPU solves that system with pivots of its own, and that is said
+    f0 = 1e6
+    trap = es.Circuit(f"V1 in 0 dc 0 ac 1\nR1 in a 50\nL1 a m {1 / (2 * np.pi * f0)!r}\nC1 m 0 {1 / (2 * np.pi * f0)!r}\nR2 a 0 50\n")
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        x = trap.ac("lin", 5, f0, 5 * f0, device=dev)
+    assert all("systems of the frequency sweep were solved on the CPU" in str(w.message) for w in said)
+    k = np.arange(1, 6)
+    y = 1j * (k - 1 / k)                                        # the trap: 1 ohm times this
+    assert np.allclose(x["v(a)"], y * 50 / (50 + y) / (50 + y * 50 / (50 + y)), rtol=1e-12, atol=1e-13)
+    # the GPU stays open between calls; let go of, it is opened again and answers the same
+    assert es.release_gpus() == 1 and es.release_gpus() == 0
+    assert np.array_equal(ckt.ac("dec", 5, 10, 1e9, device=dev).data, on.data)
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="this system does not fork")
+@pytest.mark.filterwarnings("ignore:This process.*multi-threaded:DeprecationWarning")
+def test_a_forked_process_does_not_use_its_parents_gpu():
+    """A process forked from one with an open GPU (what multiprocessing does
+    by default on Linux before Python 3.14) opens the GPU for itself, or is
+    told why it cannot (CUDA); the parent goes on. Two processes on one
+    Vulkan queue waited for each other for ever."""
+    dev = os.environ.get("ELECTRONSIM_TEST_DEVICE")
+    if not dev:
+        pytest.skip("ELECTRONSIM_TEST_DEVICE names no GPU")
+    ckt = es.Circuit("V1 in 0 dc 0 ac 1\nR1 in out 1k\nC1 out 0 1n\n")
+
+    def largest_error():
+        r = ckt.ac("dec", 500, 1e3, 1e7, device=dev)
+        return float(np.abs(r["v(out)"] - 1 / (1 + 2j * np.pi * np.asarray(r.frequency) * 1e-6)).max())
+
+    def child(answers):
+        try:
+            answers.put(max(largest_error() for _ in range(10)))
+        except RuntimeError as e:
+            answers.put(str(e))
+
+    assert largest_error() < 1e-14
+    fork = multiprocessing.get_context("fork")
+    answers = fork.Queue()
+    children = [fork.Process(target=child, args=(answers,)) for _ in range(3)]
+    for c in children:
+        c.start()
+    mine = max(largest_error() for _ in range(10))
+    got = [answers.get(timeout=60) for _ in children]
+    for c in children:
+        c.join(30)
+    assert mine < 1e-14
+    for g in got:
+        assert "forked" in g and "spawn" in g if isinstance(g, str) else g < 1e-14, g
+    assert largest_error() < 1e-14
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Python forks its worker processes on Linux")
+def test_a_forked_process_runs_a_monte_carlo_batch():
+    """The threads of a process are not in one forked from it, and a batch
+    there waited for them for ever."""
+    ckt = es.Circuit("V1 a 0 1\nR1 a b {gauss(1k, 0.05, 1)}\nR2 b 0 1k\n")
+
+    def spread():
+        return ckt.monte_carlo(8, "op", seed=3)["v(b)"].tobytes()
+
+    here = spread()
+    fork = multiprocessing.get_context("fork")
+    answers = fork.Queue()
+    child = fork.Process(target=lambda: answers.put(spread()), daemon=True)
+    child.start()
+    assert answers.get(timeout=60) == here
+    child.join(30)
 
 
 def test_many_signals_at_once():

@@ -717,7 +717,7 @@ def test_the_wire_gate_returns_its_charge_over_a_pulse_cycle():
     p=r.run_profile()["transient"]
     assert p["accepted_steps"]==len(t["time"])-1 and p["rejected_steps"]>0
     assert p["linear"]["krylov_iterations"]>=p["linear"]["linear_solves"]>0
-    if backend.startswith("vulkan:"):
+    if backend.startswith(("vulkan:","cuda:")):
         assert p["device"]==backend and p["linear"]["device_submissions"]>0
     gate=r.contacts.index("gate")
     peak=np.flatnonzero(t["time"]==hold).item()
@@ -766,27 +766,39 @@ def test_the_wire_iterative_jacobian_reproduces_lu_currents_and_contact_capacita
     assert sum(step["seconds"] for step in steps)<=whole["bias_seconds"]
 
 
-def test_an_automatic_volume_runs_on_the_cpu_with_no_vulkan_driver(tmp_path):
+def test_an_automatic_volume_runs_on_the_cpu_with_no_gpu_driver(tmp_path):
     import subprocess
     import sys
-    # Adapter enumeration is cached per process. Hide every ICD before import.
+    # Adapter enumeration is cached per process. Hide every Vulkan ICD and
+    # every CUDA device before import.
     env=dict(os.environ,VK_DRIVER_FILES=str(tmp_path/"missing-icd.json"),
-             VK_ICD_FILENAMES=str(tmp_path/"missing-icd.json"))
+             VK_ICD_FILENAMES=str(tmp_path/"missing-icd.json"),CUDA_VISIBLE_DEVICES="")
     script="""from electronsim import device
 import numpy as np
 r=device.wire(300.,[dict(drain=.001)],spacing=.5e-7,controls=dict(profile=True))
 p=r.run_profile()
 assert np.prod(r.grid)>=48000 and r.current('drain')[0]>0.
-assert p['device']=='cpu' and ('Vulkan' in p['device_reason'])
+assert p['device']=='cpu' and ('Vulkan' in p['device_reason'] or 'GPU' in p['device_reason'])
 assert not p['device_buffers']
 """
     subprocess.run([sys.executable,"-c",script],env=env,check=True)
 
 
 def test_volume_device_selection_rejects_an_unavailable_adapter():
-    with pytest.raises(RuntimeError,match="Vulkan volume support|was requested"):
-        device.wire(300.,[{}],controls=dict(device="vulkan:999999"))
-    with pytest.raises(RuntimeError,match="requires a volume grid"):
+    # a GPU this machine has not, or an interface this build has not: the refusal names the string
+    for name,reason in [("vulkan:999999","no Vulkan volume solve|was requested"),("cuda:999999","no CUDA volume solve|was requested")]:
+        with pytest.raises(RuntimeError,match=reason) as refusal:
+            device.wire(300.,[{}],controls=dict(device=name))
+        assert name in str(refusal.value)
+    # an Apple GPU has no double precision, on any build
+    with pytest.raises(RuntimeError,match='"metal:0".*double precision'):
+        device.wire(300.,[{}],controls=dict(device="metal:0"))
+    for name in ("gpu","vulkan:x",""):
+        with pytest.raises(RuntimeError,match="unknown device") as refusal:
+            device.wire(300.,[{}],controls=dict(device=name))
+        assert repr(name).replace("'",'"') in str(refusal.value) and "cpu" in str(refusal.value)
+    # a planar structure has no volume solve to put on a GPU
+    with pytest.raises(RuntimeError,match="requires a volume grid|no Vulkan volume solve"):
         device.mosfet(300.,[{}],controls=dict(device="vulkan:0"))
 
 
@@ -856,17 +868,18 @@ def test_equilibrium_noise_equals_the_dissipative_admittance_on_each_terminal():
 def test_wire_memory_plan_matches_allocations_across_partial_patches(spacing,patch,length):
     adapter=os.environ.get("ELECTRONSIM_TEST_DEVICE")
     if not adapter or adapter=="auto":
-        pytest.skip("requires an explicit Vulkan adapter")
+        pytest.skip("requires an explicit GPU")
     geometry=dict(spacing=spacing,gate_length=length,height=5.1e-7,width=7.3e-7)
     controls=dict(device=adapter,linear_solver="gmres",patch_size=patch,profile=True)
     spec=dict(temperature=300.,structure=dict(wire=geometry),controls=controls,bias=[dict(drain=.001)])
     size=device.volume_solver_bytes(spec)
     profile=device.run(spec).run_profile()
     buffers=profile["device_buffers"]
-    # The final readback contains the full coupled solution, count and status.
+    # On Vulkan the final readback is staged on the device: the full coupled
+    # solution, count and status. CUDA reads straight from the vectors.
     # The aligned basis is exactly 33 vectors plus at most eight padding bytes.
     rows=buffers["coupled.arnoldi"]//(33*8)
-    assert size==sum(buffers.values())+rows*8+12
+    assert size==sum(buffers.values())+(rows*8+12 if adapter.startswith("vulkan:") else 0)
 
 
 @pytest.mark.parametrize("temperature",[300.,77.,4.2])
@@ -1466,7 +1479,7 @@ def test_integrated_charge_and_pair_collection_match_the_electrodes(temperature)
 def test_volume_potential_agrees_inside_the_illuminated_wire_on_the_selected_adapter():
     backend = os.environ.get("ELECTRONSIM_TEST_DEVICE")
     if not backend:
-        pytest.skip("requires a selected Vulkan adapter")
+        pytest.skip("requires a selected GPU")
     args = dict(temperature=300., bias=[dict(drain=.01,gate=.55)], physics=dict(generation=1e18))
     controls = dict(fields=True, linear_solver="gmres", profile=True)
     reference = device.wire(**args, controls=dict(controls, device="cpu"))

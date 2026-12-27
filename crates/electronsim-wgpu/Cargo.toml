@@ -1,6 +1,6 @@
 [package]
 name = "electronsim-wgpu"
-description = "electronsim GPU device: batches of small-signal systems, one GPU thread per system, through wgpu on Vulkan (AMD, NVIDIA, Intel)"
+description = "electronsim GPU device: batches of small-signal systems, one GPU thread per system, through wgpu on Vulkan (AMD, NVIDIA, Intel) and Metal (Apple)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,6 +13,7 @@ wgpu.workspace = true
 pollster.workspace = true
 anyhow.workspace = true
 num-complex.workspace = true
+rayon.workspace = true
 
 [target.'cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies]
 ash = { version = "0.38", default-features = false }

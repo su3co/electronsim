@@ -1,25 +1,33 @@
 //! Double-precision sparse device solves. The operator is the assembled
 //! Jacobian in row order. Coarse and patch factors, all Arnoldi vectors,
-//! rotations and convergence decisions stay on the selected adapter.
-mod pattern;
-mod front;
+//! rotations and convergence decisions stay on the selected adapter. The
+//! plan of a matrix (row order, bands, fronts) is that of
+//! [`electronsim_core::volume`], which the CUDA device shares.
 mod wire;
 mod profile;
 mod budget;
-pub use budget::VolumeBudget;
+pub use electronsim_core::volume::VolumeBudget;
 use profile::{Dispatch,Timings};
 use super::{Api,Gpu,bytes_of};
 use anyhow::{Result,Context,ensure};
 use electronsim_core::sparse::Pattern;
-use pattern::Layout;
+use electronsim_core::volume::{Layout,front,tiles};
 use std::{collections::BTreeMap,sync::{Arc,atomic::{AtomicUsize,Ordering}}};
 
 const INDIRECT_BYTES:u64=(7+32)*3*4;
 fn page_bytes(gpu:&Gpu) -> u64 {gpu.info.max_buffer.min(u64::from(u32::MAX)*8)/16*16}
-fn tiles(n:u64) -> u32 {n.div_ceil(256).min(512) as u32}
 
 const SHADER:&str=include_str!("volume.wgsl");
 const NAMES:[&str;20]=["scatter","factor","matvec","restrict_rhs","lift","substitute","rotate","schedule","partial_dot","finish_dot","project","publish_column","diagonal_tile","panel_tiles","trailing_tiles","invert_diagonal","front_factor","front_substitute","front_update","front_assemble"];
+
+/// The device of the last simulation.
+static LAST: electronsim_core::kept::Kept<Arc<VolumeDevice>> = electronsim_core::kept::Kept::new();
+
+/// Let go of the kept volume device (see [`VolumeDevice::open`]). Returns
+/// how many were let go of.
+pub fn release() -> usize {
+    LAST.with(std::mem::take).len()
+}
 
 pub struct VolumeDevice {
     profile:bool, isolated:bool, gpu:Gpu, factor_pages:usize, layout:wgpu::BindGroupLayout, pipelines:Vec<wgpu::ComputePipeline>,
@@ -74,14 +82,14 @@ impl VolumeDevice {
         // the last compiled program; each simulation still
         // owns all factor and RHS buffers. Overlapping users get independent
         // devices so their async driver errors and polling remain isolated.
-        static LAST: std::sync::Mutex<Option<Arc<VolumeDevice>>> = std::sync::Mutex::new(None);
-        if let Some(dev)=LAST.lock().unwrap_or_else(|e|e.into_inner()).as_ref().filter(|dev| {
-            Arc::strong_count(dev)==1 && dev.gpu.info.api==api && dev.gpu.info.index==id
+        // One that has reported an error is not used again.
+        if let Some(dev)=LAST.with(|last|last.iter().find(|dev| {
+            Arc::strong_count(dev)==1 && !dev.gpu.is_spoiled() && dev.gpu.info.api==api && dev.gpu.info.index==id
                 && dev.profile==profile && dev.isolated==isolated
-        }).cloned() {
+        }).cloned()) {
             return Ok(dev);
         }
-        let gpu=Gpu::open(api,id,profile)?;
+        let gpu=Gpu::open(api,id,profile,super::Arithmetic::Double)?;
         let device=&gpu.device;
         // A storage binding can be much smaller than device memory. Factor
         // pages span bindings; the same pivot indices still address the LU.
@@ -110,13 +118,13 @@ impl VolumeDevice {
             gpu.check().with_context(|| format!("volume pipeline {name}"))?;
         }
         let dev=Arc::new(Self {profile,isolated,gpu,factor_pages,layout,pipelines});
-        *LAST.lock().unwrap_or_else(|e|e.into_inner())=Some(dev.clone());
+        let _before=LAST.with(|last|std::mem::replace(last,vec![dev.clone()]));
         Ok(dev)
     }
 }
 
 pub struct VolumeMatrix {
-    _reservation:Option<budget::Reservation>,
+    _reservation:Option<electronsim_core::volume::budget::Reservation>,
     dev:Arc<VolumeDevice>,plan:Layout,buffers:Vec<wgpu::Buffer>,group:wgpu::BindGroup,
     #[cfg(test)] inverse_dispatch_width:u32,
     rhs_capacity:usize, rhs_stride:u32, indirect:wgpu::Buffer, restart_hint:AtomicUsize,fenced_submissions:AtomicUsize,
@@ -195,7 +203,7 @@ impl VolumeMatrix {
         let rhs_capacity=requested.max(1).min(capacity.max(1));
         let rhs_stride=stride as u32;
         sizes[3]*=rhs_capacity as u64;
-        let reservation=budget.map(|b|b.reserve(&sizes,p.n as u64*8*rhs_capacity as u64+12)).transpose()?;
+        let reservation=budget.map(|b|b.reserve(&sizes,p.n as u64*8*rhs_capacity as u64+12,INDIRECT_BYTES)).transpose()?;
         let mut buffers=vec![];
         for (i,&bytes) in sizes.iter().enumerate() {
             buffers.push(gpu.buffer(bytes,(i==0).then(||bytes_of(&plan.index)))?);
@@ -496,6 +504,7 @@ mod tests {
     fn a_padded_inverse_dispatch_visits_the_coarse_factor_once() {
         let Ok(name)=std::env::var("ELECTRONSIM_WGPU_DEVICE") else {return};
         let Some(name)=(if name=="auto" {VolumeDevice::automatic(1024)} else {Some(name)}) else {return};
+        if name.starts_with("metal") {return;} // no volume solve there
         let dev=VolumeDevice::open(&name).unwrap();
         // Dense diagonal patches and one edge between each pair give both
         // the patch and coarse bands a nontrivial diagonal-block inverse.

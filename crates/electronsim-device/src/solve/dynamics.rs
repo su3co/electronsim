@@ -466,7 +466,7 @@ impl Simulation {
             ac.matrix.profile.newton_iterations+=1;
             residual.iter_mut().for_each(|v| *v = -*v);
             if !residual.is_empty() && let Err(error)=ac.matrix.solve(&mut residual) {
-                #[cfg(feature="vulkan")]
+                #[cfg(feature="gpu")]
                 if ac.matrix.budget.is_some() {
                     solver.profile.device_reason=Some(format!("{}: {error:#}",solver.profile.device));
                     solver.profile.device="cpu".into();
@@ -622,7 +622,7 @@ impl Simulation {
 
     pub(crate) fn profiled_transient(&mut self,levels:&[Vec<f64>],controls:&TransientControls) -> Result<(Vec<TimePoint>,TransientProfile)> {
         let result=self.transient_analysis(levels,controls)?;
-        #[cfg(feature="vulkan")]
+        #[cfg(feature="gpu")]
         if self.controls.device!=result.1.device {
             self.continue_on_cpu(result.1.device_reason.clone().expect("automatic transient fallback"));
         }
@@ -651,7 +651,7 @@ impl Simulation {
         // adapter and its live allocation budget with the original DC system.
         let mut matrix=Stamps::new(sim.coupled.pattern.n,!self.device.z.is_empty());
         matrix.groups=sim.coupled.groups.take();
-        #[cfg(feature="vulkan")]
+        #[cfg(feature="gpu")]
         {
             matrix.adapter=self.coupled.adapter.clone();
             matrix.budget=self.coupled.budget.clone();
@@ -777,7 +777,7 @@ impl Simulation {
         }
         solver.profile.accepted_steps=trace.len()-1;
         solver.profile.linear=solver.jacobian.matrix.profile;
-        #[cfg(feature="vulkan")]
+        #[cfg(feature="gpu")]
         if let Some(gpu)=&solver.jacobian.matrix.gpu {
             let count=gpu.take_fenced_submissions();
             solver.profile.linear.device_submissions+=count;

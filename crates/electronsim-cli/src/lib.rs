@@ -3,8 +3,8 @@
 //! package call [`run_command`].
 //!
 //! ```text
-//! electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...] [--device vulkan:N]
-//! electronsim mc NETLIST.cir --runs N [--seed N] [--param NAME=VALUE ...] [--signal NAME ...] [--osdi LIBRARY.osdi ...] [--out DIR] [--device vulkan:N]
+//! electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...] [--device DEVICE]
+//! electronsim mc NETLIST.cir --runs N [--seed N] [--param NAME=VALUE ...] [--signal NAME ...] [--osdi LIBRARY.osdi ...] [--out DIR] [--device DEVICE]
 //! electronsim models LIBRARY.osdi [--json]
 //! electronsim info
 //! electronsim --help | --version
@@ -14,20 +14,26 @@
 //! none), prints the operating point and writes one CSV file per analysis
 //! into `--out`; `--json` writes every table (signal names, sweep, values,
 //! scalars) and the warnings as one JSON document, for programs. `mc` runs the first analysis of the netlist for `N` samples
-//! of its statistical parameters and writes the batch as CSV.
+//! of its statistical parameters and writes the batch as CSV. `DEVICE` is
+//! `cpu`, `cuda:N`, `vulkan:N` or `metal:N` ([`devices`]; `electronsim info`
+//! lists those of the machine).
+
+pub mod devices;
 
 use anyhow::{Context, Result, anyhow, bail};
+use devices::batch_device;
 use electronsim_core::parse::{ParseOptions, parse_file};
 use electronsim_core::run::{Request, Table};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage:
-  electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...] [--device vulkan:N]
-  electronsim mc NETLIST.cir --runs N [--seed N] [--param NAME=VALUE ...] [--signal NAME ...] [--osdi LIBRARY.osdi ...] [--out DIR] [--device vulkan:N]
+  electronsim NETLIST.cir [--out DIR] [--json FILE] [--param NAME=VALUE ...] [--seed N] [--osdi LIBRARY.osdi ...] [--device DEVICE]
+  electronsim mc NETLIST.cir --runs N [--seed N] [--param NAME=VALUE ...] [--signal NAME ...] [--osdi LIBRARY.osdi ...] [--out DIR] [--device DEVICE]
   electronsim models LIBRARY.osdi [--json]
   electronsim info
-  electronsim --help | --version";
+  electronsim --help | --version
+DEVICE: cpu, cuda:N, vulkan:N or metal:N (electronsim info lists those of this machine)";
 
 /// What a command takes after its name (a netlist is its own command): how
 /// many words, its options with a value, and its options without one.
@@ -209,6 +215,9 @@ fn mc(args: &[String]) -> Result<()> {
     let device = batch_device(opt(args, "--device"))?;
     let b = electronsim_core::run::monte_carlo_on(&text, &request, runs, seed, &signals, &ParseOptions { seed: None, ..o }, device)?;
     let dt = t0.elapsed().as_secs_f64();
+    for w in &b.warnings {
+        eprintln!("warning: {w}");
+    }
     println!("{runs} runs of {} in {dt:.3} s ({:.0} runs/s), {} failed", b.kind, runs as f64 / dt, b.failed.len());
     for (s, name) in b.names.iter().enumerate() {
         // statistics of the last point of each run
@@ -264,34 +273,12 @@ fn models(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The batch device a string names: none for the CPU, a GPU for `vulkan:N`.
-fn batch_device(name: Option<&str>) -> anyhow::Result<Option<std::sync::Arc<dyn electronsim_core::batch::Device>>> {
-    match name {
-        None | Some("cpu") => Ok(None),
-        Some(s) if s.starts_with("vulkan") || s.starts_with("metal") => {
-            #[cfg(feature = "vulkan")]
-            {
-                let (api, index) = electronsim_wgpu::Api::parse(s).ok_or_else(|| anyhow::anyhow!("device {s:?}: expected vulkan:N"))?;
-                Ok(Some(std::sync::Arc::new(electronsim_wgpu::Gpu::new(api, index)?)))
-            }
-            #[cfg(not(feature = "vulkan"))]
-            {
-                anyhow::bail!("this electronsim build has no GPU support: build with --features vulkan, or leave --device out")
-            }
-        }
-        Some(s) => anyhow::bail!("unknown device {s:?}: use cpu or vulkan:N"),
-    }
-}
-
 /// The devices of this machine: the CPU, and the GPUs this build can use
-/// (one without double precision is listed with that note: it is refused).
+/// (one that cannot be used is listed with a note that says why: it is
+/// refused).
 fn device_list() -> Vec<String> {
-    #[allow(unused_mut)]
     let mut d = vec![format!("cpu ({} threads)", std::thread::available_parallelism().map_or(1, |n| n.get()))];
-    #[cfg(feature = "vulkan")]
-    for g in electronsim_wgpu::all_devices() {
-        d.push(format!("{} {}{}", g.id(), g.name, if g.double { "" } else { " (no double precision: not used)" }));
-    }
+    d.extend(devices::gpu_list());
     d
 }
 

@@ -26,6 +26,7 @@ pub mod device;
 pub mod dual;
 pub mod extract;
 pub mod generation;
+pub mod gpu;
 pub mod material;
 pub mod mobility;
 pub mod solve;

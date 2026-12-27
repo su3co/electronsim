@@ -17,11 +17,19 @@ path = "src/main.rs"
 
 [features]
 default = []
-# GPUs with double precision through Vulkan (vulkan:N): batches of small-signal systems
+# NVIDIA GPUs through CUDA (--device cuda:N): batches of small-signal systems
+cuda = ["dep:electronsim-cuda"]
+# GPUs with double precision through Vulkan (vulkan:N), Apple GPUs through Metal (metal:N)
 vulkan = ["dep:electronsim-wgpu"]
+metal = ["dep:electronsim-wgpu"]
 
 [dependencies]
 electronsim-core = { path = "../electronsim-core" }
+electronsim-cuda = { path = "../electronsim-cuda", optional = true }
 electronsim-wgpu = { path = "../electronsim-wgpu", optional = true }
 anyhow.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+# examples/batch_bench.rs
+rayon.workspace = true

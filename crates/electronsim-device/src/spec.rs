@@ -137,7 +137,7 @@ fn initialize(spec:&Spec) -> Result<(Simulation,f64,f64)> {
 }
 
 /// Bytes of volume DC Poisson and coupled solver buffers, including readback.
-#[cfg(feature="vulkan")]
+#[cfg(feature="gpu")]
 pub fn planned_device_bytes(spec:&Spec) -> Result<u64> {
     use crate::solve::{LinearSolver,KRYLOV_VOLUME_POINTS};
     let controls=&spec.controls;
@@ -145,7 +145,7 @@ pub fn planned_device_bytes(spec:&Spec) -> Result<u64> {
         // The warm, single-carrier DC matrix couples a node to itself and
         // its six neighbors. Cold mobility derivatives add further columns.
         if spec.physics.generation.is_none() && spec.temperature>=10. && controls.carriers.as_deref().is_none_or(|c|c=="n" || c=="p")
-            && !controls.capacitance && (1..=16).contains(&controls.patch_size) && controls.device.starts_with("vulkan:") {
+            && !controls.capacitance && (1..=16).contains(&controls.patch_size) && crate::gpu::names_gpu(&controls.device) {
             controls.check_volume(spec.physics.quantum)?;
             Material::silicon(spec.temperature,&spec.physics)?;
             let [x,y,z]=w.axes()?;
@@ -155,7 +155,7 @@ pub fn planned_device_bytes(spec:&Spec) -> Result<u64> {
                 let cross=|axis:&[f64],size:f64|axis.iter().enumerate().map(|(i,&v)|if i==0 || i+1==axis.len() {2}
                     else {u8::from(v>=0. && v<=size)}).collect::<Vec<_>>();
                 let (y,z)=(cross(&y,w.height),cross(&z,w.width));
-                let dev=electronsim_wgpu::volume::VolumeDevice::open(&controls.device)?;
+                let dev=crate::gpu::VolumeDevice::open(&controls.device)?;
                 return dev.wire_dc_bytes([&x,&y,&z],controls.patch_size);
             }
         }

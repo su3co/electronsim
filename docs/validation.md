@@ -195,7 +195,7 @@ and electronsim's of 7.8465e-9 S.
 
 ## Against closed forms
 
-`cargo test -p electronsim-core` runs 55 tests. They include:
+`cargo test -p electronsim-core` runs 71 tests. They include:
 
 | Subject | Check |
 |---|---|
@@ -204,7 +204,10 @@ and electronsim's of 7.8465e-9 S.
 | The factorisations in a circuit | a mesh with a diode and a transistor: operating point, frequency response, noise and transient agree between the program and faer to 1e-9 (1e-6 in time) |
 | Linear circuits | a ladder of resistors, inductors and capacitors: one solution per time step, and the same numbers to the last bit whether a factorisation is kept or redone |
 | Sweeps as batches | the small-signal equations as `G + j w C` reproduce the frequency sweep to 1e-9; a transmission line is recognised as not of that form; a sweep and a Monte Carlo batch of sweeps through a batch device equal the plain ones; a system whose recorded pivot vanishes is marked and solved with its own pivot search |
-| Batches on a GPU (`cargo test -p electronsim-wgpu`, on a GPU with double precision) | a sweep of 201 frequencies and a batch of 37 samples by 53 frequencies equal the CPU to 1e-9 (6e-14 on an RTX PRO 6000, 3e-11 on a Radeon 8065S); the sample with a vanished pivot is reported, not answered |
+| A sharp resonance | LC ladders of 100 and 1000 sections with a quality factor of 1e4, and of 300 sections with 1e5, swept over their first resonance: every node voltage of the sweep, of the batch and the transfer from the adjoint solution against the closed form `cosh(g (n - k + 1/2)) / cosh(g (n + 1/2))`, to 1e-10 (5e-12 to 6e-11 measured; without the refinement of the solutions 2e-9 to 2e-7) |
+| Batches on a GPU (`cargo test -p electronsim-wgpu` on a GPU with double precision through Vulkan, `cargo test -p electronsim-cuda` on an NVIDIA GPU through CUDA) | a sweep of 201 frequencies and a batch of 37 samples by 53 frequencies equal the CPU to 1e-9 (6e-14 on an RTX PRO 6000 through Vulkan, 9e-14 through CUDA; 3e-11 on a Radeon 8065S before the kernels refined their solutions); the sample with a vanished pivot is reported, not answered; the ladders of 100 and 1000 sections over their resonance hold the closed form and the CPU to 1e-10 (1e-11 on an RTX PRO 6000 through Vulkan, 8e-12 through CUDA) |
+| Batches on an Apple GPU (the kernels in pairs of single-precision numbers: `cargo test -p electronsim-wgpu` with `metal:0`, and on any Vulkan device beside the kernels in double precision) | the same sweep and batch equal the CPU to 1e-9 (9e-14 and 5e-14 on an Apple GPU of the M4 family); the ladders over their resonance hold the closed form and the CPU to 1e-10 (5e-12 and 9e-12); every node of an RC line of 2000 sections, down to 1e-277 V, holds the closed form to 1e-10 (3e-12) and no system is left to the CPU; a GPU whose compiler does not keep the arithmetic of the pairs is refused when it is opened |
+| The volume solve on a GPU (the same two commands) | a nonsymmetric system of known solution through the band factor, through GMRES with patches and a coarse correction, and through dense fronts: 1e-15, 6e-11 and 1e-15 from the solution through CUDA; the factor and its solution take one submission |
 | Device physics | every derivative of the diode, bipolar and MOSFET equations against finite differences, in every region; the symmetry of the MOSFET under exchange of drain and source |
 | Divider, controlled sources | exact voltages and currents; gain and resistances of `.tf` |
 | Sensitivities | a divider against its closed form and ngspice's `.sens`; a biased diode against the derivatives of its equation, at DC and over frequency with the shift of the operating point; an amplifier with every kind of element (level-1 MOSFET, bipolar transistor, diode, coupled inductors, transmission line, controlled sources) against difference quotients of ngspice's operating point and AC analysis, within 1e-5 |

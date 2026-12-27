@@ -3,10 +3,12 @@
 //! the same pivot loop without storing an instruction for every update.
 use super::front::Fronts;
 use anyhow::{Result,ensure};
-use electronsim_core::sparse::Pattern;
+use crate::sparse::Pattern;
 use std::collections::{BTreeMap,VecDeque};
 
-pub(super) struct Layout {
+/// What the kernels of a volume solve read: the topology words (`index`),
+/// the row order, and where every matrix entry goes.
+pub struct Layout {
     pub index:Vec<u32>, pub order:Vec<usize>, pub slots:Vec<u32>,
     pub coarse_slots:Vec<u32>, pub coarse_entries:usize,
     pub longest:u32, pub patches:u32, pub fields:u32, pub factors:usize, pub front:Option<Fronts>, pub inverse_tiles:u32,
@@ -79,7 +81,8 @@ fn neighbors(n:usize,edges:impl Iterator<Item=(usize,usize)>+Clone) -> Graph {
     Graph {offsets:ends,columns}
 }
 
-pub(super) fn band_width(n:usize,edges:&[(usize,usize)]) -> usize {
+/// The bandwidth of a graph after its bandwidth ordering.
+pub fn band_width(n:usize,edges:&[(usize,usize)]) -> usize {
     let graph=neighbors(n,edges.iter().copied());
     let order=bandwidth_order(&(0..n).collect::<Vec<_>>(),&graph,&mut vec![false;n]);
     let mut positions=vec![0;n];
@@ -96,7 +99,7 @@ impl Layout {
     /// Operand bytes, counting the three operands of each band update. A
     /// cache hit still counts here. These are algorithmic rates, not DRAM
     /// counters. Exclude inactive columns and empty indirect dispatches.
-    pub(super) fn traffic(&self,stage:&str,iterations:usize) -> BTreeMap<&'static str,u64> {
+    pub fn traffic(&self,stage:&str,iterations:usize) -> BTreeMap<&'static str,u64> {
         let n=self.order.len() as u64;
         let nnz=self.slots.len() as u64;
         let mut out=BTreeMap::new();
@@ -175,7 +178,8 @@ impl Layout {
         Self::band(p,groups)
     }
 
-    pub(super) fn band(p:&Pattern,groups:Option<&[usize]>) -> Result<Self> {
+    /// One band per patch, and a band for the coarse matrix.
+    pub fn band(p:&Pattern,groups:Option<&[usize]>) -> Result<Self> {
         let n=p.n;
         let block=|i:usize|groups.map_or(0,|g|g[i]/3);
         let mut patches=BTreeMap::<usize,Vec<usize>>::new();

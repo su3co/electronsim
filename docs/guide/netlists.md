@@ -309,7 +309,8 @@ to say of their solutions ([operating point](analyses.md#operating-point)).
 whose elimination is long (a mesh: a power grid, extracted interconnect) to
 faer's supernodal LU; `program` and `supernodal` ask for one of the two;
 `general` is faer's LU with pivoting at every factorisation, for a circuit
-whose recorded pivots keep failing. The results agree to rounding
+whose recorded pivots keep failing. The results agree to rounding; the
+solutions of the small-signal analyses are refined once with any of them
 ([the linear solver](../features.md)).
 
 The lines of an included file stand in the place of the `.include` line: a

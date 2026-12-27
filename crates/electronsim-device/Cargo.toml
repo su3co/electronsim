@@ -8,10 +8,16 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-vulkan = ["dep:electronsim-wgpu"]
+# the volume solve on a GPU with double precision through Vulkan (vulkan:N)
+vulkan = ["gpu", "dep:electronsim-wgpu"]
+# the volume solve on an NVIDIA GPU through CUDA (cuda:N)
+cuda = ["gpu", "dep:electronsim-cuda"]
+# (set by the two above: a GPU back end is built in)
+gpu = []
 
 [dependencies]
 electronsim-wgpu = { path = "../electronsim-wgpu", optional = true }
+electronsim-cuda = { path = "../electronsim-cuda", optional = true }
 electronsim-core = { path = "../electronsim-core" }
 serde.workspace = true
 serde_json.workspace = true

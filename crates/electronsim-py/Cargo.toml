@@ -13,14 +13,18 @@ crate-type = ["cdylib"]
 
 [features]
 default = []
-# GPUs with double precision through Vulkan (vulkan:N): batches of small-signal systems
-vulkan = ["dep:electronsim-wgpu", "electronsim-cli/vulkan", "electronsim-device/vulkan"]
+# NVIDIA GPUs through CUDA (cuda:N): batches of small-signal systems, the device simulator's volume solve
+cuda = ["gpu", "electronsim-cli/cuda", "electronsim-device/cuda"]
+# GPUs with double precision through Vulkan (vulkan:N), Apple GPUs through Metal (metal:N)
+vulkan = ["gpu", "electronsim-cli/vulkan", "electronsim-device/vulkan"]
+metal = ["electronsim-cli/metal"]
+# (set by cuda and vulkan: the device simulator has a GPU volume solve)
+gpu = []
 
 [dependencies]
 electronsim-core = { path = "../electronsim-core" }
 # the `electronsim` command, which the package installs as a console script
 electronsim-cli = { path = "../electronsim-cli" }
-electronsim-wgpu = { path = "../electronsim-wgpu", optional = true }
 # `electronsim.device`
 electronsim-device = { path = "../electronsim-device" }
 anyhow.workspace = true

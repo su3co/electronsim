@@ -3,12 +3,14 @@
 //! All fronts at a tree height assemble and eliminate independently.
 use super::pattern::Layout;
 use anyhow::Result;
-use electronsim_core::sparse::Pattern;
+use crate::sparse::Pattern;
 use std::collections::BTreeSet;
 
-pub(super) const MAX_FACTORS:u64=1<<27;
+/// Factor entries beyond which the band solver is kept.
+pub const MAX_FACTORS:u64=1<<27;
 
-pub(super) struct Fronts {
+/// The dispatch ranges of a frontal plan, per level of the tree.
+pub struct Fronts {
     pub levels:Vec<(u32,u32)>, pub assembly:Vec<(u32,u32)>, pub updates:Vec<(u32,u32)>, pub work:usize,
     pub factor_bytes:u64, pub assembly_bytes:u64, pub update_bytes:u64, pub forward_bytes:u64, pub backward_bytes:u64,
 }

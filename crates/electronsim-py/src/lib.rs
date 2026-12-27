@@ -1,5 +1,6 @@
 //! Python extension module `electronsim._core`.
 
+use electronsim_cli::devices::batch_device;
 use electronsim_core::parse::ParseOptions;
 use electronsim_core::run::{Request, Table};
 use numpy::{IntoPyArray, PyArrayMethods};
@@ -16,34 +17,12 @@ fn options(params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<Str
     ParseOptions { base_dir: base_dir.map(std::path::PathBuf::from), overrides: params.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect(), seed, osdi: osdi.into_iter().map(std::path::PathBuf::from).collect(), added_title }
 }
 
-/// The batch device a string names: none for the CPU, a GPU for `vulkan:N`.
-fn batch_device(name: Option<&str>) -> anyhow::Result<Option<std::sync::Arc<dyn electronsim_core::batch::Device>>> {
-    match name {
-        None | Some("cpu") => Ok(None),
-        Some(s) if s.starts_with("vulkan") || s.starts_with("metal") => {
-            #[cfg(feature = "vulkan")]
-            {
-                let (api, index) = electronsim_wgpu::Api::parse(s).ok_or_else(|| anyhow::anyhow!("device {s:?}: expected vulkan:N"))?;
-                Ok(Some(std::sync::Arc::new(electronsim_wgpu::Gpu::new(api, index)?)))
-            }
-            #[cfg(not(feature = "vulkan"))]
-            {
-                anyhow::bail!("this electronsim build has no GPU support: use the CPU")
-            }
-        }
-        Some(s) => anyhow::bail!("unknown device {s:?}: use cpu or vulkan:N"),
-    }
-}
-
 /// The devices of this machine: the CPU, and the GPUs this build can use
-/// (one without double precision is listed with that note: it is refused).
+/// (one that cannot be used is listed with a note that says why: it is
+/// refused).
 fn device_list() -> Vec<String> {
-    #[allow(unused_mut)]
     let mut d = vec!["cpu".to_string()];
-    #[cfg(feature = "vulkan")]
-    for g in electronsim_wgpu::all_devices() {
-        d.push(format!("{} {}{}", g.id(), g.name, if g.double { "" } else { " (no double precision: not used)" }));
-    }
+    d.extend(electronsim_cli::devices::gpu_list());
     d
 }
 
@@ -67,23 +46,23 @@ fn table_to_py<'py>(py: Python<'py>, t: Table) -> PyResult<Bound<'py, PyDict>> {
 }
 
 /// Run a netlist: its own analyses, or those of `requests` (JSON list).
-/// Returns the tables (dicts) and the warnings of the parser and of the
-/// analyses.
+/// Returns the tables (dicts), the warnings of the parser and of the
+/// analyses, and what the CPU did in place of the device (or `None`).
 /// `added_title`: the first line of the text is a title the caller added
 /// (the line numbers of messages then count the lines after it).
 #[pyfunction]
 #[pyo3(signature = (netlist, requests_json="[]", params=HashMap::new(), seed=None, base_dir=None, osdi=vec![], device=None, added_title=false))]
 #[allow(clippy::too_many_arguments)]
-fn simulate<'py>(py: Python<'py>, netlist: &str, requests_json: &str, params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<String>, osdi: Vec<String>, device: Option<&str>, added_title: bool) -> PyResult<(Bound<'py, PyList>, Vec<String>)> {
+fn simulate<'py>(py: Python<'py>, netlist: &str, requests_json: &str, params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<String>, osdi: Vec<String>, device: Option<&str>, added_title: bool) -> PyResult<(Bound<'py, PyList>, Vec<String>, Option<String>)> {
     let req = requests(requests_json)?;
     let o = options(params, seed, base_dir, osdi, added_title);
     let dev = batch_device(device).map_err(err)?;
-    let (tables, warnings) = py.detach(|| electronsim_core::run::simulate_on(netlist, &req, &o, dev)).map_err(err)?;
+    let (tables, warnings, note) = py.detach(|| electronsim_core::run::simulate_noting(netlist, &req, &o, dev)).map_err(err)?;
     let out = PyList::empty(py);
     for t in tables {
         out.append(table_to_py(py, t)?)?;
     }
-    Ok((out, warnings))
+    Ok((out, warnings, note))
 }
 
 /// Monte Carlo: one analysis for `runs` samples of the statistical
@@ -107,14 +86,22 @@ fn monte_carlo<'py>(py: Python<'py>, netlist: &str, request_json: &str, runs: us
         d.set_item("imag", im.into_iter().flatten().flatten().collect::<Vec<f64>>().into_pyarray(py).reshape([ns, runs, np])?)?;
     }
     d.set_item("failed", b.failed)?;
+    d.set_item("warnings", b.warnings)?;
     Ok(d)
 }
 
 /// The devices of this machine: `cpu`, and the GPUs that can take batches
-/// of frequency sweeps (`vulkan:N name`).
+/// of frequency sweeps (`cuda:N name`, `vulkan:N name`, `metal:N name`).
 #[pyfunction]
 fn devices() -> Vec<String> {
     device_list()
+}
+
+/// Let go of the GPUs this process keeps open between calls; returns how
+/// many were let go of.
+#[pyfunction]
+fn release_gpus() -> usize {
+    electronsim_cli::devices::release_gpus()
 }
 
 /// Check a netlist: the nodes, the devices and the warnings of the parser.
@@ -190,7 +177,7 @@ fn device_confined_states(py:Python<'_>, axes:[Vec<f64>;3], band:Vec<f64>, silic
     }).map_err(err)
 }
 
-#[cfg(feature="vulkan")]
+#[cfg(feature="gpu")]
 #[pyfunction]
 fn device_volume_bytes(py:Python<'_>, spec_json:&str) -> PyResult<u64> {
     py.detach(||electronsim_device::spec::planned_device_bytes(&serde_json::from_str(spec_json)?)).map_err(err)
@@ -279,10 +266,12 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(thermoelectric_run, m)?)?;
     m.add_function(wrap_pyfunction!(thermoelectric_silicon, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add("cuda", cfg!(feature = "cuda"))?;
     m.add_function(wrap_pyfunction!(characterize_batch, m)?)?;
     m.add_function(wrap_pyfunction!(simulate, m)?)?;
     m.add_function(wrap_pyfunction!(monte_carlo, m)?)?;
     m.add_function(wrap_pyfunction!(devices, m)?)?;
+    m.add_function(wrap_pyfunction!(release_gpus, m)?)?;
     m.add_function(wrap_pyfunction!(osdi_modules, m)?)?;
     m.add_function(wrap_pyfunction!(inspect, m)?)?;
     m.add_function(wrap_pyfunction!(read_touchstone, m)?)?;
@@ -295,7 +284,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(device_calibrate, m)?)?;
     m.add_function(wrap_pyfunction!(device_grid_current, m)?)?;
     m.add_function(wrap_pyfunction!(device_grid_spectrum,m)?)?;
-    #[cfg(feature="vulkan")]
+    #[cfg(feature="gpu")]
     m.add_function(wrap_pyfunction!(device_volume_bytes,m)?)?;
     m.add_function(wrap_pyfunction!(device_confined_states,m)?)?;
     m.add_function(wrap_pyfunction!(device_run, m)?)?;

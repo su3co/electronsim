@@ -478,7 +478,7 @@ def confined_states(axes, band, *, region=None, states=4, masses=(0.19, 0.916, 0
 def volume_solver_bytes(spec: dict) -> int:
     """Bytes planned for the DC Poisson and coupled device matrices, vectors and readback."""
     if not hasattr(_core, "device_volume_bytes"):
-        raise RuntimeError("volume memory planning requires a Vulkan build")
+        raise RuntimeError("volume memory planning needs a GPU volume solve, and this build of electronsim has none (the Linux and Windows wheels have)")
     return _core.device_volume_bytes(json.dumps(spec))
 
 

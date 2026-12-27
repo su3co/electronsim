@@ -44,7 +44,11 @@ cores. `batch[name]` has the shape (runs, points); transient signals come on
 the uniform grid of `tstep` so that they stack. Sample `k` uses the seed
 `seed + k`: a batch is reproducible, and `ckt.op(seed=...)` reruns one
 sample. Samples that fail to converge are listed in `batch.failed` and hold
-NaN.
+NaN. A netlist may change its structure with a statistical parameter (an
+`.if` that takes a branch away with its node), and the signals of a batch are
+those of the nominal circuit: a sample that lacks one of them keeps its other
+signals, holds NaN for the missing one and is listed in `batch.failed` with
+the name of that signal.
 
 Because of that, two batches share samples when their seeds are closer than
 their length: `monte_carlo(1000, seed=2)` is `monte_carlo(1000, seed=1)`

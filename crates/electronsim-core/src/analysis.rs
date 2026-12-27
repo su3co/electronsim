@@ -151,15 +151,21 @@ impl NoiseParameters {
         // e = sqrt(z0) (b1 - p b2), i = -(b1 + q b2) / sqrt(z0)
         let (p, q) = ((1.0 + s[0]) / s[2], (1.0 - s[0]) / s[2]);
         let (c11, c12, c22) = (c[0].re, c[1], c[3].re);
-        let ee = z0 * (c11 + p.norm_sqr() * c22 - 2.0 * (p.conj() * c12).re);
-        let ii = (c11 + q.norm_sqr() * c22 + 2.0 * (q.conj() * c12).re) / z0;
+        // (mean squares: the last digits of a sum that cancels do not make them negative)
+        let ee = (z0 * (c11 + p.norm_sqr() * c22 - 2.0 * (p.conj() * c12).re)).max(0.0);
+        let ii = ((c11 + q.norm_sqr() * c22 + 2.0 * (q.conj() * c12).re) / z0).max(0.0);
         let ei = -(c11 + q.conj() * c12 - p * c12.conj() - p * q.conj() * c22);
         // F(Y) = 1 + <|i + Y e|^2> / (4 k T Re Y), smallest at Y = (root + j Im ei) / ee
         let root = (ee * ii - ei.im * ei.im).max(0.0).sqrt();
         let y = Complex64::new(root, ei.im) * z0;
         // (not below that of a noiseless network by the last digits)
         let excess = (2.0 * (ei.re + root) / kt4).max(0.0);
-        let sopt = if ee + y.norm() > 0.0 { (ee - y) / (ee + y) } else { Complex64::new(0.0, 0.0) };
+        let sopt = if ee > 0.0 {
+            (ee - y) / (ee + y)
+        } else {
+            // a noise current alone is quietest from a short; a noiseless network has no best source
+            Complex64::new(if ii > 0.0 { -1.0 } else { 0.0 }, 0.0)
+        };
         NoiseParameters { nf: db(1.0 + 4.0 * c22 / (s[2].norm_sqr() * kt4)), nfmin: db(1.0 + excess), rn: ee / kt4, sopt }
     }
 }
@@ -535,6 +541,8 @@ impl Engine {
     fn complex_solver(&self) -> Solver<Complex64> {
         let mut solver: Solver<Complex64> = Solver::new(self.solver.pattern.clone(), self.names.clone());
         solver.method = self.solver.method;
+        // a small-signal system is solved once: its solution is refined (see `sparse::Lu::refine`)
+        solver.refine = true;
         solver
     }
 

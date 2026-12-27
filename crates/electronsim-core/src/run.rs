@@ -5,6 +5,7 @@
 use crate::analysis::{Outcome, SpResult, TranResult, sparams, sparams_with_noise};
 use crate::circuit::{Analysis, DcSweep, SweepKind};
 use crate::engine::Engine;
+use crate::kept::on_own_threads;
 use crate::parse::{ParseOptions, parse_with};
 use anyhow::{Result, anyhow, bail};
 use rayon::prelude::*;
@@ -302,10 +303,20 @@ pub fn simulate(netlist: &str, requests: &[Request], opts: &ParseOptions) -> Res
     simulate_on(netlist, requests, opts, None)
 }
 
-/// [`simulate`] with a batch device (a GPU) for the frequency sweeps.
+/// [`simulate`] with a batch device (a GPU) for the frequency sweeps. What
+/// the CPU did in place of the device is said in the last warning.
 pub fn simulate_on(netlist: &str, requests: &[Request], opts: &ParseOptions, device: Option<std::sync::Arc<dyn crate::batch::Device>>) -> Result<(Vec<Table>, Vec<String>)> {
+    let (tables, mut warnings, note) = simulate_noting(netlist, requests, opts, device)?;
+    warnings.extend(note);
+    Ok((tables, warnings))
+}
+
+/// [`simulate_on`] with what the CPU did in place of the device apart from
+/// the warnings of the netlist and its analyses.
+pub fn simulate_noting(netlist: &str, requests: &[Request], opts: &ParseOptions, device: Option<std::sync::Arc<dyn crate::batch::Device>>) -> Result<(Vec<Table>, Vec<String>, Option<String>)> {
     let ckt = parse_with(netlist, opts)?;
-    let warnings = ckt.warnings.clone();
+    let mut warnings = ckt.warnings.clone();
+    let device = device.map(crate::batch::Watched::new);
     // S-parameters are measured on the circuit with its ports terminated: a circuit of their own
     if requests.iter().any(|r| matches!(r, Request::Sp { .. })) {
         let mut tables = vec![];
@@ -325,10 +336,10 @@ pub fn simulate_on(netlist: &str, requests: &[Request], opts: &ParseOptions, dev
             let sp = if *noise { sparams_with_noise } else { sparams };
             tables.push(sp_table(&sp(&ckt, &pn, *z0, kind_of(sweep)?, *points, *fstart, *fstop)?));
         }
-        return Ok((tables, warnings));
+        return Ok((tables, warnings, device.and_then(|d| d.note())));
     }
     let mut e = Engine::new(ckt)?;
-    e.batch = device;
+    e.batch = device.clone().map(|d| d as _);
     if !requests.is_empty() {
         e.ckt.analyses = requests.iter().map(|r| r.to_analysis(&e)).collect::<Result<_>>()?;
     }
@@ -336,9 +347,9 @@ pub fn simulate_on(netlist: &str, requests: &[Request], opts: &ParseOptions, dev
         e.ckt.analyses.push(Analysis::Op);
     }
     let outcomes = e.run_all()?;
-    let mut warnings = warnings;
     warnings.extend(e.warnings.iter().cloned());
-    Ok((outcomes.iter().map(|o| table(&e, o)).collect(), warnings))
+    let note = device.and_then(|d| d.note());
+    Ok((outcomes.iter().map(|o| table(&e, o)).collect(), warnings, note))
 }
 
 /// The signals of a Monte Carlo batch.
@@ -356,6 +367,9 @@ pub struct Batch {
     pub imag: Option<Vec<Vec<Vec<f64>>>>,
     /// Runs that failed (seed and message); their rows are NaN.
     pub failed: Vec<(u64, String)>,
+    /// What the CPU did in place of the device the batch was given.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Run one analysis for `runs` samples of the statistical parameters of a
@@ -375,7 +389,7 @@ pub fn monte_carlo(netlist: &str, request: &Request, runs: usize, seed: u64, sig
 fn monte_carlo_ac(netlist: &str, request: &Request, runs: usize, seed: u64, wanted: &[String], nom: &Table, opts: &ParseOptions, dev: &dyn crate::batch::Device) -> Result<Option<Batch>> {
     let Request::Ac { .. } = request else { return Ok(None) };
     type Sample = (crate::batch::SmallSignal, crate::sparse::Pattern, Vec<Option<usize>>);
-    let per: Vec<std::result::Result<Option<Sample>, String>> = (0..runs as u64)
+    let per: Vec<std::result::Result<Option<Sample>, String>> = on_own_threads(|| (0..runs as u64)
         .into_par_iter()
         .map(|i| {
             let run = || -> Result<Option<Sample>> {
@@ -389,7 +403,7 @@ fn monte_carlo_ac(netlist: &str, request: &Request, runs: usize, seed: u64, want
             };
             run().map_err(|e| format!("{e:#}"))
         })
-        .collect();
+        .collect());
     // one pattern and the same unknowns for all, or this is not a batch
     let Some((first, pattern, select)) = per.iter().find_map(|p| p.as_ref().ok().and_then(|s| s.clone())) else { return Ok(None) };
     let Some(select): Option<Vec<usize>> = select.iter().copied().collect() else { return Ok(None) };
@@ -426,7 +440,7 @@ fn monte_carlo_ac(netlist: &str, request: &Request, runs: usize, seed: u64, want
             }
         }
     }
-    Ok(Some(Batch { kind: nom.kind.clone(), sweep_name: nom.sweep_name.clone(), sweep: nom.sweep.clone(), names: wanted.to_vec(), data, imag: Some(imag), failed }))
+    Ok(Some(Batch { kind: nom.kind.clone(), sweep_name: nom.sweep_name.clone(), sweep: nom.sweep.clone(), names: wanted.to_vec(), data, imag: Some(imag), failed, warnings: vec![] }))
 }
 
 /// [`monte_carlo`] with a batch device (a GPU) for the frequency sweeps of
@@ -441,23 +455,33 @@ pub fn monte_carlo_on(netlist: &str, request: &Request, runs: usize, seed: u64, 
             bail!("signal {w:?} does not exist; the signals are {:?}", nom.names);
         }
     }
+    let device = device.map(crate::batch::Watched::new);
     if let Some(dev) = &device
-        && let Some(batch) = monte_carlo_ac(netlist, request, runs, seed, &wanted, nom, opts, dev.as_ref())?
+        && let Some(mut batch) = monte_carlo_ac(netlist, request, runs, seed, &wanted, nom, opts, dev.as_ref())?
     {
+        batch.warnings.extend(dev.note());
         return Ok(batch);
     }
-    let grid = |t: &Table| -> (Vec<f64>, Vec<Vec<f64>>, Option<Vec<Vec<f64>>>) {
-        let idx: Vec<usize> = wanted.iter().map(|w| t.names.iter().position(|n| n == w).unwrap()).collect();
+    // (a sample may have another structure than the nominal circuit, an `.if` on a statistical
+    // parameter: a wanted signal that it does not have is NaN in that sample, which keeps its other
+    // signals and is listed with the name of the missing one)
+    type Grid = (Vec<f64>, Vec<Vec<f64>>, Option<Vec<Vec<f64>>>, Vec<String>);
+    let grid = |t: &Table| -> Grid {
+        let idx: Vec<Option<usize>> = wanted.iter().map(|w| t.names.iter().position(|n| n == w)).collect();
+        let missing: Vec<String> = wanted.iter().zip(&idx).filter(|(_, i)| i.is_none()).map(|(w, _)| w.clone()).collect();
+        let pick = |rows: &[Vec<f64>], n: usize| -> Vec<Vec<f64>> { idx.iter().map(|s| s.map_or_else(|| vec![f64::NAN; n], |s| rows[s].clone())).collect() };
         if let (Request::Tran { tstep, tstop, .. }, "tran") = (request, t.kind.as_str()) {
-            let r = TranResult { time: t.sweep.clone(), x: (0..t.sweep.len()).map(|p| idx.iter().map(|s| t.data[*s][p]).collect()).collect(), accepted: 0, rejected: 0, iterations: 0 };
+            let r = TranResult { time: t.sweep.clone(), x: (0..t.sweep.len()).map(|p| idx.iter().map(|s| s.map_or(f64::NAN, |s| t.data[s][p])).collect()).collect(), accepted: 0, rejected: 0, iterations: 0 };
             let (g, d) = resample(&r, *tstep, *tstop);
-            (g, d, None)
+            (g, d, None, missing)
         } else {
-            (t.sweep.clone(), idx.iter().map(|s| t.data[*s].clone()).collect(), t.imag.as_ref().map(|im| idx.iter().map(|s| im[*s].clone()).collect()))
+            let n = t.sweep.len();
+            (t.sweep.clone(), pick(&t.data, n), t.imag.as_ref().map(|im| pick(im, n)), missing)
         }
     };
-    let (sweep, _, _) = grid(nom);
-    let results: Vec<Result<(Vec<Vec<f64>>, Option<Vec<Vec<f64>>>), String>> = (0..runs as u64)
+    let (sweep, _, _, _) = grid(nom);
+    type Sample = (Vec<Vec<f64>>, Option<Vec<Vec<f64>>>, Vec<String>);
+    let results: Vec<Result<Sample, String>> = on_own_threads(|| (0..runs as u64)
         .into_par_iter()
         .map(|i| {
             let o = ParseOptions { seed: Some(seed.wrapping_add(i)), ..opts.clone() };
@@ -471,16 +495,16 @@ pub fn monte_carlo_on(netlist: &str, request: &Request, runs: usize, seed: u64, 
             } else {(request,&o)};
             match simulate(netlist, std::slice::from_ref(req), parse) {
                 Ok((t, _)) => {
-                    let (s, d, im) = grid(&t[0]);
+                    let (s, d, im, missing) = grid(&t[0]);
                     if s.len() != sweep.len() {
                         return Err("the sweep of this sample differs from the nominal one".to_string());
                     }
-                    Ok((d, im))
+                    Ok((d, im, missing))
                 }
                 Err(e) => Err(format!("{e:#}")),
             }
         })
-        .collect();
+        .collect());
     let np = sweep.len();
     let has_imag = nom.imag.is_some();
     let mut data = vec![Vec::with_capacity(runs); wanted.len()];
@@ -488,12 +512,16 @@ pub fn monte_carlo_on(netlist: &str, request: &Request, runs: usize, seed: u64, 
     let mut failed = vec![];
     for (i, r) in results.into_iter().enumerate() {
         match r {
-            Ok((d, im)) => {
+            Ok((d, im, missing)) => {
                 for s in 0..wanted.len() {
                     data[s].push(d[s].clone());
                     if let Some(im) = &im {
                         imag[s].push(im[s].clone());
                     }
+                }
+                if !missing.is_empty() {
+                    let names = missing.iter().map(|w| format!("{w:?}")).collect::<Vec<_>>().join(", ");
+                    failed.push((seed.wrapping_add(i as u64), format!("signal {names} of the nominal circuit does not exist in this sample")));
                 }
             }
             Err(msg) => {
@@ -507,7 +535,7 @@ pub fn monte_carlo_on(netlist: &str, request: &Request, runs: usize, seed: u64, 
             }
         }
     }
-    Ok(Batch { kind: nom.kind.clone(), sweep_name: nom.sweep_name.clone(), sweep, names: wanted, data, imag: if has_imag { Some(imag) } else { None }, failed })
+    Ok(Batch { kind: nom.kind.clone(), sweep_name: nom.sweep_name.clone(), sweep, names: wanted, data, imag: if has_imag { Some(imag) } else { None }, failed, warnings: device.and_then(|d| d.note()).into_iter().collect() })
 }
 
 #[cfg(test)]
@@ -656,6 +684,50 @@ mod tests {
         let b = monte_carlo(net, &Request::Tran { tstep: 0.1e-6, tstop: 3e-6, tstart: 0.0, tmax: None, uic: false }, 16, 5, &["v(out)".into()], &ParseOptions::default()).unwrap();
         assert_eq!(b.sweep.len(), 31);
         assert!(b.data[0].iter().all(|r| r.len() == 31 && r[30] > 0.85));
+    }
+
+    /// A netlist may change its structure with a statistical parameter. The
+    /// nominal circuit here has a branch with a node of its own, a quarter of
+    /// the samples do not: such a sample keeps the signals it has, holds NaN
+    /// for the one it lacks and is listed with that signal's name. A current
+    /// of 1 A through a resistor of `sel + 2` ohm tells which samples they
+    /// are; the responses are the closed forms of the two circuits.
+    #[test]
+    fn a_sample_without_a_signal_of_the_nominal_circuit_keeps_the_others() {
+        use num_complex::Complex64;
+        let net = "optional branch\n.param sel={aunif(0, 1)}\nVin in 0 dc 1 ac 1\nR1 in out 1k\nC1 out 0 1n\nIp 0 ps dc 1 ac 1\nRps ps 0 {sel + 2}\n.if (sel > -0.5)\nR3 out x 1k\nC3 x 0 1n\n.endif\n";
+        let o = ParseOptions::default();
+        let ac = Request::Ac { sweep: "lin".into(), points: 3, fstart: 1e5, fstop: 3e5 };
+        let cpu: std::sync::Arc<dyn crate::batch::Device> = std::sync::Arc::new(crate::batch::Cpu);
+        let (runs, seed) = (64usize, 3u64);
+        for (request, device) in [(Request::Op, None), (ac.clone(), None), (ac, Some(cpu))] {
+            // all signals of the nominal circuit, which has the branch
+            let b = monte_carlo_on(net, &request, runs, seed, &[], &o, device).unwrap();
+            let at = |name: &str| b.names.iter().position(|n| n == name).unwrap();
+            let (out, x, ps) = (at("v(out)"), at("v(x)"), at("v(ps)"));
+            let without: Vec<usize> = (0..runs).filter(|r| b.data[ps][*r][0] - 2.0 <= -0.5).collect();
+            assert!(without.len() > 4 && without.len() < runs - 4, "{} of {runs} samples have no branch", without.len());
+            let listed: Vec<usize> = b.failed.iter().map(|(s, _)| (s - seed) as usize).collect();
+            assert_eq!(listed, without);
+            assert!(b.failed.iter().all(|(_, message)| message.contains("v(x)")), "{:?}", b.failed.first());
+            for r in 0..runs {
+                let branch = !without.contains(&r);
+                for (p, f) in b.sweep.iter().enumerate() {
+                    let value = |k: usize| Complex64::new(b.data[k][r][p], b.imag.as_ref().map_or(0.0, |im| im[k][r][p]));
+                    // the operating point is the response at zero frequency
+                    let s = Complex64::new(0.0, if b.imag.is_some() { 2.0 * std::f64::consts::PI * f } else { 0.0 });
+                    let (g, c) = (1e-3, 1e-9);
+                    let h_out = if branch { g / (g + s * c + s * c / (1.0 + s * c / g)) } else { g / (g + s * c) };
+                    assert!((value(out) - h_out).norm() < 1e-12, "sample {r}, {f} Hz: v(out) = {} against {h_out}", value(out));
+                    if branch {
+                        let h_x = h_out / (1.0 + s * c / g);
+                        assert!((value(x) - h_x).norm() < 1e-12, "sample {r}, {f} Hz: v(x) = {} against {h_x}", value(x));
+                    } else {
+                        assert!(b.data[x][r][p].is_nan() && b.imag.as_ref().is_none_or(|im| im[x][r][p].is_nan()));
+                    }
+                }
+            }
+        }
     }
 
     /// A lumped filter, its S-parameters written to a Touchstone file, and

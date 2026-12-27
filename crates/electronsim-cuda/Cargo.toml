@@ -1,0 +1,14 @@
+[package]
+name = "electronsim-cuda"
+description = "electronsim CUDA device: batches of small-signal systems and the device simulator's volume solve, cuda-oxide kernels (Rust -> PTX) driven through cuda-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+electronsim-core = { path = "../electronsim-core" }
+cuda-core.workspace = true
+anyhow.workspace = true
+num-complex.workspace = true

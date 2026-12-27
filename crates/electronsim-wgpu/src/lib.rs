@@ -4,10 +4,15 @@
 //! ([`electronsim_core::batch`]): a sweep over frequencies, and a Monte
 //! Carlo batch of sweeps, is a set of systems `(G_s + j w_k C_s) x = b_s`
 //! with one sparsity pattern, and one GPU thread per system replays the
-//! recorded factorisation on it (`kernels.wgsl`). The kernel runs through
-//! wgpu on Vulkan (AMD through RADV, NVIDIA, Intel; device strings
-//! `vulkan:N`). It needs double precision, which Metal does not have: an
-//! Apple GPU is listed and refused with that reason.
+//! recorded factorisation on it and refines its solution. The kernels run
+//! through wgpu on
+//!
+//! * Vulkan (AMD through RADV, NVIDIA, Intel; device strings `vulkan:N`), in
+//!   double precision, with one refinement on the GPU (`kernels.wgsl`);
+//! * Metal (Apple GPUs; `metal:N`), which has no double precision: the
+//!   kernels compute with pairs of f32 (`double_word.wgsl`), and the CPU
+//!   refines the solutions to the accuracy of double precision and accepts
+//!   none that does not reach it (`double_word.rs`).
 //!
 //! A dispatch is kept short (some drivers reset a GPU job that runs for
 //! seconds and tell no one): the systems go in chunks sized from the
@@ -16,14 +21,18 @@
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use electronsim_core::batch::{Device, SmallSignal, check};
+use electronsim_core::kept::Kept;
 use electronsim_core::sparse::{Lu, Pattern};
 use num_complex::Complex64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod double_word;
 pub mod volume;
+pub use double_word::{Refinement, Solutions};
 
 const KERNEL: &str = include_str!("kernels.wgsl");
+const DOUBLE_WORD: &str = include_str!("double_word.wgsl");
 
 /// Which wgpu backend a device string names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -74,7 +83,7 @@ pub struct DeviceInfo {
     pub name: String,
     /// "integrated GPU", "discrete GPU", "CPU", ...
     pub kind: String,
-    /// Double precision in shaders: the kernel needs it.
+    /// Double precision in shaders.
     pub double: bool,
     max_buffer: u64,
     max_storage_buffers: u32,
@@ -87,18 +96,27 @@ impl DeviceInfo {
     pub fn id(&self) -> String {
         format!("{}:{}", self.api.name(), self.index)
     }
+    /// Whether the kernels run on it: in double precision, or on Metal,
+    /// which has none, in pairs of f32.
+    pub fn usable(&self) -> bool {
+        self.double || self.api == Api::Metal
+    }
 }
 
 /// What `list` gives for `api`, asked once and kept for the life of the process.
-fn once_per_api<T: Clone>(kept: &Mutex<Vec<(Api, T)>>, api: Api, list: impl FnOnce() -> T) -> T {
-    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, l)) = kept.iter().find(|(a, _)| *a == api) {
-        return l.clone();
-    }
-    let l = list();
-    kept.push((api, l.clone()));
-    l
+fn once_per_api<T: Clone>(kept: &Kept<(Api, T)>, api: Api, list: impl FnOnce() -> T) -> T {
+    kept.with(|kept| {
+        if let Some((_, l)) = kept.iter().find(|(a, _)| *a == api) {
+            return l.clone();
+        }
+        let l = list();
+        kept.push((api, l.clone()));
+        l
+    })
 }
+
+/// The adapters of the APIs asked for so far.
+static ADAPTERS: Kept<(Api, Vec<wgpu::Adapter>)> = Kept::new();
 
 /// The adapters of an API. The driver is asked once in the life of the
 /// process, so a device string (`vulkan:0`) names the same GPU for as long
@@ -107,11 +125,10 @@ fn once_per_api<T: Clone>(kept: &Mutex<Vec<(Api, T)>>, api: Api, list: impl FnOn
 /// driver 580) stops reporting its GPU after about a dozen of them in one
 /// process: `vulkan:0` then named the next device, the software one.
 fn adapters(api: Api) -> Vec<wgpu::Adapter> {
-    static KEPT: Mutex<Vec<(Api, Vec<wgpu::Adapter>)>> = Mutex::new(Vec::new());
     if !Api::available().contains(&api) {
         return vec![];
     }
-    once_per_api(&KEPT, api, || {
+    once_per_api(&ADAPTERS, api, || {
         // (a platform without the API's loader has no adapters: not an error)
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = api.backends();
@@ -173,14 +190,43 @@ const WORK_BYTES: u64 = 1 << 30;
 /// What `status` holds for a system the kernel has not touched.
 const UNTOUCHED: u32 = u32::MAX;
 
+/// The arithmetic of the kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arithmetic {
+    Double,
+    DoubleWord,
+}
+
+/// The kernels of a batch, built for a device.
+enum Kernels {
+    /// `kernels.wgsl`, in double precision.
+    Double(wgpu::ComputePipeline),
+    /// `double_word.wgsl`, in pairs of f32.
+    DoubleWord { factor: wgpu::ComputePipeline, solve: wgpu::ComputePipeline },
+}
+
 /// One GPU.
 pub struct Gpu {
     info: DeviceInfo,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::ComputePipeline,
+    kernels: Kernels,
     layout: wgpu::BindGroupLayout,
     error: Arc<Mutex<Option<String>>>,
+    /// One batch at a time: the error slot is the device's.
+    busy: Mutex<()>,
+    /// The device has reported an error: it is not handed out again.
+    spoiled: std::sync::atomic::AtomicBool,
+}
+
+/// The devices kept between batches (see [`Gpu::shared`]).
+static SHARED: Kept<Arc<Gpu>> = Kept::new();
+
+/// Let go of the devices this process keeps between batches (see
+/// [`Gpu::shared`]) and between volume solves; the next one opens its
+/// device again. Returns how many were let go of.
+pub fn release_devices() -> usize {
+    SHARED.with(std::mem::take).len() + volume::release()
 }
 
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
@@ -188,25 +234,67 @@ fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
 }
 
 impl Gpu {
-    /// Open device `index` of `api` and build the kernel.
+    /// Open device `index` of `api` and build the kernels: in double
+    /// precision, or on Metal in pairs of f32. (With the environment
+    /// variable `ELECTRONSIM_DOUBLE_WORD` set to 1, in pairs of f32 on
+    /// Vulkan too.)
     pub fn new(api: Api, index: usize) -> Result<Gpu> {
-        Self::open(api,index,false)
+        if api == Api::Metal || std::env::var("ELECTRONSIM_DOUBLE_WORD").is_ok_and(|v| v == "1") {
+            return Self::new_double_word(api, index);
+        }
+        Self::open(api, index, false, Arithmetic::Double)
     }
 
-    fn open(api:Api,index:usize,timestamps:bool) -> Result<Gpu> {
+    /// Open a device with the kernels in pairs of f32, whether or not it
+    /// has double precision: how the kernels of Metal are tested on other
+    /// GPUs. A device whose shader compiler does not keep their arithmetic
+    /// is refused.
+    pub fn new_double_word(api: Api, index: usize) -> Result<Gpu> {
+        let gpu = Self::open(api, index, false, Arithmetic::DoubleWord)?;
+        gpu.check_double_word()?;
+        Ok(gpu)
+    }
+
+    /// Device `index` of `api`, opened once per process and shared by the
+    /// batches on it: opening a device and building the kernel takes a
+    /// fifth of a second, which a sequence of short sweeps would pay each
+    /// time. The batches of a shared device run one after another. A
+    /// device that has reported an error is opened afresh, and so is one
+    /// that a forked process has inherited.
+    pub fn shared(api: Api, index: usize) -> Result<Arc<Gpu>> {
+        SHARED.with(|shared| {
+            shared.retain(|g| !g.is_spoiled());
+            if let Some(g) = shared.iter().find(|g| g.info.api == api && g.info.index == index) {
+                return Ok(g.clone());
+            }
+            let gpu = Arc::new(Gpu::new(api, index)?);
+            shared.push(gpu.clone());
+            Ok(gpu)
+        })
+    }
+
+    fn open(api: Api, index: usize, timestamps: bool, arithmetic: Arithmetic) -> Result<Gpu> {
+        if api == Api::Metal && ADAPTERS.inherited() {
+            bail!("metal:{index}: Metal does not work in a process forked from one that has used it: start the process afresh (Python: multiprocessing.get_context(\"spawn\"))");
+        }
         let list = adapters(api);
         let found = list.len();
         let Some(adapter) = list.into_iter().nth(index) else {
             bail!("{}:{index} was requested, but this machine has {found} {} device(s)", api.name(), api.name());
         };
         let info = info_of(api, index, &adapter);
-        if !info.double {
-            bail!("{} ({}) has no shader double precision, required for this solver", info.name, api.name());
+        let double = arithmetic == Arithmetic::Double;
+        if double && !info.double {
+            bail!("{}:{index} ({}) has no double precision in shaders, which these kernels need", api.name(), info.name);
         }
-        if !adapter.features().contains(wgpu::Features::IMMEDIATES) || info.max_storage_buffers < 8 || info.max_immediates < 32 {
-            bail!("{} ({}) lacks what the kernel uses (immediates, eight storage buffers)", info.name, api.name());
+        if !adapter.features().contains(wgpu::Features::IMMEDIATES) || info.max_storage_buffers < 8 || info.max_immediates < 36 {
+            bail!("{}:{index} ({}) lacks what the kernel uses (immediates, eight storage buffers)", api.name(), info.name);
         }
-        let mut required_features=wgpu::Features::IMMEDIATES | wgpu::Features::SHADER_F64;
+        let mut required_features = wgpu::Features::IMMEDIATES;
+        required_features |= if double { wgpu::Features::SHADER_F64 } else { wgpu::Features::MAPPABLE_PRIMARY_BUFFERS };
+        if !adapter.features().contains(required_features) {
+            bail!("{}:{index} ({}) lacks what the kernels use ({:?})", api.name(), info.name, required_features - adapter.features());
+        }
         if timestamps { required_features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY; }
         let desc = wgpu::DeviceDescriptor { label: Some("electronsim"), required_features, required_limits: adapter.limits(), ..Default::default() };
         let (device, queue) = pollster::block_on(adapter.request_device(&desc)).map_err(|e| anyhow!("opening {} ({}): {e}", info.name, api.name()))?;
@@ -225,7 +313,7 @@ impl Gpu {
             }
         }));
         // (the kernel indexes its buffers with the program's own indices, as the CPU does: no bounds checks)
-        let module = unsafe { device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("small-signal batch"), source: wgpu::ShaderSource::Wgsl(KERNEL.into()) }, wgpu::ShaderRuntimeChecks::unchecked()) };
+        let module = unsafe { device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("small-signal batch"), source: wgpu::ShaderSource::Wgsl(if double { KERNEL } else { DOUBLE_WORD }.into()) }, wgpu::ShaderRuntimeChecks::unchecked()) };
         let read_only = [true, true, true, true, true, false, false, false];
         let entries: Vec<wgpu::BindGroupLayoutEntry> = read_only
             .iter()
@@ -238,9 +326,10 @@ impl Gpu {
             })
             .collect();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 32 });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("small-signal batch"), layout: Some(&pl), module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
-        let gpu = Gpu { info, device, queue, pipeline, layout, error };
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: if double { 32 } else { 36 } });
+        let pipeline = |entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("small-signal batch"), layout: Some(&pl), module: &module, entry_point: Some(entry), compilation_options: Default::default(), cache: None });
+        let kernels = if double { Kernels::Double(pipeline("main")) } else { Kernels::DoubleWord { factor: pipeline("factor"), solve: pipeline("solve") } };
+        let gpu = Gpu { info, device, queue, kernels, layout, error, busy: Mutex::new(()), spoiled: false.into() };
         gpu.check().context("building the kernel")?;
         Ok(gpu)
     }
@@ -250,8 +339,14 @@ impl Gpu {
         &self.info
     }
 
+    /// Whether the device has reported an error.
+    fn is_spoiled(&self) -> bool {
+        self.spoiled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn check(&self) -> Result<()> {
         if let Some(e) = self.error.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            self.spoiled.store(true, std::sync::atomic::Ordering::Relaxed);
             bail!("{} ({}): {e}", self.info.name, self.info.api.name());
         }
         Ok(())
@@ -321,10 +416,14 @@ impl Gpu {
     }
 }
 
-/// The program as the kernel reads it: twelve offsets, then the arrays.
-fn pack(lu: &Lu) -> Vec<u32> {
-    let arrays: [&[u32]; 11] = [&lu.prow, &lu.pcol, &lu.pslot, &lu.lstart, &lu.lslot, &lu.lrow, &lu.ustart, &lu.uslot, &lu.ucol, &lu.tstart, &lu.tslot];
-    let mut out = vec![0u32; 12];
+/// The program as the kernel reads it: fourteen offsets, then the arrays
+/// (those of the factorisation, then the row and the column of every
+/// matrix entry, for the residual of the refinement).
+fn pack(lu: &Lu, pattern: &Pattern) -> Vec<u32> {
+    let rows: Vec<u32> = pattern.entries.iter().map(|e| e.0).collect();
+    let cols: Vec<u32> = pattern.entries.iter().map(|e| e.1).collect();
+    let arrays: [&[u32]; 13] = [&lu.prow, &lu.pcol, &lu.pslot, &lu.lstart, &lu.lslot, &lu.lrow, &lu.ustart, &lu.uslot, &lu.ucol, &lu.tstart, &lu.tslot, &rows, &cols];
+    let mut out = vec![0u32; 14];
     for (i, a) in arrays.iter().enumerate() {
         out[i] = out.len() as u32;
         out.extend_from_slice(a);
@@ -341,14 +440,36 @@ impl Device for Gpu {
         lu.tslot.len() <= MAX_UPDATES
     }
 
+    fn leaves(&self) -> &'static str {
+        match self.kernels {
+            Kernels::Double(_) => "their recorded pivots do not hold",
+            Kernels::DoubleWord { .. } => "their recorded pivots do not hold, or the refinement did not bring them to the accuracy of double precision",
+        }
+    }
+
     fn solve(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<Vec<Vec<Option<Vec<Complex64>>>>> {
+        let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let solved = self.solve_batch(lu, pattern, samples, omegas, select);
+        if solved.is_err() {
+            // whatever went wrong, the next batch opens its device afresh
+            self.spoiled.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        solved
+    }
+}
+
+impl Gpu {
+    fn solve_batch(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<Vec<Vec<Option<Vec<Complex64>>>>> {
         check(lu, pattern, samples)?;
         let (n, nnz, nslots, nfreq, nsel) = (lu.n, pattern.len(), lu.nslots, omegas.len(), select.len());
         let systems = samples.len() * nfreq;
         if systems == 0 || nsel == 0 {
             return Ok(samples.iter().map(|_| omegas.iter().map(|_| Some(vec![])).collect()).collect());
         }
-        let program = pack(lu);
+        let Kernels::Double(pipeline) = &self.kernels else {
+            return Ok(self.solve_double_word(lu, pattern, samples, omegas, select)?.0);
+        };
+        let program = pack(lu, pattern);
         if program.len() as u64 * 4 > self.info.max_buffer || systems > u32::MAX as usize {
             bail!("the factorisation ({} updates) or the batch ({systems} systems) is more than {} holds", lu.tslot.len(), self.info.name);
         }
@@ -362,8 +483,8 @@ impl Device for Gpu {
         }
         let select: Vec<u32> = select.iter().map(|i| *i as u32).collect();
         // what one system costs: operations, and bytes of work space
-        let ops = (2 * lu.tslot.len() + 4 * nslots + 8 * n) as f64;
-        let per_work = ((nslots + 2 * n) * 16) as u64;
+        let ops = (2 * lu.tslot.len() + 6 * nslots + 2 * nnz + 16 * n) as f64;
+        let per_work = ((nslots + 3 * n) * 16) as u64;
         let hold = (WORK_BYTES.min(self.info.max_buffer) / per_work).min(self.info.max_buffer / (nsel as u64 * 16)).max(1) as usize;
         if per_work > self.info.max_buffer {
             bail!("one system of {nslots} slots is more than {} holds", self.info.name);
@@ -397,7 +518,7 @@ impl Device for Gpu {
             let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &group, &[]);
                 pass.set_immediates(0, bytes_of(&words));
                 pass.dispatch_workgroups(gx, gy, 1);
@@ -433,7 +554,7 @@ mod tests {
     /// `vulkan:0` to another device while the program runs.
     #[test]
     fn the_devices_of_an_api_are_listed_once() {
-        let kept: Mutex<Vec<(Api, Vec<&str>)>> = Mutex::new(Vec::new());
+        let kept: Kept<(Api, Vec<&str>)> = Kept::new();
         let asked = std::cell::Cell::new(0);
         for _ in 0..20 {
             let list = once_per_api(&kept, Api::Vulkan, || {
