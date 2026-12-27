@@ -250,7 +250,7 @@ fn device_evaluate_ekv(py:Python<'_>, card:&str, t:f64, volts:Vec<[f64;4]>) -> P
 
 #[pyfunction]
 fn characterize_batch(py:Python<'_>, jobs:&str, osdi:Vec<String>, threads:usize) -> PyResult<String> {
-    let opts = options(HashMap::new(),None,None,osdi);
+    let opts = options(HashMap::new(),None,None,osdi,false);
     py.detach(|| electronsim_core::characterize::run(jobs,&opts,threads)).map_err(err)
 }
 

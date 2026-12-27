@@ -212,7 +212,7 @@ impl Waveform {
                         }
                     }
                     pulses += 1.0;
-                    if !(per > 0.0) || !per.is_finite() || t0 + per > tstop || b.len() > 200_000 || (*np > 0.0 && pulses >= *np) {
+                    if !per.is_finite() || per <= 0.0 || t0 + per > tstop || b.len() > 200_000 || (*np > 0.0 && pulses >= *np) {
                         break;
                     }
                     t0 += per;

@@ -392,9 +392,12 @@ fn formula(text: &str, scope: &Scope, prefix: &str, map: &HashMap<String, String
     r
 }
 
+/// A function of the netlist: its name, the names of its arguments and its body.
+type Func = (String, (Vec<String>, String));
+
 /// Read `.func name(a, b) = expr` (or with the body in braces): the name,
 /// the arguments and the body.
-fn read_func(line: &str) -> Result<(String, (Vec<String>, String))> {
+fn read_func(line: &str) -> Result<Func> {
     let r = rest_after(line, 1);
     let open = r.find('(').ok_or_else(|| anyhow!("{line}: .func takes name(arguments) = expression"))?;
     let close = r.find(')').ok_or_else(|| anyhow!("{line}: missing ')'"))?;
@@ -413,7 +416,7 @@ fn read_func(line: &str) -> Result<(String, (Vec<String>, String))> {
 /// HSPICE writes a function as a parameter with arguments,
 /// `.param f(a, b) = 'a*b' g(d) = sqrt(d)`. The body is a group in quotes or
 /// braces, or runs to the next blank or comma outside parentheses.
-fn param_functions(line: &str) -> (String, Vec<(String, (Vec<String>, String))>) {
+fn param_functions(line: &str) -> (String, Vec<Func>) {
     let c: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len());
     let mut funcs = vec![];
@@ -812,11 +815,11 @@ impl Deck {
                 Some(b) => (b, true),
                 None => (line, false),
             };
-            if std::mem::replace(&mut self.open, more) {
-                if let Some(last) = self.lines.last_mut() {
-                    last.text.push_str(body);
-                    continue;
-                }
+            if std::mem::replace(&mut self.open, more)
+                && let Some(last) = self.lines.last_mut()
+            {
+                last.text.push_str(body);
+                continue;
             }
             if let Some(cont) = body.strip_prefix('+') {
                 let last = self.lines.last_mut().ok_or_else(|| anyhow!("{}: {line}: a continuation line (+) with no line before it", place(&self.files, file, no)))?;
@@ -861,10 +864,10 @@ impl Deck {
             }
             self.lines.push(Line { text: body.to_string(), file, no });
         }
-        if let Some(wanted) = section {
-            if !sections.iter().any(|s| s == wanted) {
-                bail!("{} has no section {wanted:?} ({})", self.files[file as usize], if sections.is_empty() { "it has no sections: no `.lib name` lines".to_string() } else { format!("its sections: {}", sections.join(", ")) });
-            }
+        if let Some(wanted) = section
+            && !sections.iter().any(|s| s == wanted)
+        {
+            bail!("{} has no section {wanted:?} ({})", self.files[file as usize], if sections.is_empty() { "it has no sections: no `.lib name` lines".to_string() } else { format!("its sections: {}", sections.join(", ")) });
         }
         Ok(())
     }
@@ -1017,10 +1020,10 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         if let Kind::Behav { prog, .. } = &ctx.circuit.devices[di].kind {
             for (k, v) in prog.vars.iter().enumerate() {
                 if let BVar::I(name) = v {
-                    if ctx.circuit.find_device(name).is_some() {
-                        if let Some((_, mult)) = ctx.multiplied.iter().find(|(d, _)| *d == di) {
-                            bail!("{}: the formula uses i({name}), a current inside a subcircuit instance that stands {mult} times in parallel (m = {mult}): that current is the sum of all of them, which a formula cannot be given yet; write the multiplier into the subcircuit", ctx.circuit.devices[di].name);
-                        }
+                    if ctx.circuit.find_device(name).is_some()
+                        && let Some((_, mult)) = ctx.multiplied.iter().find(|(d, _)| *d == di)
+                    {
+                        bail!("{}: the formula uses i({name}), a current inside a subcircuit instance that stands {mult} times in parallel (m = {mult}): that current is the sum of all of them, which a formula cannot be given yet; write the multiplier into the subcircuit", ctx.circuit.devices[di].name);
                     }
                     if ctx.circuit.find_device(name).is_none() {
                         let bare = ctx.pending_cur.iter().find(|(full, _)| full == name).map(|(_, b)| b.clone());
@@ -1207,10 +1210,10 @@ fn model(ctx: &mut Ctx, name: &str, scope: &mut Scope) -> Option<RawModel> {
                 if text || crate::expr::parse_number(v).is_some() {
                     continue;
                 }
-                if let Ok(x) = value(v, scope) {
-                    if x.is_finite() {
-                        *v = format!("{x:e}");
-                    }
+                if let Ok(x) = value(v, scope)
+                    && x.is_finite()
+                {
+                    *v = format!("{x:e}");
                 }
             }
             std::mem::swap(&mut scope.params, own);
@@ -1236,10 +1239,10 @@ fn binned_model(ctx: &mut Ctx, name: &str, l: f64, w: f64, scope: &mut Scope) ->
         }
         if !cards.is_empty() {
             // (the limits are expressions of the block that holds the cards)
-            if b != ctx.block {
-                if let Some(own) = ctx.blocks[b].params.as_mut() {
-                    std::mem::swap(&mut scope.params, own);
-                }
+            if b != ctx.block
+                && let Some(own) = ctx.blocks[b].params.as_mut()
+            {
+                std::mem::swap(&mut scope.params, own);
             }
             let mut limits = vec![];
             for (card, texts) in &cards {
@@ -1251,10 +1254,10 @@ fn binned_model(ctx: &mut Ctx, name: &str, l: f64, w: f64, scope: &mut Scope) ->
                 }
                 limits.push((card.clone(), x));
             }
-            if b != ctx.block {
-                if let Some(own) = ctx.blocks[b].params.as_mut() {
-                    std::mem::swap(&mut scope.params, own);
-                }
+            if b != ctx.block
+                && let Some(own) = ctx.blocks[b].params.as_mut()
+            {
+                std::mem::swap(&mut scope.params, own);
             }
             limits.sort_by_key(|(card, _)| number(card));
             return match limits.iter().find(|(_, x)| x[0] <= l && l < x[1] && x[2] <= w && w < x[3]) {
@@ -1490,10 +1493,10 @@ fn read_source(toks: &[String], scope: &mut Scope, line: &str) -> Result<Source>
                     }
                     let last = points[points.len() - 1].0;
                     // r = -1: no repetition
-                    if let Some(r) = repeat.filter(|r| *r >= 0.0) {
-                        if !(r < last) || (r != 0.0 && !points.iter().any(|p| (p.0 - r).abs() <= 1e-9 * last.abs())) {
-                            bail!("{line}: r = {r} is not one of the time points before the last one (the part from r to the last point is repeated; r = 0 repeats all of it)");
-                        }
+                    if let Some(r) = repeat.filter(|r| *r >= 0.0)
+                        && (r >= last || (r != 0.0 && !points.iter().any(|p| (p.0 - r).abs() <= 1e-9 * last.abs())))
+                    {
+                        bail!("{line}: r = {r} is not one of the time points before the last one (the part from r to the last point is repeated; r = 0 repeats all of it)");
                     }
                     for p in &mut points {
                         p.0 += delay;
@@ -1715,11 +1718,11 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 }
                 // `m = `: that many current sources in parallel
                 let mut times = mult;
-                if kind == 'i' {
-                    if let (Some(x), Some(at)) = (pair("m"), words.iter().position(|w| w == "m")) {
-                        times *= value(&x, scope).with_context(|| line.to_string())?;
-                        words.drain(at..(at + 2).min(words.len()));
-                    }
+                if kind == 'i'
+                    && let (Some(x), Some(at)) = (pair("m"), words.iter().position(|w| w == "m"))
+                {
+                    times *= value(&x, scope).with_context(|| line.to_string())?;
+                    words.drain(at..(at + 2).min(words.len()));
                 }
                 asked.borrow_mut().fill(true);
                 let mut src = read_source(&words, scope, line)?;
@@ -2189,7 +2192,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 let own = sub.params.iter().any(|(k, _)| k == "m") || (given.contains_key("m") && body.iter().any(|l| l.starts_with(".param") && split_pairs(&tokens(&whole_values(l))).1.iter().any(|(k, _)| k == "m")));
                 let outer_mult = ctx.mult;
                 if let Some(m) = given.get("m").filter(|_| !own) {
-                    if !(*m > 0.0) {
+                    if m.is_nan() || *m <= 0.0 {
                         bail!("{line}: the multiplier m of a subcircuit instance must be positive, not {m}");
                     }
                     ctx.mult *= m;
@@ -2458,7 +2461,7 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                 let x = value(&v, scope).unwrap_or(f64::NAN);
                 if k == "scale" {
                     // the unit of the lengths on element lines (HSPICE, ngspice): `w=10 l=1` with scale=1u
-                    if !(x > 0.0) {
+                    if x.is_nan() || x <= 0.0 {
                         bail!("{line}: scale must be a positive number");
                     }
                     ctx.scale = x;
