@@ -24,15 +24,16 @@ PHYSICS = dict(statistics="boltzmann", incomplete_ionization=False, mobility_mod
 def _axis(breaks, spacings, refine):
     lines = []
     for a, b, h in zip(breaks, breaks[1:], spacings):
-        count = refine * int(np.ceil(round((b - a) / h, 10)))
+        base = int(np.ceil(round((b - a) / h, 10)))
+        count = max(1, int(np.ceil(refine * base)))
         lines.extend(np.linspace(a * UM, b * UM, count + 1)[:-1])
     return lines + [breaks[-1] * UM]
 
 
 def section(refine=1, *, pinned=True, pair=False, threshold_implant=True):
     """Return input masks for one pixel or two adjacent pixels sharing the epi."""
-    if not isinstance(refine, int) or refine < 1:
-        raise ValueError("refine must be a positive integer")
+    if not isinstance(refine, (int, float)) or not np.isfinite(refine) or refine <= 0:
+        raise ValueError("mesh refinement must be a positive finite factor")
     x = _axis([0, .14, .30, 2.70, 2.80, 3.12, 3.20, 3.74, 4.36, 4.5],
               [.1, .08, .12, .05, .05, .04, .09, .15, .1], refine)
     y = _axis([-.007, 0, .06, .15, .30, .32, .50, .70, 4, 4.25],

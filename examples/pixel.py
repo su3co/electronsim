@@ -9,7 +9,7 @@ from electronsim import pixel
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=["well", "dark", "optics", "capacitance", "transfer"])
-    parser.add_argument("--refine", type=int, default=1, help="subdivisions of each mesh interval")
+    parser.add_argument("--refine", type=float, default=1, help="relative mesh density within each mask interval")
     parser.add_argument("--high", type=float, default=3.3, help="transfer-gate high voltage")
     parser.add_argument("--low", type=float, default=-.5, help="transfer-gate low voltage")
     parser.add_argument("--width", type=float, default=2e-9, help="high hold in seconds")

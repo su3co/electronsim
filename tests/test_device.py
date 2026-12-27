@@ -1632,3 +1632,12 @@ def test_diffusion_capacitance_includes_depletion_of_the_sense_node():
     assert capacitance.shape == (2,)
     assert capacitance[0] > capacitance[1] > 1e-15
     assert 75 < pixel.Q/capacitance[1]*1e6 < 95
+
+
+def test_pixel_mesh_refinement_keeps_thin_layers_and_mask_edges():
+    from electronsim import pixel
+    for density in [.5, 1.5, 2]:
+        grid = pixel.section(density)
+        for axis, edges in [("x", [.30, 2.70, 2.80, 3.12]), ("y", [-.007, 0, .06, .15, .30])]:
+            for edge in edges:
+                assert np.min(abs(np.array(grid[axis])-edge*pixel.UM)) < 1e-18
