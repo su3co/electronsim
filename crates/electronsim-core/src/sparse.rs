@@ -471,6 +471,12 @@ impl Lu {
     /// holds the matrix entries in the first slots; the fill-in slots must be
     /// zero.
     pub fn factor<T: Num>(&self, v: &mut [T]) -> Result<(), SmallPivot> {
+        self.replay(v, false)
+    }
+
+    /// The same, with the test of cancellation of the analysis when `strict`
+    /// (see [`Solver::strict`]).
+    fn replay<T: Num>(&self, v: &mut [T], strict: bool) -> Result<(), SmallPivot> {
         debug_assert_eq!(v.len(), self.nslots);
         for k in 0..self.n {
             let piv = v[self.pslot[k] as usize];
@@ -486,12 +492,11 @@ impl Lu {
             if !(piv.mag() > REFACTOR_TOL * big) || piv.mag() == 0.0 {
                 return Err(SmallPivot { step: k });
             }
-            // The same test of cancellation as in the analysis, so that what is called singular does not
-            // depend on whether a matrix is analysed or replayed: a pivot within rounding of zero, or
-            // (when the analysis found pivots with all their digits) one that has lost them, sends the
-            // matrix to a new analysis.
+            // The same test of cancellation as in the analysis: a pivot within rounding of zero, or (when
+            // the analysis found pivots with all their digits) one that has lost them, sends the matrix
+            // to a new analysis.
             let (c0, c1) = (self.cstart[k] as usize, self.cstart[k + 1] as usize);
-            if c1 > c0 {
+            if strict && c1 > c0 {
                 let (mut scale, mut total) = (0.0f64, 0.0f64);
                 for c in c0..c1 {
                     let upd = (v[self.cl[c] as usize] * v[self.cu[c] as usize]).mag();
@@ -733,6 +738,16 @@ pub struct Solver<T: Num> {
     /// time step only, and comparing the numbers costs far less than
     /// factorising them.
     pub reuse: bool,
+    /// Apply the test of cancellation of the analysis to a replayed
+    /// elimination as well, so that what is called singular does not depend
+    /// on the matrices solved before. The equations of a DC solution ask for
+    /// it: a node they do not determine has no voltage. In a time step such
+    /// a node is ordinary (the two plates of a capacitor between open
+    /// switches: `C / h` in every entry, and beside it a leak that rounding
+    /// swallows when `h` is short), what the step needs of it is the charge
+    /// on the capacitor, which is determined, and shortening the step makes
+    /// the pivot only smaller.
+    pub strict: bool,
     lu: Option<std::sync::Arc<Lu>>,
     factored: Vec<T>,
     /// faer's factorisation, and whether it is by supernodes.
@@ -782,7 +797,7 @@ impl Solver<f64> {
 impl<T: Num> Solver<T> {
     pub fn new(pattern: Pattern, names: Vec<String>) -> Solver<T> {
         let len = pattern.len();
-        Solver { pattern, values: vec![T::default(); len], method: Method::Auto, reuse: false, lu: None, factored: vec![], general: None, last: vec![], names, analyses: 0, factorisations: 0 }
+        Solver { pattern, values: vec![T::default(); len], method: Method::Auto, reuse: false, strict: false, lu: None, factored: vec![], general: None, last: vec![], names, analyses: 0, factorisations: 0 }
     }
     pub fn n(&self) -> usize {
         self.pattern.n
@@ -841,7 +856,7 @@ impl<T: Num> Solver<T> {
                 self.factored.clear();
                 self.factored.extend_from_slice(&self.values);
                 self.factored.resize(lu.nslots, T::default());
-                if lu.factor(&mut self.factored).is_ok() {
+                if lu.replay(&mut self.factored, self.strict).is_ok() {
                     return Ok(());
                 }
             }
@@ -1091,10 +1106,11 @@ mod tests {
             let e = solver(&p, &[1.0, 1.0, 1.0, corner], Method::Program).factor().unwrap_err().to_string();
             assert!(e.contains("singular matrix") && e.contains("cannot be determined"), "{corner:e}: {e}");
         }
-        // The same answers when the matrix follows another one through the recorded program, whatever
-        // that one was: what is singular does not depend on the matrices solved before.
+        // The same answers from a strict solver when the matrix follows another one through the recorded
+        // program, whatever that one was: what is singular does not depend on the matrices solved before.
         for before in [3.0, corner] {
             let mut sol = Solver::<f64>::new(p.clone(), vec!["x0".into(), "x1".into()]);
+            sol.strict = true;
             let fill = |sol: &mut Solver<f64>, corner: f64| {
                 sol.clear();
                 for (k, x) in [1.0, 1.0, 1.0, corner].iter().enumerate() {
@@ -1112,6 +1128,18 @@ mod tests {
             let e = sol.factor().unwrap_err().to_string();
             assert!(e.contains("singular matrix"), "after {before}: {e}");
         }
+        // Without `strict` a replayed pivot of one unit of rounding is taken, as in a time step that leaves
+        // two plates of a capacitor floating: what the equations do determine, x0 + x1 = 1, is right.
+        let mut sol = solver(&p, &[1.0, 1.0, 1.0, 3.0], Method::Program);
+        sol.factor().unwrap();
+        sol.clear();
+        for (k, x) in [1.0, 1.0, 1.0, 1.0 + f64::EPSILON].iter().enumerate() {
+            sol.add(k, *x);
+        }
+        sol.factor().unwrap();
+        let mut x = vec![1.0, 1.0];
+        sol.solve(&mut x);
+        assert!((x[0] + x[1] - 1.0).abs() < 1e-12, "{x:?}");
     }
 
     #[test]

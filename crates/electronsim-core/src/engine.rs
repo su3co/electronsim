@@ -1164,8 +1164,8 @@ impl Engine {
                     } else {
                         // limit in the frame of the conducting direction, as SPICE does
                         let von = ev.von;
-                        // (a limited gate or drain voltage, like a limited junction, asks for another iteration:
-                        // the equations are then not those of the iterate)
+                        // (a limited gate or drain voltage, like a limited junction, asks for another iteration
+                        // of a DC solution: the equations are then not those of the iterate)
                         let limited;
                         if *vds >= 0.0 {
                             let (lg, ld) = (fetlim(vg, *vgs, von), limvds(vd, *vds));
@@ -1183,7 +1183,7 @@ impl Engine {
                         }
                         let (lb, f) = if vd >= 0.0 { pnjlim(vb, *vbs, op.vt, vcrit(op.iss.max(1e-30), op.vt)) } else { (pnjlim(vb - vd, *vbs - *vds, op.vt, vcrit(op.isd.max(1e-30), op.vt)).0 + vd, false) };
                         vb = lb;
-                        self.noncon |= f || limited;
+                        self.noncon |= f || (ld.dc && limited);
                     }
                     *vgs = vg;
                     *vds = vd;

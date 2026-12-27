@@ -251,6 +251,7 @@ impl Engine {
         let mut rest: Option<f64> = None;
         let mut stall = Stall::Start;
         self.rested = None;
+        self.solver.strict = ld.dc;
         self.begin_solve();
         let mut it = 0;
         loop {
