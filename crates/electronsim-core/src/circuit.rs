@@ -149,6 +149,10 @@ fn get(p: &HashMap<String, f64>, k: &str, default: f64) -> f64 {
 /// Parameters of the junction diode (SPICE level 1).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiodeModel {
+    #[serde(default)] pub dark_curve: Vec<[f64;2]>,
+    #[serde(default)] pub capacitance_curve: Vec<[f64;2]>,
+    /// Responsivity (A/W) at the instance wavelength against junction voltage.
+    #[serde(default)] pub responsivity: Vec<[f64;2]>,
     pub is: f64,
     pub rs: f64,
     pub n: f64,
@@ -233,6 +237,7 @@ pub const DIODE_KEYS: &[&str] = &["is", "js", "rs", "n", "tt", "cjo", "cj0", "cj
 impl DiodeModel {
     pub fn from_params(p: &HashMap<String, f64>) -> DiodeModel {
         DiodeModel {
+            dark_curve: vec![], capacitance_curve: vec![], responsivity: vec![],
             is: get(p, "is", get(p, "js", 1e-14)),
             rs: get(p, "rs", 0.0),
             n: get(p, "n", 1.0),
@@ -512,7 +517,7 @@ pub enum Kind {
     /// Controlled by the current through a voltage source (device index).
     Cccs { p: Node, n: Node, ctrl: usize, gain: f64 },
     Ccvs { p: Node, n: Node, ctrl: usize, r: f64 },
-    Diode { a: Node, k: Node, model: DiodeModel, area: f64 },
+    Diode { a: Node, k: Node, model: DiodeModel, area: f64, #[serde(default)] optical: Option<Node> },
     Bjt { c: Node, b: Node, e: Node, s: Node, model: BjtModel, area: f64 },
     CryoEkv { nodes: [Node; 4], card: Box<crate::models::cryo_ekv::Card>, scale: f64 },
     Mosfet { d: Node, g: Node, s: Node, b: Node, model: MosModel, w: f64, l: f64, ad: f64, as_: f64, pd: f64, ps: f64, m: f64 },

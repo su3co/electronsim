@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Vertical silicon photodiodes export spectral responsivity, quantum efficiency, dark I–V, terminal C–V, bandwidth and current noise. Their circuit cards accept optical power waveforms and include independent photocurrent shot noise.
+
 - Device bias points can export spatial potentials, carrier concentrations, electric field, rates and charge on the finite-volume grid. Separate electron and hole terminal currents accompany requested fields.
 
 - Silicon transport accepts volumetric and spectral illumination, transient modulation, optical small-signal current response and correlated electron–hole generation noise.

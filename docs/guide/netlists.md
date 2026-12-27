@@ -48,6 +48,18 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 Waveforms: `pulse(v1 v2 td tr tf pw per)`, `sin(vo va freq td theta phase)`,
 `pwl(t1 v1 t2 v2 ...)`, `exp(v1 v2 td1 tau1 td2 tau2)`.
 
+### Optical diode input
+
+```spice
+Vlight power 0 100u ac 1
+D1 anode cathode detector optical=power wavelength_nm=650
+.model detector d (is=2p cjo=3p wavelength_nm=450:650:850 responsivity=.19:.41:.53)
+```
+
+One volt on the unloaded optical node represents one incident watt over the whole diode. Current flows from cathode to anode with magnitude responsivity times nonnegative optical power. A negative input gives darkness. Use a single `responsivity` in A/W for a broadband source of known effective responsivity. For a spectral table, the instance wavelength selects the linear interpolation in nm. The circuit reports the independent shot source as `photocurrent` and the junction source as `shot` in stationary, periodic, sampled and transient noise. Each time point uses its own light level.
+
+The device simulator exports `bias_v` in increasing anode-to-cathode volts, `idark` in signed amperes and `capacitance` in farads. These curves replace the intrinsic DC and storage laws. The charge is the integral of the interpolated capacitance. A responsivity grid lists wavelengths within each bias row. Outside the bias grid, coefficients hold their endpoint values. Use the extracted bias interval and temperature for predictions. Area scales the electrical curves. The optical input already specifies total incident power. [Device characterisation](device-simulation.md#vertical-photodiodes)
+
 ### Formulas
 
 A formula may use node voltages `v(a)` and `v(a, b)`, the currents of

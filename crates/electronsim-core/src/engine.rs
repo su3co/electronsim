@@ -49,6 +49,21 @@ struct Branch {
     charge: Option<usize>,
 }
 
+#[derive(Debug)]
+struct Photocurrent {
+    branch: Branch,
+    response: Vec<[f64;2]>,
+}
+
+impl Photocurrent {
+    // Optical power in W is read without loading the source. Treat a negative
+    // input as darkness. At zero use the right derivative for an AC probe.
+    fn at(&self, voltage:f64, power:f64) -> (f64,[f64;2]) {
+        let (r,dr)=crate::models::curve_value(&self.response,voltage);
+        (-r*power.max(0.),[-dr*power.max(0.),if power>=0. {-r} else {0.}])
+    }
+}
+
 /// A Meyer gate capacitance: a capacitance (not a charge) that depends on
 /// the bias, integrated with the mean of two time points as in SPICE.
 #[derive(Clone, Debug)]
@@ -77,7 +92,7 @@ enum Elem {
     Vccs { s: [usize; 4], gm: f64 },
     Cccs { s: [usize; 2], gain: f64 },
     Ccvs { br: usize, s: [usize; 5], r: f64 },
-    Diode { op: DiodeOp, cur: Branch, chg: Branch, rs: Option<[usize; 4]>, vold: f64 },
+    Diode { photo: Option<Photocurrent>, op: DiodeOp, cur: Branch, chg: Branch, rs: Option<[usize; 4]>, vold: f64 },
     Bjt { op: BjtOp, br: Vec<Branch>, res: Vec<([usize; 4], f64)>, vbe: f64, vbc: f64, cs: Option<Branch> },
     Cryo(Box<CryoElem>),
     Mos { op: MosOp, br: Vec<Branch>, meyer: Vec<Meyer>, res: Vec<([usize; 4], f64)>, vgs: f64, vds: f64, vbs: f64, ev: MosEval },
@@ -585,7 +600,7 @@ impl Engine {
                     let br = extra[di][0];
                     Elem::Ccvs { br: br as usize, s: [slot(&mut pat, p, br), slot(&mut pat, n, br), slot(&mut pat, br, p), slot(&mut pat, br, n), slot(&mut pat, br, cbr)], r: *r }
                 }
-                Kind::Diode { a, k, model, area } => {
+                Kind::Diode { a, k, model, area, optical } => {
                     let op = DiodeOp::new(model, *area, temp, tnom);
                     let (a, k) = (idx(*a), idx(*k));
                     let ai = if op.gs > 0.0 { extra[di][0] } else { a };
@@ -593,7 +608,13 @@ impl Engine {
                     let mk = |pat: &mut Pattern, charge| Branch { p: ai, n: k, ctrl: vec![Ctrl { cp: ai, cn: k, s: quad(pat, ai, k, ai, k) }], charge };
                     let cur = mk(&mut pat, None);
                     let chg = mk(&mut pat, Some(state()));
-                    Elem::Diode { vold: op.v0, op, cur, chg, rs }
+                    let photo=optical.map(|node| {
+                        let cp=idx(node);
+                        let mut branch=mk(&mut pat,None);
+                        branch.ctrl.push(Ctrl {cp,cn:-1,s:quad(&mut pat,ai,k,cp,-1)});
+                        Photocurrent {branch,response:model.responsivity.clone()}
+                    });
+                    Elem::Diode { vold: op.v0, op, cur, chg, rs, photo }
                 }
                 Kind::Bjt { c, b, e, s, model, area } => {
                     let op = BjtOp::new(model, *area, temp, tnom);
@@ -888,7 +909,7 @@ impl Engine {
                     self.add(s[3], -1.0);
                     self.add(s[4], -*r);
                 }
-                Elem::Diode { op, cur, chg, rs, vold } => {
+                Elem::Diode { op, cur, chg, rs, vold, photo } => {
                     if let Some(s) = rs {
                         let s = *s;
                         self.quad_add(&s, op.gs);
@@ -910,6 +931,11 @@ impl Engine {
                     *vold = vd;
                     let (i, g) = op.current(vd, ld.gmin);
                     self.stamp(cur, i, &[g], &[vd], ld);
+                    if let Some(light)=photo {
+                        let power=v(light.branch.ctrl[1].cp);
+                        let (iph,deriv)=light.at(vd,power);
+                        self.stamp(&light.branch,iph,&deriv,&[vd,power],ld);
+                    }
                     let (q, c) = op.charge(vd, i - ld.gmin * vd, g - ld.gmin);
                     self.stamp(chg, q, &[c], &[vd], ld);
                 }
@@ -1513,13 +1539,16 @@ impl Engine {
                     add(solver, s[3], -one);
                     add(solver, s[4], -one * *r);
                 }
-                Elem::Diode { op, cur, chg, rs, .. } => {
+                Elem::Diode { op, cur, chg, rs, photo, .. } => {
                     if let Some(s) = rs {
                         quadc(solver, s, one * op.gs);
                     }
                     let vd = v(cur.p) - v(cur.n);
                     let (i, g) = op.current(vd, gmin);
                     branch(solver, cur, &[g]);
+                    if let Some(light)=photo {
+                        branch(solver,&light.branch,&light.at(vd,v(light.branch.ctrl[1].cp)).1);
+                    }
                     let (_, c) = op.charge(vd, i - gmin * vd, g - gmin);
                     branch(solver, chg, &[c]);
                 }
@@ -1699,9 +1728,13 @@ impl Engine {
                 }
                 Elem::Switch { br, model } => thermal(&mut out,name,"thermal",br.p,br.n,switch_g(model,v(br.ctrl[1].cp)-v(br.ctrl[1].cn)).0),
                 Elem::Res { a, b, g, .. } => thermal(&mut out, name, "thermal", *a, *b, *g),
-                Elem::Diode { op, cur, rs, .. } => {
+                Elem::Diode { op, cur, rs, photo, .. } => {
                     let vd = v(cur.p) - v(cur.n);
-                    let i = op.current(vd, gmin).0;
+                    let i = op.current(vd, if photo.is_some() || !op.dark_curve.is_empty() {0.} else {gmin}).0;
+                    if let Some(light)=photo {
+                        let iph=light.at(vd,v(light.branch.ctrl[1].cp)).0;
+                        out.push(NoiseSource {device:name.into(),kind:"photocurrent".into(),p:cur.p,n:cur.n,white:shot(iph),flicker:0.,model:None});
+                    }
                     out.push(NoiseSource { device: name.into(), kind: "shot".into(), p: cur.p, n: cur.n, white: shot(i), flicker: op.kf * i.abs().powf(op.af), model: None });
                     if rs.is_some() {
                         // between the external anode and the junction
@@ -1784,10 +1817,16 @@ impl Engine {
         let mut out = vec![];
         for (e, name) in self.elems.iter().zip(names) {
             match e {
-                Elem::Diode { op, cur, .. } => {
+                Elem::Diode { op, cur, photo, .. } => {
                     let vd = v(cur.p) - v(cur.n);
                     let (i, g) = op.current(vd, gmin);
-                    out.push((name.to_string(), vec![("vd", vd), ("id", i), ("gd", g), ("cd", op.charge(vd, i, g).1)]));
+                    let mut info=vec![("vd",vd),("id",i),("gd",g),("cd",op.charge(vd,i,g).1)];
+                    if let Some(light)=photo {
+                        let (iph,deriv)=light.at(vd,v(light.branch.ctrl[1].cp));
+                        info[1].1+=iph; info[2].1+=deriv[0];
+                        info.push(("iph",iph));
+                    }
+                    out.push((name.to_string(),info));
                 }
                 Elem::Bjt { op, br, .. } => {
                     let pol = op.polarity;

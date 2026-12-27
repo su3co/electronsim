@@ -20,6 +20,7 @@ Use cryo_dot.py capacitance to isolate reservoir, boundary and gate geometry cha
 Its valley case compares interface-derived splittings with Yang et al.’s gate sweep.
 Its rotated and refinement cases check the orbital and barrier meshes. The spin
 and exchange cases use magnetic splittings and the double-dot Hubbard model.
+For spectral response and an optical circuit card use device.photodiode(300, wavelength_nm=[450, 650, 850]).model().
 For transverse isolation and gate-all-around wires run cryo_volume.py.
 Its cost case times the whole process, including construction, equilibrium
 and the requested drain bias. Select the solver with --solver and the

@@ -298,6 +298,18 @@ Each bin supplies integrated incident photons/(cm² s) or W/cm². A face is `x-`
 | `result.optical_response(contact)` | Complex terminal current per unit change of the multiplier at each bias and frequency. Units are A or A/cm² for stacks. |
 | `result.noise(contact, source="generation")` | One-sided pair-creation shot noise. Each local Poisson source uses the difference between electron and hole adjoint weights, preserving their correlation. |
 
+## Vertical photodiodes
+
+`device.photodiode(temperature, layers, bias, wavelength_nm=..., area_cm2=...)` solves a dark stack and a separate monochromatic stack for each wavelength. Layer doping and thickness use the stack units. Bias is anode minus cathode in V. The p-type end is the anode. Set `face="y-"` for illumination of the first layer, or `"y+"` for the last. Set `irradiance` in W/cm² and optionally supply the surface transmission table. Repeat the call at each temperature of interest.
+
+| Result | Units and axes |
+|---|---|
+| `dark_current`, `capacitance` | A and F versus bias, with C from the dark terminal Im(Y)/ω at the first frequency |
+| `responsivity`, `quantum_efficiency` | Dark-subtracted A/W and collected carriers per incident photon versus bias and wavelength |
+| `ac_responsivity`, `noise` | Complex A/W and illuminated terminal A²/Hz, with frequency as the last axis |
+| `bandwidth` | First −3 dB crossing relative to the first frequency, in Hz. Choose a frequency grid spanning the passband and roll-off. A missing crossing gives NaN. |
+| `model(name)` | SPICE diode card for this area and temperature, using the sampled DC and capacitance curves |
+
 ## Terminal noise
 
 | Control or result | Meaning |
@@ -1318,6 +1330,8 @@ For the Hubbard exchange, the (1,1) triplet defines zero energy. The singlet bas
 
 ## What was checked
 
+- An exported photodiode reproduces the dark stack current, optical gain and terminal capacitance at three reverse biases and three wavelengths.
+
 A 77 K p-i-n diode with an interior illuminated slice delivered 1.76235 mA/cm², within 5×10⁻¹³ relative to q∫(G−R) dV. Gauss integration was checked on stacks, planar and extruded transistors, SOI, a wire and a dot with fixed interface charge.
 
 An illuminated uniform bar holds the low-injection excess density Gτ. Reverse-biased p-i-n stacks collect pairs at 300, 77 and 4.2 K. The low-frequency optical response agrees with a DC intensity difference, and the illuminated junction current gives the full shot-noise limit.
@@ -1482,6 +1496,8 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 - The lattice heat balance passes at bath temperatures of 1, 4.2 and 300 K. In an 11 nm SOI film on 145 nm of buried oxide with source, drain and back held at 4.2 K, the calculated mean channel rise is 38.4 K at 0.100 mW/µm and 83.4 K at 0.501 mW/µm. The corresponding experimental rises are about 44 and 169 K. For the 10 µm-wide device, assigning each 45 nm-long source/drain contact 35,556 K/W, the back 488 K/W, and each internal Si/oxide interface 2e-4 K cm²/W gives rises of 41.1, 116.4 and 215.6 K at 0.1, 0.5 and 1 mW/µm. The measurements are 44, 169 and 255 K. The middle point misses the 25% target. The source/drain value uses an independently published UTBB contact resistivity. Its extrapolation to 4.2 K and the contact footprint are process assumptions. [Costa et al.](https://doi.org/10.29292/jics.v15i2.194) · [Triantopoulos et al., Fig. 5(a)](https://doi.org/10.1109/TED.2019.2919924)
 
 ## What it does not do yet
+
+The photodiode circuit card models junction charge and low-frequency optical gain over its characterised bias range. Use the device AC response for carrier transit and diffusion roll-off. Each table represents the extraction temperature.
 
 Spatial fields are sampled at settled DC bias points. The transient API records terminal waveforms. At a dielectric interface, the reported nodal electric field averages the adjacent slopes. Use the potential drop on each side for a one-sided interface field.
 

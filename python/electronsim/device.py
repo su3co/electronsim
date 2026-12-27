@@ -29,8 +29,9 @@ import numpy as np
 
 from . import _core
 from ._dot_transport import diamonds, exchange_energy, sequential_tunnelling, stability_diagram
+from ._photodiode import PhotodiodeResult, photodiode
 
-__all__ = ["diamonds", "exchange_energy", "sequential_tunnelling", "stability_diagram", "quantum_dot", "calibrate_dot_offset", "confined_states", "run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "grid_spectrum", "Result"]
+__all__ = ["PhotodiodeResult", "photodiode", "diamonds", "exchange_energy", "sequential_tunnelling", "stability_diagram", "quantum_dot", "calibrate_dot_offset", "confined_states", "run", "mosfet", "extruded_mosfet", "wire", "volume_solver_bytes", "soi", "stack", "sweep", "temperature_sweep", "extract_ekv", "evaluate_ekv", "calibrate_mosfet", "grid_current", "grid_spectrum", "Result"]
 
 
 class Result:

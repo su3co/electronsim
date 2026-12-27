@@ -569,3 +569,48 @@ def test_the_driven_noise_sweep_operator_matches_the_dense_period_matrix(bench):
     assert max(relative)<1e-8
     if bench=="clock":
         assert abs(gmres.meta["rms_jitter"]/dense.meta["rms_jitter"]-1.)<1e-8
+
+
+def test_light_current_has_independent_shot_noise_in_a_transimpedance_amplifier():
+    net = """.temp 26.85
+Vbias k 0 2
+Vl l 0 100u ac 1
+D1 inv k pd optical=l
+.model pd d (responsivity=.45 is=10u tnom=26.85)
+Rf inv out 10k
+Ra pos 0 500
+Eamp out 0 pos inv 1e5"""
+    c = es.Circuit(net)
+    spectrum = c.noise("out","vl","lin",1,1e3,1e3)
+    z = 1e4*1e5/(1+1e5)
+    kt4 = 4*1.380649e-23*300
+    sources = {"d1:photocurrent": 2*1.602176634e-19*45e-6*z*z,
+               "d1:shot": 2*1.602176634e-19*10e-6*z*z, "rf:thermal": kt4*z*z/1e4,
+               "ra:thermal": kt4*500*(z/1e4)**2}
+    for source, value in sources.items():
+        assert spectrum[f"onoise({source})"][0] == pytest.approx(value, rel=.01, abs=0)
+    h = 1e-6
+    traces = c.noise_ensemble(32,h,2048*h,signals=["v(out)"],seed=73)
+    assert not traces.failed
+    powers = np.var(traces["v(out)"][:,1:],axis=1,ddof=1)*2*h
+    assert abs(np.mean(powers)-spectrum["onoise"][0]) < np.std(powers,ddof=1)/np.sqrt(len(powers))
+
+
+def test_sampled_photon_noise_follows_the_optical_waveform():
+    net = """Vp l 0 sin(2m 1m 1k) ac 1
+Vb k 0 5
+D1 x k pd optical=l
+.model pd d (is=0 responsivity=.5)
+R1 x 0 1k
+C1 x 0 10n
+.pss 1m steps=1024"""
+    c, constant = es.Circuit(net), es.Circuit(net.replace("sin(2m 1m 1k)","2m"))
+    src = "onoise(d1:photocurrent)"
+    for phase in (.25,.75):
+        args = ("x",phase,"lin",1,180.,180.)
+        ratio = c.sampled_noise(*args)[src][0]/constant.sampled_noise(*args)[src][0]
+        # The squared RC impulse response averages generation with a time constant RC/2.
+        expected = 1+.5*np.imag(np.exp(2j*np.pi*phase)/(1+1j*np.pi*.01))
+        assert ratio == pytest.approx(expected, rel=.001)
+    args = ("x","vp","lin",1,180.,180.)
+    assert c.pnoise(*args)[src][0] == pytest.approx(constant.noise(*args)[src][0],rel=.001,abs=0)

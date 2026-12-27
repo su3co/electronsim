@@ -156,6 +156,8 @@ pub fn depletion(v: f64, cj0: f64, vj: f64, m: f64, fc: f64) -> (f64, f64) {
 /// names.
 #[derive(Clone, Debug)]
 pub struct DiodeOp {
+    pub(crate) dark_curve: Vec<[f64;2]>,
+    capacitance_curve: Vec<[f64;2]>,
     pub is: f64,
     pub vte: f64,
     pub vcrit: f64,
@@ -195,6 +197,17 @@ pub struct DiodeOp {
     /// breakdown current) and its `nbv kT/q`.
     pub bvt: f64,
     pub vtebrk: f64,
+}
+
+/// Value and slope of a nonempty, increasing table, held at its ends.
+pub(crate) fn curve_value(table:&[[f64;2]], x:f64) -> (f64,f64) {
+    let hi=table.partition_point(|p| p[0]<=x);
+    if hi==0 {return (table[0][1],0.)}
+    let [a,y]=table[hi-1];
+    if hi==table.len() {return (y,0.)}
+    let [b,z]=table[hi];
+    let slope=(z-y)/(b-a);
+    (y+slope*(x-a),slope)
 }
 
 impl DiodeOp {
@@ -237,7 +250,9 @@ impl DiodeOp {
                 bvt = x;
             }
         }
+        let scale = |points:&[[f64;2]]| points.iter().map(|&[v,y]| [v,y*area]).collect();
         let mut op = DiodeOp {
+            dark_curve: scale(&m.dark_curve), capacitance_curve: scale(&m.capacitance_curve),
             is,
             vte,
             vcrit: vc,
@@ -303,6 +318,10 @@ impl DiodeOp {
     /// Current and conductance at the junction voltage `v`, gmin included.
     #[inline]
     pub fn current(&self, v: f64, gmin: f64) -> (f64, f64) {
+        if !self.dark_curve.is_empty() {
+            let (i,g)=curve_value(&self.dark_curve,v);
+            return (i+gmin*v,g+gmin);
+        }
         let breaks = self.bv > 0.0 && v < -self.bvt;
         // the bottom of the junction
         let (mut i, mut g);
@@ -347,6 +366,18 @@ impl DiodeOp {
     /// Charge and capacitance at `v` given the junction current and conductance.
     #[inline]
     pub fn charge(&self, v: f64, i: f64, g: f64) -> (f64, f64) {
+        if let Some(&[start,first])=self.capacitance_curve.first() {
+            // Integrate the same piecewise-linear C used by AC so dQ/dV=C in transient.
+            let mut q=(v.min(start)-start)*first;
+            for w in self.capacitance_curve.windows(2) {
+                let ([a,ca],[b,cb])=(w[0],w[1]);
+                if v<=a {break}
+                let dx=v.min(b)-a;
+                q+=dx*(ca+0.5*dx*(cb-ca)/(b-a));
+            }
+            let [end,last]=*self.capacitance_curve.last().unwrap();
+            return (q+(v-end).max(0.)*last,curve_value(&self.capacitance_curve,v).0);
+        }
         let (mut qd, mut cd) = depletion(v, self.cjo, self.vj, self.m, self.fc);
         if self.cjsw > 0.0 {
             let (qs, cs) = depletion(v, self.cjsw, self.php, self.mjsw, self.fcs);

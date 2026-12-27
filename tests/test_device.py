@@ -1472,3 +1472,21 @@ def test_an_oxide_capacitor_exports_dielectric_voltage_and_silicon_charge():
     charge = np.sum(f["silicon_volume"][silicon]*f["charge_density"][silicon])
     electrodes = sum(result.charge(k)[0] for k in result.contacts)
     assert abs(charge)>1e-12 and abs(charge+electrodes)<1e-6*abs(charge)
+
+
+def test_a_photodiode_card_reproduces_biased_stack_terminals():
+    from electronsim import Circuit
+    diode = device.photodiode(frequencies=[1e3, 1e7, 1e8, 1e9])
+    assert np.all((diode.quantum_efficiency > 0) & (diode.quantum_efficiency < 1))
+    assert np.all((diode.bandwidth > 1e7) & (diode.bandwidth < 1e9))
+    assert np.all(diode.noise > 0)
+    for i, voltage in enumerate(diode.bias):
+        for j, wave in enumerate(diode.wavelength_nm):
+            deck = (f"{diode.model()}\n.temp 26.85\n.options gmin=1e-20\nVd a 0 {voltage} ac {{elec}}\n"
+                    f"Vl light 0 0 ac {{opt}}\nD1 a 0 detector optical=light wavelength_nm={wave}")
+            c = Circuit(deck, params={"elec": 0, "opt": 1})
+            assert -c.op()["i(vd)"] == pytest.approx(diode.dark_current[i], rel=1e-8, abs=0)
+            assert c.ac("lin", 1, 1e3, 1e3)["i(vd)"][0].real == pytest.approx(diode.responsivity[i,j])
+            elec = Circuit(deck, params={"elec": 1, "opt": 0})
+            cap = -elec.ac("lin", 1, 1e3, 1e3)["i(vd)"][0].imag/(2*np.pi*1e3)
+            assert cap == pytest.approx(diode.capacitance[i], rel=1e-8, abs=0)

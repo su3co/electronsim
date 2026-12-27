@@ -730,6 +730,47 @@ fn cryo_instance(model:&RawModel, base:&Card, pairs:&[(String,String)], scope:&m
     Ok(Kind::CryoEkv { nodes,card:Box::new(card),scale })
 }
 
+// Like compact-card vectors, diode table entries are separated by colons.
+fn diode_model(raw:&mut RawModel,scope:&mut Scope,wavelength:Option<f64>,name:&str,warnings:&mut Vec<String>) -> Result<DiodeModel> {
+    let mut take=|key:&str| -> Result<Vec<f64>> {
+        let Some(i)=raw.params.iter().position(|(k,_)| k==key) else {return Ok(vec![])};
+        let entries=raw.params.remove(i).1.split(':').map(|s| value(s,scope)).collect::<Result<Vec<_>>>()?;
+        anyhow::ensure!(!entries.is_empty() && entries.iter().all(|x| x.is_finite()),"{name}: invalid {key} table");
+        Ok(entries)
+    };
+    let bias=take("bias_v")?;
+    let waves=take("wavelength_nm")?;
+    let dark=take("idark")?;
+    let cap=take("capacitance")?;
+    let response=take("responsivity")?;
+    anyhow::ensure!([&bias,&waves].iter().all(|a| a.windows(2).all(|w| w[1]>w[0])) && waves.iter().all(|w| *w>0.),
+        "{name}: diode axes must increase and wavelengths must be positive");
+    let curve=|values:Vec<f64>| -> Result<Vec<[f64;2]>> {
+        anyhow::ensure!(values.is_empty() || !bias.is_empty() && values.len()==bias.len(),"{name}: diode curve needs one value per bias_v");
+        Ok(bias.iter().zip(values).map(|(&v,y)| [v,y]).collect())
+    };
+    anyhow::ensure!(cap.iter().chain(&response).all(|v| *v>=0.),"{name}: negative capacitance or responsivity");
+    let mut model=DiodeModel::from_params(&model_params(raw,scope,DIODE_KEYS,&[],name,warnings)?);
+    model.dark_curve=curve(dark)?;
+    model.capacitance_curve=curve(cap)?;
+    let cols=waves.len().max(1);
+    if !response.is_empty() {
+        anyhow::ensure!(response.len()==cols || response.len()==cols*bias.len(),"{name}: invalid responsivity table shape");
+        let mut values=vec![];
+        for row in response.chunks(cols) {
+            let r=if cols==1 {row[0]} else {
+                let w=wavelength.ok_or_else(|| anyhow!("{name}: a spectral diode needs instance wavelength_nm"))?;
+                anyhow::ensure!(w>=waves[0] && w<=waves[cols-1],"{name}: wavelength outside responsivity table");
+                let points:Vec<_>=waves.iter().zip(row).map(|(&x,&y)| [x,y]).collect();
+                crate::models::curve_value(&points,w).0
+            };
+            values.push(r);
+        }
+        model.responsivity=if values.len()==1 {vec![[0.,values[0]]]} else {curve(values)?};
+    } else {anyhow::ensure!(waves.is_empty(),"{name}: wavelength_nm needs responsivity");}
+    Ok(model)
+}
+
 fn model_params(m: &RawModel, scope: &mut Scope, known: &[&str], ignored: &[&str], name: &str, warnings: &mut Vec<String>) -> Result<HashMap<String, f64>> {
     let mut p = HashMap::new();
     for (k, v) in &m.params {
@@ -1154,11 +1195,14 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
             'd' => {
                 need(4)?;
                 let (a, k) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
-                let m = ctx.models.get(&pos[3]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[3]))?;
+                let mut m = ctx.models.get(&pos[3]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[3]))?;
                 if m.kind != "d" {
                     bail!("{line}: model {:?} is not a diode model", pos[3]);
                 }
-                let p = model_params(&m, scope, DIODE_KEYS, &[], &pos[3], &mut ctx.circuit.warnings)?;
+                let wavelength=pair("wavelength_nm").map(|s| value(&s,scope)).transpose()?;
+                let optical=pair("optical").map(|s| node(ctx,&s,prefix,map));
+                let mut model=diode_model(&mut m,scope,wavelength,&pos[3],&mut ctx.circuit.warnings)?;
+                anyhow::ensure!(optical.is_none() || !model.responsivity.is_empty(),"{name}: optical input requires responsivity");
                 // (`off` only says where the search for the operating point starts)
                 let area = match pos.get(4).filter(|x| x.as_str() != "off").cloned().or_else(|| pair("area")) {
                     Some(x) => value(&x, scope)?,
@@ -1168,13 +1212,12 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                     Some(x) => value(&x, scope)?,
                     None => 1.0,
                 };
-                let mut model = DiodeModel::from_params(&p);
                 if let Some(x) = pair("pj") {
                     model.pj = value(&x, scope)? * mult;
                 }
                 model.off = pos.iter().skip(4).any(|x| x == "off");
                 model.mult = mult;
-                ctx.circuit.add(&name, Kind::Diode { a, k, model, area: area * mult });
+                ctx.circuit.add(&name, Kind::Diode { a, k, model, optical, area: area * mult });
             }
             'q' => {
                 need(5)?;
