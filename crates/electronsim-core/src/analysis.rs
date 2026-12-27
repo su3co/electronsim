@@ -156,8 +156,10 @@ impl NoiseParameters {
         // F(Y) = 1 + <|i + Y e|^2> / (4 k T Re Y), smallest at Y = (root + j Im ei) / ee
         let root = (ee * ii - ei.im * ei.im).max(0.0).sqrt();
         let y = Complex64::new(root, ei.im) * z0;
+        // (not below that of a noiseless network by the last digits)
+        let excess = (2.0 * (ei.re + root) / kt4).max(0.0);
         let sopt = if ee + y.norm() > 0.0 { (ee - y) / (ee + y) } else { Complex64::new(0.0, 0.0) };
-        NoiseParameters { nf: db(1.0 + 4.0 * c22 / (s[2].norm_sqr() * kt4)), nfmin: db(1.0 + 2.0 * (ei.re + root) / kt4), rn: ee / kt4, sopt }
+        NoiseParameters { nf: db(1.0 + 4.0 * c22 / (s[2].norm_sqr() * kt4)), nfmin: db(1.0 + excess), rn: ee / kt4, sopt }
     }
 }
 
@@ -258,6 +260,11 @@ impl Engine {
                     let t: Vec<Complex64> = to_wave.iter().map(|y| at(y, source.n) - at(y, source.p)).collect();
                     for k in 0..4 {
                         c[k] += t[k / 2] * t[k % 2].conj() * density;
+                    }
+                }
+                for (_, rows, w) in self.block_noise(*f) {
+                    for k in 0..4 {
+                        c[k] += block_density(&rows, &w, &to_wave[k / 2], &to_wave[k % 2]);
                     }
                 }
                 noise.push(NoiseParameters::of(&m, &c, ports[0].2, out.kelvin));
@@ -732,6 +739,20 @@ impl Engine {
         }).collect()
     }
 
+    /// The noise of the S-parameter blocks whose files give noise
+    /// parameters, at the frequency `f`: the block, the rows of its two
+    /// equations and the correlation of what the noise adds to them.
+    fn block_noise(&self, f: f64) -> Vec<(&str, [usize; 2], [Complex64; 4])> {
+        self.ckt.devices.iter().filter_map(|d| {
+            let Kind::Nport { net, model, .. } = &d.kind else { return None };
+            // the matrix that the small-signal equations use
+            let inside = f >= net.freqs[0] * (1.0 - 1e-9) && f <= net.freqs[net.freqs.len() - 1] * (1.0 + 1e-9);
+            let s = if inside { net.at(f) } else { model.at(Complex64::new(0.0, 2.0 * std::f64::consts::PI * f)) };
+            let w = net.noise_waves(f, &s)?;
+            Some((d.name.as_str(), [1, 2].map(|k| self.unknown(&format!("i({}#{k})", d.name)).expect("the current of a port")), w))
+        }).collect()
+    }
+
     /// Noise analysis: output density at the node pair, referred to the
     /// input source, with the contribution of every device.
     #[allow(clippy::too_many_arguments)]
@@ -748,6 +769,7 @@ impl Engine {
         };
         let mut solver = self.complex_solver();
         let mut r = NoiseResult { freqs: freqs.clone(), output: vec![], input: vec![], gain2: vec![], contributions: sources.iter().map(|s| (s.device.clone(), s.kind.clone(), vec![])).collect(), total_output: 0.0, total_input: 0.0 };
+        r.contributions.extend(self.block_noise(0.0).into_iter().map(|(name, ..)| (name.to_string(), "noise".to_string(), vec![])));
         let zero = Complex64::new(0.0, 0.0);
         for f in &freqs {
             let _ = self.load_ac(&op.x, 2.0 * std::f64::consts::PI * f, &mut solver);
@@ -767,6 +789,12 @@ impl Engine {
                 let z = at(s.n) - at(s.p);
                 let d = z.norm_sqr() * density;
                 r.contributions[k].2.push(d);
+                total += d;
+            }
+            for (k, (_, rows, w)) in self.block_noise(*f).iter().enumerate() {
+                // (noise parameters that no two-port can have may come out below zero)
+                let d = block_density(rows, w, &y, &y).re.max(0.0);
+                r.contributions[sources.len() + k].2.push(d);
                 total += d;
             }
             let gain: Complex64 = input_rhs.iter().map(|(i, s)| y[*i] * *s).sum();
@@ -1589,6 +1617,13 @@ impl Engine {
         }
         Ok(out)
     }
+}
+
+/// The cross density of two outputs from the noise that a block adds to its
+/// equations `rows` with the correlation `w`; `a` and `b` lead from every
+/// equation to the outputs.
+fn block_density(rows: &[usize; 2], w: &[Complex64; 4], a: &[Complex64], b: &[Complex64]) -> Complex64 {
+    (0..4).map(|k| a[rows[k / 2]] * w[k] * b[rows[k % 2]].conj()).sum()
 }
 
 /// The parameters of an element that are not zero, each with what its name

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New: the noise parameters in a Touchstone file of a two-port (minimum noise figure, best source, noise resistance) are the noise of the `YLIN` block in `.noise` and in the noise parameters of `.sp`. Before, they were dropped without a word and the block was noiseless: a measured low-noise transistor between 50 ohm showed the noise figure of its terminations. `SParameters.read` returns them as `noise`, and the files that a noise analysis of a two-port writes contain them. A file whose rows after the S-parameters are cut short, or out of order, is refused.
+
 - New: the noise parameters of a two-port. `.sp dec|oct|lin points fstart fstop 1`, ngspice's flag, and `Circuit.sparameters(..., noise=True)` give the noise figure at the reference resistance, the minimum noise figure, the noise resistance and the best source reflection coefficient (`nf`, `nfmin`, `rn`, `sopt`). Before, the flag was read as nothing and the analysis returned the S-parameters alone. A `.sp` line with anything else after its last frequency is now refused.
 
 - New: sensitivity analysis. `.sens v(out[,ref])` (or `i(name)`) and `Circuit.sens(output)` give the derivative of an output at the operating point with respect to every element value, device and model parameter, compiled models included; `.sens v(out) ac dec|oct|lin points fstart fstop` those of the small-signal response over frequency, with the shift of the operating point. The names are those of ngspice (`r1`, `m1_w`, `q1:bf`). Before, a `.sens` line was skipped with a warning, and a netlist with no other analysis returned an operating point.

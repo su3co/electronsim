@@ -70,6 +70,20 @@ def test_noise_parameters_of_a_two_port():
     assert run["nf"][0].real == pytest.approx(10 * np.log10(1.5))
 
 
+def test_noise_parameters_in_a_touchstone_file(tmp_path):
+    # a pad at 27 C, written and read back: its noise figure for a source at 290 K is 1 + 0.5 * 300.15 / 290
+    sp = es.Circuit("R1 a b 25\nC1 b 0 1p\n").sparameters(["a", "b"], "lin", 5, 1e8, 1e9, noise=True)
+    path = sp.write(tmp_path / "pad.s2p")
+    back = es.SParameters.read(path)
+    assert back.noise["temperature"] == 290 and np.allclose(back["rn"], 25 * 300.15 / 290) and np.allclose(back["sopt"], sp["sopt"])
+    assert np.allclose(back.noise["frequency"], sp.frequency)
+    line = back.block("1", ["a", "0", "b", "0"], tmp_path / "again.s2p")
+    amp = es.Circuit(f"V1 s 0 0 ac 1\nRs s a 50\n{line}\nRl b 0 50\n")
+    nz = amp.noise("v(b)", "v1", "lin", 2, 1e8, 1e9)
+    # the resistor of 25 ohm at 27 C in series with the source
+    assert np.allclose(nz["onoise(ylin1:noise)"] / nz["onoise(rs:thermal)"], 0.5, rtol=1e-9)
+
+
 def test_parameters_and_monte_carlo():
     ckt = es.Circuit(".param r=1k\nV1 in 0 1\nR1 in out {r}\nR2 out 0 1k\n")
     assert ckt.op()["v(out)"] == pytest.approx(0.5)

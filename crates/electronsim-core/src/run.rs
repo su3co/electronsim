@@ -110,7 +110,12 @@ pub fn sp_table(r: &SpResult) -> Table {
     }
     // a Touchstone file has one reference resistance: written when the ports share theirs
     let same = r.z0s.iter().all(|z| *z == r.z0);
-    let touchstone = same.then(|| crate::touchstone::Network { n, z0: r.z0, freqs: r.freqs.clone(), s: r.s.clone() }.to_text("written by electronsim"));
+    // (its noise parameters are for a source at 290 K, those of the analysis for one at the temperature of the circuit)
+    let noise = r.noise.iter().flatten().zip(&r.freqs).map(|(p, f)| {
+        let k = r.kelvin / crate::touchstone::NoisePoint::T0;
+        crate::touchstone::NoisePoint { f: *f, nfmin: 10.0 * (1.0 + (10f64.powf(p.nfmin / 10.0) - 1.0) * k).log10(), sopt: p.sopt, rn: p.rn * k }
+    }).collect();
+    let touchstone = same.then(|| crate::touchstone::Network { n, z0: r.z0, freqs: r.freqs.clone(), s: r.s.clone(), noise }.to_text("written by electronsim"));
     Table { kind: "sp".into(), sweep_name: "frequency".into(), sweep: r.freqs.clone(), names, data: re, imag: Some(im), meta: json!({"ports": n, "z0": r.z0, "z0s": r.z0s, "touchstone": touchstone, "noise_temperature": r.noise.as_ref().map(|_| r.kelvin)}) }
 }
 
@@ -653,6 +658,67 @@ mod tests {
     /// A lumped filter, its S-parameters written to a Touchstone file, and
     /// the file used as a block in place of the filter: the same small-signal
     /// response, operating point and step response.
+    /// A netlist's tables and warnings, with `file.s2p` written beside it.
+    fn with_block(tag: &str, file: &str, netlist: &str) -> (Vec<Table>, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("electronsim-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file.s2p"), file).unwrap();
+        let r = simulate(netlist, &[], &ParseOptions { base_dir: Some(dir.clone()), ..Default::default() });
+        std::fs::remove_dir_all(&dir).unwrap();
+        r.unwrap()
+    }
+
+    #[test]
+    fn a_block_has_the_noise_its_touchstone_file_gives() {
+        // an amplifier: 1, 2, 3, 4 GHz, and noise parameters at 1 and 3 GHz
+        let rows = |g: f64| format!("{g} 0.3 {} {} {} 0.05 60 0.4 {}\n", 170.0 - 15.0 * g, 6.0 / g, 110.0 - 20.0 * g, -20.0 - 10.0 * g);
+        let file = format!("# GHz S MA R 50\n{}{}{}{}1 0.95 0.35 160 0.12\n3 1.4 0.45 -170 0.1\n", rows(1.0), rows(2.0), rows(3.0), rows(4.0));
+        let net = |rs: f64, load: &str| format!("noise of a block\nV1 s 0 dc 0 ac 1\nRs s a {rs}\nYLIN1 a 0 b 0 file=\"file.s2p\"\n{load}\n.noise v(b) v1 lin 1 1g 1g\n.noise v(b) v1 lin 1 3g 3g\n");
+        let k = 1.380649e-23;
+        // the noise factor from any source: F = Fmin + 4 rn |Gs - Gopt|^2 / ((1 - |Gs|^2) |1 + Gopt|^2) at 290 K,
+        // whatever the load
+        for (rs, load) in [(50.0, "Rl b 0 50"), (200.0, "Rl b 0 50"), (12.0, "Rl b 0 1k\nCl b 0 1p")] {
+            let (t, _) = with_block(&format!("block{rs}"), &file, &net(rs, load));
+            for (t, (fmin, mag, angle, rn)) in t.iter().zip([(0.95, 0.35, 160f64, 0.12), (1.4, 0.45, -170.0, 0.1)]) {
+                let (gs, gopt) = ((rs - 50.0) / (rs + 50.0), num_complex::Complex64::from_polar(mag, angle.to_radians()));
+                let f = 10f64.powf(fmin / 10.0) + 4.0 * rn * (gs - gopt).norm_sqr() / ((1.0 - gs * gs) * (1.0 + gopt).norm_sqr());
+                let added = t.signal("onoise(ylin1:noise)").unwrap()[0] / (4.0 * k * 290.0 * rs * t.signal("gain2").unwrap()[0]);
+                assert!((added / (f - 1.0) - 1.0).abs() < 1e-9, "{rs}: {added} {}", f - 1.0);
+                let sum: f64 = t.names.iter().zip(&t.data).filter(|(n, _)| n.starts_with("onoise(")).map(|(_, d)| d[0]).sum();
+                assert!((sum / t.signal("onoise").unwrap()[0] - 1.0).abs() < 1e-12);
+            }
+        }
+        // the analysis between ports gives the parameters of the file back
+        let (t, warnings) = with_block("blocksp", &file, "sp\nV1 a 0 portnum 1\nV2 b 0 portnum 2\nYLIN1 a 0 b 0 file=\"file.s2p\"\n.temp 16.85\n.sp lin 2 1g 3g 1\n");
+        let i = t[0].names.iter().position(|n| n == "sopt").unwrap();
+        let sopt = num_complex::Complex64::new(t[0].data[i][1], t[0].imag.as_ref().unwrap()[i][1]);
+        assert!((t[0].signal("nfmin").unwrap()[1] - 1.4).abs() < 1e-9 && (t[0].signal("rn").unwrap()[1] - 5.0).abs() < 1e-9);
+        assert!((sopt - num_complex::Complex64::from_polar(0.45, -170f64.to_radians())).norm() < 1e-9, "{sopt}");
+        assert!(!warnings.iter().any(|w| w.contains("noise")), "{warnings:?}");
+        // a file without them adds nothing; one with impossible ones is named
+        let plain: String = file.lines().take(5).map(|l| format!("{l}\n")).collect();
+        assert!(with_block("blockplain", &plain, &net(50.0, "Rl b 0 50")).0[0].signal("onoise(ylin1:noise)").is_none());
+        let (_, warnings) = with_block("blockbad", &format!("{plain}1 6 0.35 160 0.02\n"), &net(50.0, "Rl b 0 50"));
+        assert!(warnings.iter().any(|w| w.contains("noise parameters")), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_stage_and_its_touchstone_file_have_the_same_noise() {
+        // a stage at 85 C, written with its noise parameters; the block in its place, at the same temperature
+        let stage = "Vb b0 0 0.7\nRb b0 b 2k\nC1 a b 100p\nQ1 c b 0 0 qn\nVc c0 0 3\nLc c0 c 5n\nRc c0 c 400\nC2 c b2 2p\nR2 b2 0 1k\n.model qn npn is=1e-16 bf=120 rb=20 re=1 cje=0.3p cjc=0.1p tf=5p\n.temp 85\n";
+        let (t, _) = simulate(&format!("stage\nV1 a 0 dc 0 portnum 1\nV2 b2 0 dc 0 portnum 2\n{stage}.sp lin 4 1g 4g 1\n"), &[], &ParseOptions::default()).unwrap();
+        let file = t[0].meta["touchstone"].as_str().unwrap();
+        let around = "V1 s 0 dc 0 ac 1\nRs s x 30\nLs x a 2n\nRl b2 0 200\nCl b2 0 1p\n.noise v(b2) v1 lin 4 1g 4g\n";
+        let (whole, _) = simulate(&format!("whole\n{stage}{around}"), &[], &ParseOptions::default()).unwrap();
+        let (block, _) = with_block("stage", file, &format!("block\nYLIN1 a 0 b2 0 file=\"file.s2p\"\n.temp 85\n{around}"));
+        for k in 0..4 {
+            for name in ["onoise", "gain2", "onoise(rs:thermal)"] {
+                let (a, b) = (whole[0].signal(name).unwrap()[k], block[0].signal(name).unwrap()[k]);
+                assert!((a / b - 1.0).abs() < 1e-8, "{name} {k}: {a} {b}");
+            }
+        }
+    }
+
     #[test]
     fn s_parameters_round_trip_through_a_touchstone_file() {
         // third-order Butterworth low-pass, 1 GHz, 50 ohm

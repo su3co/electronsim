@@ -202,15 +202,29 @@ class SParameters:
 
     @classmethod
     def read(cls, path):
-        """Read a Touchstone file (`.s1p`, `.s2p`, ...; version 1)."""
-        f, s, _, z0 = _core.read_touchstone(str(path))
-        return cls(f, s, z0)
+        """Read a Touchstone file (`.s1p`, `.s2p`, ...; version 1), with the
+        noise parameters that a file of a two-port may give (for a source at
+        290 K)."""
+        f, s, _, z0, points = _core.read_touchstone(str(path))
+        noise = None
+        if points:
+            f_noise, nfmin, re, im, rn = np.array(points).T
+            noise = {"temperature": 290.0, "frequency": f_noise, "nfmin": nfmin, "sopt": re + 1j * im, "rn": rn}
+        return cls(f, s, z0, noise)
 
     def to_touchstone(self, comment=""):
-        """The text of a Touchstone file (hertz, real and imaginary parts)."""
+        """The text of a Touchstone file (hertz, real and imaginary parts),
+        with the noise parameters when there are any, as the format has them:
+        for a source at 290 K."""
         if np.ndim(self.z0):
             raise ValueError("a Touchstone file has one reference resistance; these ports have different ones")
-        return _core.touchstone_text([float(x) for x in self.frequency], np.ascontiguousarray(self.s), self.z0, comment)
+        points = []
+        if self.noise is not None:
+            k = self.noise["temperature"] / 290.0
+            nfmin = 10 * np.log10(1 + (10 ** (np.asarray(self.noise["nfmin"]) / 10) - 1) * k)
+            sopt = np.asarray(self.noise["sopt"], dtype=complex)
+            points = np.column_stack([self.noise["frequency"], nfmin, sopt.real, sopt.imag, np.asarray(self.noise["rn"]) * k]).tolist()
+        return _core.touchstone_text([float(x) for x in self.frequency], np.ascontiguousarray(self.s), self.z0, comment, points)
 
     def write(self, path, comment=""):
         """Write a Touchstone file; its extension must name the ports (`.s2p`)."""

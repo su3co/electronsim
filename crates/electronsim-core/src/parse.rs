@@ -1354,6 +1354,9 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 if excess > 1e-3 {
                     ctx.circuit.warnings.push(format!("{name}: the S-parameters of {} are not passive (largest singular value {:.4}): a transient analysis may be unstable", path.display(), 1.0 + excess));
                 }
+                if let Some(p) = net.unphysical_noise() {
+                    ctx.circuit.warnings.push(format!("{name}: no two-port has the noise parameters of {} at {:e} Hz (a minimum noise factor above 1 + 4 Rn Gopt): the noise of the block may come out too small", path.display(), p.f));
+                }
                 ctx.circuit.add(&name, Kind::Nport { ports, net, model });
             }
             'e' | 'g' => {

@@ -273,7 +273,9 @@ temperature of the circuit, as in ngspice; the standard noise figure is for a
 source at 290 K, `.temp 16.85`. For another temperature of the circuit,
 `F290 = 1 + (F - 1) T/290` with `T` the temperature of the circuit in kelvin
 (`sp.noise["temperature"]`), and `Rn` scales by the same `T/290`; `sopt` does
-not change.
+not change. The Touchstone file written from the analysis has the noise
+parameters after the S-parameters, for a source at 290 K as the format
+defines them, and `YLIN` puts the stage with its noise into another circuit.
 
 `sp.write("filter.s2p")` writes the file, `es.SParameters.read(path)` reads
 one, and `sp.block(name, nodes, path)` writes it and returns the `YLIN` line
