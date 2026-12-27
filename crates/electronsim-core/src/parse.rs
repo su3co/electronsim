@@ -1428,6 +1428,20 @@ struct DeviceLine<'a> {
     strict: bool,
 }
 
+/// `version = 4.8.0`: the cards of the BSIM models write the version of their
+/// equations in three parts, which Verilog-A sources take as a number whose
+/// decimals are the last two (4.8.0 is 4.80, 4.6.5 is 4.65).
+fn version_in_parts(raw: &str) -> Option<f64> {
+    let text = raw.trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ' '));
+    let parts: Vec<&str> = text.split('.').collect();
+    let digits = |s: &&str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let [major, minor, patch] = parts[..] else { return None };
+    if ![major, minor, patch].iter().all(digits) {
+        return None;
+    }
+    format!("{major}.{minor}{patch}").parse().ok()
+}
+
 /// A device of a compiled module: the parameters of its model card and of
 /// its line go to the module by name.
 fn compiled_device(ctx: &mut Ctx, scope: &mut Scope, module: osdi::Module, model_name: &str, m: &RawModel, line: DeviceLine) -> Result<Kind> {
@@ -1438,6 +1452,7 @@ fn compiled_device(ctx: &mut Ctx, scope: &mut Scope, module: osdi::Module, model
     let read = |p: &osdi::Param, raw: &str, scope: &mut Scope| -> Result<osdi::Value> {
         Ok(match p.ty {
             osdi::Type::Text => osdi::Value::Text(raw.trim_matches(|c| c == '"' || c == '\'').to_string()),
+            _ if p.names.iter().any(|n| n.eq_ignore_ascii_case("version")) && let Some(x) = version_in_parts(raw) => osdi::Value::Real(x),
             _ => osdi::Value::Real(value(raw, scope).with_context(|| format!("parameter {}", p.names[0]))?),
         })
     };
@@ -3904,6 +3919,13 @@ S10 d2 0 ctl 0 swx
         // an option that is not used says where it stands
         let c = parse("t\nV1 a 0 1\nR1 a 0 1\n.opt acct reltol=0.003\n").unwrap();
         assert_eq!((c.options.reltol, c.warnings.as_slice()), (0.003, &["line 4: option acct is not used".to_string()][..]));
+    }
+
+    #[test]
+    fn a_version_in_three_parts_is_a_number() {
+        for (text, x) in [("4.8.0", Some(4.8)), ("4.6.5", Some(4.65)), ("'3.3.0'", Some(3.3)), ("111.2.1", Some(111.21)), ("4.5", None), ("4.8.x", None), ("4..0", None), ("4.8.0.1", None), ("ver", None)] {
+            assert_eq!(version_in_parts(text), x, "{text}");
+        }
     }
 
     #[test]

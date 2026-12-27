@@ -186,7 +186,12 @@ own files:
   sky130 transistor above the current is 35.00 uA here and 38.23 uA in
   ngspice. (On a card with that kit's stress parameters, stress lengths of
   0.3 um lower the current by 9.5 % in ngspice at `version=4.5`, by 14.2 %
-  at `version=4.8.0`, and by 14.3 % with the compiled model.)
+  at `version=4.8.0`, and by 14.3 % with the compiled model.) The larger
+  difference on gf180mcu is this one too: with `version = 4.8` in a copy of
+  the kit's cards (and without `mulu0`, which ngspice's 4.8 does not know),
+  ngspice agrees with the compiled model within 5e-5 of the range and
+  0.0001 decades. A version in three parts (`version = 4.8.0`), as many
+  cards write it, is read as the number the source expects, 4.80.
 - **Noise.** The source has no `lintnoi`, which sky130 cards set: the
   output noise of a common-source stage of that transistor at 1 kHz is
   3.68 uV/sqrt(Hz) here and 1.53 uV/sqrt(Hz) in ngspice.
