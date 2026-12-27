@@ -24,7 +24,7 @@ PHYSICS = dict(statistics="boltzmann", incomplete_ionization=False, mobility_mod
 
 @dataclass(frozen=True)
 class PixelLayout:
-    """Lateral pitch, square storage side and epitaxial thickness, in µm."""
+    """Mask lengths in µm and ionized dopant concentrations in cm⁻³."""
 
     pitch: float = 4.5
     storage: float = 2.5
@@ -32,21 +32,27 @@ class PixelLayout:
     storage_thickness: float = .24
     storage_donors: float = 4e16
     pin_acceptors: float = 3e18
+    gate_length: float = .42
 
     def __post_init__(self):
-        if (not all(np.isfinite([self.pitch, self.storage, self.epi, self.storage_thickness, self.storage_donors, self.pin_acceptors]))
-                or self.storage <= .1 or self.epi <= .70 or self.pitch-self.storage <= 1.38
+        if (not all(np.isfinite([self.pitch, self.storage, self.epi, self.storage_thickness, self.storage_donors, self.pin_acceptors, self.gate_length]))
+                or self.storage <= .1 or self.epi <= .70 or self.gate_length <= .22
+                or self.pitch-self.storage <= .96+self.gate_length
                 or not 0 < self.storage_thickness < self.epi-.06 or min(self.storage_donors, self.pin_acceptors) <= 0):
             raise ValueError("pixel geometry must leave room for the gate, drain, isolation and epi")
 
     def lateral(self, x):
         # Change only the storage interior and inactive shoulder beyond the FD.
         # Preserve the overlap with the spacer and the lateral implant straggle.
-        if self.pitch == 4.5 and self.storage == 2.5:
+        if self.pitch == 4.5 and self.storage == 2.5 and self.gate_length == .42:
             return x
         d = self.storage-2.5
-        return float(np.interp(x, [0., .30, 2.70, 3.74, 4.36, 4.5],
-                               [0., .30, 2.70+d, 3.74+d, self.pitch-.14, self.pitch]))
+        g = self.gate_length-.42
+        if g == 0.:
+            return float(np.interp(x, [0., .30, 2.70, 3.74, 4.36, 4.5],
+                                   [0., .30, 2.70+d, 3.74+d, self.pitch-.14, self.pitch]))
+        return float(np.interp(x, [0., .30, 2.70, 2.92, 3.12, 3.74, 4.36, 4.5],
+                               [0., .30, 2.70+d, 2.92+d, 3.12+d+g, 3.74+d+g, self.pitch-.14, self.pitch]))
 
     def depth(self, y):
         return y if y < 4. else self.epi+(y-4.)
@@ -58,7 +64,7 @@ class PixelLayout:
 
 REFERENCE = PixelLayout()
 CMV4000 = PixelLayout(pitch=5.5, storage=5.5*np.sqrt(.42), epi=5.)
-PELAMATTI_2015 = PixelLayout(pitch=7., storage_thickness=.28, storage_donors=3.4e16, pin_acceptors=1e18)
+PELAMATTI_2015 = PixelLayout(pitch=7., gate_length=.7, storage_thickness=.28, storage_donors=3.4e16, pin_acceptors=1e18)
 
 
 def _axis(breaks, spacings, refine):

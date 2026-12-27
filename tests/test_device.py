@@ -1673,6 +1673,10 @@ def test_wider_square_pixel_keeps_the_transfer_gate_length_and_exposed_epi():
     for name in ("tg", "tg2"):
         assert contacts[name]["to"][0]-contacts[name]["from"][0] == pytest.approx(.42*pixel.UM)
     assert contacts["fd2"]["from"][0]-contacts["fd"]["from"][0] == pytest.approx(5.5*pixel.UM)
+    longer = pixel.section(layout=pixel.PELAMATTI_2015)
+    gate = next(c for c in longer["contacts"] if c["name"] == "tg")
+    assert gate["to"][0]-gate["from"][0] == pytest.approx(.7*pixel.UM)
+    assert longer["width"] == pytest.approx(2.5*pixel.UM)
     with pytest.raises(ValueError, match="geometry"):
         pixel.PixelLayout(pitch=4., storage=3.)
 
