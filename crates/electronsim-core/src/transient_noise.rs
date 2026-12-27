@@ -18,7 +18,8 @@ pub struct TransientNoise {
     #[serde(default="first_seed")] pub seed:u64,
     pub fmin:Option<f64>,
     pub fmax:Option<f64>,
-    /// Optionally excite just one device:kind, using its ordinary noise label.
+    /// Comma-separated device:kind labels. A /white or /flicker suffix can
+    /// select one component of a generator that carries both.
     pub source:Option<String>,
 }
 
@@ -119,11 +120,17 @@ impl Engine {
             self.start_transient(&op.x,gmin); op.x
         };
         let mut sources=self.transient_sources(&x,low,high)?;
-        let selected=if let Some(name)=&o.source {
-            let i=sources.iter().position(|s| format!("{}:{}",s.device,s.kind).eq_ignore_ascii_case(name))
-                .ok_or_else(|| anyhow::anyhow!("unknown transient noise source {name:?}"))?;
-            i..i+1
-        } else {0..sources.len()};
+        let mut selected=Vec::new();
+        if let Some(names)=&o.source {
+            for entry in names.split(',').map(str::trim) {
+                let (name,white,colored)=if let Some(name)=entry.strip_suffix("/white") {(name,true,false)}
+                    else if let Some(name)=entry.strip_suffix("/flicker") {(name,false,true)} else {(entry,true,true)};
+                let i=sources.iter().position(|s| format!("{}:{}",s.device,s.kind).eq_ignore_ascii_case(name))
+                    .ok_or_else(|| anyhow::anyhow!("unknown transient noise source {name:?}"))?;
+                ensure!(!selected.iter().any(|&(j,_,_)| j==i),"duplicate transient noise source {name:?}");
+                selected.push((i,white,colored));
+            }
+        } else {selected.extend((0..sources.len()).map(|i| (i,true,true)));}
         let mut noise=Generator::new(o.seed,h,low,high,sources.len());
         let mut rhs=vec![0.;self.n];
         let mut tr=TranResult {time:vec![],x:vec![],accepted:0,rejected:0,iterations:0};
@@ -143,12 +150,12 @@ impl Engine {
                 ld.noise_corrector=true;
             }
             rhs.fill(0.);
-            for i in selected.clone() {
+            for &(i,white,colored) in &selected {
                 let s=&sources[i];
                 ensure!(s.white.is_finite() && s.white>=0. && s.flicker.is_finite() && s.flicker>=0.,
                     "{} {} has invalid transient noise density",s.device,s.kind);
                 ensure!(s.flicker==0. || s.exponent>0. && s.exponent<2.,"transient flicker requires a frequency exponent between zero and two");
-                let v=noise.current(i,s.white,s.flicker,s.exponent,h);
+                let v=noise.current(i,if white {s.white} else {0.},if colored {s.flicker} else {0.},s.exponent,h);
                 if s.p>=0 {rhs[s.p as usize]-=v;}
                 if s.n>=0 {rhs[s.n as usize]+=v;}
             }

@@ -305,7 +305,11 @@ logarithmically between fmin and fmax. The exact sampled OU updates reproduce
 K/f well inside that interval. The spectrum rounds off near its ends. The
 defaults use the inverse record length for the lowest corner (capped at one
 tenth of Nyquist for short records) and Nyquist for the highest. Compiled
-sources are checked for white plus 1/f dependence. Delayed lines are unsupported.
+sources are checked for white plus 1/f dependence or a single power law
+with frequency exponent between zero and two. Pass `source` a list of
+device:kind labels to excite a group together. Append `/white` or
+`/flicker` to select one component of a mixed generator. Delayed lines
+are unsupported.
 
 ```python
 r = ckt.transient_noise(1e-12, 2e-9, seed=81, fmin=1e5)

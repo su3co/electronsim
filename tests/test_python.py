@@ -712,3 +712,12 @@ C1 out 0 50p
         during += (start-h*np.exp(1j*w*on))*np.exp(carrier*on)*integral(carrier-1/tau,track)
         after = end*np.exp(carrier*off)*integral(carrier,held)
         assert abs(result[f"v(out)@{k}"][0]*period/(during+after)-1) < 1e-4
+
+
+def test_noise_draws_can_select_several_generators_and_separate_a_white_component():
+    c = es.Circuit("R1 a 0 1k\nR2 b 0 1k\nR3 c 0 1k")
+    r = c.transient_noise(1e-9, 80e-9, source=["r1:thermal/white", "r3:thermal"])
+    assert np.std(r["v(a)"]) > 0 and np.std(r["v(c)"]) > 0
+    assert not np.any(r["v(b)"])
+    z = c.transient_noise(1e-9, 80e-9, source="r1:thermal/flicker")
+    assert not np.any(z["v(a)"])

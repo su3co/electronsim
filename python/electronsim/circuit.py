@@ -361,12 +361,16 @@ class Circuit:
                               points=points, fstart=fstart, fstop=fstop, sample={edge:threshold}, orbit=orbit))
 
     def transient_noise(self, tstep, tstop, seed=1, tstart=0., uic=False, fmin=None, fmax=None, source=None):
-        """Fixed-step noise transient. source selects one device:kind from a noise analysis."""
+        """Fixed-step noise transient. source selects one or more device:kind labels."""
+        if isinstance(source, (list, tuple)):
+            source = ",".join(source)
         return self._run(dict(type="tran_noise", tstep=tstep, tstop=tstop, seed=seed, tstart=tstart,
                               uic=uic, fmin=fmin, fmax=fmax, source=source))
 
     def noise_ensemble(self, runs, tstep, tstop, signals=(), seed=1, **options):
         """Run consecutive independent noise seeds on one circuit using the CPU batch executor."""
+        if isinstance(options.get("source"), (list, tuple)):
+            options["source"] = ",".join(options["source"])
         return self.monte_carlo(runs, analysis="tran_noise", signals=signals, seed=seed,
                                 tstep=tstep, tstop=tstop, **options)
 
