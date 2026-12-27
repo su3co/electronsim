@@ -23,10 +23,11 @@ and standard cells) agree with ngspice within 0.03 %, and a counter of 182
 of its transistors runs in 2 s where ngspice takes 2.9 s
 ([compact models](https://developer.su3labs.com/electronsim/docs/compact-models/)). The kit's bipolar
 transistors (VBIC) are not covered. Frequency sweeps,
-and Monte Carlo batches of them, can run on a GPU in double precision
-(CUDA: NVIDIA; Vulkan: NVIDIA, AMD, Intel). A GPU does the work of a few
-tens of CPU threads there: it gains against few cores, not against the many
-of a workstation, and the CPU stays the default ([features](https://developer.su3labs.com/electronsim/docs/features/)).
+and Monte Carlo batches of them, can run on a GPU to the accuracy of the CPU
+(CUDA: NVIDIA; Vulkan: NVIDIA, AMD, Intel; Metal: Apple). A GPU does the
+work of a few to a few tens of CPU threads there: it gains against few
+cores, not against the many of a workstation, and the CPU stays the
+default ([features](https://developer.su3labs.com/electronsim/docs/features/)).
 
 `electronsim.device` simulates the transistor itself: a MOSFET in
 cross-section (Poisson's equation and both continuity equations), from 300 K
@@ -86,8 +87,9 @@ pip install electronsim
 
 Wheels for Linux (x86-64 and arm64), macOS (Apple silicon and Intel) and
 Windows (x86-64), for Python 3.10 and newer. The Linux wheels carry the CUDA
-and Vulkan backends and the Windows wheel the Vulkan backend; the drivers
-are opened at run time, so the same wheel runs on a machine without a GPU.
+and Vulkan backends, the Windows wheel the Vulkan backend and the macOS
+wheels the Metal backend; the drivers are opened at run time, so the same
+wheel runs on a machine without a GPU.
 CUDA needs an NVIDIA GPU of compute capability 8.0 or later (Ampere, Ada,
 Hopper, Blackwell) and the driver of CUDA 13 (version 580 or later). The
 package also installs the
@@ -101,11 +103,11 @@ electronsim info
 From source (Rust 1.99.1): `pip install maturin`, then `maturin develop
 --release` in a checkout; `cargo build --release -p electronsim-cli` builds
 the command alone. Both take `--features vulkan` for GPUs through Vulkan,
-which needs nothing to build, and `--features cuda,vulkan` for NVIDIA GPUs
-through CUDA as well. The CUDA build needs the CUDA 13 toolkit (for the
-driver interface; no compiler is involved): the kernels are committed as PTX
-in `crates/electronsim-cuda/ptx`, so a build does not need the kernel
-compiler ([contributing](CONTRIBUTING.md)).
+or `--features metal` for Apple GPUs, which need nothing to build, and
+`--features cuda,vulkan` for NVIDIA GPUs through CUDA as well. The CUDA
+build needs the CUDA 13 toolkit (for the driver interface; no compiler is
+involved): the kernels are committed as PTX in `crates/electronsim-cuda/ptx`,
+so a build does not need the kernel compiler ([contributing](CONTRIBUTING.md)).
 
 ## Example
 

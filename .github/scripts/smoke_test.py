@@ -36,7 +36,14 @@ software = __import__("os").environ.get("SMOKE_SOFTWARE_GPU") == "1"
 for name in listed[1:]:
     if "not used" in name or ("llvmpipe" in name and not software):
         continue
-    on = amp.ac("dec", 10, 10, 1e9, device=name.split()[0])
+    try:
+        on = amp.ac("dec", 10, 10, 1e9, device=name.split()[0])
+    except RuntimeError as e:
+        # a GPU that fails the self-test of the arithmetic, or lacks what the kernels use, is refused
+        # with a message, which is right: the virtual Apple GPU of a CI runner may be such a one
+        assert name.startswith("metal:") and ("does not keep the double-word arithmetic" in str(e) or "lacks what the kernel" in str(e)), e
+        print(f"  {name}: refused, {e}")
+        continue
     err = abs(on["v(c)"] - sweep["v(c)"]).max() / abs(sweep["v(c)"]).max()
     print(f"  {name}: the sweep differs from the CPU by {err:.1e}")
     assert err < 1e-9, (name, err)

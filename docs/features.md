@@ -78,7 +78,7 @@ except its bipolar transistors, which are VBIC models.
 | Parallel batches | yes, one circuit per thread |
 | Parallel device evaluation within one circuit | yes for compiled models: from 48 devices on, the evaluations of one Newton iteration run on up to eight threads (`ELECTRONSIM_THREADS`), with the same numbers as on one |
 | Time step from the local error | yes: the third derivative of every node voltage (what the trapezoidal rule leaves behind), relative to the size the signal has had, with SPICE's `reltol` and `trtol` |
-| GPU for circuit analyses | frequency sweeps and Monte Carlo batches of them, as batches of systems on a GPU in double precision (CUDA: NVIDIA; Vulkan: NVIDIA, AMD, Intel); verified against the CPU; a GPU does the work of a few tens of CPU threads, so it gains against few cores and not against many (below); circuit operating points and transients run on the CPU |
+| GPU for circuit analyses | frequency sweeps and Monte Carlo batches of them, as batches of systems on a GPU, in double precision (CUDA: NVIDIA; Vulkan: NVIDIA, AMD, Intel) or in pairs of single-precision numbers refined in double precision (Metal: Apple); verified against the CPU; an NVIDIA or AMD GPU does the work of a few to a few tens of CPU threads, so it gains against few cores and not against many, and an Apple GPU that of a few (below); circuit operating points and transients run on the CPU |
 | Fast-SPICE table models, partitioning | no |
 
 ### The linear solver
@@ -155,34 +155,37 @@ share one factorisation.
 
 The small-signal equations of lumped elements depend on the frequency as
 `G + j w C`. A sweep, and a Monte Carlo batch of sweeps, is therefore a set
-of systems with one pattern, and `device="cuda:0"` or `device="vulkan:0"`
-(in `Circuit.ac`, in `Circuit.monte_carlo` with `analysis="ac"`, `--device`
-on the command line) gives them to a GPU: one thread per system fills its
-matrix, replays the recorded factorisation, solves and refines the solution
-once, as the CPU does, in double precision.
+of systems with one pattern, and `device="cuda:0"`, `device="vulkan:0"` or
+`device="metal:0"` (in `Circuit.ac`, in `Circuit.monte_carlo` with
+`analysis="ac"`, `--device` on the command line) gives them to a GPU: one
+thread per system fills its matrix, replays the recorded factorisation,
+solves and refines the solution once, as the CPU does, in double precision.
 
 | Device string | GPUs | Kernels |
 |---|---|---|
 | `cuda:N` | NVIDIA, of compute capability 8.0 or later (Ampere, Ada, Hopper, Blackwell), with the driver of CUDA 13 (version 580 or later) | Rust compiled to PTX (cuda-oxide), crate `electronsim-cuda` |
 | `vulkan:N` | AMD, NVIDIA and Intel, through a Vulkan driver with double precision | WGSL through wgpu, crate `electronsim-wgpu` |
+| `metal:N` | Apple | WGSL through wgpu, in pairs of single-precision numbers (below), crate `electronsim-wgpu` |
 
 `electronsim.devices()` and `electronsim info` list what a machine has. The
-Linux wheels carry both backends and the Windows wheel the Vulkan one; the
-drivers are opened at run time, so a wheel also runs on a machine without a
-GPU. The kernels need double precision, which Metal has not: an Apple GPU is
-listed with that note and not used. A device string that names nothing
-usable is refused with the string and the reason: an index past the devices
-of the machine, no NVIDIA driver or one older than the kernels, a GPU older
-than the kernels' target, a GPU without double precision, an interface the
-build has not.
+Linux wheels carry the CUDA and Vulkan backends, the Windows wheel the
+Vulkan one and the macOS wheels the Metal one; the drivers are opened at run
+time, so a wheel also runs on a machine without a GPU. The volume solve of
+the device simulator needs double precision on the GPU and takes a CUDA or a
+Vulkan device, not an Apple one.
 
-A system whose recorded pivots do not hold comes back marked and
-is solved on the CPU with a pivot search of its own; a circuit with a
-transmission line or an S-parameter block, a mesh, and a factorisation of
-more than 100 000 updates stay on the CPU altogether. Both devices keep a
-dispatch short (the systems go in chunks sized from the measured time of the
-chunk before) and check that every chunk ran in full before its numbers are
-used.
+The device named is the one used. A device string that names nothing usable
+is refused with the string and the reason: an index past the devices of the
+machine, no NVIDIA driver or one older than the kernels, a GPU older than
+the kernels' target, a Vulkan driver without double precision, an interface
+the build has not. What a device cannot take is solved on the CPU, to the
+same accuracy, and said: a `RuntimeWarning` in Python, a warning of the
+command. That is a system whose recorded pivots do not hold (it is solved
+with a pivot search of its own), and the whole of a circuit with a
+transmission line or an S-parameter block, of a large mesh, or with a
+factorisation of more than 100 000 updates. All devices keep a dispatch
+short (the systems go in chunks sized from the measured time of the chunk
+before) and check that every chunk ran in full before its numbers are used.
 
 A GPU is opened at its first use and kept for the calls that follow in the
 same process: opening one takes a tenth to half a second, which a
@@ -191,8 +194,9 @@ therefore holds a few hundred megabytes of the GPU's memory until it exits
 or calls `electronsim.release_gpus()`. Batches of several threads on one GPU
 run one after another. A GPU that has reported an error is opened afresh for
 the next call. A process forked from one that has used the GPU opens it for
-itself through Vulkan; CUDA does not work in such a process and says so, so
-with Python's `multiprocessing` start the workers with `spawn`.
+itself through Vulkan; CUDA and Metal do not work in such a process and are
+refused there, so with Python's `multiprocessing` start the workers with
+`spawn`.
 
 The CUDA kernels are committed as PTX (`crates/electronsim-cuda/ptx`), so a
 build needs no kernel compiler. `scripts/build_kernels.sh` rebuilds them
@@ -203,11 +207,38 @@ one file serves GPUs from Ampere to Blackwell. `ELECTRONSIM_PTX` and
 `ELECTRONSIM_VOLUME_PTX` name another PTX file to load at run time without
 relinking. The WGSL kernels need no build step.
 
-The GPUs agree with the CPU to rounding (tests of `electronsim-wgpu` on an
-NVIDIA RTX PRO 6000 and an AMD Radeon 8065S, tests of `electronsim-cuda` on
-the RTX card; the sweep test of the Python
-package, with the wheels the release workflow builds, on these two and on an
-NVIDIA GB10 under arm64 Linux through Vulkan). `cargo run --release -p
+#### Apple GPUs
+
+Metal has no double precision. On `metal:N` the kernels carry every number
+as the unevaluated sum of two single-precision numbers, which holds about 47
+bits against the 53 of double precision, and factor and solve with those.
+The residual `b - A x` is computed on the CPU in double precision and
+solved for again until the correction is below 2^-27 of the solution (at
+least once, as on the other devices) and every equation is satisfied to the
+rounding of its own terms. A solution is therefore as accurate as the CPU's,
+also at a sharp resonance, where single precision alone does not converge. A
+system that does not settle is solved on the CPU, with the warning above.
+The range of a single-precision number is not the range of the result: a
+line that attenuates by 1e-280 is solved in stages and holds its digits to
+the far end. Below that an entry loses digits, and below about 1e-290 it may
+be returned as zero.
+
+A shader compiler that reorders floating-point arithmetic would undo the
+pairs. Metal's does by default, and the kernels are written so that it
+cannot; a self-test when the GPU is opened measures the accuracy of a first
+solution and refuses the GPU if it is that of single precision. The
+environment variable `ELECTRONSIM_DOUBLE_WORD=1` selects the same kernels on
+a Vulkan device, which is how they are tested on machines without an Apple
+GPU.
+
+#### Accuracy and speed
+
+The GPUs agree with the CPU to rounding: tests of `electronsim-wgpu` on an
+NVIDIA RTX PRO 6000 and, through Metal, on an Apple GPU of the M4 family,
+tests of `electronsim-cuda` on the RTX card, the sweep test of the Python
+package on both. An AMD Radeon 8065S and an NVIDIA GB10 under arm64 Linux
+passed the same tests through Vulkan with the kernels as they were before
+these refined their solutions. `cargo run --release -p
 electronsim-cli --features cuda,vulkan --example batch_bench -- cuda:0
 vulkan:0` solves the same batches on the CPU and on the devices named (an
 amplifier with a ladder behind it at three sizes, then two meshes; samples
@@ -238,8 +269,26 @@ By the time one thread takes per system, the RTX card does the work of 14
 to 48 threads of its CPU through Vulkan and the integrated Radeon that of 6
 to 23 threads of its own; through CUDA the RTX card is 1.2 to 2.8 times as
 fast as through Vulkan. A machine with fewer cores than that and such a GPU
-gains from `device=`, a workstation with more cores does not. The CPU is the
-default for circuit analyses.
+gains from `device=`, a workstation with more cores does not.
+
+An Apple GPU emulates double precision and shares the memory of its CPU. The
+same batches on an Apple M4 family chip (GPU of 16 cores), with
+`--features metal` and `metal:0`:
+
+| Unknowns | Updates of the factorisation | Systems | 8 CPU threads | Metal |
+|---|---|---|---|---|
+| 20 | 19 | 400 000 | 0.056 | 0.072 |
+| 210 | 209 | 100 000 | 0.135 | 0.189 |
+| 2 010 | 2 009 | 10 000 | 0.136 | 0.551 |
+| 146 (mesh) | 6 891 | 20 000 | 0.038 | 0.070 |
+| 578 (mesh) | 93 329 | 10 000 | 0.188 | 0.394 |
+
+It does the work of two to six of its CPU threads, so a Monte Carlo batch,
+which runs on all the cores without `device=`, gains nothing there. A single
+sweep does: without `device=`, `Circuit.ac` runs its frequencies one after
+another on one core, and `metal:0` took between 0.3 and 0.85 of that time on
+sweeps of 5000 to 200 000 frequencies over circuits of 12 to 2012 unknowns.
+The CPU is the default for circuit analyses.
 
 ### A circuit of foundry transistors
 

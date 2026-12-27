@@ -80,9 +80,9 @@ pub fn release_gpus() -> usize {
 }
 
 /// The GPUs of this machine that this build can list, each as its device
-/// string and its name. One that cannot be used says why in a note (a GPU
-/// without double precision, an NVIDIA GPU older than the kernels' target):
-/// it is refused when asked for.
+/// string and its name. One that cannot be used says why in a note (a Vulkan
+/// driver without double precision, an NVIDIA GPU older than the kernels'
+/// target): it is refused when asked for.
 pub fn gpu_list() -> Vec<String> {
     #[allow(unused_mut)]
     let mut d = vec![];

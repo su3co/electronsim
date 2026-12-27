@@ -41,8 +41,9 @@ per run.
 
 `--device` gives the frequency sweeps of the netlist, and of the samples of
 `mc`, to a GPU as one batch: `cuda:N` is an NVIDIA GPU through CUDA,
-`vulkan:N` a GPU with double precision through Vulkan; `cpu`, the default,
-is the CPU. `electronsim info` lists the devices of the machine. A device
-that this build or this machine cannot serve ends the command with one line
-that names the string and the reason (no such device, no driver, a driver
-that is too old, an interface this build has not).
+`vulkan:N` a GPU with double precision through Vulkan, `metal:N` an Apple
+GPU; `cpu`, the default, is the CPU. `electronsim info` lists the devices of
+the machine. A device that this build or this machine cannot serve ends the
+command with one line that names the string and the reason (no such device,
+no driver, a driver that is too old, an interface this build has not). What
+the device leaves to the CPU is said in a warning.

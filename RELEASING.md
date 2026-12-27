@@ -27,7 +27,8 @@ Change it there only, then refresh the lock file with `cargo update --workspace`
    GPU, install the Linux wheel from that run's artifacts in a fresh virtual
    environment and run `python .github/scripts/smoke_test.py`: it lists the
    GPUs (an NVIDIA one through CUDA and through Vulkan) and compares a
-   frequency sweep on each with the CPU.
+   frequency sweep on each with the CPU. The same with the macOS wheel on a
+   Mac: the GPU of the macOS runners is a virtual one.
 4. The version in `Cargo.toml` is the one to release and has never been
    uploaded to PyPI before. A file name cannot be uploaded twice, also not
    after deleting it.
