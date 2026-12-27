@@ -240,6 +240,8 @@ impl Engine {
     fn complex_solver(&self) -> Solver<Complex64> {
         let mut solver: Solver<Complex64> = Solver::new(self.solver.pattern.clone(), self.names.clone());
         solver.method = self.solver.method;
+        // a small-signal system is solved once: its solution is refined (see `sparse::Lu::refine`)
+        solver.refine = true;
         solver
     }
 

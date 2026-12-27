@@ -195,7 +195,7 @@ and electronsim's of 7.8465e-9 S.
 
 ## Against closed forms
 
-`cargo test -p electronsim-core` runs 55 tests. They include:
+`cargo test -p electronsim-core` runs 71 tests. They include:
 
 | Subject | Check |
 |---|---|
@@ -204,7 +204,8 @@ and electronsim's of 7.8465e-9 S.
 | The factorisations in a circuit | a mesh with a diode and a transistor: operating point, frequency response, noise and transient agree between the program and faer to 1e-9 (1e-6 in time) |
 | Linear circuits | a ladder of resistors, inductors and capacitors: one solution per time step, and the same numbers to the last bit whether a factorisation is kept or redone |
 | Sweeps as batches | the small-signal equations as `G + j w C` reproduce the frequency sweep to 1e-9; a transmission line is recognised as not of that form; a sweep and a Monte Carlo batch of sweeps through a batch device equal the plain ones; a system whose recorded pivot vanishes is marked and solved with its own pivot search |
-| Batches on a GPU (`cargo test -p electronsim-wgpu`, on a GPU with double precision) | a sweep of 201 frequencies and a batch of 37 samples by 53 frequencies equal the CPU to 1e-9 (6e-14 on an RTX PRO 6000, 3e-11 on a Radeon 8065S); the sample with a vanished pivot is reported, not answered |
+| A sharp resonance | LC ladders of 100 and 1000 sections with a quality factor of 1e4, and of 300 sections with 1e5, swept over their first resonance: every node voltage of the sweep, of the batch and the transfer from the adjoint solution against the closed form `cosh(g (n - k + 1/2)) / cosh(g (n + 1/2))`, to 1e-10 (5e-12 to 6e-11 measured; without the refinement of the solutions 2e-9 to 2e-7) |
+| Batches on a GPU (`cargo test -p electronsim-wgpu`, on a GPU with double precision) | a sweep of 201 frequencies and a batch of 37 samples by 53 frequencies equal the CPU to 1e-9 (6e-14 on an RTX PRO 6000, 3e-11 on a Radeon 8065S); the sample with a vanished pivot is reported, not answered; the ladders of 100 and 1000 sections over their resonance hold the closed form and the CPU to 1e-10 (1e-11 on an RTX PRO 6000) |
 | Device physics | every derivative of the diode, bipolar and MOSFET equations against finite differences, in every region; the symmetry of the MOSFET under exchange of drain and source |
 | Divider, controlled sources | exact voltages and currents; gain and resistances of `.tf` |
 | Inverter | switching threshold where both transistors saturate, within 20 mV |

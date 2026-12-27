@@ -475,6 +475,49 @@ impl Lu {
         }
         rhs.copy_from_slice(&y);
     }
+
+    /// One step of iterative refinement of the solution `x` of `A x = b`
+    /// (of `A^T x = b` when `transposed`): the residual, formed with the
+    /// entries `a` of the matrix as they were before the factorisation (by
+    /// pattern slot), is solved with the factorised values `v` and added
+    /// to `x`.
+    ///
+    /// The program eliminates in the order that keeps the matrix sparse,
+    /// and that order can add a small entry to a much larger update: once
+    /// the currents of the inductors at a node are eliminated, the
+    /// capacitance there is added to their admittance `1 / (j w L)`, and
+    /// its digits below the rounding of the sum are gone. The factors are
+    /// then those of a matrix whose large entries are right to rounding
+    /// and whose small ones are not, which no pivot threshold sees, and at
+    /// a sharp resonance the solution depends on exactly those digits. A
+    /// solution refined once with the residual of the entries themselves
+    /// has the error of a matrix in which every entry is perturbed by its
+    /// own rounding only (R. D. Skeel, "Iterative refinement implies
+    /// numerical stability for Gaussian elimination", Math. Comp. 35, 1980;
+    /// M. Arioli, J. W. Demmel and I. S. Duff, "Solving sparse linear
+    /// systems with sparse backward error", SIAM J. Matrix Anal. Appl. 10,
+    /// 1989): what LAPACK's expert drivers and UMFPACK do after a solve.
+    pub fn refine<T: Num>(&self, pattern: &Pattern, a: &[T], v: &[T], b: &[T], x: &mut [T], transposed: bool) {
+        let mut r = b.to_vec();
+        subtract_product(pattern, a, x, &mut r, transposed);
+        if transposed {
+            self.solve_transposed(v, &mut r);
+        } else {
+            self.solve(v, &mut r);
+        }
+        for (x, d) in x.iter_mut().zip(r) {
+            *x += d;
+        }
+    }
+}
+
+/// `r -= A x` (`r -= A^T x` when `transposed`) with the entries `a` of the
+/// matrix by pattern slot: the residual of [`Lu::refine`].
+pub fn subtract_product<T: Num>(pattern: &Pattern, a: &[T], x: &[T], r: &mut [T], transposed: bool) {
+    for (a, &(i, j)) in a.iter().zip(&pattern.entries) {
+        let (i, j) = if transposed { (j as usize, i as usize) } else { (i as usize, j as usize) };
+        r[i] -= *a * x[j];
+    }
 }
 
 /// faer's sparse LU of a matrix with the same pattern: the columns ordered
@@ -645,11 +688,17 @@ pub struct Solver<T: Num> {
     /// time step only, and comparing the numbers costs far less than
     /// factorising them.
     pub reuse: bool,
+    /// Refine every solution once with the residual of the matrix as it was
+    /// stamped (see [`Lu::refine`]). The solver of the small-signal
+    /// equations sets this: a linear system that is solved once has nothing
+    /// after it that would correct the digits an elimination order lost,
+    /// where a Newton iteration ends on the residual of the circuit itself.
+    pub refine: bool,
     lu: Option<std::sync::Arc<Lu>>,
     factored: Vec<T>,
     /// faer's factorisation, and whether it is by supernodes.
     general: Option<(General<T>, bool)>,
-    /// The values of the last factorisation, kept for `reuse`.
+    /// The values of the last factorisation, kept for `reuse` and `refine`.
     last: Vec<T>,
     names: Vec<String>,
     /// Number of full analyses done (pivot searches, orderings).
@@ -694,7 +743,7 @@ impl Solver<f64> {
 impl<T: Num> Solver<T> {
     pub fn new(pattern: Pattern, names: Vec<String>) -> Solver<T> {
         let len = pattern.len();
-        Solver { pattern, values: vec![T::default(); len], method: Method::Auto, reuse: false, lu: None, factored: vec![], general: None, last: vec![], names, analyses: 0, factorisations: 0 }
+        Solver { pattern, values: vec![T::default(); len], method: Method::Auto, reuse: false, refine: false, lu: None, factored: vec![], general: None, last: vec![], names, analyses: 0, factorisations: 0 }
     }
     pub fn n(&self) -> usize {
         self.pattern.n
@@ -730,7 +779,7 @@ impl<T: Num> Solver<T> {
         self.last.clear();
         self.factor_values()?;
         self.factorisations += 1;
-        if self.reuse {
+        if self.reuse || self.refine {
             self.last.extend_from_slice(&self.values);
         }
         Ok(())
@@ -785,15 +834,30 @@ impl<T: Num> Solver<T> {
     }
     /// Solve with the last factorisation.
     pub fn solve(&self, rhs: &mut [T]) {
-        match (&self.general, &self.lu) {
-            (Some((g, _)), _) => g.solve(rhs, false),
-            (None, lu) => lu.as_ref().expect("factor before solve").solve(&self.factored, rhs),
-        }
+        self.solve_refined(rhs, false);
     }
     pub fn solve_transposed(&self, rhs: &mut [T]) {
-        match (&self.general, &self.lu) {
-            (Some((g, _)), _) => g.solve(rhs, true),
-            (None, lu) => lu.as_ref().expect("factor before solve").solve_transposed(&self.factored, rhs),
+        self.solve_refined(rhs, true);
+    }
+    fn substitute(&self, rhs: &mut [T], transposed: bool) {
+        match (&self.general, &self.lu, transposed) {
+            (Some((g, _)), _, _) => g.solve(rhs, transposed),
+            (None, lu, false) => lu.as_ref().expect("factor before solve").solve(&self.factored, rhs),
+            (None, lu, true) => lu.as_ref().expect("factor before solve").solve_transposed(&self.factored, rhs),
+        }
+    }
+    /// The solution, refined once when `refine` is set (whichever
+    /// factorisation is in use: the step is that of [`Lu::refine`]).
+    fn solve_refined(&self, rhs: &mut [T], transposed: bool) {
+        if !self.refine {
+            return self.substitute(rhs, transposed);
+        }
+        let mut r = rhs.to_vec();
+        self.substitute(rhs, transposed);
+        subtract_product(&self.pattern, &self.last, rhs, &mut r, transposed);
+        self.substitute(&mut r, transposed);
+        for (x, d) in rhs.iter_mut().zip(r) {
+            *x += d;
         }
     }
 }

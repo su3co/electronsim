@@ -90,6 +90,22 @@ included, as a program of index arrays and replays it on the new numbers.
 The program is plain data, so the same replay runs on the cores of the CPU
 for a batch and, one system per thread, on a GPU (below).
 
+The small-signal equations (frequency sweeps, noise, S-parameters, poles
+and zeros, transfer functions) are solved once, with nothing after them
+that would correct a solution, so each of their solutions is refined once:
+the residual of the matrix as it was stamped is solved with the same
+factors and added. The step answers a loss that no pivot rule sees. An
+elimination ordered for sparsity removes the current of an inductor first,
+which adds its admittance `1/(j w L)` to the capacitance at its nodes; where
+that admittance is 10^4 to 10^6 times the larger, as in a ladder below its
+cut-off, the capacitance keeps its leading digits only, and at a resonance
+of quality factor Q the response depends on it Q times over. A ladder of
+1000 sections at Q = 10^4 came out with seven digits; refined, the sweep
+holds the closed form to 1e-11, the accuracy of an elimination that keeps
+the inductor currents to the end. The refinement is one more substitution
+and one product with the matrix per solution (Skeel 1980; Arioli, Demmel and
+Duff 1989; what LAPACK's expert drivers and UMFPACK do).
+
 On a mesh the fill-in of the elimination forms dense blocks and the program
 grows with the cube of their size. Such a matrix goes to faer's sparse LU,
 which orders the columns for little fill-in and factorises the dense blocks
@@ -142,7 +158,8 @@ The small-signal equations of lumped elements depend on the frequency as
 of systems with one pattern, and `device="vulkan:0"` (in `Circuit.ac`, in
 `Circuit.monte_carlo` with `analysis="ac"`, `--device` on the command line)
 gives them to a GPU: one thread per system fills its matrix, replays the
-recorded factorisation and solves. `electronsim.devices()` lists the GPUs;
+recorded factorisation, solves and refines the solution once, as the CPU
+does. `electronsim.devices()` lists the GPUs;
 one needs double precision, which the Vulkan drivers of NVIDIA, AMD and
 Intel GPUs have and Metal has not (an Apple GPU is listed with that note and
 not used). A system whose recorded pivots do not hold comes back marked and

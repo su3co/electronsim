@@ -71,7 +71,8 @@ pub trait Device: Send + Sync {
     /// recorded program `lu` (of `pattern`) and return, per sample and
     /// frequency, the unknowns `select` of the solution; `None` for a
     /// system whose recorded pivots do not hold (the caller solves it with
-    /// a pivot search of its own).
+    /// a pivot search of its own). Every solution is refined once with the
+    /// residual of its matrix ([`Lu::refine`]).
     fn solve(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<Vec<Vec<Option<Vec<Complex64>>>>>;
 }
 
@@ -89,6 +90,7 @@ impl Device for Cpu {
             .par_iter()
             .map(|s| {
                 let mut v = vec![Complex64::new(0.0, 0.0); lu.nslots];
+                let mut a = Vec::with_capacity(s.g.len());
                 omegas
                     .iter()
                     .map(|w| {
@@ -99,6 +101,10 @@ impl Device for Cpu {
                         lu.factor(&mut v).ok()?;
                         let mut x = s.b.clone();
                         lu.solve(&v, &mut x);
+                        // refined once with the residual of the matrix itself, as every device does
+                        a.clear();
+                        a.extend(s.g.iter().zip(&s.c).map(|(g, c)| Complex64::new(*g, w * c)));
+                        lu.refine(pattern, &a, &v, &s.b, &mut x, false);
                         Some(select.iter().map(|i| x[*i]).collect())
                     })
                     .collect()
@@ -129,9 +135,11 @@ pub fn solve(dev: &dyn Device, lu: &Lu, pattern: &Pattern, samples: &[SmallSigna
             done.push(match x {
                 Some(x) => x,
                 None => {
-                    let (own, v) = Lu::analyze(pattern, &s.values(*w), &|i| format!("unknown {i}"))?;
+                    let a = s.values(*w);
+                    let (own, v) = Lu::analyze(pattern, &a, &|i| format!("unknown {i}"))?;
                     let mut x = s.b.clone();
                     own.solve(&v, &mut x);
+                    own.refine(pattern, &a, &v, &s.b, &mut x, false);
                     select.iter().map(|i| x[*i]).collect()
                 }
             });
@@ -173,6 +181,81 @@ mod tests {
             let finished = solve(&Cpu, &lu, &pattern, std::slice::from_ref(&odd), &omegas[..1], &select);
             // either the changed matrix is singular (an error) or the search finds other pivots
             assert!(direct[0][0].is_none() && finished.map(|f| f[0][0].iter().all(|v| v.re.is_finite())).unwrap_or(true));
+        }
+    }
+
+    /// An LC ladder of `n` equal sections (1 uH in series, 1 pF to ground, a
+    /// resistor across every inductor for a quality factor `q` at the first
+    /// resonance), driven by 1 V and open at the far end: the netlist, the
+    /// frequency of the first resonance and the resistor.
+    fn ladder(n: usize, q: f64) -> (String, f64, f64) {
+        let (l, c) = (1e-6f64, 1e-12f64);
+        let f1 = (std::f64::consts::PI / (2.0 * (2 * n + 1) as f64)).sin() / (std::f64::consts::PI * (l * c).sqrt());
+        let rp = q * 2.0 * std::f64::consts::PI * f1 * l;
+        let mut net = String::from("ladder\nV1 n0 0 dc 0 ac 1\n");
+        for k in 1..=n {
+            net += &format!("R{k} n{} n{k} {rp:e}\nL{k} n{} n{k} 1e-6\nC{k} n{k} 0 1e-12\n", k - 1, k - 1);
+        }
+        (net, f1, rp)
+    }
+
+    /// The node voltages of that ladder in closed form. With the series
+    /// impedance `Z` and the shunt admittance `Y` of a section, Kirchhoff's
+    /// law at node k is `V(k-1) - (2 + Z Y) V(k) + V(k+1) = 0`, and at the
+    /// open end `V(n-1) = (1 + Z Y) V(n)`: with `2 cosh g = 2 + Z Y`,
+    /// `V(k) = cosh(g (n - k + 1/2)) / cosh(g (n + 1/2))`. `g` is small, so
+    /// it is taken as `ln(1 + u)`, `u = e^g - 1 = Z Y / 2 + sqrt(Z Y (1 + Z Y / 4))`.
+    /// (Evaluated in double precision this is within 3e-12 of the exact
+    /// rational solution of the equations at these sizes.)
+    fn ladder_voltages(n: usize, rp: f64, w: f64) -> Vec<Complex64> {
+        let z = 1.0 / (Complex64::new(1.0 / rp, 0.0) + 1.0 / Complex64::new(0.0, w * 1e-6));
+        let zy = z * Complex64::new(0.0, w * 1e-12);
+        let u = zy / 2.0 + (zy * (1.0 + zy / 4.0)).sqrt();
+        let g = Complex64::new(0.5 * (u.norm_sqr() + 2.0 * u.re).ln_1p(), u.im.atan2(1.0 + u.re));
+        let end = (g * (n as f64 + 0.5)).cosh();
+        (0..=n).map(|k| (g * ((n - k) as f64 + 0.5)).cosh() / end).collect()
+    }
+
+    /// At a sharp resonance the response depends on the capacitances to
+    /// within the rounding of each (a quality factor of 1e4 leaves twelve
+    /// digits), and the elimination order of the program adds each to the
+    /// admittance of the inductors at its node, ten thousand to a million
+    /// times larger: without the refinement of the solutions a thousand
+    /// sections come out with seven digits. With it the sweep, the batch
+    /// and the adjoint solution hold the closed form to 1e-10 (LAPACK's
+    /// dense LU of these equations, voltages ordered first, gives 1e-11).
+    #[test]
+    fn a_sweep_over_a_sharp_resonance_keeps_its_digits() {
+        for (n, q) in [(100, 1e4), (1000, 1e4), (300, 1e5)] {
+            let (net, f1, rp) = ladder(n, q);
+            let mut e = Engine::new(parse(&net).unwrap()).unwrap();
+            let nodes: Vec<usize> = (0..=n).map(|k| e.unknown(&format!("v(n{k})")).unwrap()).collect();
+            let worst = |x: &[Complex64], exact: &[Complex64]| nodes.iter().zip(exact).fold(0.0f64, |m, (i, v)| m.max((x[*i] - v).norm() / v.norm()));
+            // the sweep on the CPU, frequency by frequency
+            let ac = e.ac(SweepKind::Lin, 11, f1 * (1.0 - 5.0 / q), f1 * (1.0 + 5.0 / q)).unwrap();
+            let omegas: Vec<f64> = ac.freqs.iter().map(|f| 2.0 * std::f64::consts::PI * f).collect();
+            let exact: Vec<Vec<Complex64>> = omegas.iter().map(|w| ladder_voltages(n, rp, *w)).collect();
+            let sweep = ac.x.iter().zip(&exact).fold(0.0f64, |m, (x, v)| m.max(worst(x, v)));
+            // the same as a batch, replaying the program recorded at the middle frequency
+            let op = e.op().unwrap();
+            let ss = e.small_signal(&op.x).unwrap();
+            let pattern = e.solver.pattern.clone();
+            let (lu, _) = Lu::analyze(&pattern, &ss.values(omegas[5]), &|i| format!("x{i}")).unwrap();
+            let all: Vec<usize> = (0..e.n).collect();
+            let got = solve(&Cpu, &lu, &pattern, std::slice::from_ref(&ss), &omegas, &all).unwrap();
+            let batch = got[0].iter().zip(&exact).fold(0.0f64, |m, (x, v)| m.max(worst(x, v)));
+            // the adjoint (what a noise analysis solves): with a unit at the far end on the right of
+            // the transposed equations, the solution's entry at the row of the source is the transfer
+            // from the source to the far end
+            let mut solver = e.complex_solver_for_batch();
+            let b = e.load_ac(&op.x, omegas[5], &mut solver);
+            solver.factor().unwrap();
+            let mut y = vec![Complex64::new(0.0, 0.0); e.n];
+            y[nodes[n]] = Complex64::new(1.0, 0.0);
+            solver.solve_transposed(&mut y);
+            let transfer: Complex64 = y.iter().zip(&b).map(|(y, b)| y * b).sum();
+            let adjoint = (transfer - exact[5][n]).norm() / exact[5][n].norm();
+            assert!(sweep < 1e-10 && batch < 1e-10 && adjoint < 1e-10, "{n} sections, Q = {q:e}: sweep {sweep:.1e}, batch {batch:.1e}, adjoint {adjoint:.1e}");
         }
     }
 

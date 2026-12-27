@@ -4,7 +4,8 @@
 //! ([`electronsim_core::batch`]): a sweep over frequencies, and a Monte
 //! Carlo batch of sweeps, is a set of systems `(G_s + j w_k C_s) x = b_s`
 //! with one sparsity pattern, and one GPU thread per system replays the
-//! recorded factorisation on it (`kernels.wgsl`). The kernel runs through
+//! recorded factorisation on it and refines its solution once
+//! (`kernels.wgsl`). The kernel runs through
 //! wgpu on Vulkan (AMD through RADV, NVIDIA, Intel; device strings
 //! `vulkan:N`). It needs double precision, which Metal does not have: an
 //! Apple GPU is listed and refused with that reason.
@@ -321,10 +322,14 @@ impl Gpu {
     }
 }
 
-/// The program as the kernel reads it: twelve offsets, then the arrays.
-fn pack(lu: &Lu) -> Vec<u32> {
-    let arrays: [&[u32]; 11] = [&lu.prow, &lu.pcol, &lu.pslot, &lu.lstart, &lu.lslot, &lu.lrow, &lu.ustart, &lu.uslot, &lu.ucol, &lu.tstart, &lu.tslot];
-    let mut out = vec![0u32; 12];
+/// The program as the kernel reads it: fourteen offsets, then the arrays
+/// (those of the factorisation, then the row and the column of every
+/// matrix entry, for the residual of the refinement).
+fn pack(lu: &Lu, pattern: &Pattern) -> Vec<u32> {
+    let rows: Vec<u32> = pattern.entries.iter().map(|e| e.0).collect();
+    let cols: Vec<u32> = pattern.entries.iter().map(|e| e.1).collect();
+    let arrays: [&[u32]; 13] = [&lu.prow, &lu.pcol, &lu.pslot, &lu.lstart, &lu.lslot, &lu.lrow, &lu.ustart, &lu.uslot, &lu.ucol, &lu.tstart, &lu.tslot, &rows, &cols];
+    let mut out = vec![0u32; 14];
     for (i, a) in arrays.iter().enumerate() {
         out[i] = out.len() as u32;
         out.extend_from_slice(a);
@@ -348,7 +353,7 @@ impl Device for Gpu {
         if systems == 0 || nsel == 0 {
             return Ok(samples.iter().map(|_| omegas.iter().map(|_| Some(vec![])).collect()).collect());
         }
-        let program = pack(lu);
+        let program = pack(lu, pattern);
         if program.len() as u64 * 4 > self.info.max_buffer || systems > u32::MAX as usize {
             bail!("the factorisation ({} updates) or the batch ({systems} systems) is more than {} holds", lu.tslot.len(), self.info.name);
         }
@@ -362,8 +367,8 @@ impl Device for Gpu {
         }
         let select: Vec<u32> = select.iter().map(|i| *i as u32).collect();
         // what one system costs: operations, and bytes of work space
-        let ops = (2 * lu.tslot.len() + 4 * nslots + 8 * n) as f64;
-        let per_work = ((nslots + 2 * n) * 16) as u64;
+        let ops = (2 * lu.tslot.len() + 6 * nslots + 2 * nnz + 16 * n) as f64;
+        let per_work = ((nslots + 3 * n) * 16) as u64;
         let hold = (WORK_BYTES.min(self.info.max_buffer) / per_work).min(self.info.max_buffer / (nsel as u64 * 16)).max(1) as usize;
         if per_work > self.info.max_buffer {
             bail!("one system of {nslots} slots is more than {} holds", self.info.name);

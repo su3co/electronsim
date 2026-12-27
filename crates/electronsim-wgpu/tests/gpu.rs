@@ -10,6 +10,7 @@ use electronsim_core::engine::Engine;
 use electronsim_core::parse::parse;
 use electronsim_core::sparse::Lu;
 use electronsim_wgpu::{Api, Gpu};
+use num_complex::Complex64;
 
 fn gpu() -> Option<Gpu> {
     let named = match std::env::var("ELECTRONSIM_WGPU_DEVICE") {
@@ -69,6 +70,64 @@ fn a_sweep_on_the_gpu_equals_the_cpu() {
     }
     eprintln!("{} frequencies of {} unknowns: the GPU differs from the CPU sweep by {worst:.1e}", omegas.len(), e.n);
     assert!(worst < 1e-9, "{worst}");
+}
+
+/// An LC ladder of `n` equal sections (1 uH in series, 1 pF to ground, a
+/// resistor across every inductor for a quality factor `q` at the first
+/// resonance), driven by 1 V and open at the far end: the netlist, the
+/// frequency of the first resonance and the resistor.
+fn ladder(n: usize, q: f64) -> (String, f64, f64) {
+    let (l, c) = (1e-6f64, 1e-12f64);
+    let f1 = (std::f64::consts::PI / (2.0 * (2 * n + 1) as f64)).sin() / (std::f64::consts::PI * (l * c).sqrt());
+    let rp = q * 2.0 * std::f64::consts::PI * f1 * l;
+    let mut net = String::from("ladder\nV1 n0 0 dc 0 ac 1\n");
+    for k in 1..=n {
+        net += &format!("R{k} n{} n{k} {rp:e}\nL{k} n{} n{k} 1e-6\nC{k} n{k} 0 1e-12\n", k - 1, k - 1);
+    }
+    (net, f1, rp)
+}
+
+/// Its node voltages in closed form: with the series impedance `Z` and the
+/// shunt admittance `Y` of a section and `2 cosh g = 2 + Z Y`,
+/// `V(k) = cosh(g (n - k + 1/2)) / cosh(g (n + 1/2))`; `g` is small and is
+/// taken as `ln(1 + u)`, `u = Z Y / 2 + sqrt(Z Y (1 + Z Y / 4))`.
+fn ladder_voltages(n: usize, rp: f64, w: f64) -> Vec<Complex64> {
+    let z = 1.0 / (Complex64::new(1.0 / rp, 0.0) + 1.0 / Complex64::new(0.0, w * 1e-6));
+    let zy = z * Complex64::new(0.0, w * 1e-12);
+    let u = zy / 2.0 + (zy * (1.0 + zy / 4.0)).sqrt();
+    let g = Complex64::new(0.5 * (u.norm_sqr() + 2.0 * u.re).ln_1p(), u.im.atan2(1.0 + u.re));
+    let end = (g * (n as f64 + 0.5)).cosh();
+    (0..=n).map(|k| (g * ((n - k) as f64 + 0.5)).cosh() / end).collect()
+}
+
+/// A sweep over a sharp resonance: the device refines every solution once,
+/// as the CPU does, so both hold the closed form (to 1e-10: a quality
+/// factor of 1e4 leaves twelve digits) and each other. Without the
+/// refinement the elimination order leaves nine digits of a hundred
+/// sections and seven of a thousand, on either.
+#[test]
+fn a_sweep_over_a_sharp_resonance_keeps_its_digits_on_the_gpu() {
+    let Some(dev) = gpu() else { return };
+    for (n, q) in [(100, 1e4), (1000, 1e4)] {
+        let (net, f1, rp) = ladder(n, q);
+        let (e, ss) = equations(&net);
+        let omegas: Vec<f64> = (0..11).map(|k| 2.0 * std::f64::consts::PI * f1 * (1.0 + (k as f64 - 5.0) / q)).collect();
+        let pattern = e.solver.pattern.clone();
+        let (lu, _) = Lu::analyze(&pattern, &ss.values(omegas[5]), &|i| format!("x{i}")).unwrap();
+        let nodes: Vec<usize> = (0..=n).map(|k| e.unknown(&format!("v(n{k})")).unwrap()).collect();
+        let got = dev.solve(&lu, &pattern, std::slice::from_ref(&ss), &omegas, &nodes).unwrap();
+        let cpu = Cpu.solve(&lu, &pattern, std::slice::from_ref(&ss), &omegas, &nodes).unwrap();
+        let (mut exact, mut between) = (0.0f64, 0.0f64);
+        for (k, w) in omegas.iter().enumerate() {
+            let (x, c) = (got[0][k].as_ref().expect("the recorded pivots hold"), cpu[0][k].as_ref().unwrap());
+            for ((x, c), v) in x.iter().zip(c).zip(ladder_voltages(n, rp, *w)) {
+                exact = exact.max((x - v).norm() / v.norm());
+                between = between.max((x - c).norm() / v.norm());
+            }
+        }
+        eprintln!("ladder of {n} sections, Q = {q:e}: the GPU is {exact:.1e} from the closed form and {between:.1e} from the CPU");
+        assert!(exact < 1e-10 && between < 1e-10, "{n} sections: {exact:.1e} from the closed form, {between:.1e} from the CPU");
+    }
 }
 
 #[test]

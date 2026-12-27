@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Small-signal analyses (frequency sweeps, noise, S-parameters, poles and zeros, transfer functions, and the batches of sweeps on the CPU and on a GPU) refine every solution once with the residual of the matrix as it was stamped. The elimination order of the recorded factorisation removes inductor currents first, which adds each node's capacitance to an admittance up to a million times larger: at a sharp resonance the low digits lost there showed in the result. An LC ladder of 1000 sections with a quality factor of 1e4 held seven digits over its first resonance and now holds eleven; a GPU and the CPU, which differed by 1e-9 there, agree to 1e-11. Results away from such resonances change in their last digits. A sweep costs one more substitution per frequency.
+
 - A Monte Carlo sample that lacks a signal of the nominal circuit (an `.if` on a statistical parameter removed its node) keeps its other signals, holds NaN for the missing one and is listed in `batch.failed` with the name of that signal. The run used to end in a panic.
 
 - The pixel converter's range, an ideal gain ahead of it and its zero-signal code are settings of the pixel card and of `camera_record`. The range can be set from the simulated full-well signal with a stated margin. The camera record now includes the zero-signal code as `pedestal`. The defaults give the earlier numbers.
