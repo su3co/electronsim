@@ -44,7 +44,7 @@ impl VolumeDevice {
         let basis=(rows as u64).checked_mul(33*8).context("Arnoldi basis exceeds addressable storage")?.next_multiple_of(16);
         let features=wgpu::Features::SHADER_F64 | wgpu::Features::IMMEDIATES;
         let mut reason="no eligible discrete double-precision Vulkan adapter for this grid".to_string();
-        for (index,a) in super::adapters(Api::Vulkan).iter().enumerate() {
+        for (index,a) in super::adapters(Api::Vulkan)?.iter().enumerate() {
             if a.get_info().device_type!=wgpu::DeviceType::DiscreteGpu || !a.features().contains(features) {continue;}
             let limits=a.limits();
             let binding=limits.max_buffer_size.min(limits.max_storage_buffer_binding_size);
@@ -68,8 +68,7 @@ impl VolumeDevice {
 
     /// Share one allowance between all live matrices of an automatic run.
     pub fn automatic_budget(&self) -> Arc<VolumeBudget> {
-        let adapter=&super::adapters(self.gpu.info.api)[self.gpu.info.index];
-        let bytes=budget::available(adapter).unwrap_or(self.gpu.info.max_buffer.min(256<<20));
+        let bytes=super::adapters(self.gpu.info.api).ok().and_then(|a|budget::available(&a[self.gpu.info.index])).unwrap_or(self.gpu.info.max_buffer.min(256<<20));
         VolumeBudget::new(bytes,self.gpu.info.max_buffer)
     }
 

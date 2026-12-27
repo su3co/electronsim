@@ -8,9 +8,8 @@ use std::sync::{Arc, Mutex};
 /// A process forked from it (Python's multiprocessing does that on Linux)
 /// inherits the memory but not the right to the handles: a driver's queues
 /// are then written by two processes, and releasing a handle in one takes it
-/// from the other. The child therefore finds nothing here, opens what it
-/// needs itself, and the inherited handles are left as they are, neither
-/// used nor released.
+/// from the other. The child therefore finds nothing here, and the inherited
+/// handles are left as they are, neither used nor released.
 pub struct Kept<T>(Mutex<State<T>>);
 
 struct State<T> {
@@ -30,7 +29,7 @@ impl<T> Kept<T> {
     }
 
     /// Whether a process that this one was forked from had kept something
-    /// here: a driver that does not work after a fork is then not asked.
+    /// here. A driver that it had used is then not asked (see [`forked`]).
     pub fn inherited(&self) -> bool {
         self.of(std::process::id(), |state| state.inherited)
     }
@@ -51,6 +50,14 @@ impl<T> Default for Kept<T> {
     fn default() -> Self {
         Kept::new()
     }
+}
+
+/// Why a process forked from one that has used a GPU through `interface` is
+/// refused it. It has a copy of the memory of the driver, with its locks as
+/// they were, and none of its threads: NVIDIA's Vulkan driver waited there
+/// for ever, CUDA answers with an error or ends the process, Metal ends it.
+pub fn forked(interface: &str) -> String {
+    format!("{interface} does not work in a process forked from one that has used it: start the process afresh (Python: multiprocessing.get_context(\"spawn\"))")
 }
 
 /// Run `f` with its parallel loops on threads of this process, as many as

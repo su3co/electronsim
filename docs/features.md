@@ -197,10 +197,12 @@ sequence of short sweeps would otherwise pay each time. An idle process
 therefore holds a few hundred megabytes of the GPU's memory until it exits
 or calls `electronsim.release_gpus()`. Batches of several threads on one GPU
 run one after another. A GPU that has reported an error is opened afresh for
-the next call. A process forked from one that has used the GPU opens it for
-itself through Vulkan; CUDA and Metal do not work in such a process and are
-refused there, so with Python's `multiprocessing` start the workers with
-`spawn`.
+the next call.
+
+No GPU interface works in a process forked from one that has used it: the
+copy has the memory of the driver but not its threads. The GPU is refused
+there with that reason. With Python's `multiprocessing`, start the workers
+with `spawn`.
 
 The CUDA kernels are committed as PTX (`crates/electronsim-cuda/ptx`), so a
 build needs no kernel compiler. `scripts/build_kernels.sh` rebuilds them
