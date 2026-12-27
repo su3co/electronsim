@@ -47,7 +47,7 @@ except its bipolar transistors, which are VBIC models.
 
 | Capability | electronsim |
 |---|---|
-| Operating point with gmin and source stepping | yes |
+| Operating point with gmin stepping (nodes, then devices), source stepping and a pseudo-transient, each with steps that follow the iterations | yes |
 | DC sweep, one or two sources | yes |
 | AC | yes |
 | Transient, trapezoidal, adaptive | yes |

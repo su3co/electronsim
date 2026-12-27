@@ -289,12 +289,18 @@ class Circuit:
         return c
 
     def _run(self, request, seed=None, device=None):
-        tables, _ = _core.simulate(self.netlist, json.dumps([request]), self.params, seed, self.base_dir, self.osdi, device)
+        tables, warnings = _core.simulate(self.netlist, json.dumps([request]), self.params, seed, self.base_dir, self.osdi, device)
+        self._note(warnings)
         return _result(tables[0])
+
+    def _note(self, warnings):
+        # what an analysis found worth telling joins the warnings of the netlist
+        self.warnings.extend(w for w in warnings if w not in self.warnings)
 
     def run(self):
         """Run the analyses written in the netlist (`.op`, `.tran`, ...)."""
-        tables, _ = _core.simulate(self.netlist, "[]", self.params, None, self.base_dir, self.osdi)
+        tables, warnings = _core.simulate(self.netlist, "[]", self.params, None, self.base_dir, self.osdi)
+        self._note(warnings)
         return [_result(t) for t in tables]
 
     def op(self, seed=None):

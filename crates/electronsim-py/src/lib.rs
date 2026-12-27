@@ -67,7 +67,8 @@ fn table_to_py<'py>(py: Python<'py>, t: Table) -> PyResult<Bound<'py, PyDict>> {
 }
 
 /// Run a netlist: its own analyses, or those of `requests` (JSON list).
-/// Returns the tables (dicts) and the warnings of the parser.
+/// Returns the tables (dicts) and the warnings of the parser and of the
+/// analyses.
 #[pyfunction]
 #[pyo3(signature = (netlist, requests_json="[]", params=HashMap::new(), seed=None, base_dir=None, osdi=vec![], device=None))]
 #[allow(clippy::too_many_arguments)]

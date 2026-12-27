@@ -141,15 +141,16 @@ not UTF-8 are read as Latin-1.
 | `.if (expression)`, `.elseif (expression)`, `.else`, `.endif` | lines kept or left out by the value of parameters, also inside a subcircuit (where the parameters of the instance decide) |
 | `.osdi file` | load a library of compact models compiled from Verilog-A ([compact models](compact-models.md)) |
 | `.global node ...` | nodes shared by all subcircuits |
-| `.temp celsius`, `.options key=value ...` | temperature; `gmin reltol abstol vntol trtol itl1 itl4 tnom`, and `solver` |
-| `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient; first guess of the operating point |
+| `.temp celsius`, `.options key=value ...` | temperature; `gmin reltol abstol vntol trtol itl1 itl2 itl4 gminsteps srcsteps tnom`, and `solver` |
+| `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient (held in its operating point, or with `uic` its starting voltages); nodes held in a first pass of the operating point, to choose among several |
 | `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf`, `.pz`, `.sp` | [analyses](analyses.md) |
 | `.print`, `.plot`, `.save`, `.probe` | accepted; every signal is kept |
 | `.end` | end of the netlist |
 
 Lines that electronsim does not act on (`.measure`, `.four`, `.step`,
 `.control` blocks besides their `pre_osdi` lines) are skipped with a
-warning: `ckt.warnings` lists them.
+warning: `ckt.warnings` lists them, and after a run what the analyses had
+to say of their solutions ([operating point](analyses.md#operating-point)).
 
 `.options solver=` names the factorisation of the circuit matrix: `auto`
 (the default) records the pivoting once and replays it, and gives a matrix

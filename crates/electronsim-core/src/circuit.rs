@@ -609,6 +609,19 @@ pub struct Options {
     pub trtol: f64,
     /// Newton iterations of a DC solution.
     pub itl1: usize,
+    /// Newton iterations of a point of a DC sweep that starts from the one
+    /// before, and of a step of gmin stepping, source stepping and the
+    /// pseudo-transient.
+    #[serde(default = "itl2")]
+    pub itl2: usize,
+    /// Gmin stepping: 0 none, 1 (default) with steps that follow the
+    /// iterations, more than 1 that many decades (SPICE3).
+    #[serde(default = "adaptive")]
+    pub gminsteps: usize,
+    /// Source stepping: 0 none, 1 (default) with steps that follow the
+    /// iterations, more than 1 that many equal steps (SPICE3).
+    #[serde(default = "adaptive")]
+    pub srcsteps: usize,
     /// Newton iterations of a transient step.
     pub itl4: usize,
     /// `trap` (default) or `gear` (second order backward differences).
@@ -620,9 +633,17 @@ pub struct Options {
     pub solver: crate::sparse::Method,
 }
 
+fn itl2() -> usize {
+    50
+}
+
+fn adaptive() -> usize {
+    1
+}
+
 impl Default for Options {
     fn default() -> Self {
-        Options { temp: 27.0, tnom: 27.0, gmin: 1e-12, reltol: 1e-3, abstol: 1e-12, vntol: 1e-6, chgtol: 1e-14, trtol: 7.0, itl1: 100, itl4: 10, method: "trap".into(), solver: Default::default() }
+        Options { temp: 27.0, tnom: 27.0, gmin: 1e-12, reltol: 1e-3, abstol: 1e-12, vntol: 1e-6, chgtol: 1e-14, trtol: 7.0, itl1: 100, itl2: itl2(), gminsteps: 1, srcsteps: 1, itl4: 10, method: "trap".into(), solver: Default::default() }
     }
 }
 

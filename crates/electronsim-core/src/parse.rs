@@ -1589,6 +1589,9 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                     "chgtol" => o.chgtol = x,
                     "trtol" => o.trtol = x,
                     "itl1" => o.itl1 = x as usize,
+                    "itl2" => o.itl2 = x as usize,
+                    "gminsteps" => o.gminsteps = x as usize,
+                    "srcsteps" => o.srcsteps = x as usize,
                     "itl4" => o.itl4 = x as usize,
                     "method" => o.method = v.clone(),
                     "solver" => {

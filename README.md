@@ -56,7 +56,7 @@ interface-trap charge, quasi-static gate C-V and inversion subbands ([device sim
   effect, channel-length modulation, Meyer gate capacitances, junction
   capacitances), voltage-controlled switch, coupled inductors, the four
   controlled sources.
-- **Analyses:** `.op` (with gmin and source stepping), `.dc` (one or two
+- **Analyses:** `.op` (with gmin stepping, source stepping and a pseudo-transient), `.dc` (one or two
   sources), `.ac`, `.tran` (trapezoidal, adaptive step, breakpoints), `.noise`
   (per-device contributions), `.tf`, `.pz` (poles and zeros of a transfer
   function), and `.sp`: the S-parameters between the RF ports of a circuit,

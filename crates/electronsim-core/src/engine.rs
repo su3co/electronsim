@@ -96,7 +96,10 @@ enum Elem {
     Bjt { op: BjtOp, br: Vec<Branch>, res: Vec<([usize; 4], f64)>, vbe: f64, vbc: f64, cs: Option<Branch> },
     Cryo(Box<CryoElem>),
     Mos { op: MosOp, br: Vec<Branch>, meyer: Vec<Meyer>, res: Vec<([usize; 4], f64)>, vgs: f64, vds: f64, vbs: f64, ev: MosEval },
-    Switch { br: Branch, model: SwitchModel, on: bool },
+    /// `on` is the state at the last accepted point; `now` the state of the
+    /// last load (the two differ while an iteration is under way) and `vc`
+    /// the control voltage the last load evaluated the switch at.
+    Switch { br: Branch, model: SwitchModel, on: bool, now: bool, vc: f64 },
     /// A formula source. `br` holds the terminals and, as its controls, the
     /// variables of the formula. `vs` is set for a voltage: the branch
     /// unknown, the slots of the source and those of the formula's
@@ -149,6 +152,10 @@ struct OsdiElem {
     slots: Vec<usize>,
     /// Local index and charge state of each unknown that carries a charge.
     charge: Vec<(usize, usize)>,
+    /// Local indices of the device's voltages (its terminals and its
+    /// internal nodes), and how many of them are terminals.
+    volts: Vec<usize>,
+    terminals: usize,
     state: std::cell::RefCell<OsdiState>,
 }
 
@@ -163,6 +170,14 @@ struct OsdiState {
     small_at: Option<Vec<f64>>,
     /// What the model's evaluation returned (limiting, a stop it asks for).
     ret: u32,
+    /// The model limits its own voltages (`$limit`): seen on a first
+    /// iteration, where every limiting function reports.
+    own_limits: bool,
+    /// `inst.x` holds the voltages of an evaluation of this solve.
+    evaluated: bool,
+    /// Work space: the voltages of the last evaluation, the current into
+    /// each local unknown.
+    work: Vec<f64>,
 }
 
 #[derive(Debug)]
@@ -184,6 +199,42 @@ const PARALLEL_MODELS: usize = 48;
 /// wait for one another.
 const MODEL_THREADS: usize = 8;
 const MODELS_PER_THREAD: usize = 24;
+
+/// The conductance (siemens) that holds a node at the voltage of its
+/// `.nodeset` or `.ic` while an operating point is searched: the value
+/// SPICE uses.
+const HOLD: f64 = 1e10;
+
+/// The part of the size of an equation's terms that rounding can leave as
+/// its residual: three digits above the precision of the arithmetic.
+const ROUNDING: f64 = 1e-13;
+
+/// The loads after which the device limiters are taken to have reached a
+/// solution the iteration returns to.
+const SETTLE: usize = 20;
+
+/// The most corrections iterative refinement makes to one solution (LAPACK's
+/// `ITMAX`).
+const REFINEMENTS: usize = 5;
+
+/// The longest step (volts) a compiled model without limiting of its own
+/// takes between two evaluations of a DC solution, or half the largest
+/// voltage across it so far when that is more. SPICE keeps a Newton step
+/// from carrying a transistor far past the region its linearisation
+/// describes: `fetlim` lets a gate that turns on reach half a volt above
+/// threshold, `pnjlim` lets a junction move freely up to its critical
+/// voltage. A model compiled from Verilog-A asks for this with `$limit`;
+/// most transistor models (BSIM4, BSIM-CMG, PSP) do not, and their first
+/// iterations then land volts outside the supplies, from where the
+/// iteration can settle on a solution of the equations that no circuit
+/// reaches. The step is measured on the device's own voltages: what all its
+/// terminals share (a stack that rises together) is not counted, and every
+/// voltage is shortened by the same factor, so the device is evaluated on
+/// the line between its last point and the one the iteration asks for. As
+/// with SPICE's limiting the equations are linearised at the voltages the
+/// device was evaluated at, another iteration follows, and no solution is
+/// accepted while a step is shortened.
+const MODEL_STEP: f64 = 0.5;
 
 /// The threads that evaluate compiled models: a pool of their own, so that
 /// their number does not follow the machine's. `ELECTRONSIM_THREADS` sets
@@ -209,9 +260,35 @@ impl OsdiElem {
         use osdi::abi::*;
         let st = self.state.get_mut();
         st.small_at = None;
+        // A model without limiting of its own, in a DC solution: the step of its voltages since its last
+        // evaluation is shortened when it is long (see `MODEL_STEP`).
+        let damped = ld.dc && !ld.init && st.evaluated && !st.own_limits && !self.volts.is_empty();
+        if damped {
+            st.work.copy_from_slice(&st.inst.x);
+        }
         for (l, g) in self.glob.iter().enumerate() {
             st.inst.x[l] = if *g < 0 { 0.0 } else { x[*g as usize] };
         }
+        let mut shortened = false;
+        if damped {
+            // the change of each voltage, the part of it all of them share, and the largest voltage across the device so far
+            let (mut lo, mut hi, mut vlo, mut vhi) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+            for &l in &self.volts {
+                let d = st.inst.x[l] - st.work[l];
+                (lo, hi) = (lo.min(d), hi.max(d));
+                (vlo, vhi) = (vlo.min(st.work[l]), vhi.max(st.work[l]));
+            }
+            let (shared, change) = (0.5 * (hi + lo), 0.5 * (hi - lo));
+            let allowed = MODEL_STEP.max(0.5 * (vhi - vlo));
+            if change > allowed {
+                let part = allowed / change;
+                for &l in &self.volts {
+                    st.inst.x[l] = st.work[l] + shared + part * (st.inst.x[l] - st.work[l] - shared);
+                }
+                shortened = true;
+            }
+        }
+        st.evaluated = true;
         if ld.noise_corrector {
             for probe in &mut st.probes {
                 probe.displacement=st.inst.x[probe.local]-probe.bias;
@@ -229,6 +306,12 @@ impl OsdiElem {
             flags |= ANALYSIS_TRAN | CALC_REACT_RESIDUAL | CALC_REACT_JACOBIAN | CALC_REACT_LIM_RHS;
         }
         st.ret = st.inst.eval(flags, ld.time, ld.gmin, ld.src_scale);
+        if ld.init {
+            st.own_limits = st.ret & EVAL_RET_FLAG_LIM != 0;
+        }
+        if shortened {
+            st.ret |= EVAL_RET_FLAG_LIM;
+        }
         if ld.dc {
             st.inst.load_dc();
             if ld.tran_op {
@@ -454,6 +537,33 @@ pub struct Engine {
     diag: Vec<usize>,
     /// A device limited its voltages in the last load.
     pub noncon: bool,
+    /// The reference of the residual test, from the last load: for a node,
+    /// the largest current an element puts into it; for a branch equation,
+    /// its largest voltage.
+    flow: Vec<f64>,
+    /// Residual and size of the terms of each equation (work space of the
+    /// residual test).
+    residual: Vec<f64>,
+    terms: Vec<f64>,
+    /// Nodes held at a voltage through a large conductance in DC loads:
+    /// `.nodeset` during the first pass of an operating point, `.ic` in the
+    /// operating point a transient starts from (unknown and volts).
+    pub(crate) held: Vec<(usize, f64)>,
+    /// The solution `gshunt` ties every node to, instead of ground (the
+    /// pseudo-transient search of the operating point).
+    pub(crate) anchor: Option<Vec<f64>>,
+    /// What stood in the way of the last load, for the message of a failed
+    /// solve (a formula without a value at the iterate).
+    pub(crate) blame: Option<String>,
+    /// What an analysis found worth telling (a solution that rounding
+    /// leaves uncertain).
+    pub warnings: Vec<String>,
+    /// Solutions of the linearised equations so far: the iterations of
+    /// every Newton solve, counted for what an operating point reports.
+    pub(crate) solves: usize,
+    /// The last Newton solve ended with this equation above its tolerance,
+    /// the iteration having come to rest (unknown, residual, tolerance).
+    pub(crate) rested: Option<(usize, f64, f64)>,
     pub temp: f64,
     /// Time of the last load.
     pub time: f64,
@@ -471,6 +581,11 @@ pub struct Engine {
 
 fn idx(node: Node) -> i32 {
     node as i32 - 1
+}
+
+/// The name of an unknown, for a message (`-1` is ground).
+fn name_of(names: &[String], i: i32) -> &str {
+    if i < 0 { "ground" } else { names[i as usize].as_str() }
 }
 
 impl Engine {
@@ -559,7 +674,15 @@ impl Engine {
                     let charge = inst.charged.iter().map(|l| (*l, state())).collect();
                     let probes=inst.internals.iter().filter(|i| i.is_flow && inst.noise.iter().any(|s| s.p==i.local || s.n==i.local))
                         .map(|i| NoiseProbe {local:i.local,bias:0.,displacement:0.,charge_entries:inst.capacitance_column(i.local)}).collect();
-                    Elem::Osdi(Box::new(OsdiElem { name: d.name.clone(), glob, slots, charge, state: std::cell::RefCell::new(OsdiState { inst, probes, small_at: None, ret: 0 }) }))
+                    let mut volts: Vec<usize> = vec![];
+                    for l in inst.terminals.iter().copied().chain(inst.internals.iter().filter(|i| !i.is_flow).map(|i| i.local)) {
+                        if l != 0 && !volts.contains(&l) {
+                            volts.push(l);
+                        }
+                    }
+                    let terminals = volts.iter().filter(|l| inst.terminals.contains(l)).count();
+                    let work = vec![0.0; inst.nlocal];
+                    Elem::Osdi(Box::new(OsdiElem { name: d.name.clone(), glob, slots, charge, volts, terminals, state: std::cell::RefCell::new(OsdiState { inst, probes, small_at: None, ret: 0, own_limits: false, evaluated: false, work }) }))
                 }
                 Kind::Resistor { a, b, r, tc1, tc2 } => {
                     let dt = temp - tnom;
@@ -685,7 +808,7 @@ impl Engine {
                 Kind::Switch { p, n, cp, cn, model, initially_on } => {
                     let (p, n, cp, cn) = (idx(*p), idx(*n), idx(*cp), idx(*cn));
                     let br = Branch { p, n, ctrl: vec![Ctrl { cp: p, cn: n, s: quad(&mut pat, p, n, p, n) }, Ctrl { cp, cn, s: quad(&mut pat, p, n, cp, cn) }], charge: None };
-                    Elem::Switch { br, model: model.clone(), on:*initially_on }
+                    Elem::Switch { br, model: model.clone(), on:*initially_on, now:*initially_on, vc: f64::NEG_INFINITY }
                 }
                 Kind::Behav { p, n, mode, prog } => {
                     let (p, n) = (idx(*p), idx(*n));
@@ -766,7 +889,7 @@ impl Engine {
         solver.reuse = linear;
         solver.method = ckt.options.solver;
         let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {model,..} if model.vh>0.).then_some(i)).collect();
-        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, bp_req: vec![], fault: None, batch: None })
+        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, rested: None, temp, time: 0.0, bp_req: vec![], fault: None, batch: None })
     }
 
     #[inline]
@@ -789,6 +912,19 @@ impl Engine {
         self.add(s[3], g);
     }
 
+    /// Note the current `i` an element carries from `p` to `n`: the residual
+    /// test refers the currents into a node to the largest of them.
+    #[inline]
+    fn carry(&mut self, p: i32, n: i32, i: f64) {
+        let i = i.abs();
+        if p >= 0 && i > self.flow[p as usize] {
+            self.flow[p as usize] = i;
+        }
+        if n >= 0 && i > self.flow[n as usize] {
+            self.flow[n as usize] = i;
+        }
+    }
+
     /// Stamp a branch: `value` is its current or charge at the controlling
     /// voltages `vc`, `der` the derivatives.
     fn derivative(&self, ld: &Load, st: usize, q: f64) -> f64 {
@@ -809,6 +945,7 @@ impl Engine {
                 (i, ld.a0)
             }
         };
+        self.carry(b.p, b.n, i);
         let mut ieq = i;
         for (k, c) in b.ctrl.iter().enumerate() {
             let g = der[k] * scale;
@@ -823,7 +960,9 @@ impl Engine {
     pub fn load(&mut self, x: &[f64], ld: &Load) {
         self.solver.clear();
         self.rhs.iter_mut().for_each(|v| *v = 0.0);
+        self.flow.iter_mut().for_each(|v| *v = 0.0);
         self.noncon = false;
+        self.blame = None;
         self.time = ld.time;
         let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
         let mut elems = std::mem::take(&mut self.elems);
@@ -843,9 +982,10 @@ impl Engine {
         }
         for e in elems.iter_mut() {
             match e {
-                Elem::Res { s, g, .. } => {
+                Elem::Res { a, b, s, g } => {
                     let s = *s;
                     self.quad_add(&s, *g);
+                    self.carry(*a, *b, *g * (v(*a) - v(*b)));
                 }
                 Elem::Cap { a, b, s, c, st, ic } => {
                     let vab = if ld.uic && ld.init { ic.unwrap_or(v(*a) - v(*b)) } else { v(*a) - v(*b) };
@@ -863,6 +1003,7 @@ impl Engine {
                         flux += m * x[*ob];
                     }
                     self.q0[*st] = flux;
+                    self.carry(*a, *b, x[*br]);
                     if ld.dc {
                         self.i0[*st] = 0.0;
                     } else {
@@ -876,20 +1017,23 @@ impl Engine {
                         self.i0[*st] = v(*a) - v(*b);
                     }
                 }
-                Elem::Vsrc { br, s, src, .. } => {
+                Elem::Vsrc { p, n, br, s, src } => {
                     self.add(s[0], 1.0);
                     self.add(s[1], -1.0);
                     self.add(s[2], 1.0);
                     self.add(s[3], -1.0);
                     let val = if ld.dc && !ld.tran_op { src.dc_value() } else { src.at(ld.time) };
                     self.rhs[*br] += val * ld.src_scale;
+                    self.carry(*p, *n, x[*br]);
                 }
                 Elem::Isrc { p, n, src } => {
                     let val = if ld.dc && !ld.tran_op { src.dc_value() } else { src.at(ld.time) } * ld.src_scale;
                     self.radd(*p, -val);
                     self.radd(*n, val);
+                    self.carry(*p, *n, val);
                 }
-                Elem::Vcvs { s, gain, .. } => {
+                Elem::Vcvs { p, n, br, s, gain } => {
+                    self.carry(*p, *n, x[*br]);
                     self.add(s[0], 1.0);
                     self.add(s[1], -1.0);
                     self.add(s[2], 1.0);
@@ -1017,17 +1161,26 @@ impl Engine {
                     } else {
                         // limit in the frame of the conducting direction, as SPICE does
                         let von = ev.von;
+                        // (a limited gate or drain voltage, like a limited junction, asks for another iteration:
+                        // the equations are then not those of the iterate)
+                        let limited;
                         if *vds >= 0.0 {
-                            vg = fetlim(vg, *vgs, von);
-                            vd = limvds(vd, *vds);
+                            let (lg, ld) = (fetlim(vg, *vgs, von), limvds(vd, *vds));
+                            limited = lg != vg || ld != vd;
+                            vg = lg;
+                            vd = ld;
                         } else {
                             let vgd = fetlim(vg - vd, *vgs - *vds, von);
-                            vd = -limvds(-vd, -*vds);
-                            vg = vgd + vd;
+                            let ld = -limvds(-vd, -*vds);
+                            limited = vgd != vg - vd || ld != vd;
+                            if limited {
+                                vd = ld;
+                                vg = vgd + vd;
+                            }
                         }
                         let (lb, f) = if vd >= 0.0 { pnjlim(vb, *vbs, op.vt, vcrit(op.iss.max(1e-30), op.vt)) } else { (pnjlim(vb - vd, *vbs - *vds, op.vt, vcrit(op.isd.max(1e-30), op.vt)).0 + vd, false) };
                         vb = lb;
-                        self.noncon |= f;
+                        self.noncon |= f || limited;
                     }
                     *vgs = vg;
                     *vds = vd;
@@ -1071,22 +1224,55 @@ impl Engine {
                         self.stamp(&br, q, &[c], &[volts[k]], ld);
                     }
                 }
-                Elem::Switch { br, model, on } => {
+                Elem::Switch { br, model, now, vc, .. } => {
                     let vsw = v(br.p) - v(br.n);
-                    let vctl = v(br.ctrl[1].cp) - v(br.ctrl[1].cn);
-                    let (g, dg) = switch_state_g(model, vctl,*on);
+                    let mut vctl = v(br.ctrl[1].cp) - v(br.ctrl[1].cn);
+                    let (g, dg) = if model.vh > 0.0 {
+                        // Between its thresholds a switch with hysteresis keeps the state it had at the iterate
+                        // before (at the last accepted point, on the first iteration), and a change of state asks
+                        // for another iteration, as in SPICE: a switch that its own voltage controls then settles
+                        // in the state that agrees with the circuit.
+                        let state = switch_on(model, vctl, *now);
+                        self.noncon |= state != *now;
+                        *now = state;
+                        (if state { 1.0 / model.ron } else { 1.0 / model.roff }, 0.0)
+                    } else {
+                        // The conductance of the smooth switch grows across its transition like the current of a
+                        // junction with voltage: the control is limited on its way up through it as SPICE limits
+                        // a junction voltage.
+                        let limited = if ld.init { vctl } else { switch_limit(model, vctl, *vc) };
+                        self.noncon |= limited != vctl;
+                        vctl = limited;
+                        switch_state_g(model, vctl, false)
+                    };
+                    *vc = vctl;
                     self.stamp(br, g * vsw, &[g, dg * vsw], &[vsw, vctl], ld);
                 }
                 Elem::Behav { br, vs, prog, work, grad, xv } => {
                     for (k, c) in br.ctrl.iter().enumerate() {
                         xv[k] = v(c.cp) - v(c.cn);
                     }
-                    let val = prog.eval(xv, ld.time, self.temp, work, grad);
+                    let mut val = prog.eval(xv, ld.time, self.temp, work, grad);
+                    if !(val.is_finite() && grad.iter().all(|g| g.is_finite())) {
+                        // The formula has no value at this iterate (a division by a voltage that is still zero at
+                        // the starting point, the logarithm of one). The source stays out of this iteration and
+                        // another is asked for: the next iterate has the voltages the rest of the circuit gives,
+                        // and no solution is accepted where the formula has no value.
+                        val = 0.0;
+                        grad.iter_mut().for_each(|g| *g = 0.0);
+                        self.noncon = true;
+                        if self.blame.is_none() {
+                            self.blame = Some(format!("the formula of the source between {} and {} has no finite value at the iterate", name_of(&self.names, br.p), name_of(&self.names, br.n)));
+                        }
+                    }
                     match vs {
                         // a current or a charge from p to n
                         None => self.stamp(br, val, grad, xv, ld),
                         // a voltage: v(p) - v(n) = f, linearised about this iterate
                         Some((b, s, cs)) => {
+                            self.carry(br.p, br.n, x[*b]);
+                            // (the equation of the source is judged against the voltage it sets)
+                            self.flow[*b] = val.abs().max((v(br.p) - v(br.n)).abs());
                             self.add(s[0], 1.0);
                             self.add(s[1], -1.0);
                             self.add(s[2], 1.0);
@@ -1104,6 +1290,8 @@ impl Engine {
                 Elem::Tline { ports, b1, b2, s, z0, td, hist, w } => {
                     let (v1, v2) = (v(ports[0]) - v(ports[1]), v(ports[2]) - v(ports[3]));
                     *w = [v1 + *z0 * x[*b1], v2 + *z0 * x[*b2]];
+                    self.carry(ports[0], ports[1], x[*b1]);
+                    self.carry(ports[2], ports[3], x[*b2]);
                     // the currents into the two ports
                     self.add(s[0], 1.0);
                     self.add(s[1], -1.0);
@@ -1177,6 +1365,27 @@ impl Engine {
                         let val = st.inst.rhs[l];
                         self.radd(*g, val);
                     }
+                    if ld.dc {
+                        // The current the device puts into each of its unknowns: what its Jacobian and right-hand
+                        // side say at the voltages it was evaluated at. A terminal refers its node to that
+                        // current; an internal node, where the model's own branches meet and only their sum is
+                        // known, to the largest current through a terminal: an imbalance there is an error of the
+                        // device's currents by as much.
+                        st.work.iter_mut().zip(&st.inst.rhs).for_each(|(w, r)| *w = -*r);
+                        for (k, (r, c)) in st.inst.entries.iter().enumerate() {
+                            st.work[*r] += st.inst.jac[k] * st.inst.x[*c];
+                        }
+                        let through = o.volts[..o.terminals].iter().fold(0.0f64, |m, l| m.max(st.work[*l].abs()));
+                        for (k, l) in o.volts.iter().enumerate() {
+                            let g = o.glob[*l];
+                            if g >= 0 {
+                                let i = if k < o.terminals { st.work[*l].abs() } else { through };
+                                if i > self.flow[g as usize] {
+                                    self.flow[g as usize] = i;
+                                }
+                            }
+                        }
+                    }
                 }
                 Elem::Nport(np) => {
                     let n = np.ports.len();
@@ -1213,9 +1422,212 @@ impl Engine {
         }
         self.elems = elems;
         if ld.gshunt > 0.0 {
-            for i in 0..self.n {
+            match self.anchor.take() {
+                None => {
+                    for (i, xi) in x.iter().enumerate().take(self.n) {
+                        if self.is_voltage[i] {
+                            let s = self.diag[i];
+                            self.add(s, ld.gshunt);
+                            self.flow[i] = self.flow[i].max((ld.gshunt * xi).abs());
+                        }
+                    }
+                }
+                // (the conductance of a capacitor from every node to ground over one backward Euler step
+                // from the anchor)
+                Some(anchor) => {
+                    for i in 0..self.n {
+                        if self.is_voltage[i] {
+                            let s = self.diag[i];
+                            self.add(s, ld.gshunt);
+                            self.rhs[i] += ld.gshunt * anchor[i];
+                            self.flow[i] = self.flow[i].max((ld.gshunt * (x[i] - anchor[i])).abs());
+                        }
+                    }
+                    self.anchor = Some(anchor);
+                }
+            }
+        }
+        if ld.dc {
+            for k in 0..self.held.len() {
+                let (i, volts) = self.held[k];
                 let s = self.diag[i];
-                self.add(s, ld.gshunt);
+                self.add(s, HOLD);
+                self.rhs[i] += HOLD * volts * ld.src_scale;
+                self.flow[i] = self.flow[i].max((HOLD * (x[i] - volts * ld.src_scale)).abs());
+            }
+        }
+    }
+
+    /// The equation that is furthest from holding at the iterate `x` of
+    /// the last load, if one is out of tolerance: its unknown, its residual
+    /// and the tolerance. For a node the equation is Kirchhoff's current
+    /// law, and it holds when the currents into the node sum to less than
+    /// `reltol` of the largest of them plus `abstol` (the residue criterion
+    /// of Spectre; SPICE tests the current of each nonlinear device the same
+    /// way). For the equation of a branch that sets a voltage the reference
+    /// is that voltage, with `vntol`. No sum is asked to be smaller than
+    /// rounding leaves it (`ROUNDING` of the size of its terms).
+    ///
+    /// The residual is the matrix of the load times `x` less its right-hand
+    /// side, which is the residual of the equations when every device was
+    /// evaluated at `x` (no limiting: `noncon` is false). `current` is what
+    /// the caller adds to the right-hand side.
+    pub(crate) fn unbalanced(&mut self, x: &[f64], current: &[f64]) -> Option<(usize, f64, f64)> {
+        self.residuals(x, current);
+        let o = &self.ckt.options;
+        let mut worst: Option<(usize, f64, f64)> = None;
+        let mut most = 1.0;
+        for i in 0..self.n {
+            let tol = o.reltol * self.flow[i] + if self.is_voltage[i] { o.abstol } else { o.vntol } + ROUNDING * self.terms[i];
+            let r = self.residual[i];
+            // (a residual that is not a number holds nowhere)
+            let ratio = if r.is_finite() && tol.is_finite() { r.abs() / tol } else { f64::INFINITY };
+            if ratio > most {
+                most = ratio;
+                worst = Some((i, r, tol));
+            }
+        }
+        worst
+    }
+
+    /// The residual of every equation of the last load at `x`, and the sum
+    /// of the sizes of its terms.
+    fn residuals(&mut self, x: &[f64], current: &[f64]) {
+        for (i, r) in self.rhs.iter().enumerate() {
+            let b = *r + current.get(i).copied().unwrap_or(0.0);
+            self.residual[i] = -b;
+            self.terms[i] = b.abs();
+        }
+        for (k, (r, c)) in self.solver.pattern.entries.iter().enumerate() {
+            let t = self.solver.values[k] * x[*c as usize];
+            self.residual[*r as usize] += t;
+            self.terms[*r as usize] += t.abs();
+        }
+    }
+
+    /// Iterative refinement of `x`, the solution of the equations of the
+    /// last load by the last factorisation (`current` is what the caller
+    /// added to the right-hand side): while an equation is left with more
+    /// than the rounding of its terms, the residual is solved for a
+    /// correction, as long as each correction halves what is left
+    /// (LAPACK's `xGERFS`). The solution of a factorisation whose entries
+    /// grow in the elimination (a long line of gain stages closed into a
+    /// ring) is off by that growth times the precision of the arithmetic,
+    /// which can be more than the tolerances; refined, it is right to the
+    /// conditioning of the equations themselves.
+    pub(crate) fn refine(&mut self, x: &mut [f64], current: &[f64]) {
+        let mut last = f64::INFINITY;
+        for _ in 0..REFINEMENTS {
+            self.residuals(x, current);
+            // (the largest residual against the size of the terms of its equation)
+            let left = (0..self.n).map(|i| if self.terms[i] > 0.0 { self.residual[i].abs() / self.terms[i] } else { 0.0 }).fold(0.0f64, f64::max);
+            if !(left > ROUNDING && 2.0 * left <= last) {
+                return;
+            }
+            let mut correction = self.residual.clone();
+            self.solver.solve(&mut correction);
+            if correction.iter().any(|d| !d.is_finite()) {
+                return;
+            }
+            x.iter_mut().zip(&correction).for_each(|(x, d)| *x -= d);
+            last = left;
+        }
+    }
+
+    /// Say so when the last Newton solve was accepted at rest above a
+    /// tolerance (once per unknown).
+    pub(crate) fn note_rest(&mut self) {
+        let Some((i, r, tol)) = self.rested.take() else { return };
+        let start = if self.is_voltage[i] { format!("the currents into {} sum to", self.names[i].trim_start_matches("v(").trim_end_matches(')')) } else { format!("the equation of {} is left with", self.names[i]) };
+        if !self.warnings.iter().any(|w| w.starts_with(&start)) {
+            let unit = if self.is_voltage[i] { "A" } else { "V" };
+            self.warnings.push(format!("{start} {:.1e} {unit} where the tolerance is {tol:.1e} {unit}: the iteration came to rest there, the solution moving by less than its tolerances (the current of a device has a step at this point, or the tolerance is below what the arithmetic of the models resolves)", r.abs()));
+        }
+    }
+
+    /// A transistor or a diode with a terminal outside the voltages of the
+    /// circuit's sources by more than their whole range, in the solution
+    /// `x`: what to say of it. A circuit of sources, resistors, diodes and
+    /// transistors alone has every node between its sources, and a compact
+    /// model evaluated far outside can satisfy its equations at voltages no
+    /// device reaches. (Current sources and controlled sources can put a
+    /// node there for good reasons: this is a question to ask of a solution,
+    /// not a verdict.) Nothing is said of a circuit without voltage sources.
+    pub(crate) fn outside(&self, x: &[f64]) -> Option<String> {
+        let v = |node: Node| if node == 0 { 0.0 } else { x[node - 1] };
+        let (mut lo, mut hi, mut sources) = (0.0f64, 0.0f64, false);
+        for d in &self.ckt.devices {
+            if let Kind::Vsource { p, n, .. } = &d.kind {
+                sources = true;
+                for node in [*p, *n] {
+                    (lo, hi) = (lo.min(v(node)), hi.max(v(node)));
+                }
+            }
+        }
+        let span = hi - lo;
+        if !sources || span.is_nan() || span <= 0.0 {
+            return None;
+        }
+        let mut worst: Option<(&str, Node, f64)> = None;
+        for d in &self.ckt.devices {
+            let nodes: Vec<Node> = match &d.kind {
+                Kind::Diode { a, k, .. } => vec![*a, *k],
+                Kind::Bjt { c, b, e, s, .. } => vec![*c, *b, *e, *s],
+                Kind::Mosfet { d, g, s, b, .. } => vec![*d, *g, *s, *b],
+                Kind::CryoEkv { nodes, .. } => nodes.to_vec(),
+                Kind::Osdi(dev) => dev.nodes.clone(),
+                _ => continue,
+            };
+            for node in nodes {
+                let far = (lo - v(node)).max(v(node) - hi);
+                if far > span && worst.is_none_or(|(_, _, most)| far > most) {
+                    worst = Some((&d.name, node, far));
+                }
+            }
+        }
+        worst.map(|(device, node, _)| format!("{} = {:.6} V at {device}, outside the voltages of the sources ({lo} to {hi} V) by more than their range", self.names[node - 1], v(node)))
+    }
+
+    /// Whether two solutions agree within the tolerances of the iteration.
+    pub(crate) fn same(&self, a: &[f64], b: &[f64]) -> bool {
+        let o = &self.ckt.options;
+        (0..self.n).all(|i| (a[i] - b[i]).abs() <= o.reltol * a[i].abs().max(b[i].abs()) + if self.is_voltage[i] { o.vntol } else { o.abstol })
+    }
+
+    /// Add a warning of an analysis, once.
+    pub(crate) fn warn(&mut self, text: String) {
+        if !self.warnings.contains(&text) {
+            self.warnings.push(text);
+        }
+    }
+
+    /// Start a Newton solve from a solution that is not the one of the
+    /// last load (a continuation step that failed and returns to the last
+    /// point that converged): the memory the devices limit their steps
+    /// from is brought to `x`, as SPICE restores its state vector with the
+    /// solution. Hysteretic switches return to their accepted state, and
+    /// the equations are loaded at `x` until no device limits any more.
+    pub(crate) fn restart_at(&mut self, x: &[f64], ld: &Load) {
+        self.begin_solve();
+        for e in self.elems.iter_mut() {
+            if let Elem::Osdi(o) = e {
+                o.state.get_mut().evaluated = false;
+            }
+        }
+        for _ in 0..SETTLE {
+            self.load(x, ld);
+            if !self.noncon {
+                break;
+            }
+        }
+    }
+
+    /// A Newton solve begins: a switch with hysteresis starts from the
+    /// state of the last accepted point.
+    pub(crate) fn begin_solve(&mut self) {
+        for &i in &self.hysteretic {
+            if let Elem::Switch { on, now, .. } = &mut self.elems[i] {
+                *now = *on;
             }
         }
     }
@@ -1224,8 +1636,10 @@ impl Engine {
     pub(crate) fn accept_switches(&mut self,x:&[f64]) {
         let v=|i:i32| if i<0 {0.} else {x[i as usize]};
         for &i in &self.hysteretic {
-            if let Elem::Switch {br,model,on}=&mut self.elems[i] {
-                *on=switch_on(model,v(br.ctrl[1].cp)-v(br.ctrl[1].cn),*on);
+            if let Elem::Switch {br,model,on,now,..}=&mut self.elems[i] {
+                // (between the thresholds: the state the iteration ended in)
+                *on=switch_on(model,v(br.ctrl[1].cp)-v(br.ctrl[1].cn),*now);
+                *now = *on;
             }
         }
     }
@@ -1619,7 +2033,7 @@ impl Engine {
                         quadc(solver, &m.s, j * (2.0 * half + m.overlap));
                     }
                 }
-                Elem::Switch { br, model, on } => {
+                Elem::Switch { br, model, on, .. } => {
                     let vsw = v(br.p) - v(br.n);
                     let (g, dg) = switch_state_g(model, v(br.ctrl[1].cp) - v(br.ctrl[1].cn),*on);
                     branch(solver, br, &[g, dg * vsw]);
@@ -1742,7 +2156,7 @@ impl Engine {
                         out.push(NoiseSource { device: name.into(), kind, p: o.glob[nb.p], n: o.glob[nb.n], white: 0.0, flicker: 0.0, exponent:1., model: Some((ei, k)) });
                     }
                 }
-                Elem::Switch { br, model, on } => thermal(&mut out,name,"thermal",br.p,br.n,switch_state_g(model,v(br.ctrl[1].cp)-v(br.ctrl[1].cn),*on).0),
+                Elem::Switch { br, model, on, .. } => thermal(&mut out,name,"thermal",br.p,br.n,switch_state_g(model,v(br.ctrl[1].cp)-v(br.ctrl[1].cn),*on).0),
                 Elem::Res { a, b, g, .. } => thermal(&mut out, name, "thermal", *a, *b, *g),
                 Elem::Diode { op, cur, rs, photo, .. } => {
                     let vd = v(cur.p) - v(cur.n);
@@ -1904,6 +2318,50 @@ fn switch_on(m:&SwitchModel, vc:f64, previous:bool) -> bool {
 
 /// Conductance and control derivative for a switch starting in its off state.
 pub fn switch_g(m:&SwitchModel,vc:f64) -> (f64,f64) {switch_state_g(m,vc,false)}
+
+/// The control voltage at which a smooth switch (`vh` not positive) is
+/// evaluated when the iteration asks for `vc` and the last evaluation was at
+/// `old`. Across its transition the conductance grows by `roff / ron`, and
+/// a step up through it is limited by the rule of SPICE's junction limiting:
+/// the device is evaluated where its characteristic takes the value its
+/// linearisation at the last point predicts for the step asked for. For a
+/// junction that is `v + vt ln(1 + step / vt)`; here it is the control
+/// voltage at which the conductance equals `g + g' step`, and no limit
+/// when that is the full conductance. From the off state, where the slope
+/// is zero and predicts nothing, the step is compressed logarithmically
+/// from the foot of the transition, as a junction's is from zero bias.
+/// Falling control voltages, steps of less than two e-folds of the
+/// conductance, and changes with the switch fully on pass.
+fn switch_limit(m: &SwitchModel, vc: f64, old: f64) -> f64 {
+    let w = m.vh.abs().max(1e-3);
+    let span = (m.roff / m.ron).ln();
+    if span == 0.0 || !span.is_finite() {
+        return vc;
+    }
+    // (a switch that conducts below its threshold, ron > roff, is the mirror image)
+    let sign = span.signum();
+    let (new, was) = (sign * (vc - m.vt), sign * (old - m.vt));
+    // the control voltage of one e-fold where the conductance is steepest
+    let fold = w / (0.75 * span.abs());
+    if !was.is_finite() || was >= w || new <= was.max(-w) + 2.0 * fold {
+        return vc;
+    }
+    let limited = if was <= -w {
+        -w + fold * (1.0 + (new + w) / fold).ln()
+    } else {
+        let (g, dg) = switch_state_g(m, old, false);
+        let (least, most) = (1.0 / m.ron.max(m.roff), 1.0 / m.ron.min(m.roff));
+        let predicted = g + sign * dg * (new - was);
+        if predicted >= most {
+            return vc;
+        }
+        // the conductance is exp(ln(least) + |span| (1/2 + 3x/4 - x^3/4)) at x = control / w, and
+        // 1/2 + 3x/4 - x^3/4 = (1 + sin 3a) / 2 with x = 2 sin a
+        let part = ((predicted / least).ln() / span.abs()).clamp(0.0, 1.0);
+        2.0 * ((2.0 * part - 1.0).asin() / 3.0).sin() * w
+    };
+    m.vt + sign * limited.min(new)
+}
 
 fn switch_state_g(m:&SwitchModel,vc:f64,on:bool) -> (f64,f64) {
     if m.vh>0. {
