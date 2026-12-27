@@ -1029,6 +1029,9 @@ mod tests {
         assert!((check("table(v(a), 0, 0, 1, 2, 3, 3)", &[2.0]) - 2.5).abs() < 1e-12);
         assert!((check("pwr(v(a), 1.5) + pwrs(v(a), 2) + sqrt(v(b)) + ln(v(b)) + atan2(v(a), v(b))", &[-2.0, 4.0]) - (-(2f64.powf(1.5)) - 4.0 + 2.0 + 4f64.ln() + (-2f64).atan2(4.0))).abs() < 1e-12);
         assert!((check("sin(6.283185307179586*1k*time)*v(a)", &[2.0]) - (6.283185307179586e3 * 0.3f64).sin() * 2.0).abs() < 1e-9);
+        // the inverse hyperbolic functions, u2 inside its ramp, and pwl inside and beyond its points
+        let expected = 0.4f64.asinh() + 2.4f64.acosh() + 0.4f64.atanh() + 0.4 + 0.8 + (3.0 + 0.5 * (5.0 - 3.0)) + (0.0 + 2.0 * (-1.5));
+        assert!((check("asinh(v(a)) + acosh(2 + v(a)) + atanh(v(a)) + u2(v(a)) + pwl(v(a), 0, 0, 1, 2, 3, 3) + pwl(v(b), 0, 0, 1, 2, 3, 3) + pwl(v(c), 0, 0, 1, 2, 3, 3)", &[0.4, 5.0, -1.5]) - expected).abs() < 1e-12);
         check("tanh(v(a)) + cosh(v(a)) - sinh(v(a)) + tan(v(a)) + asin(v(a)) + acos(v(a)) + atan(v(a)) + abs(v(a)) + uramp(v(a)) + db(v(a))", &[0.4]);
     }
 
