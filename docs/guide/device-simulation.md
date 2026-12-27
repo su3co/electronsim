@@ -290,7 +290,19 @@ r = device.stack(300, layers, [{"top": .2}], physics={"generation": light},
                  controls={"frequencies": [1e3, 1e8], "noise": {}})
 ```
 
-Each bin supplies integrated incident photons/(cm² s) or W/cm². A face is `x-`, `x+`, `y-`, `y+`, or either z face of a volume. The default transmission is one. A wavelength table specifies the fraction entering silicon. Each ray traverses silicon by Beer's law, integrating absorption over each half-cell. The built-in float-zone silicon table covers 300–1100 nm and 10–300 K. It interpolates log absorption in wavelength and temperature from the extinction coefficient. Supply a generation profile when the optical calculation uses a different material or range. [Franta et al., 2017](https://doi.org/10.1016/j.apsusc.2017.02.021) · [Optical constants](https://refractiveindex.info/?book=Si&page=Franta-10K&shelf=main)
+Each bin supplies integrated incident photons/(cm² s) or W/cm². A face is `x-`, `x+`, `y-`, `y+`, or either z face of a volume. The default transmission is one. A wavelength table specifies the fraction entering silicon. Each ray traverses silicon by Beer's law, integrating absorption over each half-cell. Set `illumination.absorption` (also the `device.photodiode` keyword `absorption`) to select silicon data.
+
+| Value | Coefficient used in each optical bin |
+|---|---|
+| `"auto"` (default) | Green at 249–473 K and 250–1450 nm, Franta elsewhere within its range. A bin outside both ranges raises an error. |
+| `"green"` | Table 1 band-to-band absorption at 300 K, scaled by (T/300 K) to the power 300 K × Cα using equations 9–10. Interpolation is linear in log absorption between wavelengths. [Green (2008)](https://doi.org/10.1016/j.solmat.2008.06.009) |
+| `"franta"` | Float-zone silicon dispersion model, 300–1100 nm and 10–300 K. Interpolation is linear in log absorption over wavelength and temperature. [Franta et al. (2017)](https://doi.org/10.1016/j.apsusc.2017.02.021) |
+| `[[nm, alpha], ...]` | User data at the solve temperature. Give increasing wavelengths and nonnegative coefficients in cm⁻¹. Coefficients are interpolated linearly, and each bin must lie inside the table. |
+
+At the 249 K handover, α changes by −7.1% at 450 nm, +3.3% at 650 nm, −25.5% at 850 nm and −21.9% at 1100 nm. An explicit source keeps a temperature sweep on one model within its range. At 295 K, Green differs from Schinke's independent measurement by −10.8%, −1.9%, +2.0% and −7.2% at these wavelengths. [Schinke et al. (2015)](https://doi.org/10.1063/1.4923379)
+
+At 78 K and 1080 nm, the photoluminescence measurement gives approximately 0.008 cm⁻¹ (read from Fig. 4, about 15% per vertical pixel). Franta gives 0.061 cm⁻¹. Extrapolating Green for this comparison gives 0.0096 cm⁻¹, closer at this wavelength. At 1100 nm the corresponding values are about 0.0022, 0.035 and 0.0030 cm⁻¹. A user-supplied table can carry a measured cold absorption edge into the simulation. [Nguyen et al. (2014), Fig. 4](https://doi.org/10.1063/1.4862912)
+
 
 | Control or result | Meaning |
 |---|---|
@@ -310,7 +322,7 @@ Each bin supplies integrated incident photons/(cm² s) or W/cm². A face is `x-`
 | `bandwidth` | First −3 dB crossing relative to the first frequency, in Hz. Choose a frequency grid spanning the passband and roll-off. A missing crossing gives NaN. |
 | `model(name)` | SPICE diode card for this area and temperature, using the sampled DC and capacitance curves |
 
-The built-in silicon absorption data span 300–1100 nm and 10–300 K. In a
+At −0.5 V and 850 nm the default 10.4 µm stack gives QE 0.416 with Green and 0.491 with Franta. The Green absorbed fraction at that thickness is 0.426. In a
 voltage-clamped dark-current check, the circuit solver's junction conductance
 `gmin` adds `gmin × V` to the terminal current. At −0.5 V, a 1 pS conductance
 adds −0.5 pA, which can dominate the simulated cryogenic leakage. Use

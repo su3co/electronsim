@@ -53,13 +53,13 @@ class PhotodiodeResult:
 
 
 def photodiode(temperature=300., layers=None, bias=(-0.1, -0.5, -1.), *, wavelength_nm=(450., 650., 850.),
-               area_cm2=1e-4, face="y-", irradiance=1e-4, frequencies=None, transmission=(), physics=None):
+               area_cm2=1e-4, face="y-", irradiance=1e-4, frequencies=None, transmission=(), absorption="auto", physics=None):
     """Solve a stack in darkness and at each incident wavelength.
 
     Layer thicknesses are in cm. Give opposite net doping at the two ends.
     Bias is V(anode)-V(cathode), irradiance is incident W/cm² per monochromatic
     run, and area_cm2 converts stack densities to total current, C and PSD.
-    The optical table covers 10–300 K. A missing 3 dB crossing is NaN.
+    absorption selects "auto", "green", "franta", or [nm, cm^-1] rows. A missing 3 dB crossing is NaN.
     """
     from .device import stack, sweep
     if layers is None:
@@ -89,7 +89,8 @@ def photodiode(temperature=300., layers=None, bias=(-0.1, -0.5, -1.), *, wavelen
     response, ac, noise = [], [], []
     surface = list(transmission)
     for wave in waves:
-        light = dict(face=face, spectrum=[dict(wavelength_nm=wave, irradiance=irradiance)], transmission=surface)
+        light = dict(face=face, spectrum=[dict(wavelength_nm=wave, irradiance=irradiance)], transmission=surface,
+                     absorption=absorption if isinstance(absorption, str) else np.asarray(absorption).tolist())
         result = stack(temperature, layers, points, physics=dict(params, generation={"illumination": light}),
                        controls={"frequencies": freq.tolist(), "noise": {}})
         response.append((dark.current(anode)-result.current(anode))/irradiance)

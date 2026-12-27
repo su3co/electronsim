@@ -4,6 +4,7 @@ use crate::device::{Cell, Device, Geometry};
 use anyhow::{Result, ensure, bail};
 use serde::{Deserialize, Serialize};
 mod silicon;
+mod green;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
@@ -42,6 +43,7 @@ pub struct Profile {
 pub struct Illumination {
     pub face: String,
     pub spectrum: Vec<Band>,
+    #[serde(default)] pub absorption: Absorption,
     #[serde(default)] pub transmission: Vec<[f64;2]>,
 }
 
@@ -66,10 +68,59 @@ fn bracket(axis:&[f64], x:f64) -> (usize,f64) {
     (i,(x-axis[i])/(axis[i+1]-axis[i]))
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all="lowercase")]
+pub enum SiliconModel { #[default] Auto, Green, Franta }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Absorption {
+    Model(SiliconModel),
+    Table(Vec<[f64;2]>),
+}
+
+impl Default for Absorption {
+    fn default() -> Self { Self::Model(SiliconModel::Auto) }
+}
+
+impl Absorption {
+    fn coefficient(&self, w:f64, temperature:f64) -> Result<f64> {
+        if let Self::Table(rows)=self {
+            ensure!(!rows.is_empty() && rows.iter().all(|&[nm,a]| nm.is_finite() && nm>0. && positive_rate(a))
+                && rows.windows(2).all(|r|r[0][0]<r[1][0]),"absorption needs increasing wavelengths in nm and nonnegative coefficients in cm^-1");
+            ensure!((rows[0][0]..=rows.last().unwrap()[0]).contains(&w),"absorption table does not cover optical bin");
+            let i=rows.partition_point(|row|row[0]<w);
+            if rows[i][0]==w {return Ok(rows[i][1]);}
+            let ([a,x],[b,y])=(rows[i-1],rows[i]);
+            return Ok(x+(y-x)*((w-a)/(b-a)));
+        }
+        let use_green=(249. ..=473.).contains(&temperature) && (250. ..=1450.).contains(&w);
+        match self {
+            Self::Model(SiliconModel::Auto) if !use_green => franta(w,temperature),
+            Self::Model(SiliconModel::Franta) => franta(w,temperature),
+            _ => {
+                ensure!(use_green,"Green silicon absorption covers 250–1450 nm and 249–473 K");
+                // Equations 9–10: b = T0 * (1/alpha) * d(alpha)/dT at T0.
+                let row=(w-250.)/10.;
+                let i=(row.floor() as usize).min(green::TABLE.len()-2);
+                let log_alpha=|j:usize| {
+                    let (alpha,coefficient)=green::TABLE[j];
+                    alpha.ln()+0.03*coefficient*(temperature/300.).ln()
+                };
+                Ok((log_alpha(i)+(row-i as f64)*(log_alpha(i+1)-log_alpha(i))).exp())
+            }
+        }
+    }
+}
+
 pub fn silicon_absorption(wavelength_nm:f64, temperature:f64) -> Result<f64> {
+    Absorption::default().coefficient(wavelength_nm,temperature)
+}
+
+fn franta(wavelength_nm:f64, temperature:f64) -> Result<f64> {
     let temperatures=[10.,50.,100.,150.,200.,250.,300.];
     ensure!((10. ..=300.).contains(&temperature) && (300. ..=1100.).contains(&wavelength_nm),
-        "silicon absorption table covers 300–1100 nm and 10–300 K");
+        "Franta silicon absorption table covers 300–1100 nm and 10–300 K");
     let (j,t)=bracket(&temperatures,temperature);
     let row=(wavelength_nm-300.)/5.;
     let i=(row.floor() as usize).min(silicon::LOG_ALPHA.len()-2);
@@ -174,7 +225,7 @@ impl Illumination {
         let node_stride=[1,dev.nx(),dev.nx()*dev.ny()];
         for band in &self.spectrum {
             let w=band.wavelength_nm;
-            let alpha=silicon_absorption(w,temperature)?;
+            let alpha=self.absorption.coefficient(w,temperature)?;
             let flux=match (band.photon_flux,band.irradiance) {
                 (Some(f),None)=>f,(None,Some(power))=>power*(w*1e-9)/(6.62607015e-34*299792458.),
                 _=>bail!("give exactly one of photon_flux (cm^-2 s^-1) and irradiance (W/cm²) per optical bin"),
@@ -297,7 +348,7 @@ mod tests {
         let slab:Stack=serde_json::from_str(r#"{"layers":[{"material":"si","thickness":0.1,"spacing":0.001,"max_spacing":0.001}]}"#).unwrap();
         let dev=slab.build().unwrap();
         let g=dev.geometry(11.7*EPS0);
-        let light=Illumination {face:"y-".into(),transmission:vec![],spectrum:vec![
+        let light=Illumination {absorption:Absorption::default(),face:"y-".into(),transmission:vec![],spectrum:vec![
             Band {wavelength_nm:450.,photon_flux:Some(1.),irradiance:None}]};
         let pairs=Generation::Spatial(Distribution {illumination:Some(light),..Default::default()}).log_pairs(&dev,&g,300.).unwrap();
         let last=pairs[dev.nodes()-1];
@@ -314,7 +365,7 @@ mod tests {
         let alpha=silicon_absorption(650.,77.).unwrap();
         for (axis,depth,area) in [("x",length,wire.width*wire.height),("y",wire.height,length*wire.width),("z",wire.width,length*wire.height)] {
             for side in ["-","+"] {
-                let light=Illumination {face:format!("{axis}{side}"),transmission:vec![[600.,0.5],[700.,0.9]],
+                let light=Illumination {absorption:Absorption::default(),face:format!("{axis}{side}"),transmission:vec![[600.,0.5],[700.,0.9]],
                     spectrum:vec![Band {wavelength_nm:650.,photon_flux:Some(1e14),irradiance:None}]};
                 let log=Generation::Spatial(Distribution {illumination:Some(light),..Default::default()}).log_pairs(&dev,&geometry,77.).unwrap();
                 let integrated=log.iter().map(|v| v.exp()).sum::<f64>()*dev.width;

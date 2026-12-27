@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Silicon illumination now defaults to Green’s measured absorption and temperature coefficients at 249–473 K. Select Green, the earlier Franta model, or a wavelength table in the stack and photodiode APIs.
+
 - A quadrant and a coarse sun-sensor example propagate spectral illumination through simulated junctions, noisy amplifiers and digitisation to angular resolution.
 
 - Level-1 MOSFETs include linear-region channel noise, series-resistor thermal noise and selectable flicker equations. PAC and PTF solve on the time-domain orbit. Positive switch hysteresis retains the last accepted state between thresholds.

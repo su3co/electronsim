@@ -1307,13 +1307,13 @@ def test_illuminated_junction_noise_and_modulated_current_use_the_pair_transfer(
 
 
 @pytest.mark.parametrize("temperature,alpha", [
-    (300.,[28686.9716,2607.8858,62.11212]),
+    (300.,[24100.,2790.,64.]),
     (77.,[12387.9821,1589.3037,7.978121]),
 ])
 def test_absorbed_light_reproduces_the_three_region_collection_efficiency(temperature,alpha):
     # Hovel's abrupt junction with infinite surface recombination velocity:
     # the adjoint minority concentration is zero at each external contact.
-    # Independent absorption coefficients in cm^-1 from Franta's source tables.
+    # Green Table 1 at room temperature and the Franta tables at 77 K.
     nd,na = 1e18,1e16
     junction,depth = 1e-4,50e-4
     vt = 8.617333262e-5*temperature
@@ -1340,6 +1340,20 @@ def test_absorbed_light_reproduces_the_three_region_collection_efficiency(temper
         integrand = probability*a*np.exp(-a*y)
         expected = np.sum((integrand[1:]+integrand[:-1])*np.diff(y)/2)
         np.testing.assert_allclose(measured,expected,rtol=.02)
+
+
+def test_a_photodiode_can_select_measured_dispersion_or_user_absorption():
+    def response(model):
+        return device.photodiode(wavelength_nm=[850.], bias=[-.5], frequencies=[1000.],
+                                 absorption=model).quantum_efficiency.item()
+    measured = response("green")
+    assert measured == response("auto")
+    assert measured == pytest.approx(response([[840., 600.], [860., 468.]]), rel=1e-10)
+    assert measured == pytest.approx(.41568, rel=1e-4)
+    assert response("franta") == pytest.approx(.49109, rel=1e-4)
+    for table in ([[851., 534.]], [[850., -1.]], [[860., 1.], [840., 1.]]):
+        with pytest.raises(RuntimeError, match="absorption"):
+            response(table)
 
 
 def test_local_light_collects_charge_even_when_adjacent_cold_boxes_start_dark():
