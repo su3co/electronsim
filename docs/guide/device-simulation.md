@@ -158,7 +158,7 @@ took.
 | `statistics` | `"fermi"` (Fermi-Dirac) or `"boltzmann"` | `"fermi"` |
 | `incomplete_ionization` | dopants freeze out; the dopant level moves to the band edge as the doping approaches the metallic density | on |
 | `tail_width`, `tail_states`, `tail_mobile` | exponential band tails | 0 (none) |
-| `mobility_model` | `"constant"`, `"bulk"`, or `"surface"`. Bulk includes lattice, ionized and neutral impurity scattering. Surface adds transverse-field scattering to lateral transport. | `"surface"` |
+| `mobility_model` | `"constant"`, `"bulk"`, or `"surface"`. Bulk includes the [lattice, dopants and carriers](#low-field-mobility). Surface adds transverse-field scattering to lateral transport. | `"surface"` |
 | `electron_mobility`, `hole_mobility` | low-field mobilities for the constant model, cm²/(V s) | 400, 150 |
 | `surface_scatterers` | sheet density of charged scatterers at a planar Si/insulator interface, cm⁻² | 0 |
 | `interface_traps` | `donor` and `acceptor` bands. Each accepts `uniform`, `edge` (cm⁻² eV⁻¹), and the exponential edge `width` (eV). | absent |
@@ -191,6 +191,27 @@ electron valleys on (100) silicon or a single heavy-hole band. It uses a
 hard wall at each oxide interface. A bulk substrate has a reflecting back boundary. A subnanometre
 surface mesh resolves the charge peak. Quantum sweeps take additional
 iterations while the subband energies and Poisson potential settle.
+
+## Low-field mobility
+
+Lattice vibrations, ionised dopants, carriers of the other kind and neutral dopants each add a scattering rate. The first three follow Klaassen's model with his constants for phosphorus and boron. Donors and acceptors scatter electrons with different strength, all carriers screen them, and electrons and holes scatter each other. [Klaassen (1992)](https://doi.org/10.1016/0038-1101(92)90325-7), [his open summary](https://in4.iue.tuwien.ac.at/pdfs/sisdep1991/pdfs/Klaassen_2.pdf), [the constants](https://www.osti.gov/servlets/purl/1871374)
+
+Three parts are not Klaassen's:
+
+- His formulas use T/300 K for the energy of the carriers, so a metal would scatter without limit towards zero temperature. The solver uses `hypot(3kT, E_F)` over its value at 300 K, with the Fermi energy at the local density. Nothing changes at 300 K, and degenerate silicon keeps its mobility when cold.
+- The ratio between a repelling and an attracting centre is held at its smallest 300 K value, about 0.1. The published fit turns negative below about 75 K.
+- Neutral dopants scatter by [Sclar's formula](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nbsspecialpublication400-33.pdf), Eqs. 2.11–2.13. The rate is multiplied by the part of the dopant level that is left at that doping, which ends at the metallic density. This weight was chosen with the data below in view. No constant was fitted to them.
+
+`python examples/silicon_mobility.py` compares the result with measurements. At 300 K the bulk resistivity stays within 10% of the [standard relation](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nbsspecialpublication400-64.pdf) from 10¹⁴ to 10²⁰ cm⁻³, except +17% for boron at 3·10¹⁸. At 3·10²⁰ it is 37% (n) and 24% (p) too high. Away from 300 K the reference is 269 readings of [phosphorus](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nbsspecialpublication400-33.pdf) (Fig. 8) and [boron](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nbsspecialpublication400-47.pdf) (Fig. 6). The table gives the RMS error in resistivity.
+
+| Doping | 74 to 150 K | 150 to 250 K | 250 to 500 K |
+|---|---:|---:|---:|
+| 1.2·10¹⁴ to 5.6·10¹⁶ cm⁻³ | 20.5% | 8.5% | 10.8% |
+| 2·10¹⁷ to 3.2·10¹⁸ cm⁻³ | 31.3% | 17.9% | 8.7% |
+
+The largest cold errors are near 3·10¹⁷ cm⁻³, where the calculated resistivity is about 1.5 times the measured one below 150 K. At 1.5 K, [phosphorus at 3.5·10¹⁹ to 1.6·10²⁰ cm⁻³](https://arxiv.org/abs/cond-mat/0506045) measures 1.04, 0.63, 0.51 and 0.44 mΩ cm. The solver gives 1.46, 0.92, 0.62 and 0.52.
+
+In an inversion layer the surface terms of Lombardi's model are added. Takagi's electrons at 300 K, [as replotted](https://arxiv.org/abs/cond-mat/0411340), were not used in any choice. The RMS error in mobility is 6.8% on 2·10¹⁶ cm⁻³ and 15.1% on 3·10¹⁷. On 2.4·10¹⁸ it is 45.5%: near threshold the measured mobility falls to 156 cm²/(V s) and the calculated one is 1.77 times that. The scattering of a thin, weakly screened layer by its dopants is stronger than this bulk model says.
 
 ## Charges, capacitances and mobility
 
@@ -1574,10 +1595,10 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 - Noise checks cover 4kT/R at 300 and 4.2 K, zero-drain-bias transistor noise, the strong-inversion long-channel saturation factor of 2/3 and ideal forward diode shot noise. A discrete trap reproduces its Lorentzian charge plateau and corner. Uniform oxide traps in a 1 µm channel give a gate-referred PSD within 1% of the number-fluctuation expression from 1 Hz to 10 kHz at 300 K. With the same bias and oxide parameters, the predicted gate-referred flicker PSD falls by a factor of eleven at 4.2 K. Measurements of 40 nm bulk NMOS showed much less change at matched overdrive. [Kiene et al.](https://arxiv.org/abs/2405.17685)
 - A constant-mobility resistor obeys Ohm's law to 1e-9. A junction diode follows the ideal law within 5%.
 - Classical MOS charge satisfies the first integral of Poisson's equation within 1% from 300 K down to 0.1 K.
-- Room-temperature electron mobility agrees within 14.0% at ten measured fields spanning 0.1–1 MV/cm. The comparison uses sheet charge to determine effective field. [Takagi et al. (1994)](https://doi.org/10.1109/16.337449), [measurements reproduced in Sano, Fig. 4(b)](https://arxiv.org/abs/2604.22155).
-- At 1 mV drain bias, the peak effective electron mobility in inversion rises from 517 to 2882 cm²/(V s) between 300 K and 4.2 K. The ratio of 5.58 lies between the measured ratios of about 4.5 and 6.9 for two conventional bulk devices. Inversion starts when the central surface electron density reaches the substrate doping. [Wong et al., Fig. 4, STD](https://in4.iue.tuwien.ac.at/pdfs/sispad2023/SISPAD2023_P-14.pdf) · [Thomas, Fig. 5.19, (100)](https://warwick.ac.uk/fac/sci/physics/research/condensedmatt/silicon/papers/theses/stephen_thomas_phd_thesis.pdf)
+- Room-temperature electron mobility agrees within 13.4% at ten measured fields spanning 0.1–1 MV/cm. The comparison uses sheet charge to determine effective field. [Takagi et al. (1994)](https://doi.org/10.1109/16.337449), [measurements reproduced in Sano, Fig. 4(b)](https://arxiv.org/abs/2604.22155).
+- At 1 mV drain bias, the peak effective electron mobility in inversion rises from 471 to 2587 cm²/(V s) between 300 K and 4.2 K. The ratio of 5.50 lies between the measured ratios of about 4.5 and 6.9 for two conventional bulk devices. Inversion starts when the central surface electron density reaches the substrate doping. [Wong et al., Fig. 4, STD](https://in4.iue.tuwien.ac.at/pdfs/sispad2023/SISPAD2023_P-14.pdf) · [Thomas, Fig. 5.19, (100)](https://warwick.ac.uk/fac/sci/physics/research/condensedmatt/silicon/papers/theses/stephen_thomas_phd_thesis.pdf)
 - At 300 K, the hole mobility is within 6% of the measured (100) curve over the plotted 0.10–0.95 MV/cm range, using the hole sheet-charge coefficient 1/3. [Takagi et al., Fig. 2](https://doi.org/10.1109/16.337449)
-- A uniform trap band gives 85.46 mV/decade at 300 K against 83.63 from the depletion-plus-trap capacitance formula. At 4.2 K a 3.5 meV exponential edge band produces a local 9.13 mV/decade. A separate 1 µeV edge-band test gives 36.7, 37.1 and 38.6 mV/decade over 0.340–0.345 V at 4.2, 1 and 0.1 K. Deep-subthreshold slopes depend on the sampled gate interval.
+- A uniform trap band gives 85.46 mV/decade at 300 K against 83.63 from the depletion-plus-trap capacitance formula. At 4.2 K a 3.5 meV exponential edge band produces a local 9.13 mV/decade. A separate 1 µeV edge-band test with constant mobility gives 41.9, 41.3 and 40.5 mV/decade over 0.340–0.345 V at 4.2, 1 and 0.1 K. Deep-subthreshold slopes depend on the sampled gate interval.
 - A classical 30 nm oxide capacitor reaches 98.77% of oxide capacitance in accumulation and 98.92% in inversion at 300 K. The depletion value agrees with the series formula within 0.03%. A four-contact biased transistor passes the row-sum and independent charge-difference checks.
 - At a sheet density of 1e10 cm⁻², confinement shifts the gate voltage by 80.1 mV at 300 K and 106.3 mV at 4.2 K. Triangular-well estimates are 91.4 and 101.8 mV. Charge peaks at 1.27 nm at both temperatures, compared with 1.36 and 1.29 nm. Quantized transistor transport reaches inversion at 300, 77, 4.2, 1 and 0.1 K.
 - In a 7 nm depleted film on 25 nm of buried oxide, the computed back-gate factors are −0.09146 at 300 K and −0.09130 at 4.2 K. A 5 nm film gives a 16.30 meV ground-state shift against the square-well estimate of 16.42 meV.

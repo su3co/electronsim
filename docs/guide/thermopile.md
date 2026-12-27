@@ -59,7 +59,7 @@ The Seebeck coefficient of single-crystal silicon has two parts. The diffusive p
 
 The experiments disagree with one another by similar amounts. Films thinner than the path of the vibrations lose the drag: use `drag=False`. The computed part then gives 592 µV/K for a couple of 6·10¹⁸ (p) and 9·10¹⁸ cm⁻³ (n) in 70 nm silicon, [measured at 570 and 590](https://arxiv.org/abs/2207.00535).
 
-The solver's own mobility gives a resistivity within 4% of the standard relation below 10¹⁵ cm⁻³, half of it near 10¹⁸ and 10¹⁹, and 1.5 times it at 10²⁰ for phosphorus. `silicon` therefore takes the standard value at 300 K and only the change with temperature from the solver.
+The solver's own mobility gives a resistivity within 9% of the standard relation at every decade from 10¹⁴ to 10²⁰ cm⁻³. `silicon` takes the standard value at 300 K and only the change with temperature from the solver. [Mobility](device-simulation.md#low-field-mobility)
 
 ## A published detector
 
