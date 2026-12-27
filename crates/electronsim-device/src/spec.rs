@@ -210,8 +210,9 @@ pub fn run(spec: &Spec) -> Result<Output> {
             trace=Some(times);
         }
         let dot=if let Structure::QuantumDot(dot)=&spec.structure {Some(sim.dot_observables(dot)?)} else {None};
-        let terminals=sim.terminal_currents(spec.controls.fields.at(k));
-        let fields=spec.controls.fields.at(k).then(||sim.fields());
+        let export_fields=spec.controls.fields.at(k);
+        let terminals=sim.terminal_currents(export_fields);
+        let fields=export_fields.then(||sim.fields());
         points.push(Point { dot,fields,bias: names.iter().cloned().zip(to).collect(), terminals, charges: sim.contact_charges(),
             effective_mobility, effective_field, capacitance, spectrum, cutoff_frequency, heat:sim.heat.clone(), effort,linear_profile:spec.controls.profile.then(|| sim.take_linear_profile()) });
         if let Some(p)=&mut profile {p.observables_seconds+=start.elapsed().as_secs_f64();}

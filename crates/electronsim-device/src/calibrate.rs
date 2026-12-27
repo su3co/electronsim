@@ -88,9 +88,9 @@ pub fn spectra(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],n
     spectra_with_fields(section,t,volts,frequencies,noise,&crate::solve::fields::FieldSelection::All(false))
 }
 
-pub fn spectra_with_fields(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],noise:Option<NoiseControls>,fields:&crate::solve::fields::FieldSelection) -> Result<Output> {
-    fields.validate(volts.len())?;
-    let with_axes=(0..volts.len()).any(|i|fields.at(i));
+pub fn spectra_with_fields(section:&CrossSection,t:f64,volts:&[[f64;4]],frequencies:&[f64],noise:Option<NoiseControls>,selection:&crate::solve::fields::FieldSelection) -> Result<Output> {
+    selection.validate(volts.len())?;
+    let with_axes=(0..volts.len()).any(|i|selection.at(i));
     ensure!(!volts.is_empty() && volts.iter().flatten().all(|x|x.is_finite()),"expected finite external bias points");
     ensure!(!frequencies.is_empty() && frequencies.iter().all(|f|f.is_finite() && *f>0.)
         && frequencies.windows(2).all(|p|p[0]<p[1]),"expected positive, finite, strictly increasing frequencies");
@@ -144,9 +144,10 @@ pub fn spectra_with_fields(section:&CrossSection,t:f64,volts:&[[f64;4]],frequenc
         let grid=vec![sim.device.nx(),sim.device.ny()];
         let (effective_mobility,effective_field)=sim.effective_mobility();
         let bias=sim.device.contacts.iter().zip(&sim.bias).map(|(c,&v)|(c.name.clone(),v)).collect();
-        let (terminals,charges)=(sim.terminal_currents(fields.at(index)),sim.contact_charges());
+        let export_fields=selection.at(index);
+        let (terminals,charges)=(sim.terminal_currents(export_fields),sim.contact_charges());
         let axes=(index==0 && with_axes).then(||[sim.device.x.clone(),sim.device.y.clone(),sim.device.z.clone()]);
-        let fields=fields.at(index).then(||sim.fields());
+        let fields=export_fields.then(||sim.fields());
         let spectrum=sim.into_admittance(frequencies)?;
         let cutoff_frequency=cutoff(&spectrum,gate,drain);
         if std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some() {

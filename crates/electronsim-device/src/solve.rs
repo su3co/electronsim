@@ -2032,14 +2032,14 @@ impl Simulation {
                     }
                 }
             }
-            let current = |terms:&[(f64,f64)]| {
-                let top=terms.iter().fold(f64::NEG_INFINITY, |m,x|m.max(x.0));
-                let sum:f64=terms.iter().map(|(ln,m)|(ln-top).exp()*m).sum();
+            let sum_current = |contributions:&[(f64,f64)]| {
+                let top=contributions.iter().fold(f64::NEG_INFINITY, |m,x|m.max(x.0));
+                let sum:f64=contributions.iter().map(|(ln,m)|(ln-top).exp()*m).sum();
                 let ln=if sum==0. || top==f64::NEG_INFINITY {f64::NEG_INFINITY} else {unit.ln()+top+sum.abs().ln()};
                 (if ln==f64::NEG_INFINITY {0.} else {sum.signum()*ln.exp()},ln,sum.signum())
             };
-            let carrier_currents=components.map(|by_carrier|by_carrier.map(|terms|current(&terms).0));
-            let (current,ln_current,sign)=current(&terms);
+            let carrier_currents=components.map(|by_carrier|by_carrier.map(|contributions|sum_current(&contributions).0));
+            let (current,ln_current,sign)=sum_current(&terms);
             out.push(Terminal {contact:contact.name.clone(),current,ln_current,sign,carrier_currents});
         }
         out
