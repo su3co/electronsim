@@ -12,11 +12,35 @@ after an element are comments.
 ## Numbers and expressions
 
 Numbers take the SPICE suffixes `t g meg k m u n p f a` and `mil`; letters
-after the suffix are ignored (`10pF`, `5V`). An expression goes in braces or
-quotes and may use parameters, `+ - * / ** ^`, comparisons, `? :`, and the
-functions `abs sqrt exp ln log log10 sin cos tan asin acos atan atan2 sinh
-cosh tanh pow min max floor ceil int sgn limit if`, with the constants `pi`
-and `e`.
+after the suffix are ignored (`10pF`, `5V`). The exponent is written with
+`e` or with `d` (`1d3`), and the micro sign stands for `u` (`1µ`). Two
+forms are read as HSPICE reads them, with a warning, because ngspice reads
+another value: `x` is mega (`1.5x` is 1.5e6; ngspice reads 1.5), and `amps`
+is a unit (`20amps` is 20; ngspice reads the `a` as atto).
+
+An expression goes in braces or quotes and may use parameters, the
+functions of `.func` lines, `+ - * / % \ ** ^`, the comparisons
+`== != <> < <= > >=`, `&& || !`, `? :`, and the functions `abs sqrt exp ln
+log log10 sin cos tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh
+pow pwr pwrs min max floor ceil int nint sgn sign u uramp db limit if
+ternary_fcn def`, with the constants `pi` and `e`.
+
+Expressions are evaluated as ngspice evaluates them. Operators of equal
+precedence go from the left, powers too: `2**3**2` is 64. `\` is the
+integer division (`7\2` is 3), `log` the natural logarithm, and `nint`
+rounds a half to the even number. `x ** y` is the power of the signed `x`
+when `y` is a whole number and `|x| ** y` otherwise (ngspice takes `|x|`
+in both cases, so `(-2)**3` is -8 here and 8 there); `pow(x, y)` is the
+power function of the C library and `pwr(x, y)` is `|x| ** y`. Three
+functions are HSPICE's: `sign(x, y)` is `|x|` with the sign of `y`, `db(x)`
+is 20 log10 `|x|` with the sign of `x`, and `def(name)` is 1 when a
+parameter of that name is defined. Where HSPICE gives a function another
+meaning than ngspice (`pow` with a fractional exponent, the square root and
+the logarithms of a negative number), the meaning of ngspice is used.
+
+A value that is not a number (`sqrt(-4)`, a division by zero) is an error
+that names the expression and the operation. A parameter may have such a
+value as long as nothing uses it.
 
 ```text
 .param w=2u ratio=2.5
@@ -78,12 +102,14 @@ B2 a b I = 1m*tanh(3*v(a, b))
 B3 n 0 Q = 1p*v(n) + 0.2p*v(n)**3
 ```
 
-Operators: `+ - * / %`, `**` or `^`, comparisons, `&&`, `||`, `!` and
-`c ? a : b`. Functions: `abs sqrt exp ln log log10 sin cos tan asin acos atan
-atan2 sinh cosh tanh floor ceil int sgn u uramp db pow pwr pwrs min max limit
-if table`. `ln` and `log` are the natural logarithm. `x ** y` with an integer
-`y` is the power of the signed `x`; `pwr(x, y)` is `|x| ** y` and `pwrs`
-keeps the sign of `x`. The derivatives Newton needs are exact (each formula
+Operators: `+ - * / %`, `\` (integer division), `**` or `^`, comparisons,
+`&&`, `||`, `!` and `c ? a : b`; a chain of powers goes from the left, as
+everywhere (`2**3**2` is 64). Functions: `abs sqrt exp ln log log10 sin cos
+tan asin acos atan atan2 sinh cosh tanh floor ceil int nint sgn sign u uramp
+db pow pwr pwrs min max limit if table def`. `ln` and `log` are the natural
+logarithm. `x ** y` with an integer `y` is the power of the signed `x`;
+`pwr(x, y)` is `|x| ** y` and `pwrs` keeps the sign of `x`. `sign(x, y)` is
+`|x|` with the sign of `y`, and `db(x)` carries the sign of `x`. The derivatives Newton needs are exact (each formula
 is differentiated when it is read), and `exp` continues linearly above an
 argument of 100 so that a poor iterate cannot overflow.
 
@@ -162,13 +188,13 @@ not UTF-8 are read as Latin-1.
 
 | Directive | Meaning |
 |---|---|
-| `.param name=value ...` | parameters, in any order |
-| `.func name(a, b) = expression` | a function for formulas |
+| `.param name=value ...` (also `.parameter`, `.parameters`) | parameters, in any order |
+| `.func name(a, b) = expression` | a function for every expression of the block it is written in (the netlist, or a subcircuit) and of the subcircuits defined there; it stands before a built-in function of the same name. HSPICE's form `.param name(a, b) = 'expression'` is read too |
 | `.include file` (also `.inc`, `.incl`), `.lib file section` | another file, or one section of a library; a file name with blanks goes in quotes |
 | `.if (expression)`, `.elseif (expression)`, `.else`, `.endif` | lines kept or left out by the value of parameters, also inside a subcircuit (where the parameters of the instance decide) |
 | `.osdi file` | load a library of compact models compiled from Verilog-A ([compact models](compact-models.md)) |
 | `.global node ...` | nodes shared by all subcircuits |
-| `.temp celsius`, `.options key=value ...` | temperature; `gmin reltol abstol vntol trtol itl1 itl4 tnom`, and `solver` |
+| `.temp celsius`, `.options key=value ...` (also `.option`, `.opt`, `.opts`) | temperature; `gmin reltol abstol vntol trtol itl1 itl4 tnom`, and `solver` |
 | `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient; first guess of the operating point |
 | `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf`, `.pz`, `.sp` | [analyses](analyses.md) |
 | `.print`, `.plot`, `.save`, `.probe` | accepted; every signal is kept |
@@ -198,6 +224,9 @@ A message about a line of the netlist starts with where the line is:
 `line 12: ...`, or `models/corner.lib, line 40: ...` for a line of an
 included file. Text given to `Circuit(...)` without a title counts its own
 lines.
+
+An error in a `.param` line is reported at that line, also when another
+parameter uses it; parameters that are defined by each other are named.
 
 A netlist that cannot be solved says why. A node with no DC path to ground
 gives

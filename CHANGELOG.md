@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Expressions are evaluated as ngspice evaluates them in three places where they were not. A chain of powers goes from the left: `2**3**2` is 64 in values, parameters and formulas (it was 512). `pwr(x, y)` is `|x| ** y` in a value or a parameter as it was in a formula (it was `x ** y` there). `x ** y` with a negative `x` and a `y` that is not a whole number is `|x| ** y` in a value (it had no value). `db(x)` now carries the sign of `x`, as HSPICE defines it; for a positive `x` nothing changes.
+
+- New in expressions: the integer division `\`, `<>`, `nint`, `asinh`, `acosh`, `atanh`, `sign(x, y)`, `def(name)`, `ternary_fcn`, `limit(nominal, variation)`, an exponent written with `d` (`1d3`, `2.5D-1`), and the micro sign (`1µ`).
+
+- `1.5x` is 1.5e6 and `20amps` is 20, as the HSPICE manual defines the scale factor `X` and the unit `amps`, each with a warning that names the line: ngspice reads 1.5 and 20e-18. Before, they were read as 1.5 and 2e-17 without a message.
+
+- A function of `.func` can be used in every expression: element values, `.param` lines and model cards, not only the formulas of behavioural sources. It is known in the block it is written in (a function inside a subcircuit is local to it) and stands before a built-in function of the same name. HSPICE's `.param f(a, b) = 'a*b'` defines a function too.
+
+- A value that is not a number (`sqrt(-4)`, `log` of a negative number, a division by zero) is an error at the line that uses it, naming the expression and the operation. Before, the value went into the circuit and the operating point failed with "singular matrix" or "iteration diverged".
+
+- An error in a `.param` line is reported at that line with its own message, also when another parameter refers to it; before, it could appear as "unknown parameter" under the name of the other parameter. Parameters that are defined by each other are reported as such.
+
+- `.parameter` and `.parameters` are read as `.param` without the warning "unknown directive skipped" (the values were already used). `.opt`, `.opts` and `.optio` are read as `.options`; before, the line was skipped with a warning and its options were not applied.
+
 - A `.model` or `.subckt` defined inside a subcircuit is local to that subcircuit. Before, it replaced a definition of the same name in the netlist for every element after the first instance, without a message. The expressions of a model card are evaluated with the parameters of the place the card is written in.
 
 - `m=` on a subcircuit instance is that many instances in parallel, as in SPICE: every element of the subcircuit gets the multiplier, and nested multipliers multiply. Before, the value was ignored without a message unless the subcircuit declared a parameter `m`; a subcircuit that does still receives it as its own parameter. A current source takes `m=`.

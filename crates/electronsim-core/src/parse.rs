@@ -19,7 +19,7 @@
 
 use crate::behav::{self, BVar, Funcs, Program, VarText};
 use crate::circuit::*;
-use crate::expr::{Rng, Scope, value};
+use crate::expr::{Rng, Scope, UnknownName, value, value_any};
 use crate::osdi;
 use crate::models::cryo_ekv::Card;
 use anyhow::{Context, Result, anyhow, bail};
@@ -95,6 +95,8 @@ struct Block {
     subckts: HashMap<String, std::rc::Rc<Subckt>>,
     /// The block that holds the definition of this block's subcircuit.
     outer: Option<usize>,
+    /// The functions (`.func`) the block sees: its own and those around it.
+    funcs: std::sync::Arc<Funcs>,
     /// The parameters of the block, kept when it places subcircuits: the
     /// expressions of its models are evaluated with them wherever the
     /// models are used.
@@ -113,8 +115,6 @@ struct Ctx {
     /// times the block of the device stands in parallel)
     pending: Vec<(usize, String, String, f64)>,
     rng: Option<Rng>,
-    /// user functions (`.func`)
-    funcs: Funcs,
     /// currents named in formulas: (name under the instance's prefix, name as written)
     pending_cur: Vec<(String, String)>,
     /// folder that file names are relative to
@@ -167,6 +167,15 @@ impl Ctx {
             self.circuit.warnings.push(w);
         }
     }
+    /// The remarks of the expression evaluator (a number that another
+    /// dialect reads otherwise) as warnings; those without a place are about
+    /// the line being read.
+    fn take_notes(&mut self, scope: &Scope) {
+        scope.notes.stamp(self.here.0, self.here.1);
+        for ((file, no), note) in scope.notes.take().into_iter().filter_map(|(at, n)| at.map(|at| (at, n))) {
+            self.circuit.warnings.push(format!("{}: {note}", place(&self.files, file, no)));
+        }
+    }
     /// Load an OSDI library and make its modules known as model types.
     fn load_osdi(&mut self, file: &str) -> Result<()> {
         let file = file.trim().trim_matches(|c| c == '"' || c == '\'');
@@ -182,16 +191,20 @@ impl Ctx {
 /// `.elseif (expr)`, `.else`, `.endif`, nested. The parameters defined
 /// outside the conditions are resolved first (`overrides` replace them),
 /// then those inside the branches that are kept.
-fn active_lines(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String, f64>) -> Result<Vec<Line>> {
+///
+/// `here` is left at the line that was being read when an error is returned
+/// (its file number and line).
+fn active_lines(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String, f64>, here: &mut (u32, u32)) -> Result<Vec<Line>> {
     let cond = |l: &str| l.starts_with(".if") || l.starts_with(".elseif") || l.starts_with(".else") || l.starts_with(".endif");
     if !lines.iter().any(|l| cond(l)) {
-        resolve_params(lines, scope, overrides)?;
+        resolve_params(lines, scope, overrides, here)?;
         return Ok(lines.to_vec());
     }
     // parameters outside every condition, and outside nested subcircuits
     let (mut depth, mut sub) = (0usize, 0usize);
     let mut outer = vec![];
     for l in lines {
+        *here = (l.file, l.no);
         if l.starts_with(".subckt") {
             sub += 1;
         } else if l.starts_with(".ends") {
@@ -207,7 +220,7 @@ fn active_lines(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String, f
     if depth != 0 {
         bail!(".if without .endif");
     }
-    resolve_params(&outer, scope, overrides)?;
+    resolve_params(&outer, scope, overrides, here)?;
     // one entry per open .if: (this branch is kept, a branch was already kept, the enclosing block is kept)
     let mut stack: Vec<(bool, bool, bool)> = vec![];
     let mut out = vec![];
@@ -219,7 +232,12 @@ fn active_lines(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String, f
         } else if l.starts_with(".ends") {
             sub = sub.saturating_sub(1);
         } else if sub == 0 && cond(l) {
-            let test = |text: &str, scope: &mut Scope| -> Result<bool> { Ok(value(&format!("{{{}}}", text.trim()), scope).with_context(|| l.to_string())? != 0.0) };
+            *here = (l.file, l.no);
+            let test = |text: &str, scope: &mut Scope| -> Result<bool> {
+                let v = value(&format!("{{{}}}", text.trim()), scope).with_context(|| l.to_string());
+                scope.notes.stamp(l.file, l.no);
+                Ok(v? != 0.0)
+            };
             if let Some(rest) = l.strip_prefix(".if") {
                 let on = live && test(rest, scope)?;
                 stack.push((on, on, live));
@@ -238,12 +256,31 @@ fn active_lines(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String, f
         if live {
             if sub == 0 && !stack.is_empty() && l.starts_with(".param") {
                 // a parameter of a kept branch: it may decide a later condition
-                resolve_params(std::slice::from_ref(l), scope, overrides)?;
+                resolve_params(std::slice::from_ref(l), scope, overrides, here)?;
             }
             out.push(l.clone());
         }
     }
     Ok(out)
+}
+
+/// The directives that have several spellings, in the one the reader
+/// knows: `.parameter` and `.parameters` (and any `.para...`) are `.param`,
+/// and `.opt`, `.opts`, `.optio` and `.option` are `.options`, as in ngspice.
+fn full_directive(line: &mut String) {
+    if !line.starts_with(".para") && !line.starts_with(".opt") {
+        return;
+    }
+    let end = line.find(|c: char| c.is_whitespace()).unwrap_or(line.len());
+    let head = &line[..end];
+    let full = if head != ".param" && (".parameters".starts_with(head) || head == ".params") {
+        ".param"
+    } else if head != ".options" && (".options".starts_with(head) || head == ".opts") {
+        ".options"
+    } else {
+        return;
+    };
+    *line = format!("{full}{}", &line[end..]);
 }
 
 /// Lower case, except inside double quotes (file names keep their case).
@@ -286,7 +323,6 @@ fn times_formula(k: f64, text: &str) -> String {
 
 /// Compile a formula written inside the subcircuit instance `prefix`.
 fn formula(text: &str, scope: &Scope, prefix: &str, map: &HashMap<String, String>, ctx: &mut Ctx, line: &str) -> Result<Program> {
-    let funcs = std::mem::take(&mut ctx.funcs);
     let mut cur = vec![];
     let r = {
         let mut resolve = |v: &VarText| -> Result<BVar> {
@@ -298,15 +334,15 @@ fn formula(text: &str, scope: &Scope, prefix: &str, map: &HashMap<String, String
                 }
             })
         };
-        behav::compile(text, scope, &funcs, &mut resolve).with_context(|| line.to_string())
+        behav::compile(text, scope, &scope.funcs, &mut resolve).with_context(|| line.to_string())
     };
-    ctx.funcs = funcs;
     ctx.pending_cur.extend(cur);
     r
 }
 
-/// Read `.func name(a, b) = expr` (or with the body in braces).
-fn read_func(line: &str, ctx: &mut Ctx) -> Result<()> {
+/// Read `.func name(a, b) = expr` (or with the body in braces): the name,
+/// the arguments and the body.
+fn read_func(line: &str) -> Result<(String, (Vec<String>, String))> {
     let r = rest_after(line, 1);
     let open = r.find('(').ok_or_else(|| anyhow!("{line}: .func takes name(arguments) = expression"))?;
     let close = r.find(')').ok_or_else(|| anyhow!("{line}: missing ')'"))?;
@@ -314,10 +350,112 @@ fn read_func(line: &str, ctx: &mut Ctx) -> Result<()> {
     let args: Vec<String> = r[open + 1..close].split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
     let body = r[close + 1..].trim().trim_start_matches('=').trim();
     let body = body.strip_prefix('{').and_then(|b| b.strip_suffix('}')).unwrap_or(body);
+    let body = body.strip_prefix('\'').and_then(|b| b.strip_suffix('\'')).unwrap_or(body);
     if name.is_empty() || body.is_empty() {
         bail!("{line}: .func takes name(arguments) = expression");
     }
-    ctx.funcs.insert(name, (args, body.to_string()));
+    Ok((name, (args, body.to_string())))
+}
+
+/// A `.param` line without the functions it defines, and those functions:
+/// HSPICE writes a function as a parameter with arguments,
+/// `.param f(a, b) = 'a*b' g(d) = sqrt(d)`. The body is a group in quotes or
+/// braces, or runs to the next blank or comma outside parentheses.
+fn param_functions(line: &str) -> (String, Vec<(String, (Vec<String>, String))>) {
+    let c: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut funcs = vec![];
+    // the end of the group that starts at `i` with a brace or a quote
+    let group_end = |i: usize| -> usize {
+        match c[i] {
+            '{' => {
+                let (mut depth, mut k) = (0i32, i);
+                while k < c.len() {
+                    match c[k] {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    k += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                k
+            }
+            q => (i + 1..c.len()).find(|k| c[*k] == q).map(|k| k + 1).unwrap_or(c.len()),
+        }
+    };
+    let blank = |mut i: usize| -> usize {
+        while i < c.len() && c[i].is_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let mut i = 0;
+    while i < c.len() {
+        if matches!(c[i], '{' | '\'' | '"') {
+            let end = group_end(i);
+            out.extend(c[i..end].iter());
+            i = end;
+            continue;
+        }
+        let word = c[i].is_ascii_alphabetic() || c[i] == '_';
+        let start = i;
+        while i < c.len() && (c[i].is_ascii_alphanumeric() || matches!(c[i], '_' | '.' | '#' | '!')) {
+            i += 1;
+        }
+        // name ( arguments ) = , not `==`
+        let open = blank(i);
+        let close = if word && i > start && open < c.len() && c[open] == '(' { (open..c.len()).find(|k| c[*k] == ')') } else { None };
+        let eq = close.map(|k| blank(k + 1)).filter(|k| *k < c.len() && c[*k] == '=' && c.get(*k + 1) != Some(&'='));
+        if let (Some(close), Some(eq)) = (close, eq) {
+            let from = blank(eq + 1);
+            let (body, end): (String, usize) = if from < c.len() && matches!(c[from], '{' | '\'' | '"') {
+                let end = group_end(from);
+                (c[from + 1..end.saturating_sub(1).max(from + 1)].iter().collect(), end)
+            } else {
+                let (mut k, mut depth) = (from, 0i32);
+                while k < c.len() {
+                    match c[k] {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        x if depth <= 0 && (x.is_whitespace() || x == ',') => break,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                (c[from..k].iter().collect(), k)
+            };
+            let name: String = c[start..i].iter().collect();
+            let args: Vec<String> = c[open + 1..close].iter().collect::<String>().split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
+            funcs.push((name, (args, body)));
+            i = end;
+            continue;
+        }
+        if i == start {
+            i += 1;
+        }
+        out.extend(c[start..i].iter());
+    }
+    (out, funcs)
+}
+
+/// Put the functions that a block defines into the scope: its `.func`
+/// lines and the functions of its `.param` lines. They are known in the
+/// whole block, above their definition too.
+fn block_funcs(lines: &[Line], scope: &mut Scope, here: &mut (u32, u32)) -> Result<()> {
+    for l in lines {
+        if l.starts_with(".func") {
+            *here = (l.file, l.no);
+            let (name, f) = read_func(l)?;
+            std::sync::Arc::make_mut(&mut scope.funcs).insert(name, f);
+        } else if l.starts_with(".param") && l.contains('(') {
+            for (name, f) in param_functions(l).1 {
+                std::sync::Arc::make_mut(&mut scope.funcs).insert(name, f);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -713,8 +851,9 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     let Deck { title, files, mut lines, .. } = deck;
     for l in &mut lines {
         l.text = lower_outside_quotes(&l.text);
+        full_directive(&mut l.text);
     }
-    let mut ctx = Ctx { circuit: Circuit::new(&title), blocks: vec![Block::default()], block: 0, globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), funcs: Funcs::new(), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0), mult: 1.0, multiplied: vec![] };
+    let mut ctx = Ctx { circuit: Circuit::new(&title), blocks: vec![Block::default()], block: 0, globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), files, here: (0, 0), mult: 1.0, multiplied: vec![] };
     for lib in &opts.osdi {
         ctx.load_osdi(&lib.to_string_lossy())?;
     }
@@ -748,9 +887,14 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
             i += 1;
         }
     }
-    // global parameters, models and globals first: they may be used above their definition
-    let mut scope = Scope { params: HashMap::new(), rng: ctx.rng.take() };
-    let top = active_lines(&top, &mut scope, &opts.overrides)?;
+    // global functions, parameters, models and globals first: they may be used above their definition
+    let mut scope = Scope { rng: ctx.rng.take(), ..Default::default() };
+    let top = match block_funcs(&top, &mut scope, &mut ctx.here).and_then(|_| active_lines(&top, &mut scope, &opts.overrides, &mut ctx.here)) {
+        Ok(top) => top,
+        Err(e) => bail!("{}: {e:#}", ctx.place()),
+    };
+    ctx.blocks[0].funcs = scope.funcs.clone();
+    ctx.take_notes(&scope);
     for l in &top {
         if let Some(file) = l.strip_prefix(".osdi ") {
             ctx.load_osdi(file)?;
@@ -758,9 +902,10 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     }
     for l in &top {
         if l.starts_with(".model") {
-            read_model(l, &mut ctx)?;
-        } else if l.starts_with(".func") {
-            read_func(l, &mut ctx)?;
+            ctx.here = (l.file, l.no);
+            if let Err(e) = read_model(l, &mut ctx) {
+                bail!("{}: {e:#}", ctx.place());
+            }
         } else if l.starts_with(".global") {
             for n in tokens(l).into_iter().skip(1) {
                 ctx.globals.insert(n);
@@ -875,35 +1020,67 @@ fn read_subckt(lines: &[Line], start: usize) -> Result<(String, Subckt, usize)> 
 
 /// Evaluate the `.param` lines of a block into the scope. Parameters may
 /// refer to each other in any order.
-fn resolve_params(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String, f64>) -> Result<()> {
-    let mut todo: Vec<(String, String)> = vec![];
+///
+/// A parameter may have no value (the square root of a negative number) as
+/// long as nothing uses it. `here` is left at the line of the parameter
+/// that an error is about.
+fn resolve_params(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String, f64>, here: &mut (u32, u32)) -> Result<()> {
+    // (name, expression, line, the parameter it waits for)
+    let mut todo: Vec<(String, String, &Line, String)> = vec![];
     for l in lines {
         if l.starts_with(".param") {
-            let (_, pairs) = split_pairs(&tokens(&whole_values(l)));
-            todo.extend(pairs);
+            let (_, pairs) = split_pairs(&tokens(&whole_values(&param_functions(l).0)));
+            todo.extend(pairs.into_iter().map(|(k, v)| (k, v, l, String::new())));
         }
     }
     for (k, v) in overrides {
         scope.params.insert(k.to_ascii_lowercase(), *v);
     }
-    todo.retain(|(k, _)| !overrides.contains_key(k));
+    todo.retain(|(k, ..)| !overrides.contains_key(k));
     while !todo.is_empty() {
         let before = todo.len();
         let mut rest = vec![];
-        let mut last_err = None;
-        for (k, v) in todo {
-            match value(&v, scope) {
-                Ok(x) => {
+        for (k, v, l, _) in todo {
+            let x = value_any(&v, scope);
+            scope.notes.stamp(l.file, l.no);
+            match x {
+                Ok((x, _)) => {
                     scope.params.insert(k, x);
                 }
-                Err(e) => {
-                    last_err = Some(format!("{e}"));
-                    rest.push((k, v));
-                }
+                Err(e) => match e.downcast_ref::<UnknownName>() {
+                    // a parameter that is defined further down, or not at all
+                    Some(u) => {
+                        let waits = u.name.clone();
+                        rest.push((k, v, l, waits));
+                    }
+                    // any other error is the error of this line
+                    None => {
+                        *here = (l.file, l.no);
+                        bail!(".param {k}: {e:#}");
+                    }
+                },
             }
         }
         if rest.len() == before {
-            bail!(".param {}: {}", rest[0].0, last_err.unwrap_or_default());
+            // no parameter could be evaluated: one of them uses a name that nothing defines, or they are
+            // defined by each other
+            if let Some((k, v, l, waits)) = rest.iter().find(|(_, _, _, w)| !rest.iter().any(|(k, ..)| k == w)) {
+                *here = (l.file, l.no);
+                bail!(".param {k}: unknown parameter {waits:?} in expression {:?}", v.trim_matches(|c| matches!(c, '{' | '}' | '\'')));
+            }
+            let mut chain = vec![rest[0].0.clone()];
+            loop {
+                let next = &rest.iter().find(|(k, ..)| k == chain.last().unwrap()).unwrap().3;
+                if chain.contains(next) {
+                    chain.drain(..chain.iter().position(|k| k == next).unwrap());
+                    chain.push(next.clone());
+                    break;
+                }
+                chain.push(next.clone());
+            }
+            let l = rest.iter().find(|(k, ..)| *k == chain[0]).unwrap().2;
+            *here = (l.file, l.no);
+            bail!(".param {}: the parameters are defined by each other ({})", chain[0], chain.join(" needs "));
         }
         todo = rest;
     }
@@ -1173,6 +1350,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
         bail!("subcircuits are nested deeper than 30 levels: one contains itself");
     }
     for line in lines {
+        ctx.take_notes(scope);
         ctx.here = (line.file, line.no);
         let toks = tokens(line);
         if toks.is_empty() {
@@ -1182,8 +1360,6 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
         if head.starts_with('.') {
             if depth == 0 {
                 directive(line, &toks, scope, ctx)?;
-            } else if head == ".func" {
-                read_func(line, ctx)?;
             }
             continue;
         }
@@ -1642,11 +1818,15 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 for (formal, act) in sub.ports.iter().zip(actual) {
                     inner_map.insert(formal.clone(), node_name(ctx, act, prefix, map));
                 }
-                // parameters: instance values (evaluated here) over the defaults (evaluated inside)
-                let mut inner = Scope { params: scope.params.clone(), rng: scope.rng.take() };
+                // parameters: instance values (evaluated here) over the defaults (evaluated inside); the
+                // functions inside are those of the place the subcircuit is defined in
+                let mut inner = scope.inner();
+                inner.rng = scope.rng.take();
+                inner.funcs = ctx.blocks[home].funcs.clone();
                 let mut given = HashMap::new();
                 for (k, v) in &pairs {
-                    let mut outer = Scope { params: scope.params.clone(), rng: inner.rng.take() };
+                    let mut outer = scope.inner();
+                    outer.rng = inner.rng.take();
                     given.insert(k.clone(), value(v, &mut outer).with_context(|| line.to_string())?);
                     inner.rng = outer.rng.take();
                 }
@@ -1682,7 +1862,10 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
                 }
                 // (a value given on the instance line also stands over a `.param` of that name inside the
                 // subcircuit: kits declare the parameters of a device there instead of on the `.subckt` line)
-                let body = active_lines(&body, &mut inner, &given)?;
+                block_funcs(&body, &mut inner, &mut ctx.here)?;
+                ctx.blocks[block].funcs = inner.funcs.clone();
+                let body = active_lines(&body, &mut inner, &given, &mut ctx.here).with_context(|| format!("in the subcircuit instance {name}"))?;
+                ctx.here = (line.file, line.no);
                 // the models of the block may be used above their definition
                 let around = std::mem::replace(&mut ctx.block, block);
                 for l in &body {
@@ -1762,6 +1945,7 @@ fn instantiate(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<St
             other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q M S X, and N for a model of an OSDI library)"),
         }
     }
+    ctx.take_notes(scope);
     Ok(())
 }
 
@@ -2447,6 +2631,111 @@ S10 d2 0 ctl 0 swx
         // a model of a subcircuit is not known outside it
         let e = parse("t\n.subckt s a k\nD1 a k dloc\n.model dloc d\n.ends\nX1 a 0 s\nD2 a 0 dloc\nV1 a 0 1\n").unwrap_err();
         assert!(format!("{e:#}").contains("model \"dloc\" is not defined"), "{e:#}");
+    }
+
+    #[test]
+    fn functions_in_values_and_parameters() {
+        // ngspice 45.2 (`ngspice -b`, `print v(f1) v(f2) v(f3) v(f4) v(f5)` after `op`): 0.5, 0.75, 0.42, 0.3, 0.4
+        let net = "functions\n.param rbase = 1k\n.func twice(x) = {2*x}\n.func par(x,y) = {x*y/(x+y)}\n.param viaf = {twice(210)}\n\
+                   I1 0 f1 1m\nR1 f1 0 {twice(rbase)/4}\nI2 0 f2 1m\nR2 f2 0 {par(1k, 3k)}\nI3 0 f3 1m\nR3 f3 0 {viaf}\n\
+                   .subckt loc p n\n.func f(x) = {3*x}\nR1 p n {f(100)}\n.ends\nI4 0 f4 1m\nX4 f4 0 loc\n\
+                   Va a 0 0.2\nB5 f5 0 v = twice(v(a))\nR5 f5 0 1k\n";
+        for (signal, v) in [("v(f1)", 0.5), ("v(f2)", 0.75), ("v(f3)", 0.42), ("v(f4)", 0.3), ("v(f5)", 0.4)] {
+            assert!((op_value(net, signal) - v).abs() < 1e-9, "{signal}");
+        }
+        // the three ways of writing the body
+        for body in ["= {2*x}", "= 2*x", "{2*x}", "= '2*x'"] {
+            let c = parse(&format!("t\n.func twice(x) {body}\nI1 0 a 1\nR1 a 0 {{twice(21)}}\n")).unwrap();
+            assert_eq!(resistance(&c, "r1"), 42.0, "{body}");
+        }
+        // a function of a subcircuit is not known outside it
+        let e = parse("t\n.subckt loc p n\n.func f(x) = {3*x}\nR1 p n {f(100)}\n.ends\nX1 a 0 loc\nI1 0 a 1\nR2 a 0 {f(1)}\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 8:") && e.contains("unknown function f()"), "{e}");
+        // HSPICE user guide, "Using Algebraic Expressions / user-defined functions":
+        // .PARAM f(a,b)=POW(a,2)+a*b g(d)=SQRT(d); f(10,20) + g(9) = 100 + 200 + 3
+        let c = parse("t\n.PARAM f(a,b)=POW(a,2)+a*b g(d)=SQRT(d) k=2\nI1 0 b 1\nRx b 0 'f(10,20)+g(9)'\nRy b 0 'k*g(16)'\n").unwrap();
+        assert_eq!(resistance(&c, "rx"), 303.0);
+        assert_eq!(resistance(&c, "ry"), 8.0);
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_number_is_refused() {
+        for (line, what) in [("R1 b 0 'sqrt(-4)'", "sqrt(-4) gives NaN"), ("R1 b 0 {log(-10)}", "log(-10) gives NaN"), ("R1 b 0 '1/(2-2)'", "the division 1 / 0 gives inf"), ("C1 b 0 {acosh(0.5)}", "acosh(0.5) gives NaN")] {
+            let e = parse(&format!("t\nI1 0 b 1\n{line}\n")).unwrap_err().to_string();
+            assert!(e.starts_with("line 3: ") && e.contains(&line.to_ascii_lowercase()) && e.ends_with(what), "{e}");
+        }
+        let e = parse("t\n.param q='sqrt(-4)'\nV1 b 0 q\nR1 b 0 1k\n").unwrap_err().to_string();
+        assert!(e.starts_with("line 3: ") && e.ends_with("the parameter q is NaN"), "{e}");
+        // a parameter without a value that nothing uses does no harm (ngspice 45.2 runs such a netlist)
+        assert!(parse("t\n.param unused='sqrt(-4)'\nV1 b 0 1\nR1 b 0 1k\n").is_ok());
+        // pwr is |x| ** y in a value as in a formula (ngspice 45.2: pwr(-8, 1) = 8 in both)
+        let c = parse("t\n.param m8=-8\nI1 0 b 1\nR1 b 0 '100+pwr(m8,1)'\n").unwrap();
+        assert_eq!(resistance(&c, "r1"), 108.0);
+        assert!((op_value("t\nV1 a 0 -8\nB1 c 0 v=100+pwr(v(a),1)\nR1 c 0 1k\n", "v(c)") - 108.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_error_of_a_parameter_is_reported_at_that_parameter() {
+        let msg = |net: &str| parse(net).unwrap_err().to_string();
+        // a parameter whose expression does not parse, used by another one, in either order
+        let e = msg("t\n.param ns=1\n.param bad='gauss(1, 0.1  ns)'\n.param user=bad*2\nV1 1 0 {user}\nR1 1 0 1k\n");
+        assert!(e.starts_with("line 3: .param bad: expected \",\""), "{e}");
+        let e = msg("t\n.param ns=1\n.param user=bad*2\n.param bad='gauss(1, 0.1  ns)'\nV1 1 0 {user}\nR1 1 0 1k\n");
+        assert!(e.starts_with("line 4: .param bad: expected \",\""), "{e}");
+        let e = msg("t\n.param bad='(1+'\n.param user=bad*2\nV1 1 0 1\nR1 1 0 1k\n");
+        assert!(e.starts_with("line 2: .param bad: unexpected end of expression"), "{e}");
+        // a name that nothing defines: the parameter that uses it, not one that waits for that parameter
+        let e = msg("t\n.param a=b+1\n.param b=nosuch*2\nV1 1 0 {a}\nR1 1 0 1k\n");
+        assert!(e.starts_with("line 3: .param b: unknown parameter \"nosuch\""), "{e}");
+        // parameters defined by each other
+        let e = msg("t\n.param a=b+1\n.param b=c*2\n.param c=a\nV1 1 0 {a}\nR1 1 0 1k\n");
+        assert!(e.starts_with("line 2: .param a: the parameters are defined by each other (a needs b needs c needs a)"), "{e}");
+        // in an included file
+        let f = Folder::new("param-error", &[("p.inc", "* parameters\n.param ok=1\n.param bad='2*(ok'\n")]);
+        let e = f.parse("t\n.include p.inc\nV1 1 0 {ok}\nR1 1 0 1k\n").unwrap_err().to_string();
+        assert!(e.contains("p.inc, line 3: .param bad: expected \")\""), "{e}");
+    }
+
+    #[test]
+    fn directives_written_in_full_or_short() {
+        // ngspice 45.2 reads .parameter as .param and .opt, .opts and .optio as .options
+        for word in [".param", ".parameter", ".parameters", ".PARAMETER"] {
+            let c = parse(&format!("t\n{word} rr=2k\nV1 1 0 1\nR1 1 0 {{rr}}\n")).unwrap();
+            assert_eq!(resistance(&c, "r1"), 2e3, "{word}");
+            assert!(c.warnings.is_empty(), "{word}: {:?}", c.warnings);
+        }
+        for word in [".options", ".option", ".opt", ".opts", ".optio", ".OPT"] {
+            let c = parse(&format!("t\nV1 1 0 1\nR1 1 0 1k\n{word} temp=127 reltol=0.003\n")).unwrap();
+            assert_eq!((c.options.temp, c.options.reltol), (127.0, 0.003), "{word}");
+            assert!(c.warnings.is_empty(), "{word}: {:?}", c.warnings);
+        }
+    }
+
+    #[test]
+    fn numbers_that_dialects_read_differently_give_a_warning() {
+        // HSPICE user guide, scale factors: X is 1e6, "20amps" is 20 A; ngspice 45.2 reads 1.5 and 20e-18
+        let c = parse("t\nI1 0 b 1\nRx b 0 1.5X\nRy b 0 2x\nRz b 0 '10+20amps'\nRm b 0 1.5meg\n").unwrap();
+        assert_eq!((resistance(&c, "rx"), resistance(&c, "ry"), resistance(&c, "rz"), resistance(&c, "rm")), (1.5e6, 2e6, 30.0, 1.5e6));
+        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        assert!(c.warnings[0].starts_with("line 3: 1.5x is read as 1500000: the letter x is mega, as in HSPICE"), "{:?}", c.warnings);
+        assert!(c.warnings[1].starts_with("line 5: 20amps is read as 20: "), "{:?}", c.warnings);
+        // in a parameter line
+        let c = parse("t\n.param big=3x\nI1 0 b 1\nRx b 0 big\n").unwrap();
+        assert!(c.warnings[0].starts_with("line 2: 3x is read as 3000000"), "{:?}", c.warnings);
+        // the D exponent and the micro sign
+        let c = parse("t\nI1 0 b 1\nRa b 0 1d3\nRb b 0 2.5D-1\nRc b 0 1.5\u{b5}\n").unwrap();
+        assert_eq!((resistance(&c, "ra"), resistance(&c, "rb")), (1000.0, 0.25));
+        assert!((resistance(&c, "rc") - 1.5e-6).abs() < 1e-20 && c.warnings.is_empty());
+    }
+
+    #[test]
+    fn powers_in_formulas_go_from_the_left() {
+        // ngspice 45.2: 64 for each (its manual, 2.11.5: equal precedence is evaluated from the left)
+        for net in ["t\nB1 n 0 V=2**3**2\nR1 n 0 1k\n", "t\nB1 n 0 V=2^3^2\nR1 n 0 1k\n", "t\nVa a 0 2\nB1 n 0 V=v(a)**3**2\nR1 n 0 1k\n", "t\nV1 n 0 {2**3**2}\nR1 n 0 1k\n", "t\n.param p=2**3**2\nV1 n 0 p\nR1 n 0 1k\n"] {
+            assert!((op_value(net, "v(n)") - 64.0).abs() < 1e-9, "{net}");
+        }
+        // the integer division and the rounding of ngspice in a formula: 7 \ 2 = 3, nint(3.5) = 4
+        assert!((op_value("t\nVa a 0 7\nB1 n 0 V=v(a)\\2 + nint(v(a)/2)\nR1 n 0 1k\n", "v(n)") - 7.0).abs() < 1e-9);
     }
 
     #[test]

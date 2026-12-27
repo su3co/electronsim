@@ -40,7 +40,7 @@ pub enum VarText {
 }
 
 /// User functions of `.func` lines: name -> (argument names, body).
-pub type Funcs = HashMap<String, (Vec<String>, String)>;
+pub type Funcs = crate::expr::Funcs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 enum Bin {
@@ -95,6 +95,8 @@ enum Un {
     /// the argument when positive, else 0
     Ramp,
     Db,
+    /// the nearest whole number, a half to the even one
+    Nint,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -263,7 +265,9 @@ fn un_value(u: Un, x: f64) -> f64 {
         }
         Un::Step => (x > 0.0) as u8 as f64,
         Un::Ramp => x.max(0.0),
-        Un::Db => 20.0 * x.abs().max(TINY).log10(),
+        // (with the sign of the argument, as HSPICE defines it)
+        Un::Db => 20.0 * x.abs().max(TINY).log10() * if x < 0.0 { -1.0 } else { 1.0 },
+        Un::Nint => x.round_ties_even(),
     }
 }
 
@@ -310,8 +314,8 @@ fn un_slope(u: Un, x: f64, y: f64) -> f64 {
         Un::Cosh => x.sinh(),
         Un::Tanh => 1.0 - y * y,
         Un::Ramp => (x > 0.0) as u8 as f64,
-        Un::Db => 20.0 / (nonzero(x) * std::f64::consts::LN_10),
-        Un::Not | Un::Floor | Un::Ceil | Un::Trunc | Un::Sgn | Un::Step => 0.0,
+        Un::Db => 20.0 / (nonzero(x).abs() * std::f64::consts::LN_10),
+        Un::Not | Un::Floor | Un::Ceil | Un::Trunc | Un::Sgn | Un::Step | Un::Nint => 0.0,
     }
 }
 
@@ -507,7 +511,7 @@ impl Compiler<'_> {
             bail!("functions nested deeper than 40 levels in {src:?}: one calls itself");
         }
         let (clean, refs) = take_refs(src)?;
-        let mut f = Frame { t: tokenize(&clean)?, i: 0, refs, locals, src, depth };
+        let mut f = Frame { t: tokenize(&clean, &self.scope.notes)?, i: 0, refs, locals, src, depth };
         let r = self.ternary(&mut f)?;
         if f.i != f.t.len() {
             bail!("trailing text in expression {src:?}");
@@ -599,6 +603,11 @@ impl Compiler<'_> {
             } else if Self::eat(f, "/") {
                 let b = self.unary(f)?;
                 a = self.push(Op::Bin(Bin::Div, a, b));
+            } else if Self::eat(f, "\\") {
+                // the integer division of ngspice: the whole part of the quotient
+                let b = self.unary(f)?;
+                let q = self.push(Op::Bin(Bin::Div, a, b));
+                a = self.push(Op::Un(Un::Trunc, q));
             } else if Self::eat(f, "%") {
                 let b = self.unary(f)?;
                 a = self.push(Op::Bin(Bin::Mod, a, b));
@@ -623,13 +632,30 @@ impl Compiler<'_> {
         self.power(f)
     }
 
+    /// Powers, from the left as in ngspice: `2**3**2` is `(2**3)**2`.
     fn power(&mut self, f: &mut Frame) -> Result<u32> {
-        let a = self.atom(f)?;
-        if Self::eat(f, "**") || Self::eat(f, "^") {
-            let b = self.unary(f)?;
-            return Ok(self.push(Op::Bin(Bin::Pow, a, b)));
+        let mut a = self.atom(f)?;
+        while Self::eat(f, "**") || Self::eat(f, "^") {
+            let b = self.exponent(f)?;
+            a = self.push(Op::Bin(Bin::Pow, a, b));
         }
         Ok(a)
+    }
+
+    /// The exponent of a power, which may carry a sign: `2**-1`.
+    fn exponent(&mut self, f: &mut Frame) -> Result<u32> {
+        if Self::eat(f, "-") {
+            let a = self.exponent(f)?;
+            return Ok(self.push(Op::Un(Un::Neg, a)));
+        }
+        if Self::eat(f, "+") {
+            return self.exponent(f);
+        }
+        if Self::eat(f, "!") {
+            let a = self.exponent(f)?;
+            return Ok(self.push(Op::Un(Un::Not, a)));
+        }
+        self.atom(f)
     }
 
     fn args(&mut self, f: &mut Frame) -> Result<Vec<u32>> {
@@ -664,7 +690,17 @@ impl Compiler<'_> {
                     let r = f.refs[k].clone();
                     return self.var(&r);
                 }
-                if Self::eat(f, "(") {
+                if matches!(f.t.get(f.i), Some(Tok::Op("("))) {
+                    // def(name): whether a parameter of that name is defined (HSPICE)
+                    if (name == "def" || name == "defined") && !self.funcs.contains_key(&name) {
+                        if let (Some(Tok::Ident(p)), Some(Tok::Op(")"))) = (f.t.get(f.i + 1), f.t.get(f.i + 2)) {
+                            let known = f.locals.contains_key(p) || self.scope.get(p).is_some();
+                            f.i += 3;
+                            return Ok(self.push(Op::Const(known as u8 as f64)));
+                        }
+                        bail!("{name}() takes the name of a parameter in expression {:?}", f.src);
+                    }
+                    f.i += 1;
                     let a = self.args(f)?;
                     return self.call(&name, &a, f);
                 }
@@ -701,9 +737,22 @@ impl Compiler<'_> {
 
     fn call(&mut self, name: &str, a: &[u32], f: &Frame) -> Result<u32> {
         let src = f.src;
+        // a function of the netlist stands before a built-in one of the same name, as in ngspice
+        if let Some((params, body)) = self.funcs.get(name).cloned() {
+            if params.len() != a.len() {
+                bail!("{name}() takes {} argument(s), got {} in {src:?}", params.len(), a.len());
+            }
+            let locals: HashMap<String, u32> = params.into_iter().zip(a.iter().copied()).collect();
+            return self.text(&body, locals, f.depth + 1);
+        }
         let need = |n: usize| -> Result<()> {
             if a.len() == n { Ok(()) } else { bail!("{name}() takes {n} argument(s), got {} in {src:?}", a.len()) }
         };
+        if name == "sign" && a.len() == 2 {
+            // |x| with the sign of y (HSPICE)
+            let (x, s) = (self.push(Op::Un(Un::Abs, a[0])), self.push(Op::Un(Un::Sgn, a[1])));
+            return Ok(self.push(Op::Bin(Bin::Mul, x, s)));
+        }
         let un = |u: Un| -> Option<Un> { Some(u) };
         let one = match name {
             "abs" => un(Un::Abs),
@@ -723,6 +772,7 @@ impl Compiler<'_> {
             "floor" => un(Un::Floor),
             "ceil" => un(Un::Ceil),
             "int" => un(Un::Trunc),
+            "nint" => un(Un::Nint),
             "sgn" | "sign" => un(Un::Sgn),
             "u" | "stp" => un(Un::Step),
             "uramp" => un(Un::Ramp),
@@ -760,7 +810,7 @@ impl Compiler<'_> {
                 need(3)?;
                 Ok(self.push(Op::Limit(a[0], a[1], a[2])))
             }
-            "if" => {
+            "if" | "ternary_fcn" => {
                 need(3)?;
                 Ok(self.select(a[0], a[1], a[2]))
             }
@@ -778,16 +828,7 @@ impl Compiler<'_> {
                 Ok(self.push(Op::Table(a[0], pts)))
             }
             "ddt" | "idt" | "sdt" => bail!("{name}() is not supported in a formula: a charge is written `Q = ...` on a B source and integrated by the simulator ({src:?})"),
-            _ => match self.funcs.get(name).cloned() {
-                Some((params, body)) => {
-                    if params.len() != a.len() {
-                        bail!("{name}() takes {} argument(s), got {} in {src:?}", params.len(), a.len());
-                    }
-                    let locals: HashMap<String, u32> = params.into_iter().zip(a.iter().copied()).collect();
-                    self.text(&body, locals, f.depth + 1)
-                }
-                None => bail!("unknown function {name}() in expression {src:?}"),
-            },
+            _ => bail!("unknown function {name}() in expression {src:?}"),
         }
     }
 }
