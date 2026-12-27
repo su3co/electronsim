@@ -44,9 +44,11 @@ The warnings of an analysis are in `ckt.warnings` after the run: an
 iteration that came to rest, a node voltage that rounding alone can move by
 more than its tolerance (conductances many orders of magnitude apart at one
 node), and a solution with a transistor far outside the voltages of the
-sources when the other methods end at another one (the equations of a
-compact model can hold at voltages no circuit reaches; the solution the
-continuation reaches is returned).
+sources. The equations of a compact model can hold at voltages no circuit
+reaches, so such a solution is checked with the other methods: one that ends
+between the sources is returned instead, with a warning about the first, and
+it stands without a warning only when a method that starts from the circuit
+at rest (source stepping, the pseudo-transient) ends there too.
 
 After `op()`, `res.devices` holds, for every transistor and diode, its bias,
 currents, transconductances and capacitances: for a MOSFET `vgs vds vbs id

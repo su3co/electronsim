@@ -404,7 +404,10 @@ impl Engine {
         let begun = self.solves;
         // A solution in which a device sits far outside the sources is kept aside while the other methods
         // are asked: the equations of a compact model can hold at voltages that no circuit reaches, and
-        // what tells the two apart is that the continuation from a quiet circuit ends at the other.
+        // what tells the two apart is that the continuation from a quiet circuit ends at the other. (Only
+        // a method that starts there can confirm it. Gmin stepping starts where Newton's iteration does,
+        // from the voltages of `.nodeset`, and its first conductance is nothing beside the amperes such a
+        // state draws: it can end in the same place for the same reason.)
         let mut aside: Option<(OpPoint, String)> = None;
         let mut x = self.cold_start(&nodesets);
         match self.first_solve(&mut x, dc, o.itl1, &nodesets) {
@@ -420,20 +423,21 @@ impl Engine {
             Err(e) => failed.push(("Newton's iteration", e.to_string())),
         }
         type Method = fn(&mut Engine, Load, &[(usize, f64)]) -> Result<Vec<f64>>;
-        let mut methods: Vec<(&'static str, Method)> = vec![];
+        // (the last says whether the method starts from the circuit at rest, with its sources at zero)
+        let mut methods: Vec<(&'static str, Method, bool)> = vec![];
         if o.gminsteps >= 1 {
-            methods.push(("gmin stepping", |e, dc, sets| e.gmin_stepping(dc, sets, false)));
+            methods.push(("gmin stepping", |e, dc, sets| e.gmin_stepping(dc, sets, false), false));
         }
         // (the fixed schedule of SPICE3 has no second kind)
         if o.gminsteps == 1 {
-            methods.push(("device gmin stepping", |e, dc, sets| e.gmin_stepping(dc, sets, true)));
+            methods.push(("device gmin stepping", |e, dc, sets| e.gmin_stepping(dc, sets, true), false));
         }
         if o.srcsteps >= 1 {
-            methods.push(("source stepping", Engine::source_stepping));
+            methods.push(("source stepping", Engine::source_stepping, true));
         }
-        methods.push(("pseudo-transient", Engine::pseudo_transient));
+        methods.push(("pseudo-transient", Engine::pseudo_transient, true));
         let mut agreed = false;
-        for (method, run) in methods {
+        for (method, run, quiet) in methods {
             let found = run(self, dc, &nodesets);
             self.anchor = None;
             match found {
@@ -446,8 +450,8 @@ impl Engine {
                             return Ok(op);
                         }
                         (Some(what), None) => aside = Some((op, what)),
-                        // two methods at the same solution: it is the circuit's, found by the first
-                        (Some(_), Some((other, _))) if self.same(&other.x, &op.x) => {
+                        // the continuation from the quiet circuit ends there too: it is the circuit's own
+                        (Some(_), Some((other, _))) if quiet && self.same(&other.x, &op.x) => {
                             agreed = true;
                             break;
                         }
@@ -715,9 +719,10 @@ impl Engine {
 
     /// DC sweep of one or two independent sources. Each point starts from
     /// the solution of the one before (`itl2` iterations); a point that
-    /// does not converge from there gets the whole search of an operating
-    /// point before the sweep stops, as in SPICE. The swept sources have
-    /// their own values again afterwards.
+    /// does not converge from there, or lands far outside the sources when
+    /// the one before was not, gets the whole search of an operating point
+    /// before the sweep stops, as in SPICE. The swept sources have their own
+    /// values again afterwards.
     pub fn dc_sweep(&mut self, sweeps: &[DcSweep]) -> Result<DcResult> {
         let mut own = vec![];
         for s in sweeps {
@@ -753,9 +758,16 @@ impl Engine {
             let mut prev: Option<Vec<f64>> = None;
             for v in &iv {
                 self.set_source(&inner.source, *v)?;
-                // continuation from the previous point
-                let near = prev.take().and_then(|mut x| self.newton(&mut x, Load::dc(o.gmin), o.itl2).ok().map(|_| x));
-                self.note_rest();
+                // continuation from the previous point (a step that takes a device from between the sources
+                // to far outside them is not one: the search of an operating point then judges, see `find_op`)
+                let near = prev.take().and_then(|before| {
+                    let mut x = before.clone();
+                    self.newton(&mut x, Load::dc(o.gmin), o.itl2).ok()?;
+                    (self.outside(&x).is_none() || self.outside(&before).is_some()).then_some(x)
+                });
+                if near.is_some() {
+                    self.note_rest();
+                }
                 let x = match near {
                     Some(x) => x,
                     None => match self.op() {
@@ -2143,6 +2155,45 @@ Rload out 0 5
             assert!((at(&r, x, 0.4e-3) - first).abs() < 1e-9, "'{given}' at 0.4 ms: {}", at(&r, x, 0.4e-3));
             assert!((at(&r, x, 0.6e-3) - last).abs() < 1e-9, "'{given}' at 0.6 ms: {}", at(&r, x, 0.6e-3));
         }
+    }
+
+    #[test]
+    fn a_solution_far_outside_the_sources_is_checked_from_the_quiet_circuit() {
+        // A source that feeds its own node once the node is above 8 V gives a circuit with a 1 V supply
+        // a second solution near 15 V, as the equations of a compact model evaluated far outside its
+        // range can: (1 - v) / 1k + 7 mA (1 + tanh(v - 8)) - gmin v = 0 (the diode is off and leaves gmin).
+        let feed = |v1: f64, v: f64| (v1 - v) / 1e3 + 7e-3 * (1.0 + (v - 8.0).tanh()) - 1e-12 * v;
+        let root = |v1: f64, mut lo: f64, mut hi: f64| {
+            for _ in 0..200 {
+                let mid = 0.5 * (lo + hi);
+                if feed(v1, mid) > 0.0 { lo = mid } else { hi = mid }
+            }
+            lo
+        };
+        let net = "feed\nV1 s 0 1\nR1 s x 1k\nB1 0 x I = 7m*(1 + tanh(v(x) - 8))\nD1 0 x d\n.model d d (is=1e-20)\n";
+        let mut e = engine(net);
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(x)") - root(1.0, 0.0, 2.0)).abs() < 1e-6 && e.warnings.is_empty(), "{} {:?}", v(&e, &op.x, "v(x)"), e.warnings);
+        // Newton's iteration ends at the far solution when it starts next to it; the continuation from the
+        // quiet circuit does not, and its solution is returned with a word about the other
+        let mut e = engine(&format!("{net}.nodeset v(x)=15\n"));
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(x)") - root(1.0, 0.0, 2.0)).abs() < 1e-6 && op.method != "newton", "{} by {}", v(&e, &op.x, "v(x)"), op.method);
+        assert!(e.warnings.len() == 1 && e.warnings[0].contains("have a second solution, with v(x) = 14.9999") && e.warnings[0].contains("at d1"), "{:?}", e.warnings);
+        // With the supply at 9 V the far solution is the only one: it is found from the quiet circuit too,
+        // and returned without a warning, also by a sweep that gets there past the fold of the near branch.
+        let mut e = engine(net);
+        let r = e.dc_sweep(&[DcSweep { source: "v1".into(), start: 1.0, stop: 9.0, step: 0.5 }]).unwrap();
+        let k = e.unknown("v(x)").unwrap();
+        for (v1, x) in r.values.iter().zip(&r.x) {
+            assert!(feed(*v1, x[k]).abs() < 1e-5, "{v1} V: v(x) = {}", x[k]);
+        }
+        assert!((r.x[0][k] - 1.0).abs() < 1e-3 && (r.x[16][k] - root(9.0, 15.0, 40.0)).abs() < 1e-4, "{} {}", r.x[0][k], r.x[16][k]);
+        assert!(e.warnings.is_empty(), "{:?}", e.warnings);
+        // So is a node that a current source holds outside: 1 mA into 5 kohm beside a 1 V supply.
+        let mut e = engine("held\nV1 s 0 1\nR0 s 0 1k\nI1 0 x 1m\nR1 x 0 5k\nD1 0 x d\n.model d d (is=1e-20)\n");
+        let op = e.op().unwrap();
+        assert!((v(&e, &op.x, "v(x)") - 5.0).abs() < 1e-6 && e.warnings.is_empty(), "{} {:?}", v(&e, &op.x, "v(x)"), e.warnings);
     }
 
     #[test]
