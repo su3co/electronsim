@@ -6,6 +6,7 @@ use crate::analysis::TranResult;
 use crate::circuit::{Kind, Waveform};
 use crate::engine::{Engine, Load};
 use crate::sparse::StepFactor;
+use crate::periodic_grid::EventGrid;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use faer::{Mat, MatMut, MatRef, Par, dyn_stack::{MemStack, StackReq}, linalg::solvers::Solve, matrix_free::LinOp};
 use num_complex::Complex64;
@@ -34,6 +35,7 @@ pub struct PssResult {
     pub x: Vec<Vec<f64>>,
     /// One row per signal, DC through the highest nonnegative FFT bin.
     pub harmonics: Vec<Vec<Complex64>>,
+    pub(crate) resolved: Option<(EventGrid,Vec<Vec<f64>>)>,
     pub iterations: usize,
     pub mismatch: f64,
     pub matrix_free: bool,
@@ -41,6 +43,8 @@ pub struct PssResult {
 
 struct Step {
     factor: Arc<StepFactor>,
+    history: [f64;2],
+    dt: f64,
     charge: Vec<f64>,
     // -F_static at the orbit point, the forcing for a unit change of log period.
     period_rhs: Vec<f64>,
@@ -90,14 +94,14 @@ impl Boundary<'_> {
         let mut last = v[n..2*n].to_vec();
         let mut next = vec![0.0; n];
         let [mut c2, mut c1] = self.sweep.initial_c.each_ref().map(Vec::as_slice);
-        let h = self.sweep.h;
+
         for step in &self.sweep.steps {
             next.fill(0.0);
             if self.phase.is_some() {
                 for (r, b) in next.iter_mut().zip(&step.period_rhs) { *r = v[2*n] * b; }
             }
             for (k, &(r,c)) in self.entries.iter().enumerate() {
-                next[r as usize] += (2.0*c1[k]*last[c as usize] - 0.5*c2[k]*older[c as usize]) / h;
+                next[r as usize] += (step.history[0]*c1[k]*last[c as usize] - step.history[1]*c2[k]*older[c as usize]) / step.dt;
             }
             step.factor.solve(&mut next);
             std::mem::swap(&mut older, &mut last);
@@ -213,13 +217,19 @@ impl Engine {
     }
 
     pub(crate) fn shoot(&mut self, start: &[f64], period: f64, base: f64, steps: usize, autonomous: bool) -> Result<Sweep> {
+        self.shoot_grid(start,period,base,steps,autonomous,None)
+    }
+
+    fn shoot_grid(&mut self, start:&[f64], period:f64, base:f64, steps:usize, autonomous:bool, grid:Option<&EventGrid>) -> Result<Sweep> {
         let n = self.n;
         let h = period / steps as f64;
         let gmin = self.ckt.options.gmin;
         let mut ac = self.complex_solver_for_batch();
+        let ns=grid.map_or(steps,|g|g.time.len()-1);
+        let seam_h=grid.map_or(h,|g|period-g.time[ns-1]);
         let mut initial_c = [vec![],vec![]];
         for (j,x) in start.chunks_exact(n).enumerate() {
-            let ld = Load { time: base - (1-j) as f64*h, tran_op: true, ..Load::dc(gmin) };
+            let ld = Load { time: base - (1-j) as f64*seam_h, tran_op: true, ..Load::dc(gmin) };
             self.load_at_bias(x,&ld)?;
             self.accept(x);
             self.load_ac(x,1.0,&mut ac);
@@ -228,13 +238,13 @@ impl Engine {
         let mut x = start[n..].to_vec();
         let mut sweep = Sweep { wave: vec![x.clone()], initial_c, steps: Vec::with_capacity(steps), h };
         let check_time = self.ckt.devices.iter().any(|d| matches!(&d.kind,Kind::Behav {prog,..} if prog.uses_time()));
-        for i in 1..=steps {
-            let ld = Load::gear(h,h,base + period*(i as f64/steps as f64),gmin);
+        for i in 1..=ns {
+            let ld = grid.map_or_else(||Load::gear(h,h,base + period*(i as f64/steps as f64),gmin), |g|g.load(i,base,gmin));
             self.newton(&mut x,ld,self.ckt.options.itl4.max(30)).with_context(|| format!("PSS step {i}/{steps}"))?;
             self.load(&x,&ld);
             if check_time { self.check_formula_period(period)?; }
             self.accept(&x);
-            let factor = if self.linear && i > 1 {
+            let factor = if self.linear && i > 1 && grid.is_none() {
                 sweep.steps[0].factor.clone()
             } else {
                 self.solver.factor()?;
@@ -250,7 +260,9 @@ impl Engine {
                     period_rhs[r as usize] -= g*x[c as usize];
                 }
             }
-            sweep.steps.push(Step { factor, charge, period_rhs });
+            let dt=grid.map_or(h,|g|g.time[i]-g.time[i-1]);
+            let history=if grid.is_none() {[2.,0.5]} else {[(ld.a0+ld.a2)*dt,ld.a2*dt]};
+            sweep.steps.push(Step {factor,charge,period_rhs,history,dt});
             sweep.wave.push(x.clone());
         }
         Ok(sweep)
@@ -293,9 +305,10 @@ impl Engine {
         let mut correction = vec![];
         let mut damping = 1.0;
         let mut iteration = 0;
+        let mut grid:Option<EventGrid>=None;
         loop {
-            let sweep = self.shoot(&state,period,base,opts.steps,opts.oscillator)?;
-            let end = &sweep.wave[opts.steps-1..];
+            let sweep = self.shoot_grid(&state,period,base,opts.steps,opts.oscillator,grid.as_ref())?;
+            let end = &sweep.wave[sweep.wave.len()-2..];
             let mut scale: Vec<_> = (0..2*n).map(|i| state[i].abs().max(end[i/n][i%n].abs()).max(if self.is_voltage[i%n] { 1.0 } else { 1e-3 })).collect();
             let mut rhs: Vec<_> = end.iter().flatten().zip(&state).zip(&scale).map(|((a,b),s)| (a-b)/s).collect();
             if let Some(k) = phase { rhs.push((level-state[n+k])/scale[n+k]); scale.push(1.0); }
@@ -305,16 +318,30 @@ impl Engine {
                     let swing = sweep.wave.iter().map(|x| (x[k]-level).abs()).fold(0.0,f64::max);
                     ensure!(swing > 1e-8, "oscillator shooting collapsed to a DC solution");
                 }
+                if !opts.oscillator && grid.is_none() && let Some(mesh)=self.event_grid(&sweep.wave,base,period) {
+                    // The shooting seam stores two consecutive internal states.
+                    let t=mesh.time[mesh.time.len()-2];
+                    let j=((t/h) as usize).min(opts.steps-1);
+                    for (i,v) in state[..n].iter_mut().enumerate() {
+                        *v=sweep.wave[j][i]+(t/h-j as f64)*(sweep.wave[j+1][i]-sweep.wave[j][i]);
+                    }
+                    grid=Some(mesh);
+                    last_error=f64::INFINITY;
+                    continue;
+                }
+                let (wave,resolved)=if let Some(mesh)=grid {
+                    (mesh.output.iter().map(|&i|sweep.wave[i].clone()).collect(),Some((mesh,sweep.wave)))
+                } else {(sweep.wave,None)};
                 let fft = rustfft::FftPlanner::new().plan_fft_forward(opts.steps);
                 let harmonics = (0..n).map(|s| {
-                    let mut z: Vec<_> = sweep.wave[..opts.steps].iter().map(|x| Complex64::from(x[s])).collect();
+                    let mut z: Vec<_> = wave[..opts.steps].iter().map(|x| Complex64::from(x[s])).collect();
                     fft.process(&mut z);
                     z.truncate(opts.steps/2+1);
                     for bin in &mut z { *bin /= opts.steps as f64; }
                     z
                 }).collect();
                 let time = (0..=opts.steps).map(|j| period*j as f64/opts.steps as f64).collect();
-                return Ok(PssResult { start_time:base, period, time, x: sweep.wave, harmonics, iterations: iteration, mismatch, matrix_free });
+                return Ok(PssResult { start_time:base, period, time, x:wave, resolved, harmonics, iterations: iteration, mismatch, matrix_free });
             }
             if mismatch < last_error {
                 ensure!(iteration < 20, "shooting failed after {iteration} Newton updates, scaled mismatch {mismatch:.3e}");

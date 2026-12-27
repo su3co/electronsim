@@ -192,7 +192,7 @@ divided by the sample count. The peak amplitude of an interior positive
 bin is twice its magnitude. `meta["mismatch"]` is the maximum closure
 error scaled by the boundary signal magnitude with floors of 1 V and
 1 mA. Refine `steps` to check waveform accuracy independently of closure.
-Choose enough steps to resolve pulse edges. A time-dependent formula
+For driven orbits, shooting includes intermediate source corners. When a switch crosses its control threshold, additional internal steps resolve the transition. The returned waveform and its FFT stay on the requested evenly spaced grid. A time-dependent formula
 requires an explicit drive period.
 
 For a free-running oscillator supply a period estimate or a startup duration, `oscillator=True`,
@@ -229,7 +229,7 @@ print(ckt.ptf("out", "lin", 1, 1.01e9, 1.01e9, 3, -1)["vrf"])
 print(ckt.pnoise("out", "vrf", "lin", 1, 1.01e9, 1.01e9, 3, -1)["onoise"])
 ```
 
-PAC and PTF solve the periodic envelope on every shooting-orbit sample. A cyclic second-order backward difference acts on the linearised charge. The carrier derivative is analytic. The sideband count selects the Fourier coefficients written out. Refine the orbit step count to resolve switching edges and images. PTF uses the transposed periodic system and reports gain for each independent source.
+PAC and PTF solve the periodic envelope on every shooting-orbit sample. A cyclic second-order backward difference acts on the linearised charge. The carrier derivative is analytic. The sideband count selects the Fourier coefficients written out. For a switched orbit the derivative uses the internal step lengths and wraps both charge histories at the seam. Harmonic projection weights each internal sample by its time interval. Direct source controls are evaluated on their waveform, while other controls use crossings estimated from a preliminary orbit. Refine the requested step count to check internal controls and high images. PTF uses the transposed periodic system and reports gain for each independent source.
 
 With no sideband count, PNoise propagates the output sensitivity backwards through
 the shooting step factors. A complex boundary condition relates successive periods

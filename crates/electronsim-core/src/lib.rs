@@ -23,6 +23,7 @@ pub mod touchstone;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod periodic;
+mod periodic_grid;
 pub mod harmonic;
 pub mod conversion;
 mod driven_noise;

@@ -680,3 +680,35 @@ C1 out 0 100p
     for k in range(-2,3):
         ref = 2*np.mean(wave*np.exp(-2j*np.pi*(2e5+k*1e6)*t))
         assert abs(gain[f"v(out)@{k}"][0]/ref-1) < .01
+
+
+@pytest.mark.parametrize("rise_ns, high_ns", [(1.,149.), (.73,149.32), (1.25,148.70)])
+def test_the_hold_interval_resolves_between_periodic_output_samples(rise_ns, high_ns):
+    # Solve the driven RC while tracking, then hold its last value. Integrate
+    # each smooth segment analytically for the seven output coefficients.
+    period, delay, tau = 500e-9, 130e-9, 10e-9
+    on = delay + rise_ns*.5e-9
+    off = delay + (rise_ns+high_ns+.5)*1e-9
+    track = off-on
+    held = period-track
+    w = 2*np.pi*317e3
+    h = 1/(1+1j*w*tau)
+    decay = np.exp(-track/tau)
+    start = h*(np.exp(1j*w*off)-decay*np.exp(1j*w*on))/(np.exp(1j*w*period)-decay)
+    end = start*np.exp(1j*w*period)
+    def integral(rate, duration):
+        return np.expm1(rate*duration)/rate if rate else duration
+    deck = f"""V1 in 0 ac 1
+Vclock clk 0 pulse(0 1 130n {rise_ns}n 1n {high_ns}n 500n)
+S1 in out clk 0 sw
+.model sw sw (ron=200 roff=1e15 vt=.5)
+C1 out 0 50p
+.pss 500n steps=2000"""
+    result = es.Circuit(deck).pac("v1","lin",1,317e3,317e3,3)
+    for k in range(-3,4):
+        side = 2*np.pi*k/period
+        carrier = -1j*(side+w)
+        during = h*np.exp(-1j*side*on)*integral(-1j*side,track)
+        during += (start-h*np.exp(1j*w*on))*np.exp(carrier*on)*integral(carrier-1/tau,track)
+        after = end*np.exp(carrier*off)*integral(carrier,held)
+        assert abs(result[f"v(out)@{k}"][0]*period/(during+after)-1) < 1e-4

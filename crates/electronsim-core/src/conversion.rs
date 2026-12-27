@@ -146,10 +146,16 @@ impl Engine {
     /// The unmodulated carrier derivative jωC is exact. Output bands are
     /// projections of the solution of this single cyclic system.
     fn time_conversion(&mut self, orbit:&PssResult, s:&Conversion) -> Result<Table> {
-        let ns=orbit.time.len()-1;
+        let outputs=orbit.time.len()-1;
+        let mesh=orbit.resolved.as_ref().map(|(grid,_)|grid);
+        let (time,wave)=match &orbit.resolved {
+            Some((grid,x))=>(grid.time.as_slice(),x.as_slice()),
+            None=>(orbit.time.as_slice(),orbit.x.as_slice()),
+        };
+        let ns=time.len()-1;
         let n=self.n;
         let m=s.sidebands;
-        ensure!(m<=(ns-1)/2 && s.output_band.unsigned_abs()<=m,"requested sideband outside the resolved orbit");
+        ensure!(m<=(outputs-1)/2 && s.output_band.unsigned_abs()<=m,"requested sideband outside the resolved orbit");
         let freqs=sweep_points(s.kind,s.points,s.fstart,s.fstop)?;
         let sources=self.independent_sources();
         let input=match &s.probe {
@@ -162,18 +168,26 @@ impl Engine {
         let mut static_terms=vec![];
         let mut charges=vec![];
         let rate=ns as f64/orbit.period;
+        let weights:Vec<_>=(0..ns).map(|j| {
+            mesh.map_or([1.5*rate,-2.*rate,0.5*rate],|grid| {
+                let ld=grid.load(j,orbit.start_time,self.ckt.options.gmin);
+                [ld.a0,-(ld.a0+ld.a2),ld.a2]
+            })
+        }).collect();
         for j in 0..ns {
-            samples(self,orbit,j,orbit.start_time);
-            self.load_ac(&orbit.x[j],1.,&mut ac);
+            self.accept_switches(&wave[j]);
+            self.load(&wave[j],&Load {tran_op:true,time:orbit.start_time+time[j],..Load::dc(self.ckt.options.gmin)});
+            self.load_ac(&wave[j],1.,&mut ac);
             for (&(r,c),gc) in ac.pattern.entries.iter().zip(&ac.values) {
                 if *gc==Z::default() {continue}
                 let col=j*n+c as usize;
                 let slot=pattern.slot(j*n+r as usize,col);
-                static_terms.push((slot,gc.re+1.5*rate*gc.im));
+                static_terms.push((slot,gc.re+weights[j][0]*gc.im));
                 if gc.im!=0. {
                     charges.push((slot,gc.im));
-                    for (lag,weight) in [(1,-2.),(2,0.5)] {
-                        static_terms.push((pattern.slot(((j+lag)%ns)*n+r as usize,col),weight*rate*gc.im));
+                    for lag in [1,2] {
+                        let next=(j+lag)%ns;
+                        static_terms.push((pattern.slot(next*n+r as usize,col),weights[next][lag]*gc.im));
                     }
                 }
             }
@@ -186,11 +200,17 @@ impl Engine {
             (-(m as isize)..=m as isize).flat_map(|k| self.names.iter().map(move |name| format!("{name}@{k}"))).collect()
         } else {sources.iter().map(|src| src.name.clone()).collect()};
         let mut rows=vec![vec![];names.len()];
-        let fft=rustfft::FftPlanner::new().plan_fft_forward(ns);
+        let fft=rustfft::FftPlanner::new().plan_fft_forward(outputs);
         // The shooting period may start after a pulse delay. Sideband phase
         // is relative to the input source at circuit time zero.
         let origin=orbit.start_time/orbit.period;
         let phase:Vec<_>= (-(m as isize)..=m as isize).map(|k| Z::from_polar(1.,-TAU*k as f64*origin)).collect();
+        // Trapezoidal projection on the resolving mesh includes the corners
+        // between reporting points. Use the same weights for the adjoint.
+        let projection=|k:isize,j:usize| {
+            let last=if j==0 {time[ns-1]-orbit.period} else {time[j-1]};
+            Z::from_polar((time[j+1]-last)/(2.*orbit.period),-TAU*k as f64*(origin+time[j]/orbit.period))
+        };
         for &f in &freqs {
             solver.values.copy_from_slice(&base);
             for &(slot,c) in &charges {solver.values[slot].im+=TAU*f*c;}
@@ -201,14 +221,25 @@ impl Engine {
                     for &(k,a) in &src.injection {slice[k]+=a;}
                 }
                 solver.solve(&mut rhs);
-                for node in 0..n {
-                    let mut sequence:Vec<_>=rhs.chunks_exact(n).map(|v| v[node]).collect();
-                    fft.process(&mut sequence);
-                    for k in 0..=2*m {rows[k*n+node].push(phase[k]*sequence[(k+ns-m)%ns]/ns as f64);}
+                if mesh.is_some() {
+                    for band in 0..=2*m {
+                        let mut sum=vec![Z::default();n];
+                        for (j,slice) in rhs.chunks_exact(n).enumerate() {
+                            let w=projection(band as isize-m as isize,j);
+                            for (v,&x) in sum.iter_mut().zip(slice) {*v+=w*x;}
+                        }
+                        for (node,v) in sum.into_iter().enumerate() {rows[band*n+node].push(v);}
+                    }
+                } else {
+                    for node in 0..n {
+                        let mut sequence:Vec<_>=rhs.chunks_exact(n).map(|v|v[node]).collect();
+                        fft.process(&mut sequence);
+                        for k in 0..=2*m {rows[k*n+node].push(phase[k]*sequence[(k+ns-m)%ns]/ns as f64);}
+                    }
                 }
             } else if let Probe::Transfer {out,reference}=&s.probe {
                 for (j,slice) in rhs.chunks_exact_mut(n).enumerate() {
-                    let w=Z::from_polar(1./ns as f64,-TAU*s.output_band as f64*(origin+j as f64/ns as f64));
+                    let w=projection(s.output_band,j);
                     if *out>0 {slice[out-1]+=w;}
                     if *reference>0 {slice[reference-1]-=w;}
                 }
