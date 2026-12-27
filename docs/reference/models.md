@@ -21,6 +21,13 @@ parameters are ignored with a warning (`ckt.warnings`).
 | `jsw`, `ns` | side wall: saturation current per metre of the perimeter `pj` of the device, and its emission coefficient | 0, `n` |
 | `cjp` (or `cjsw`), `php`, `mjsw`, `fcs` | side wall: zero-bias capacitance per metre of perimeter, its potential, grading and forward-bias coefficient | 0, 1, 0.33, 0.5 |
 | `eg`, `xti` | energy gap (eV), temperature exponent of `is` | 1.11, 3 |
+| `tnom` (or `tref`) | temperature at which the values of the card hold (degrees C) | that of the circuit |
+| `tcv` (or `tbv1`) | temperature coefficient of the breakdown voltage: `bv - tcv dT` (V/K), or `bv (1 - tcv dT)` (1/K) with `tlev` 1 or 2 | 0 |
+| `trs1` (or `trs`), `trs2`, `ttt1`, `ttt2`, `tm1`, `tm2` | first- and second-order temperature coefficients of `rs`, `tt` and `m`: `x (1 + c1 dT + c2 dT^2)`; the grading coefficient stops at 0.9 | 0 |
+| `tlev` | 0 or 1: the saturation currents move with the constant `eg` of the card; 2: with the gap `eg - gap1 T^2 / (T + gap2)` taken at both temperatures | 0 |
+| `gap1`, `gap2` | the coefficients of that gap (eV/K, K); with `tlev=2`, `eg` is the gap at 0 K and defaults to 1.16 | 7.02e-4, 1108 |
+| `tlevc` | 0: junction potentials and capacitances follow the energy gap; 1: they are linear, `cjo (1 + cta dT)`, `vj - tpb dT`, `cjp (1 + ctp dT)`, `php - tphp dT` | 0 |
+| `cta` (or `ctc`), `ctp`, `tpb` (or `tvj`), `tphp` | the coefficients of `tlevc=1` (1/K for the capacitances, V/K for the potentials) | 0 |
 | `kf`, `af` | flicker noise | 0, 1 |
 | `level` | 1 | 1 |
 
@@ -31,6 +38,19 @@ In reverse the breakdown is an exponential with `nbv vt` that starts from
 the voltage at which the current at `-bv` is `ibv`. Charge: the depletion
 charges of bottom and side wall, each linearised beyond `fc vj`, plus `tt`
 times the current.
+
+Temperature (`dT` is the temperature of the device less `tnom`), as in
+ngspice. The saturation currents `is`, `jsw` and `isr` carry `(T / Tnom)^(xti
+/ n) exp((T / Tnom - 1) eg / (n vt))` with their own emission coefficients.
+The junction potentials follow the energy gap of silicon, `vj(T) = vj T /
+Tnom - vt(T) (3 ln(T / Tnom) + eg(Tnom) / vt(Tnom) - eg(T) / vt(T))` with
+`eg(T) = 1.16 - 7.02e-4 T^2 / (T + 1108)`, and the capacitances the
+potentials, `cjo(T) = cjo (1 + m (4e-4 (T - Tnom) - vj(T) / vj + 1))`: 7 to
+14 % between -40 and 125 degrees C. The coefficients of the table act on
+top. The linear coefficients of `tlevc=1` are counted from `tnom`; ngspice
+45 counts them from 27 degrees C whatever the nominal temperature of the
+card, so the two differ for a card with another `tnom`. Other values of
+`tlev` and `tlevc` are refused.
 
 Level. The built-in diode is the junction diode of SPICE, level 1. A card
 of another level is another model (level 3 with geometry scaling in ngspice
@@ -61,6 +81,11 @@ q_b` with the base charge `q_b` of the Early effect and of high-level
 injection, the two junction currents with their leakage terms, and the
 diffusion charge `tf i_be / q_b`. Read but not modelled: `irb`, `rbm`, `xtf`,
 `vtf`, `itf`, `ptf` (a netlist that sets them gets a warning).
+
+Temperature: the saturation currents and the gain (`xtb`) as in SPICE, and
+the three junctions as for the diode: the potentials `vje`, `vjc` and `vjs`
+follow the energy gap, and the capacitances `cje`, `cjc` and `cjs` the
+potentials.
 
 ## MOSFET: `.model name nmos|pmos (level=1 ...)`
 

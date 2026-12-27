@@ -2065,6 +2065,89 @@ mod tests {
         assert!(close(r.output[0], 5.4767954942e-24, 1e-5));
     }
 
+    /// Four numbers of a diode card at one temperature: the current at 0.9 V forward (into the
+    /// series resistance), the current at 5.7 V reverse (around the breakdown), and the capacitances
+    /// at 2 V reverse (with a side wall of 20 um) and at 0.65 V forward (the stored charge), from:
+    ///
+    /// ```text
+    /// V1 a 0 dc 0.9
+    /// D1 a 0 dz
+    /// V2 0 b dc 5.7
+    /// D2 b 0 dz
+    /// V3 c 0 dc -2 ac 1
+    /// D3 c 0 dz pj=20u
+    /// V4 e 0 dc 0.65 ac 1
+    /// D4 e 0 dz
+    /// .model dz d (is=1e-14 rs=2 bv=5.6 ibv=5m nbv=1.5 cjo=3p vj=0.8 m=0.4 tt=5n cjp=2e-7 php=0.9 mjsw=0.3 jsw=1e-9 <card>)
+    /// .temp <temp>
+    /// .control
+    /// op
+    /// print i(v1) i(v2)
+    /// ac lin 1 1e6 1e6
+    /// print imag(i(v3))/(2*pi*1e6) imag(i(v4))/(2*pi*1e6)
+    /// .endc
+    /// ```
+    fn diode_numbers(card: &str, temp: f64) -> [f64; 4] {
+        let mut e = engine(&format!("diode\nV1 a 0 dc 0.9\nD1 a 0 dz\nV2 0 b dc 5.7\nD2 b 0 dz\nV3 c 0 dc -2 ac 1\nD3 c 0 dz pj=20u\nV4 e 0 dc 0.65 ac 1\nD4 e 0 dz\n.model dz d (is=1e-14 rs=2 bv=5.6 ibv=5m nbv=1.5 cjo=3p vj=0.8 m=0.4 tt=5n cjp=2e-7 php=0.9 mjsw=0.3 jsw=1e-9 {card})\n.temp {temp}\n"));
+        assert!(e.ckt.warnings.is_empty(), "{card}: {:?}", e.ckt.warnings);
+        let x = e.op().unwrap().x;
+        let ac = e.ac(SweepKind::Lin, 1, 1e6, 1e6).unwrap();
+        let (i, w) = (|name: &str| e.unknown(name).unwrap(), 2.0 * std::f64::consts::PI * 1e6);
+        [x[i("i(v1)")], x[i("i(v2)")], ac.x[0][i("i(v3)")].im / w, ac.x[0][i("i(v4)")].im / w]
+    }
+
+    fn diode_agrees(card: &str, temp: f64, want: [f64; 4]) {
+        let got = diode_numbers(card, temp);
+        for (k, name) in ["forward current", "reverse current", "junction capacitance", "forward capacitance"].iter().enumerate() {
+            assert!(close(got[k], want[k], 2e-5), "{card} at {temp} C, {name}: {} against {}", got[k], want[k]);
+        }
+    }
+
+    /// The junction capacitance and potential of a diode follow the temperature as in SPICE (with the
+    /// energy gap; no parameter of the card asks for it). ngspice 45.2 on the deck of
+    /// [`diode_numbers`] with nothing added to the card.
+    #[test]
+    fn diode_junction_capacitance_follows_the_temperature() {
+        diode_agrees("", -40.0, [-2.991868e-02, -2.546847e-02, -4.529752e-12, -4.944448e-12]);
+        diode_agrees("", 27.0, [-6.789284e-02, -2.160778e-02, -4.633457e-12, -1.374310e-10]);
+        diode_agrees("", 125.0, [-1.280055e-01, -1.760654e-02, -4.739056e-12, -5.861144e-10]);
+        // the nominal temperature of the card (by either name) is where its values hold
+        diode_agrees("tnom=50", 27.0, [-3.434109e-02, -2.160778e-02, -4.604042e-12, -1.067485e-11]);
+        diode_agrees("tref=50", 27.0, [-3.434109e-02, -2.160778e-02, -4.604042e-12, -1.067485e-11]);
+    }
+
+    /// The temperature coefficients of a diode card against ngspice 45.2 (the deck of
+    /// [`diode_numbers`], the card extended as in each row): of the breakdown voltage (`tcv`, absolute,
+    /// or relative with `tlev=1`), the series resistance, the transit time and the grading
+    /// coefficient; the linear capacitance laws of `tlevc=1`; the energy gap law of `tlev=2`.
+    #[test]
+    fn diode_temperature_coefficients_follow_ngspice() {
+        let all = "tcv=2m trs1=3m trs2=1e-5 ttt1=2m ttt2=1e-5 tm1=1m tm2=1e-6";
+        diode_agrees(all, -40.0, [-3.394894e-02, -1.488671e-03, -4.589517e-12, -4.795604e-12]);
+        diode_agrees(all, 27.0, [-6.789284e-02, -2.160778e-02, -4.633457e-12, -1.374310e-10]);
+        diode_agrees(all, 125.0, [-9.567976e-02, -6.035998e-02, -4.645191e-12, -5.269002e-10]);
+        let relative = "tlev=1 tbv1=1e-3";
+        diode_agrees(relative, -40.0, [-2.991868e-02, -5.409238e-07, -4.529752e-12, -4.944448e-12]);
+        diode_agrees(relative, 125.0, [-1.280055e-01, -2.262969e-01, -4.739056e-12, -5.861144e-10]);
+        let linear = "tlevc=1 cta=1e-3 ctp=2e-3 tpb=1.5m tphp=1m";
+        diode_agrees(linear, -40.0, [-2.991868e-02, -2.546847e-02, -4.227734e-12, -4.923503e-12]);
+        diode_agrees(linear, 27.0, [-6.789284e-02, -2.160778e-02, -4.633457e-12, -1.374310e-10]);
+        diode_agrees(linear, 125.0, [-1.280055e-01, -1.760654e-02, -5.167182e-12, -5.861061e-10]);
+        let gap = "tlev=2 tcv=1e-3";
+        diode_agrees(gap, -40.0, [-2.353303e-02, -5.409238e-07, -4.529752e-12, -4.609187e-12]);
+        diode_agrees(gap, 125.0, [-1.415924e-01, -2.262961e-01, -4.739056e-12, -5.317607e-10]);
+        // the other names of the same coefficients, and a gap of the card's own
+        diode_agrees("trs=3m", 125.0, [-1.019408e-01, -1.578192e-02, -4.739056e-12, -4.416048e-10]);
+        diode_agrees("tlevc=1 ctc=1e-3", 125.0, [-1.280055e-01, -1.760654e-02, -4.811580e-12, -5.860250e-10]);
+        diode_agrees("tlevc=1 tvj=1.5m", 125.0, [-1.280055e-01, -1.760654e-02, -4.528221e-12, -5.860341e-10]);
+        diode_agrees("tlev=2 eg=1.2 gap1=5e-4 gap2=600 tref=50", 125.0, [-9.265567e-02, -1.760678e-02, -4.721166e-12, -5.573466e-10]);
+        // selectors that are not implemented are refused, not read as another law
+        for card in ["tlev=3", "tlevc=2", "tlevc=3"] {
+            let error = parse(&format!("d\nV1 a 0 1\nD1 a 0 dz\n.model dz d (is=1e-14 {card})\n")).unwrap_err().to_string();
+            assert!(error.contains(&card[..card.find('=').unwrap()]), "{card}: {error}");
+        }
+    }
+
     /// A diode card of another level is another model (a diode with geometry scaling, JUNCAP200,
     /// diode_cmc): it is refused by its level, not run as the junction diode of level 1.
     #[test]
@@ -2076,6 +2159,51 @@ mod tests {
         }
         for level in ["", "level=1"] {
             assert!(parse(&deck(level)).unwrap().warnings.is_empty());
+        }
+    }
+
+    /// The junctions of a bipolar transistor (base-emitter, base-collector, substrate) follow the
+    /// temperature as in SPICE: their potentials with the energy gap, their capacitances with the
+    /// potentials. ngspice 45.2:
+    ///
+    /// ```text
+    /// Ve e1 0 dc 1 ac 1
+    /// Q1 0 0 e1 0 qm
+    /// Vc c2 0 dc 2 ac 1
+    /// Q2 c2 0 0 0 qm
+    /// Vb b3 0 dc -2 ac 1
+    /// Q3 0 b3 0 0 qm
+    /// Vf b4 0 dc 0.68 ac 1
+    /// Vcc c4 0 dc 3
+    /// Q4 c4 b4 0 0 qm
+    /// .model qm npn (is=1e-15 bf=120 br=2 cje=1.2p vje=0.8 mje=0.4 cjc=0.6p vjc=0.7 mjc=0.35 cjs=0.9p vjs=0.65 mjs=0.3 tf=0.3n tr=8n vaf=60 <tnom>)
+    /// .temp <temp>
+    /// .control
+    /// ac lin 1 1e6 1e6
+    /// print imag(i(ve))/(2*pi*1e6) imag(i(vc))/(2*pi*1e6) imag(i(vb))/(2*pi*1e6) imag(i(vf))/(2*pi*1e6)
+    /// .endc
+    /// ```
+    ///
+    /// (the emitter junction at 1 V reverse; the collector and substrate junctions at 2 V reverse;
+    /// emitter and collector junctions at 2 V reverse; the input capacitance at 0.68 V forward)
+    #[test]
+    fn bjt_junction_capacitances_follow_the_temperature() {
+        let numbers = |card: &str, temp: f64| {
+            let mut e = engine(&format!("bjt\nVe e1 0 dc 1 ac 1\nQ1 0 0 e1 0 qm\nVc c2 0 dc 2 ac 1\nQ2 c2 0 0 0 qm\nVb b3 0 dc -2 ac 1\nQ3 0 b3 0 0 qm\nVf b4 0 dc 0.68 ac 1\nVcc c4 0 dc 3\nQ4 c4 b4 0 0 qm\n.model qm npn (is=1e-15 bf=120 br=2 cje=1.2p vje=0.8 mje=0.4 cjc=0.6p vjc=0.7 mjc=0.35 cjs=0.9p vjs=0.65 mjs=0.3 tf=0.3n tr=8n vaf=60 {card})\n.temp {temp}\n"));
+            let ac = e.ac(SweepKind::Lin, 1, 1e6, 1e6).unwrap();
+            ["i(ve)", "i(vc)", "i(vb)", "i(vf)"].map(|name| ac.x[0][e.unknown(name).unwrap()].im / (2.0 * std::f64::consts::PI * 1e6))
+        };
+        for (card, temp, want) in [
+            ("", -40.0, [-8.354292e-13, -9.341883e-13, -1.067545e-12, -2.152068e-12]),
+            ("", 27.0, [-8.675774e-13, -9.644697e-13, -1.101107e-12, -5.537820e-12]),
+            ("", 125.0, [-9.024637e-13, -9.775632e-13, -1.126614e-12, -3.347735e-10]),
+            ("tnom=60", -40.0, [-8.265953e-13, -9.291244e-13, -1.059641e-12, -2.066015e-12]),
+            ("tnom=60", 125.0, [-8.884421e-13, -9.728980e-13, -1.116674e-12, -6.118511e-12]),
+        ] {
+            let got = numbers(card, temp);
+            for k in 0..4 {
+                assert!(close(got[k], want[k], if k == 3 { 3e-5 } else { 2e-6 }), "{card} at {temp} C, capacitance {k}: {} against {}", got[k], want[k]);
+            }
         }
     }
 }

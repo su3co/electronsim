@@ -118,8 +118,13 @@ const REFTEMP: f64 = 300.15;
 /// built-in potentials at `t` kelvin, with `q arg = -eg(T) / (2 vt) +
 /// 1.1150877 / (2 vt(300.15))`.
 fn pbfact(t: f64) -> f64 {
+    pbfact_of(t, silicon_gap(t))
+}
+
+/// [`pbfact`] with the energy gap `eg` (eV) at `t` given.
+fn pbfact_of(t: f64, eg: f64) -> f64 {
     let vt = K_OVER_Q * t;
-    -2.0 * vt * (1.5 * (t / REFTEMP).ln() - silicon_gap(t) / (2.0 * vt) + 1.1150877 / (2.0 * K_OVER_Q * REFTEMP))
+    -2.0 * vt * (1.5 * (t / REFTEMP).ln() - eg / (2.0 * vt) + 1.1150877 / (2.0 * K_OVER_Q * REFTEMP))
 }
 
 /// A potential that follows the energy gap (a junction's built-in
@@ -137,11 +142,16 @@ pub fn potential_at(pb: f64, t: f64, tnom: f64) -> f64 {
 /// `tnom` (SPICE: the capacitance carries `1 + mj (4e-4 (T - 300.15) -
 /// (pb(T) - pb0) / pb0)`, with `pb0` the potential referred to 300.15 K).
 pub fn junction_at(pb: f64, mj: f64, t: f64, tnom: f64) -> (f64, f64) {
+    junction_with_gap(pb, mj, t, tnom, silicon_gap(t), silicon_gap(tnom))
+}
+
+/// [`junction_at`] with the energy gaps (eV) at `t` and at `tnom` given.
+pub fn junction_with_gap(pb: f64, mj: f64, t: f64, tnom: f64, eg: f64, egnom: f64) -> (f64, f64) {
     if (t - tnom).abs() < 1e-9 {
         return (pb, 1.0);
     }
-    let pbo = (pb - pbfact(tnom)) * REFTEMP / tnom;
-    let pbt = t / REFTEMP * pbo + pbfact(t);
+    let pbo = (pb - pbfact_of(tnom, egnom)) * REFTEMP / tnom;
+    let pbt = t / REFTEMP * pbo + pbfact_of(t, eg);
     let factor = |temp: f64, p: f64| 1.0 + mj * (4e-4 * (temp - REFTEMP) - (p - pbo) / pbo);
     (pbt, factor(t, pbt) / factor(tnom, pb))
 }
@@ -249,11 +259,33 @@ impl DiodeOp {
     pub fn new(m: &DiodeModel, area: f64, temp: f64, tnom: f64) -> DiodeOp {
         let tn = if m.tnom.is_nan() { tnom } else { m.tnom };
         let vt = thermal_voltage(temp);
-        let is = is_at(m.is, temp, tn, m.eg, m.xti, m.n) * area;
+        // temperature coefficients of the card (ngspice, `diotemp.c`)
+        let dt = temp - tn;
+        let poly = |c1: f64, c2: f64| 1.0 + c1 * dt + c2 * dt * dt;
+        let (tk, tnk) = (temp + 273.15, tn + 273.15);
+        let grading = (m.m * poly(m.tm1, m.tm2)).min(0.9);
+        // the energy gap of the card (`tlev=2`), or silicon's
+        let gap = |t: f64| if m.tlev == 2.0 { m.eg - m.gap1 * t * t / (t + m.gap2) } else { silicon_gap(t) };
+        let ((vj, cfac), (php, cfacsw)) = if m.tlevc == 0.0 {
+            (junction_with_gap(m.vj, grading, tk, tnk, gap(tk), gap(tnk)), junction_with_gap(m.php, m.mjsw, tk, tnk, gap(tk), gap(tnk)))
+        } else {
+            ((m.vj - m.tpb * dt, 1.0 + m.cta * dt), (m.php - m.tphp * dt, 1.0 + m.ctp * dt))
+        };
+        let bv = if m.bv > 0.0 { if m.tlev == 0.0 { m.bv - m.tcv * dt } else { m.bv * (1.0 - m.tcv * dt) } } else { m.bv };
+        let m = &DiodeModel { m: grading, vj, php, bv, cjo: m.cjo * cfac, cjsw: m.cjsw * cfacsw, tt: m.tt * poly(m.ttt1, m.ttt2), rs: m.rs * poly(m.trs1, m.trs2), ..m.clone() };
+        // a saturation current at the device temperature: with the constant gap of the card, or
+        // (`tlev=2`) with a gap that follows the temperature
+        let sat = |is: f64, n: f64| {
+            if m.tlev != 2.0 || dt.abs() < 1e-9 {
+                return is_at(is, temp, tn, m.eg, m.xti, n);
+            }
+            is * (gap(tnk) / (n * K_OVER_Q * tnk) - gap(tk) / (n * vt) + m.xti / n * (tk / tnk).ln()).exp()
+        };
+        let is = sat(m.is, m.n) * area;
         let vte = m.n * vt;
         let ns = if m.ns.is_nan() { m.n } else { m.ns };
-        let (isw, vtesw) = (is_at(m.jsw, temp, tn, m.eg, m.xti, ns) * m.pj, ns * vt);
-        let (isr, vter) = (is_at(m.isr, temp, tn, m.eg, m.xti, m.nr) * area, m.nr * vt);
+        let (isw, vtesw) = (sat(m.jsw, ns) * m.pj, ns * vt);
+        let (isr, vter) = (sat(m.isr, m.nr) * area, m.nr * vt);
         // the voltage where the current takes off, and the slope a step is limited by: those of the
         // exponential that gets there first (a side wall with a smaller emission coefficient than the bottom)
         let (mut vc, mut vlim) = (f64::INFINITY, vte);
@@ -474,6 +506,10 @@ impl BjtOp {
         let is = is_at(m.is, temp, tn, m.eg, m.xti, 1.0) * area;
         let ratio = (temp + 273.15) / (tn + 273.15);
         let bfac = ratio.powf(m.xtb);
+        // the junction potentials and their capacitances at the device temperature
+        let at = |pb: f64, mj: f64| junction_at(pb, mj, temp + 273.15, tn + 273.15);
+        let ((vje, fe), (vjc, fc), (vjs, fs)) = (at(m.vje, m.mje), at(m.vjc, m.mjc), at(m.vjs, m.mjs));
+        let m = &BjtModel { vje, vjc, vjs, ..m.clone() };
         BjtOp {
             polarity: m.polarity,
             is,
@@ -483,9 +519,9 @@ impl BjtOp {
             isc: is_at(m.isc, temp, tn, m.eg, m.xti, m.nc) / bfac * area,
             bf: m.bf * bfac,
             br: m.br * bfac,
-            cje: m.cje * area,
-            cjc: m.cjc * area,
-            cjs: m.cjs * area,
+            cje: m.cje * area * fe,
+            cjc: m.cjc * area * fc,
+            cjs: m.cjs * area * fs,
             ikf: m.ikf * area,
             ikr: m.ikr * area,
             gb: if m.rb > 0.0 { area / m.rb } else { 0.0 },

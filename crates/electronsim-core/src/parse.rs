@@ -746,6 +746,8 @@ fn diode_model(raw:&mut RawModel,scope:&mut Scope,wavelength:Option<f64>,name:&s
         };
         bail!("model {name} is a diode model of level {level}{which}, which is not built in: the built-in diode is the junction diode of SPICE (level 1). A model that is published as Verilog-A can be compiled to OSDI and used as an N device");
     }
+    anyhow::ensure!(matches!(number("tlev",0.)?,0.|1.|2.),"model {name}: tlev must be 0, 1 or 2");
+    anyhow::ensure!(matches!(number("tlevc",0.)?,0.|1.),"model {name}: tlevc must be 0 (capacitances follow the energy gap) or 1 (linear coefficients cta, ctp, tpb, tphp)");
     let mut take=|key:&str| -> Result<Vec<f64>> {
         let Some(i)=raw.params.iter().position(|(k,_)| k==key) else {return Ok(vec![])};
         let entries=raw.params.remove(i).1.split(':').map(|s| value(s,scope)).collect::<Result<Vec<_>>>()?;

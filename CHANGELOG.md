@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Changed results. Junction potentials and capacitances of diodes and bipolar transistors follow the temperature as in SPICE (7 to 14 % between -40 and 125 degrees C; they were those of the card at every temperature), and the diode card's temperature coefficients act: `tcv`/`tbv1`, `trs1`/`trs`, `trs2`, `ttt1`, `ttt2`, `tm1`, `tm2`, the linear capacitance laws of `tlevc=1` (`cta`, `ctp`, `tpb`, `tphp`), the gap law of `tlev=2` (`gap1`, `gap2`) and `tref`. They were ignored with a warning. A circuit at the nominal temperature is unchanged. See the [diode's temperature laws](docs/reference/models.md#diode-model-name-d-).
+
 - Changed behaviour. A diode card with a `level` other than 1 is refused by its level. It was run as the level-1 junction diode without a message, whatever model the level stands for (the geometry-scaled diode, JUNCAP200, diode_cmc).
 
 - Changed results. Meyer's gate capacitances of the level-1 MOSFET are divided between source and drain below the threshold as above it (ngspice's form, with its 25 mV floor on the saturation voltage). Just below the threshold all of the gate-channel capacitance went to the source, so that Cgs and Cgd differed without drain voltage and jumped by a third of the oxide capacitance at the threshold.

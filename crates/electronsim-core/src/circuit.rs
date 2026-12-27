@@ -213,6 +213,54 @@ pub struct DiodeModel {
     /// breakdown current scales with it alone).
     #[serde(default = "one")]
     pub mult: f64,
+    /// Temperature coefficients (per kelvin and per kelvin squared from the
+    /// nominal temperature): of the breakdown voltage (`tcv`: `bv - tcv dT`,
+    /// or `bv (1 - tcv dT)` with `tlev` 1 or 2), of the series resistance,
+    /// the transit time and the grading coefficient (`x (1 + c1 dT + c2
+    /// dT^2)`).
+    #[serde(default)]
+    pub tcv: f64,
+    #[serde(default)]
+    pub trs1: f64,
+    #[serde(default)]
+    pub trs2: f64,
+    #[serde(default)]
+    pub ttt1: f64,
+    #[serde(default)]
+    pub ttt2: f64,
+    #[serde(default)]
+    pub tm1: f64,
+    #[serde(default)]
+    pub tm2: f64,
+    /// `tlevc=1`: the capacitances and potentials of bottom and side wall
+    /// are linear in temperature, `cjo (1 + cta dT)`, `vj - tpb dT`, `cjp
+    /// (1 + ctp dT)`, `php - tphp dT`, instead of following the energy gap.
+    #[serde(default)]
+    pub cta: f64,
+    #[serde(default)]
+    pub ctp: f64,
+    #[serde(default)]
+    pub tpb: f64,
+    #[serde(default)]
+    pub tphp: f64,
+    /// `tlev=2`: the saturation currents follow the energy gap `eg - gap1
+    /// T^2 / (T + gap2)` at both temperatures (`eg` then defaults to 1.16)
+    /// instead of the constant `eg`.
+    #[serde(default)]
+    pub tlev: f64,
+    #[serde(default)]
+    pub tlevc: f64,
+    #[serde(default = "default_gap1")]
+    pub gap1: f64,
+    #[serde(default = "default_gap2")]
+    pub gap2: f64,
+}
+
+fn default_gap1() -> f64 {
+    7.02e-4
+}
+fn default_gap2() -> f64 {
+    1108.0
 }
 
 fn nan() -> f64 {
@@ -232,7 +280,7 @@ fn half() -> f64 {
     0.5
 }
 
-pub const DIODE_KEYS: &[&str] = &["is", "js", "rs", "n", "tt", "cjo", "cj0", "cj", "vj", "pb", "m", "mj", "eg", "xti", "kf", "af", "fc", "bv", "ibv", "tnom", "level", "jsw", "ns", "cjp", "cjsw", "php", "mjsw", "fcs", "isr", "nr", "ik", "ikf", "ikr", "nbv"];
+pub const DIODE_KEYS: &[&str] = &["is", "js", "rs", "n", "tt", "cjo", "cj0", "cj", "vj", "pb", "m", "mj", "eg", "xti", "kf", "af", "fc", "bv", "ibv", "tnom", "tref", "level", "jsw", "ns", "cjp", "cjsw", "php", "mjsw", "fcs", "isr", "nr", "ik", "ikf", "ikr", "nbv", "tcv", "tbv1", "trs1", "trs", "trs2", "ttt1", "ttt2", "tm1", "tm2", "cta", "ctc", "ctp", "tpb", "tvj", "tphp", "tlev", "tlevc", "gap1", "gap2"];
 
 impl DiodeModel {
     pub fn from_params(p: &HashMap<String, f64>) -> DiodeModel {
@@ -245,14 +293,14 @@ impl DiodeModel {
             cjo: get(p, "cjo", get(p, "cj0", get(p, "cj", 0.0))),
             vj: get(p, "vj", get(p, "pb", 1.0)),
             m: get(p, "m", get(p, "mj", 0.5)),
-            eg: get(p, "eg", 1.11),
+            eg: get(p, "eg", if get(p, "tlev", 0.0) == 2.0 { 1.16 } else { 1.11 }),
             xti: get(p, "xti", 3.0),
             kf: get(p, "kf", 0.0),
             af: get(p, "af", 1.0),
             fc: get(p, "fc", 0.5),
             bv: get(p, "bv", 0.0),
             ibv: get(p, "ibv", 1e-3),
-            tnom: get(p, "tnom", f64::NAN),
+            tnom: get(p, "tnom", get(p, "tref", f64::NAN)),
             jsw: get(p, "jsw", 0.0),
             ns: get(p, "ns", f64::NAN),
             cjsw: get(p, "cjp", get(p, "cjsw", 0.0)),
@@ -267,6 +315,21 @@ impl DiodeModel {
             ikr: get(p, "ikr", 0.0),
             nbv: get(p, "nbv", f64::NAN),
             mult: 1.0,
+            tcv: get(p, "tcv", get(p, "tbv1", 0.0)),
+            trs1: get(p, "trs1", get(p, "trs", 0.0)),
+            trs2: get(p, "trs2", 0.0),
+            ttt1: get(p, "ttt1", 0.0),
+            ttt2: get(p, "ttt2", 0.0),
+            tm1: get(p, "tm1", 0.0),
+            tm2: get(p, "tm2", 0.0),
+            cta: get(p, "cta", get(p, "ctc", 0.0)),
+            ctp: get(p, "ctp", 0.0),
+            tpb: get(p, "tpb", get(p, "tvj", 0.0)),
+            tphp: get(p, "tphp", 0.0),
+            tlev: get(p, "tlev", 0.0),
+            tlevc: get(p, "tlevc", 0.0),
+            gap1: get(p, "gap1", 7.02e-4),
+            gap2: get(p, "gap2", 1108.0),
         }
     }
 }
