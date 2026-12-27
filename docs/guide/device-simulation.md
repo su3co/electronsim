@@ -1409,6 +1409,17 @@ The neutral-base expression then has no positive width. [Hu, *Modern Semiconduct
 
 ![Base and collector currents versus forward bias and the resulting gain at 1 V collector bias](../img/bipolar-gummel.png)
 
+For the pinned pixel, `python examples/pixel.py transfer --refine 2 --width 1e-7 --flux 1e12`
+starts with 6718.992 electrons at 300 K. After the pulse and 100 ns settling,
+the storage side retains 0.000015 electron. Independently counting the
+diffusion-side carriers and terminal conduction gives 6718.992 collected
+electrons, with a balance error of 0.000262 electron. Integrating the
+100 kHz diffusion capacitance over the measured 0.57725 V swing gives
+the transferred charge within 0.028%. At 2 ns, lag depends strongly on
+the mesh around the gate entrance. For a 2.5 V pulse and 2 ns settling,
+refinement factors 1, 1.5 and 2 give 86.76%, 78.83% and 70.49% residual
+charge in the dark-loaded well.
+
 - An exported photodiode reproduces the dark stack current, optical gain and terminal capacitance at three reverse biases and three wavelengths.
 
 A 77 K p-i-n diode with an interior illuminated slice delivered 1.76235 mA/cm², within 5×10⁻¹³ relative to q∫(G−R) dV. Gauss integration was checked on stacks, planar and extruded transistors, SOI, a wire and a dot with fixed interface charge.
