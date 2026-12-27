@@ -18,6 +18,7 @@ pub mod rational;
 pub mod run;
 pub mod sparse;
 pub mod touchstone;
+pub mod volume;
 
 /// Version of the crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
