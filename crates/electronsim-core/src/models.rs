@@ -474,10 +474,15 @@ pub struct BjtOp {
     pub bf: f64,
     pub br: f64,
     pub cje: f64,
+    /// The base-collector capacitance at the internal base (the fraction `xcjc`).
     pub cjc: f64,
+    /// The rest of it, between the external base and the internal collector.
+    pub cjx: f64,
     pub cjs: f64,
     pub ikf: f64,
     pub ikr: f64,
+    /// The current at which the transit time has risen half-way (`itf` of this area; 0: none).
+    pub itf: f64,
     pub gb: f64,
     pub ge: f64,
     pub gc: f64,
@@ -526,10 +531,12 @@ impl BjtOp {
             bf: m.bf * bfac,
             br: m.br * bfac,
             cje: m.cje * area * fe,
-            cjc: m.cjc * area * fc,
+            cjc: m.cjc * area * fc * m.xcjc,
+            cjx: m.cjc * area * fc * (1.0 - m.xcjc),
             cjs: m.cjs * area * fs,
             ikf: m.ikf * area,
             ikr: m.ikr * area,
+            itf: m.itf * area,
             gb: if m.rb > 0.0 { area / m.rb } else { 0.0 },
             ge: if m.re > 0.0 { area / m.re } else { 0.0 },
             gc: if m.rc > 0.0 { area / m.rc } else { 0.0 },
@@ -573,9 +580,26 @@ impl BjtOp {
         // charges: diffusion (transit times) and depletion
         let (qje, cje) = depletion(vbe, self.cje, m.vje, m.mje, m.fc);
         let (qjc, cjc) = depletion(vbc, self.cjc, m.vjc, m.mjc, m.fc);
-        e.qbe = m.tf * cbe / qb + qje;
-        e.cbe_dvbe = m.tf * (gbe - cbe * dqb_dvbe / qb) / qb + cje;
-        e.cbe_dvbc = -m.tf * cbe * dqb_dvbc / (qb * qb);
+        // The transit time rises with the current and with the base-collector voltage (SPICE's `xtf`, `itf`,
+        // `vtf`): the stored charge is `tf (1 + x) If / qb`, `x = xtf (If / (If + itf))^2 exp(vbc / (1.44 vtf))`,
+        // for a forward-biased emitter junction.
+        let (mut x, mut dx_dvbe, mut x_dvbc) = (0.0, 0.0, 0.0);
+        if m.xtf != 0.0 && vbe > 0.0 {
+            let ovtf = if m.vtf != 0.0 { 1.0 / (1.44 * m.vtf) } else { 0.0 };
+            x = m.xtf * (vbc * ovtf).exp();
+            // (the derivative of `If x` in `If`, less 1)
+            dx_dvbe = x;
+            if self.itf != 0.0 {
+                let part = cbe / (cbe + self.itf);
+                x *= part * part;
+                dx_dvbe = x * (3.0 - 2.0 * part);
+            }
+            x_dvbc = cbe * x * ovtf;
+        }
+        let stored = cbe * (1.0 + x) / qb;
+        e.qbe = m.tf * stored + qje;
+        e.cbe_dvbe = m.tf * (gbe * (1.0 + dx_dvbe) - stored * dqb_dvbe) / qb + cje;
+        e.cbe_dvbc = m.tf * (x_dvbc - stored * dqb_dvbc) / qb;
         e.qbc = m.tr * cbc + qjc;
         e.cbc = m.tr * gbc + cjc;
         e

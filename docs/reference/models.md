@@ -79,16 +79,29 @@ published as Verilog-A can be compiled and used as an `N` device.
 | `rb`, `re`, `rc` | series resistances (ohm) | 0 |
 | `cje`, `vje`, `mje` | base-emitter junction capacitance | 0, 0.75, 0.33 |
 | `cjc`, `vjc`, `mjc` | base-collector junction capacitance | 0, 0.75, 0.33 |
+| `xcjc` | fraction of `cjc` at the internal base; the rest is between the base terminal and the internal collector | 1 |
 | `cjs`, `vjs`, `mjs` | collector-substrate capacitance | 0, 0.75, 0 |
 | `tf`, `tr` | forward and reverse transit times (s) | 0 |
+| `xtf`, `vtf`, `itf` | rise of `tf` with the current and the base-collector voltage (-, V, A) | 0, infinite, 0 |
 | `xtb`, `eg`, `xti` | temperature dependence | 0, 1.11, 3 |
 | `fc`, `kf`, `af` | as for the diode | 0.5, 0, 1 |
 
 The Gummel-Poon equations of SPICE: the transport current `(i_be - i_bc) /
 q_b` with the base charge `q_b` of the Early effect and of high-level
 injection, the two junction currents with their leakage terms, and the
-diffusion charge `tf i_be / q_b`. Read but not modelled: `irb`, `rbm`, `xtf`,
-`vtf`, `itf`, `ptf` (a netlist that sets them gets a warning).
+diffusion charge of the forward transit time,
+
+```text
+q = tf (1 + xtf (i_be / (i_be + itf))^2 exp(v_bc / (1.44 vtf))) i_be / q_b
+```
+
+(`itf = 0`: no current dependence; `vtf` not given: no voltage dependence;
+`itf` scales with the area). With `xtf` the transit frequency falls again
+above its peak, as measured transistors do. With a base resistance, `xcjc`
+below 1 moves that part of the base-collector capacitance outside `rb`, which
+shortens the time constant `rb cjc` of the base. Read but not modelled:
+`irb`, `rbm`, `ptf` (the excess phase), `nk`, `iss`, `ns` (a netlist that
+sets them gets a warning).
 
 Temperature: the saturation currents and the gain (`xtb`) as in SPICE, and
 the three junctions as for the diode: the potentials `vje`, `vjc` and `vjs`

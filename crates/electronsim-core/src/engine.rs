@@ -94,7 +94,9 @@ enum Elem {
     Cccs { s: [usize; 2], gain: f64 },
     Ccvs { br: usize, s: [usize; 5], r: f64 },
     Diode { photo: Option<Photocurrent>, op: DiodeOp, cur: Branch, chg: Branch, rs: Option<[usize; 4]>, vold: f64 },
-    Bjt { op: BjtOp, br: Vec<Branch>, res: Vec<([usize; 4], f64)>, vbe: f64, vbc: f64, cs: Option<Branch> },
+    /// `cs`: the substrate junction capacitance; `cx`: the part of the base-collector capacitance between
+    /// the external base and the internal collector (`xcjc` below 1).
+    Bjt { op: BjtOp, br: Vec<Branch>, res: Vec<([usize; 4], f64)>, vbe: f64, vbc: f64, cs: Option<Branch>, cx: Option<Branch> },
     Cryo(Box<CryoElem>),
     Mos { op: MosOp, br: Vec<Branch>, meyer: Vec<Meyer>, res: Vec<([usize; 4], f64)>, vgs: f64, vds: f64, vbs: f64, ev: MosEval },
     /// `width`: the half-width of the smooth step of a switch without a state (`None`: a switch with a state). `on`
@@ -646,7 +648,8 @@ impl Engine {
                     let br = vec![mk(ci, ei, &[(bi, ei), (bi, ci)], None), mk(bi, ei, &[(bi, ei)], None), mk(bi, ci, &[(bi, ci)], None), mk(bi, ei, &[(bi, ei), (bi, ci)], Some(state())), mk(bi, ci, &[(bi, ci)], Some(state()))];
                     // collector-substrate junction capacitance
                     let cs = if op.cjs > 0.0 { Some(mk(s, ci, &[(s, ci)], Some(state()))) } else { None };
-                    Elem::Bjt { vbe: op.vcrit, vbc: 0.0, op, br, res, cs }
+                    let cx = if op.cjx != 0.0 { Some(mk(b, ci, &[(b, ci)], Some(state()))) } else { None };
+                    Elem::Bjt { vbe: op.vcrit, vbc: 0.0, op, br, res, cs, cx }
                 }
                 Kind::CryoEkv { nodes,card,scale } => {
                     let temperature=temp+273.15;
@@ -979,7 +982,7 @@ impl Engine {
                     let (q, c) = op.charge(vd, i - ld.gmin * vd, g - ld.gmin);
                     self.stamp(chg, q, &[c], &[vd], ld);
                 }
-                Elem::Bjt { op, br, res, vbe, vbc, cs } => {
+                Elem::Bjt { op, br, res, vbe, vbc, cs, cx } => {
                     for (s, g) in res.iter() {
                         let s = *s;
                         self.quad_add(&s, *g);
@@ -1012,6 +1015,11 @@ impl Engine {
                         let vs = pol * (v(b.p) - v(b.n));
                         let (q, c) = depletion(vs, op.cjs, op.m.vjs, op.m.mjs, op.m.fc);
                         self.stamp(b, pol * q, &[c], &[pol * vs], ld);
+                    }
+                    if let Some(b) = cx {
+                        let vx = pol * (v(b.p) - v(b.n));
+                        let (q, c) = depletion(vx, op.cjx, op.m.vjc, op.m.mjc, op.m.fc);
+                        self.stamp(b, pol * q, &[c], &[pol * vx], ld);
                     }
                 }
                 Elem::Cryo(m) => {
@@ -1557,7 +1565,7 @@ impl Engine {
                 Elem::Cap { a,b,st,.. } => add(*a,*b,*st),
                 Elem::Ind { br,st,.. } => add(-1,*br as i32,*st),
                 Elem::Diode { chg,.. } => branch(chg),
-                Elem::Bjt { br,cs,.. } => br.iter().chain(cs).for_each(branch),
+                Elem::Bjt { br,cs,cx,.. } => br.iter().chain(cs).chain(cx).for_each(branch),
                 Elem::Cryo(m) => m.charges.iter().for_each(branch),
                 Elem::Mos { br,meyer,.. } => {
                     br.iter().for_each(branch);
@@ -1682,7 +1690,7 @@ impl Engine {
                     let (_, c) = op.charge(vd, i - gmin * vd, g - gmin);
                     branch(solver, chg, &[c]);
                 }
-                Elem::Bjt { op, br, res, cs, .. } => {
+                Elem::Bjt { op, br, res, cs, cx, .. } => {
                     for (s, g) in res {
                         quadc(solver, s, one * *g);
                     }
@@ -1696,6 +1704,10 @@ impl Engine {
                     branch(solver, &br[4], &[ev.cbc]);
                     if let Some(b) = cs {
                         let (_, c) = depletion(pol * (v(b.p) - v(b.n)), op.cjs, op.m.vjs, op.m.mjs, op.m.fc);
+                        branch(solver, b, &[c]);
+                    }
+                    if let Some(b) = cx {
+                        let (_, c) = depletion(pol * (v(b.p) - v(b.n)), op.cjx, op.m.vjc, op.m.mjc, op.m.fc);
                         branch(solver, b, &[c]);
                     }
                 }
@@ -2384,6 +2396,69 @@ mod tests {
             for k in 0..4 {
                 assert!(close(got[k], want[k], if k == 3 { 3e-5 } else { 2e-6 }), "{card} at {temp} C, capacitance {k}: {} against {}", got[k], want[k]);
             }
+        }
+    }
+
+    /// The part of the base-collector capacitance at the external base (`xcjc`) and the rise of the forward
+    /// transit time with the current and the base-collector voltage (`xtf`, `vtf`, `itf`): base and
+    /// collector currents of a common-emitter stage at 1 and 10 GHz against ngspice 45.2.
+    ///
+    /// ```text
+    /// vb b 0 dc <0.8|0.85> ac 1
+    /// vc c 0 dc 2
+    /// q1 c b 0 qn
+    /// .model qn npn (is=1e-16 bf=100 vaf=50 tf=10p cje=100f cjc=50f rb=100 re=2 rc=20 ikf=5m ise=1e-15 <card>)
+    /// .control
+    /// ac dec 1 1e9 1e10
+    /// print i(vb) i(vc)
+    /// .endc
+    /// ```
+    #[test]
+    fn bjt_base_collector_split_and_transit_time_follow_ngspice() {
+        type Row = (&'static str, f64, [(f64, f64); 4]);
+        // (card, vbe, i(vb) at 1 and 10 GHz, i(vc) at 1 and 10 GHz)
+        let rows: [Row; 8] = [
+            ("", 0.8, [(-2.050976e-03, -3.212582e-03), (-9.319326e-03, -2.079463e-03), (-3.707766e-02, 1.5739544e-02), (-1.466683e-03, 1.0183725e-02)]),
+            ("", 0.85, [(-4.305184e-03, -3.409390e-03), (-9.626809e-03, -1.201937e-03), (-5.546562e-02, 3.4827318e-02), (-1.104647e-03, 1.2278360e-02)]),
+            ("xcjc=0.5", 0.8, [(-1.972270e-03, -3.294628e-03), (-9.532833e-03, -3.364664e-03), (-3.765733e-02, 1.5207613e-02), (-1.856615e-03, 1.1722022e-02)]),
+            ("xcjc=0.5", 0.85, [(-4.248907e-03, -3.586387e-03), (-9.929517e-03, -2.456837e-03), (-5.686773e-02, 3.4172648e-02), (-1.334618e-03, 1.3919199e-02)]),
+            ("xtf=10 vtf=2 itf=20m", 0.8, [(-2.380981e-03, -3.512315e-03), (-9.430541e-03, -1.844580e-03), (-3.548157e-02, 1.7164594e-02), (-1.030647e-03, 9.0149956e-03)]),
+            ("xtf=10 vtf=2 itf=20m", 0.85, [(-7.743138e-03, -3.387233e-03), (-9.783847e-03, -4.638271e-04), (-2.066636e-02, 3.4407805e-02), (6.3089144e-05, 4.7333817e-03)]),
+            ("xtf=10 vtf=2 itf=20m xcjc=0.4", 0.8, [(-2.283587e-03, -3.625437e-03), (-9.678434e-03, -3.352673e-03), (-3.621261e-02, 1.6619526e-02), (-1.392469e-03, 1.0764022e-02)]),
+            ("xtf=10 vtf=2 itf=20m xcjc=0.4", 0.85, [(-7.777217e-03, -3.616925e-03), (-9.953248e-03, -1.879897e-03), (-2.133278e-02, 3.4826011e-02), (4.8769841e-05, 6.1860674e-03)]),
+        ];
+        for (card, vbe, want) in rows {
+            let mut e = engine(&format!("bjt\nVb b 0 dc {vbe} ac 1\nVc c 0 dc 2\nQ1 c b 0 qn\n.model qn npn (is=1e-16 bf=100 vaf=50 tf=10p cje=100f cjc=50f rb=100 re=2 rc=20 ikf=5m ise=1e-15 {card})\n"));
+            assert!(e.ckt.warnings.is_empty(), "{card}: {:?}", e.ckt.warnings);
+            let ac = e.ac(SweepKind::Dec, 1, 1e9, 1e10).unwrap();
+            for (k, (name, point)) in [("i(vb)", 0), ("i(vb)", 1), ("i(vc)", 0), ("i(vc)", 1)].into_iter().enumerate() {
+                let got = ac.x[point][e.unknown(name).unwrap()];
+                let size = want[k].0.hypot(want[k].1);
+                assert!((got.re - want[k].0).hypot(got.im - want[k].1) < 3e-5 * size, "{card} at {vbe} V, {name} at point {point}: {got} against {:?}", want[k]);
+            }
+        }
+        // the excess phase is not modelled: a card that sets it is told so
+        let c = parse("bjt\nVb b 0 0.8\nVc c 0 2\nQ1 c b 0 qn\n.model qn npn (tf=10p ptf=30)\n").unwrap();
+        assert!(c.warnings.iter().any(|w| w.contains("ptf")), "{:?}", c.warnings);
+    }
+
+    /// The capacitances of the transistor are the derivatives of its stored charges, also with the
+    /// transit time that depends on both junction voltages.
+    #[test]
+    fn bjt_capacitances_are_the_derivatives_of_the_charges() {
+        let c = parse("bjt\nVb b 0 0.8\nVc c 0 2\nQ1 c b 0 qn\n.model qn npn (is=1e-16 bf=100 vaf=50 var=8 tf=10p tr=1n cje=100f cjc=50f ikf=5m ikr=2m xtf=10 vtf=2 itf=20m)\n").unwrap();
+        let Kind::Bjt { model, area, .. } = &c.devices[c.find_device("q1").unwrap()].kind else { panic!() };
+        let op = BjtOp::new(model, *area, 27.0, 27.0);
+        for (vbe, vbc) in [(0.7, -1.3), (0.8, -1.2), (0.85, 0.3), (0.9, -4.0), (-0.5, -2.0)] {
+            let (h, at) = (1e-6, |a: f64, b: f64| op.eval(a, b, 0.0));
+            let e = at(vbe, vbc);
+            let dqbe_dvbe = (at(vbe + h, vbc).qbe - at(vbe - h, vbc).qbe) / (2.0 * h);
+            let dqbe_dvbc = (at(vbe, vbc + h).qbe - at(vbe, vbc - h).qbe) / (2.0 * h);
+            let dqbc_dvbc = (at(vbe, vbc + h).qbc - at(vbe, vbc - h).qbc) / (2.0 * h);
+            let scale = e.cbe_dvbe.abs() + e.cbc.abs();
+            assert!((e.cbe_dvbe - dqbe_dvbe).abs() < 1e-6 * scale, "({vbe}, {vbc}): {} against {dqbe_dvbe}", e.cbe_dvbe);
+            assert!((e.cbe_dvbc - dqbe_dvbc).abs() < 1e-6 * scale, "({vbe}, {vbc}): {} against {dqbe_dvbc}", e.cbe_dvbc);
+            assert!((e.cbc - dqbc_dvbc).abs() < 1e-6 * scale, "({vbe}, {vbc}): {} against {dqbc_dvbc}", e.cbc);
         }
     }
 

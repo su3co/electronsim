@@ -363,6 +363,15 @@ pub struct BjtModel {
     pub vjc: f64,
     pub mjc: f64,
     pub xcjc: f64,
+    /// The rise of the forward transit time with current and with the
+    /// base-collector voltage: `tf (1 + xtf (If / (If + itf))^2 exp(vbc / (1.44 vtf)))`
+    /// (`vtf = 0`: no voltage dependence; `itf = 0`: no current dependence).
+    #[serde(default)]
+    pub xtf: f64,
+    #[serde(default)]
+    pub vtf: f64,
+    #[serde(default)]
+    pub itf: f64,
     pub tr: f64,
     pub cjs: f64,
     pub vjs: f64,
@@ -377,12 +386,12 @@ pub struct BjtModel {
 }
 
 pub const BJT_KEYS: &[&str] = &[
-    "is", "bf", "nf", "vaf", "va", "ikf", "ik", "ise", "ne", "br", "nr", "var", "vb", "ikr", "isc", "nc", "rb", "re", "rc", "cje", "vje", "pe", "mje", "me", "tf", "cjc", "vjc", "pc", "mjc", "mc", "xcjc", "tr", "cjs", "ccs", "vjs", "ps", "mjs",
+    "is", "bf", "nf", "vaf", "va", "ikf", "ik", "ise", "ne", "br", "nr", "var", "vb", "ikr", "isc", "nc", "rb", "re", "rc", "cje", "vje", "pe", "mje", "me", "tf", "xtf", "vtf", "itf", "cjc", "vjc", "pc", "mjc", "mc", "xcjc", "tr", "cjs", "ccs", "vjs", "ps", "mjs",
     "ms", "xtb", "eg", "xti", "fc", "kf", "af", "tnom", "level",
 ];
 /// Parameters that are read but not modelled (they change little in most
 /// circuits; a netlist that sets them is told so).
-pub const BJT_UNMODELLED: &[&str] = &["irb", "rbm", "xtf", "vtf", "itf", "ptf", "nk", "iss", "ns"];
+pub const BJT_UNMODELLED: &[&str] = &["irb", "rbm", "ptf", "nk", "iss", "ns"];
 
 impl BjtModel {
     pub fn from_params(p: &HashMap<String, f64>, npn: bool) -> BjtModel {
@@ -412,6 +421,9 @@ impl BjtModel {
             vjc: get(p, "vjc", get(p, "pc", 0.75)),
             mjc: get(p, "mjc", get(p, "mc", 0.33)),
             xcjc: get(p, "xcjc", 1.0),
+            xtf: get(p, "xtf", 0.0),
+            vtf: get(p, "vtf", 0.0),
+            itf: get(p, "itf", 0.0),
             tr: get(p, "tr", 0.0),
             cjs: get(p, "cjs", get(p, "ccs", 0.0)),
             vjs: get(p, "vjs", get(p, "ps", 0.75)),
