@@ -368,6 +368,7 @@ impl BjtModel {
 /// capacitances and junction capacitances).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MosModel {
+    #[serde(default="default_nlev")] pub nlev: u8,
     /// +1 for NMOS, -1 for PMOS.
     pub polarity: f64,
     pub level: f64,
@@ -401,7 +402,9 @@ pub struct MosModel {
     pub tnom: f64,
 }
 
-pub const MOS_KEYS: &[&str] = &["level", "vto", "vt0", "kp", "gamma", "phi", "lambda", "rd", "rs", "cbd", "cbs", "is", "pb", "cgso", "cgdo", "cgbo", "cj", "mj", "cjsw", "mjsw", "js", "tox", "ld", "fc", "kf", "af", "tnom", "u0", "uo", "nsub", "tpg", "nss", "rsh", "xj", "delta", "nfs", "capmod"];
+fn default_nlev() -> u8 {3}
+
+pub const MOS_KEYS: &[&str] = &["level", "vto", "vt0", "kp", "gamma", "phi", "lambda", "rd", "rs", "cbd", "cbs", "is", "pb", "cgso", "cgdo", "cgbo", "cj", "mj", "cjsw", "mjsw", "js", "tox", "ld", "fc", "kf", "af", "tnom", "u0", "uo", "nsub", "tpg", "nss", "rsh", "xj", "delta", "nfs", "capmod", "nlev"];
 
 impl MosModel {
     pub fn from_params(p: &HashMap<String, f64>, nmos: bool) -> MosModel {
@@ -427,6 +430,7 @@ impl MosModel {
             _ => 0.0,
         };
         MosModel {
+            nlev: get(p,"nlev",3.) as u8,
             polarity: if nmos { 1.0 } else { -1.0 },
             level: get(p, "level", 1.0),
             vto: get(p, "vto", get(p, "vt0", 0.0)),
@@ -459,7 +463,7 @@ impl MosModel {
     }
 }
 
-/// Voltage-controlled switch with hysteresis-free smooth transition.
+/// Voltage-controlled switch. A positive vh selects hysteresis.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SwitchModel {
     pub ron: f64,
@@ -521,7 +525,7 @@ pub enum Kind {
     Bjt { c: Node, b: Node, e: Node, s: Node, model: BjtModel, area: f64 },
     CryoEkv { nodes: [Node; 4], card: Box<crate::models::cryo_ekv::Card>, scale: f64 },
     Mosfet { d: Node, g: Node, s: Node, b: Node, model: MosModel, w: f64, l: f64, ad: f64, as_: f64, pd: f64, ps: f64, m: f64 },
-    Switch { p: Node, n: Node, cp: Node, cn: Node, model: SwitchModel },
+    Switch { p: Node, n: Node, cp: Node, cn: Node, model: SwitchModel, #[serde(default)] initially_on: bool },
     /// A source given by a formula of voltages, currents and time (`B`
     /// elements, `E` and `G` sources with `value =`, `POLY` and `TABLE`).
     Behav { p: Node, n: Node, mode: BMode, prog: Program },

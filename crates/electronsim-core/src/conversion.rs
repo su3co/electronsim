@@ -44,6 +44,7 @@ pub struct Conversion {
 }
 
 pub(crate) fn samples(e: &mut Engine, orbit: &PssResult, j: usize, offset: f64) {
+    e.accept_switches(&orbit.x[j]);
     // Behavioural source gradients belong to the time of this sample.
     e.load(&orbit.x[j],&Load { tran_op:true, time:offset+orbit.time[j], ..Load::dc(e.ckt.options.gmin) });
 }
@@ -72,6 +73,7 @@ impl Engine {
         if let Probe::Noise {out,reference,input,method,sample} = &s.probe && *method!=NoiseMethod::Fourier {
             return self.time_noise(orbit,s,*out,*reference,input,*sample,*method);
         }
+        if !matches!(s.probe,Probe::Noise {..}) {return self.time_conversion(orbit,s);}
         ensure!(!matches!(s.probe,Probe::Noise {sample:Some(_),..}),"sampling requires time-domain noise");
         let ns = orbit.time.len()-1;
         ensure!(s.sidebands <= (ns-1)/4,"use at least 4*sidebands+1 orbit steps to resolve the conversion matrix");
@@ -85,13 +87,13 @@ impl Engine {
         let source = |name:&str| sources.iter().find(|src| src.name.eq_ignore_ascii_case(name)).with_context(|| format!("no independent source named {name}"));
         let mut ac = self.complex_solver_for_batch();
         let mut spectra = vec![Vec::with_capacity(ns);ac.pattern.len()];
-        let noise = matches!(s.probe,Probe::Noise {..});
+        let Probe::Noise {out,reference,input,..}=&s.probe else {unreachable!()};
         let mut densities = vec![];
         for j in 0..ns {
             samples(self,orbit,j,orbit.start_time);
             self.load_ac(&orbit.x[j],1.0,&mut ac);
             for (row,z) in spectra.iter_mut().zip(&ac.values) { row.push(*z); }
-            if noise { densities.push(self.noise_sources(&orbit.x[j])); }
+            densities.push(self.noise_sources(&orbit.x[j]));
         }
         // Transform G and C separately (the two have different units).
         let fft = rustfft::FftPlanner::new().plan_fft_forward(ns);
@@ -117,45 +119,109 @@ impl Engine {
             }
         }
         let mut solver = Solver::<Z>::new(pattern,vec![]);
-        let names:Vec<_> = match &s.probe {
-            Probe::Ac(_) => (0..bands).flat_map(|i| self.names.iter().map(move |sig| format!("{sig}@{}",i as isize-m as isize))).collect(),
-            Probe::Transfer { .. } => sources.iter().map(|src| src.name.clone()).collect(),
-            Probe::Noise { .. } => ["onoise","inoise","gain2"].map(String::from).into_iter()
-                .chain(densities[0].iter().map(|src| format!("onoise({}:{})",src.device,src.kind))).collect(),
-        };
+        let names:Vec<_>=["onoise","inoise","gain2"].map(String::from).into_iter()
+            .chain(densities[0].iter().map(|src| format!("onoise({}:{})",src.device,src.kind))).collect();
+        ensure!(*out<=n && *reference<=n,"invalid output node");
         let mut rows = vec![Vec::with_capacity(freqs.len());names.len()];
         for &f in &freqs {
             for &(k,i,g,c) in &terms { solver.values[k] = g+Z::new(0.0,TAU*(f+(i as f64-m as f64)*f0))*c; }
             solver.factor()?;
             let mut z = vec![Z::default();n*bands];
-            match &s.probe {
-                Probe::Ac(input) => {
-                    for &(k,b) in &source(input)?.injection { z[m*n+k] += b; }
-                    solver.solve(&mut z);
-                    for (row,v) in rows.iter_mut().zip(z) { row.push(v); }
-                }
-                Probe::Transfer {out,reference} | Probe::Noise {out,reference,..} => {
-                    ensure!(*out<=n && *reference<=n,"invalid output node");
-                    let ix = (m as isize+s.output_band) as usize*n;
-                    if *out>0 { z[ix+out-1] += 1.0; }
-                    if *reference>0 { z[ix+reference-1] -= 1.0; }
-                    solver.solve_transposed(&mut z);
-                    let gain = |src:&Source| -> Z { src.injection.iter().map(|&(k,b)| z[m*n+k]*b).sum() };
-                    if let Probe::Noise {input,..} = &s.probe {
-                        let gain2 = gain(source(input)?).norm_sqr();
-                        let psd = self.folded_density(orbit,&densities,&z,m,f)?;
-                        let total = psd.iter().sum::<f64>();
-                        for (row,v) in rows.iter_mut().zip([total,total/gain2,gain2].into_iter().chain(psd)) { row.push(Z::from(v)); }
-                    } else {
-                        for (row,src) in rows.iter_mut().zip(&sources) { row.push(gain(src)); }
+            let ix = (m as isize+s.output_band) as usize*n;
+            if *out>0 { z[ix+out-1] += 1.0; }
+            if *reference>0 { z[ix+reference-1] -= 1.0; }
+            solver.solve_transposed(&mut z);
+            let gain:Z=source(input)?.injection.iter().map(|&(k,b)| z[m*n+k]*b).sum();
+            let gain2=gain.norm_sqr();
+            let psd = self.folded_density(orbit,&densities,&z,m,f)?;
+            let total = psd.iter().sum::<f64>();
+            for (row,v) in rows.iter_mut().zip([total,total/gain2,gain2].into_iter().chain(psd)) { row.push(v); }
+        }
+        Ok(Table {kind:"pnoise".into(), sweep_name:"frequency".into(),sweep:freqs,names,data:rows,imag:None,
+            meta:json!({"fundamental":f0,"sidebands":m,"output_band":s.output_band}) })
+    }
+
+    /// Write the perturbation as exp(jωt) times a periodic envelope. Apply
+    /// BDF2 to C(t)u(t) with both history samples wrapped around the orbit.
+    /// The unmodulated carrier derivative jωC is exact. Output bands are
+    /// projections of the solution of this single cyclic system.
+    fn time_conversion(&mut self, orbit:&PssResult, s:&Conversion) -> Result<Table> {
+        let ns=orbit.time.len()-1;
+        let n=self.n;
+        let m=s.sidebands;
+        ensure!(m<=(ns-1)/2 && s.output_band.unsigned_abs()<=m,"requested sideband outside the resolved orbit");
+        let freqs=sweep_points(s.kind,s.points,s.fstart,s.fstop)?;
+        let sources=self.independent_sources();
+        let input=match &s.probe {
+            Probe::Ac(name)=>Some(sources.iter().find(|a| a.name.eq_ignore_ascii_case(name)).context("unknown PAC source")?),
+            Probe::Transfer {out,reference}=>{ensure!(*out<=n && *reference<=n,"invalid PTF output"); None},
+            Probe::Noise {..}=>unreachable!(),
+        };
+        let mut ac=self.complex_solver_for_batch();
+        let mut pattern=Pattern::new(n*ns);
+        let mut static_terms=vec![];
+        let mut charges=vec![];
+        let rate=ns as f64/orbit.period;
+        for j in 0..ns {
+            samples(self,orbit,j,orbit.start_time);
+            self.load_ac(&orbit.x[j],1.,&mut ac);
+            for (&(r,c),gc) in ac.pattern.entries.iter().zip(&ac.values) {
+                if *gc==Z::default() {continue}
+                let col=j*n+c as usize;
+                let slot=pattern.slot(j*n+r as usize,col);
+                static_terms.push((slot,gc.re+1.5*rate*gc.im));
+                if gc.im!=0. {
+                    charges.push((slot,gc.im));
+                    for (lag,weight) in [(1,-2.),(2,0.5)] {
+                        static_terms.push((pattern.slot(((j+lag)%ns)*n+r as usize,col),weight*rate*gc.im));
                     }
                 }
             }
         }
-        Ok(Table { kind:match &s.probe { Probe::Ac(_) => "pac", Probe::Transfer {..} => "ptf", Probe::Noise {..} => "pnoise" }.into(),
-            sweep_name:"frequency".into(),sweep:freqs,names,data:rows.iter().map(|row| row.iter().map(|z| z.re).collect()).collect(),
-            imag:(!noise).then(|| rows.iter().map(|row| row.iter().map(|z| z.im).collect()).collect()),
-            meta:json!({"fundamental":f0,"sidebands":m,"output_band":s.output_band}) })
+        let mut solver=Solver::<Z>::new(pattern,vec![]);
+        solver.method=crate::sparse::Method::General;
+        let mut base=vec![Z::default();solver.values.len()];
+        for (slot,value) in static_terms {base[slot]+=value;}
+        let names:Vec<_>=if input.is_some() {
+            (-(m as isize)..=m as isize).flat_map(|k| self.names.iter().map(move |name| format!("{name}@{k}"))).collect()
+        } else {sources.iter().map(|src| src.name.clone()).collect()};
+        let mut rows=vec![vec![];names.len()];
+        let fft=rustfft::FftPlanner::new().plan_fft_forward(ns);
+        // The shooting period may start after a pulse delay. Sideband phase
+        // is relative to the input source at circuit time zero.
+        let origin=orbit.start_time/orbit.period;
+        let phase:Vec<_>= (-(m as isize)..=m as isize).map(|k| Z::from_polar(1.,-TAU*k as f64*origin)).collect();
+        for &f in &freqs {
+            solver.values.copy_from_slice(&base);
+            for &(slot,c) in &charges {solver.values[slot].im+=TAU*f*c;}
+            solver.factor()?;
+            let mut rhs=vec![Z::default();ns*n];
+            if let Some(src)=input {
+                for slice in rhs.chunks_exact_mut(n) {
+                    for &(k,a) in &src.injection {slice[k]+=a;}
+                }
+                solver.solve(&mut rhs);
+                for node in 0..n {
+                    let mut sequence:Vec<_>=rhs.chunks_exact(n).map(|v| v[node]).collect();
+                    fft.process(&mut sequence);
+                    for k in 0..=2*m {rows[k*n+node].push(phase[k]*sequence[(k+ns-m)%ns]/ns as f64);}
+                }
+            } else if let Probe::Transfer {out,reference}=&s.probe {
+                for (j,slice) in rhs.chunks_exact_mut(n).enumerate() {
+                    let w=Z::from_polar(1./ns as f64,-TAU*s.output_band as f64*(origin+j as f64/ns as f64));
+                    if *out>0 {slice[out-1]+=w;}
+                    if *reference>0 {slice[reference-1]-=w;}
+                }
+                solver.solve_transposed(&mut rhs);
+                for (row,src) in rows.iter_mut().zip(&sources) {
+                    row.push(rhs.chunks_exact(n).map(|v| src.injection.iter().map(|&(k,a)| v[k]*a).sum::<Z>()).sum());
+                }
+            }
+        }
+        Ok(Table {kind:if input.is_some() {"pac"} else {"ptf"}.into(),sweep_name:"frequency".into(),sweep:freqs,names,
+            data:rows.iter().map(|row| row.iter().map(|v| v.re).collect()).collect(),
+            imag:Some(rows.iter().map(|row| row.iter().map(|v| v.im).collect()).collect()),
+            meta:json!({"method":"time","fundamental":1./orbit.period,"sidebands":m,"output_band":s.output_band})})
     }
 
     fn folded_density(&mut self, orbit:&PssResult, densities:&[Vec<NoiseSource>], adjoint:&[Z], m:usize, f:f64) -> Result<Vec<f64>> {
@@ -184,7 +250,7 @@ impl Engine {
                 }
             }
         }
-        Ok(white.iter().zip(flicker).map(|(w,v)| (0..bands).map(|k| w[k].norm_sqr()+if v[k].norm_sqr()>0.0 {v[k].norm_sqr()/frequencies[k]} else {0.0}).sum()).collect())
+        Ok(white.iter().zip(flicker).enumerate().map(|(i,(w,v))| (0..bands).map(|k| w[k].norm_sqr()+if v[k].norm_sqr()>0.0 {v[k].norm_sqr()/frequencies[k].powf(densities[0][i].exponent)} else {0.0}).sum()).collect())
     }
 }
 

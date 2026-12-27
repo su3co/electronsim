@@ -271,6 +271,7 @@ impl Engine {
         let mut x = start(self);
         let base = Load { init: true, ..dc(o.gmin) };
         if let Ok(it) = self.newton(&mut x, base, o.itl1) {
+            self.accept_switches(&x);
             return Ok(OpPoint { x, iterations: it, method: "newton" });
         }
         // gmin stepping: a conductance from every node to ground, removed in decades
@@ -292,6 +293,7 @@ impl Engine {
         }
         if ok {
             if let Ok(it) = self.newton(&mut x, dc(o.gmin), o.itl1) {
+                self.accept_switches(&x);
                 return Ok(OpPoint { x, iterations: total + it, method: "gmin stepping" });
             }
         }
@@ -322,6 +324,7 @@ impl Engine {
             }
         }
         if s >= 1.0 {
+            self.accept_switches(&x);
             return Ok(OpPoint { x, iterations: total, method: "source stepping" });
         }
         Err(anyhow!("the operating point did not converge (plain Newton, gmin stepping and source stepping all failed): {}", last_err.map(|e| e.to_string()).unwrap_or_default()))
@@ -359,6 +362,7 @@ impl Engine {
                     },
                     None => self.op()?.x,
                 };
+                self.accept_switches(&x);
                 prev = Some(x.clone());
                 out.values.push(*v);
                 if let Some((_, vals)) = &mut out.outer {
@@ -627,7 +631,7 @@ impl Engine {
                 let z = at(s.n) - at(s.p);
                 let density = match s.model {
                     Some((e, src)) => by_model.iter().find(|(ei, _)| *ei == e).map(|(_, d)| d[src]).unwrap_or(0.0),
-                    None => s.white + s.flicker / f,
+                    None => s.white + s.flicker / f.powf(s.exponent),
                 };
                 let d = z.norm_sqr() * density;
                 r.contributions[k].2.push(d);

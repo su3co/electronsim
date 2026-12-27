@@ -508,6 +508,9 @@ impl BjtOp {
 /// A MOSFET prepared for a geometry and a temperature (level 1).
 #[derive(Clone, Debug)]
 pub struct MosOp {
+    pub nlev:u8,
+    width:f64,
+    mult:f64,
     pub polarity: f64,
     pub beta: f64,
     pub vto: f64,
@@ -568,7 +571,7 @@ impl MosOp {
         let sat = |area: f64| if m.js > 0.0 && area > 0.0 { m.js * area } else { m.is };
         MosOp {
             polarity: m.polarity,
-            beta: kp * w / leff * mult,
+            beta: kp * w / leff * mult, nlev:m.nlev, width:w, mult,
             vto: m.vto,
             gamma: m.gamma,
             phi: m.phi,
@@ -597,6 +600,22 @@ impl MosOp {
             leff,
             coxa,
         }
+    }
+
+    /// Channel noise conductance and flicker PSD at 1 Hz with its frequency exponent.
+    pub fn channel_noise(&self, ev:&MosEval, vd:f64) -> (f64,f64,f64) {
+        let thermal=if self.nlev<3 {2./3.*ev.gm.abs()} else if ev.vdsat>0. {
+            let alpha=(1.-vd.abs()/ev.vdsat).max(0.);
+            (2./3.)*self.beta*ev.vdsat*(1.+alpha+alpha*alpha)/(1.+alpha)
+        } else {0.};
+        let cox=if self.coxa>0. {self.coxa} else {EPS_OX/1e-7};
+        let (flicker,exponent)=if self.nlev<2 {
+            let width=if self.nlev==0 {self.leff} else {self.width};
+            (self.mult*self.kf*(ev.ids.abs()/self.mult).powf(self.af)/(width*self.leff*cox),1.)
+        } else {
+            (self.kf*ev.gm.powi(2)/(self.mult*self.width*self.leff*cox),self.af)
+        };
+        (thermal,flicker,exponent)
     }
 
     /// Channel current in the normalised frame for `vds >= 0`.

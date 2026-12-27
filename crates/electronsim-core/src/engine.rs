@@ -96,7 +96,7 @@ enum Elem {
     Bjt { op: BjtOp, br: Vec<Branch>, res: Vec<([usize; 4], f64)>, vbe: f64, vbc: f64, cs: Option<Branch> },
     Cryo(Box<CryoElem>),
     Mos { op: MosOp, br: Vec<Branch>, meyer: Vec<Meyer>, res: Vec<([usize; 4], f64)>, vgs: f64, vds: f64, vbs: f64, ev: MosEval },
-    Switch { br: Branch, model: SwitchModel },
+    Switch { br: Branch, model: SwitchModel, on: bool },
     /// A formula source. `br` holds the terminals and, as its controls, the
     /// variables of the formula. `vs` is set for a voltage: the branch
     /// unknown, the slots of the source and those of the formula's
@@ -421,8 +421,9 @@ pub struct NoiseSource {
     pub n: i32,
     /// White density (A^2/Hz).
     pub white: f64,
-    /// Flicker density at 1 Hz (A^2/Hz), falling as 1/f.
+    /// Flicker density at 1 Hz (A^2/Hz), falling as 1/f^exponent.
     pub flicker: f64,
+    pub exponent: f64,
     /// A source of an OSDI device (element and source index): its density
     /// at each frequency comes from the model ([`Engine::model_noise`]).
     pub model: Option<(usize, usize)>,
@@ -437,6 +438,7 @@ pub struct Engine {
     /// Unknowns that are voltages (nodes and internal nodes).
     pub is_voltage: Vec<bool>,
     elems: Vec<Elem>,
+    hysteretic: Vec<usize>,
     /// Every element is linear: one solution of the equations is the
     /// solution, and the matrix changes with the time step only.
     pub linear: bool,
@@ -680,10 +682,10 @@ impl Engine {
                     }
                     Elem::Mos { vgs: op.vto * op.polarity, vds: 0.0, vbs: -1.0, ev: MosEval::default(), op, br, meyer, res }
                 }
-                Kind::Switch { p, n, cp, cn, model } => {
+                Kind::Switch { p, n, cp, cn, model, initially_on } => {
                     let (p, n, cp, cn) = (idx(*p), idx(*n), idx(*cp), idx(*cn));
                     let br = Branch { p, n, ctrl: vec![Ctrl { cp: p, cn: n, s: quad(&mut pat, p, n, p, n) }, Ctrl { cp, cn, s: quad(&mut pat, p, n, cp, cn) }], charge: None };
-                    Elem::Switch { br, model: model.clone() }
+                    Elem::Switch { br, model: model.clone(), on:*initially_on }
                 }
                 Kind::Behav { p, n, mode, prog } => {
                     let (p, n) = (idx(*p), idx(*n));
@@ -763,7 +765,8 @@ impl Engine {
         let mut solver = solver;
         solver.reuse = linear;
         solver.method = ckt.options.solver;
-        Ok(Engine { ckt, names, n, is_voltage, elems, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, bp_req: vec![], fault: None, batch: None })
+        let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {model,..} if model.vh>0.).then_some(i)).collect();
+        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, bp_req: vec![], fault: None, batch: None })
     }
 
     #[inline]
@@ -1068,10 +1071,10 @@ impl Engine {
                         self.stamp(&br, q, &[c], &[volts[k]], ld);
                     }
                 }
-                Elem::Switch { br, model } => {
+                Elem::Switch { br, model, on } => {
                     let vsw = v(br.p) - v(br.n);
                     let vctl = v(br.ctrl[1].cp) - v(br.ctrl[1].cn);
-                    let (g, dg) = switch_g(model, vctl);
+                    let (g, dg) = switch_state_g(model, vctl,*on);
                     self.stamp(br, g * vsw, &[g, dg * vsw], &[vsw, vctl], ld);
                 }
                 Elem::Behav { br, vs, prog, work, grad, xv } => {
@@ -1217,9 +1220,20 @@ impl Engine {
         }
     }
 
+    // Trial Newton iterates and rejected steps cannot change switch memory.
+    pub(crate) fn accept_switches(&mut self,x:&[f64]) {
+        let v=|i:i32| if i<0 {0.} else {x[i as usize]};
+        for &i in &self.hysteretic {
+            if let Elem::Switch {br,model,on}=&mut self.elems[i] {
+                *on=switch_on(model,v(br.ctrl[1].cp)-v(br.ctrl[1].cn),*on);
+            }
+        }
+    }
+
     /// Accept the last load as a time point: its charges and currents
     /// become the history of the next step.
     pub fn accept(&mut self, x: &[f64]) {
+        self.accept_switches(x);
         std::mem::swap(&mut self.q2, &mut self.q1);
         self.q1.copy_from_slice(&self.q0);
         self.i1.copy_from_slice(&self.i0);
@@ -1377,6 +1391,7 @@ impl Engine {
     pub(crate) fn check_periodic_devices(&self, analysis: &str) -> Result<()> {
         for (element, device) in self.elems.iter().zip(self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. }))) {
             let why = match element {
+                Elem::Switch {model,..} if analysis=="HB" && model.vh>0. => "its switching thresholds depend on the previous state",
                 Elem::Tline { .. } if analysis=="PSS" => "the propagating wave has a delay history outside the lumped state",
                 Elem::Nport(_) if analysis=="PSS" => "the Touchstone small-signal table and transient rational fit have different states",
                 Elem::Mos { op, .. } if op.cox != 0.0 && !op.conserved_charge => "Meyer gate charge is path dependent and has no terminal charge Jacobian",
@@ -1603,9 +1618,9 @@ impl Engine {
                         quadc(solver, &m.s, j * (2.0 * half + m.overlap));
                     }
                 }
-                Elem::Switch { br, model } => {
+                Elem::Switch { br, model, on } => {
                     let vsw = v(br.p) - v(br.n);
-                    let (g, dg) = switch_g(model, v(br.ctrl[1].cp) - v(br.ctrl[1].cn));
+                    let (g, dg) = switch_state_g(model, v(br.ctrl[1].cp) - v(br.ctrl[1].cn),*on);
                     branch(solver, br, &[g, dg * vsw]);
                 }
                 Elem::Behav { br, vs, grad, .. } => match vs {
@@ -1709,7 +1724,7 @@ impl Engine {
         let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
         let mut out = vec![];
         let names: Vec<&str> = self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).map(|d| d.name.as_str()).collect();
-        let thermal = |out: &mut Vec<NoiseSource>, name: &str, kind: &'static str, p: i32, n: i32, g: f64| out.push(NoiseSource { device: name.into(), kind: kind.into(), p, n, white: kt4 * g, flicker: 0.0, model: None });
+        let thermal = |out: &mut Vec<NoiseSource>, name: &str, kind: &'static str, p: i32, n: i32, g: f64| out.push(NoiseSource { device: name.into(), kind: kind.into(), p, n, white: kt4 * g, flicker: 0.0, exponent:1., model: None });
         for (ei, (e, name)) in self.elems.iter().zip(names).enumerate() {
             match e {
                 Elem::Osdi(o) => {
@@ -1723,19 +1738,19 @@ impl Engine {
                         let count = labels.entry(&nb.name).or_insert(0);
                         *count += 1;
                         let kind = if *count == 1 { nb.name.clone() } else { format!("{}#{}",nb.name,count) };
-                        out.push(NoiseSource { device: name.into(), kind, p: o.glob[nb.p], n: o.glob[nb.n], white: 0.0, flicker: 0.0, model: Some((ei, k)) });
+                        out.push(NoiseSource { device: name.into(), kind, p: o.glob[nb.p], n: o.glob[nb.n], white: 0.0, flicker: 0.0, exponent:1., model: Some((ei, k)) });
                     }
                 }
-                Elem::Switch { br, model } => thermal(&mut out,name,"thermal",br.p,br.n,switch_g(model,v(br.ctrl[1].cp)-v(br.ctrl[1].cn)).0),
+                Elem::Switch { br, model, on } => thermal(&mut out,name,"thermal",br.p,br.n,switch_state_g(model,v(br.ctrl[1].cp)-v(br.ctrl[1].cn),*on).0),
                 Elem::Res { a, b, g, .. } => thermal(&mut out, name, "thermal", *a, *b, *g),
                 Elem::Diode { op, cur, rs, photo, .. } => {
                     let vd = v(cur.p) - v(cur.n);
                     let i = op.current(vd, if photo.is_some() || !op.dark_curve.is_empty() {0.} else {gmin}).0;
                     if let Some(light)=photo {
                         let iph=light.at(vd,v(light.branch.ctrl[1].cp)).0;
-                        out.push(NoiseSource {device:name.into(),kind:"photocurrent".into(),p:cur.p,n:cur.n,white:shot(iph),flicker:0.,model:None});
+                        out.push(NoiseSource {device:name.into(),kind:"photocurrent".into(),p:cur.p,n:cur.n,white:shot(iph),flicker:0.,exponent:1., model:None});
                     }
-                    out.push(NoiseSource { device: name.into(), kind: "shot".into(), p: cur.p, n: cur.n, white: shot(i), flicker: op.kf * i.abs().powf(op.af), model: None });
+                    out.push(NoiseSource { device: name.into(), kind: "shot".into(), p: cur.p, n: cur.n, white: shot(i), flicker: op.kf * i.abs().powf(op.af), exponent:1., model: None });
                     if rs.is_some() {
                         // between the external anode and the junction
                         let ext = self.ckt.find_device(name).and_then(|d| if let Kind::Diode { a, .. } = &self.ckt.devices[d].kind { Some(idx(*a)) } else { None }).unwrap_or(-1);
@@ -1746,8 +1761,8 @@ impl Engine {
                     let pol = op.polarity;
                     let (ci, bi, ei) = (br[0].p, br[1].p, br[1].n);
                     let ev = op.eval(pol * (v(bi) - v(ei)), pol * (v(bi) - v(ci)), gmin);
-                    out.push(NoiseSource { device: name.into(), kind: "shot ic".into(), p: ci, n: ei, white: shot(ev.it), flicker: 0.0, model: None });
-                    out.push(NoiseSource { device: name.into(), kind: "shot ib".into(), p: bi, n: ei, white: shot(ev.ibe), flicker: op.m.kf * ev.ibe.abs().powf(op.m.af), model: None });
+                    out.push(NoiseSource { device: name.into(), kind: "shot ic".into(), p: ci, n: ei, white: shot(ev.it), flicker: 0.0, exponent:1., model: None });
+                    out.push(NoiseSource { device: name.into(), kind: "shot ib".into(), p: bi, n: ei, white: shot(ev.ibe), flicker: op.m.kf * ev.ibe.abs().powf(op.m.af), exponent:1., model: None });
                     if let Some(d) = self.ckt.find_device(name) {
                         if let Kind::Bjt { c, b, e, .. } = &self.ckt.devices[d].kind {
                             for (ext, int, g, kind) in [(idx(*c), ci, op.gc, "thermal rc"), (idx(*b), bi, op.gb, "thermal rb"), (idx(*e), ei, op.ge, "thermal re")] {
@@ -1761,10 +1776,10 @@ impl Engine {
                 Elem::Cryo(m) => {
                     let op=m.at(x);
                     let (white,flicker)=m.card.drain_noise(m.temperature,m.volts(x),&op);
-                    out.push(NoiseSource {device:name.into(),kind:"channel".into(),p:m.current.p,n:m.current.n,white,flicker:0.,model:None});
+                    out.push(NoiseSource {device:name.into(),kind:"channel".into(),p:m.current.p,n:m.current.n,white,flicker:0.,exponent:1., model:None});
                     if m.card.kf>0. || m.card.noise.is_some() {
                         out.push(NoiseSource { device:name.into(),kind:"flicker".into(),p:m.current.p,n:m.current.n,
-                            white:0.,flicker,model:None });
+                            white:0.,flicker,exponent:1., model:None });
                     }
                 }
                 Elem::Mos { op, br, .. } => {
@@ -1772,9 +1787,13 @@ impl Engine {
                     let (d, s, b) = (br[0].p, br[0].n, br[1].p);
                     let g = br[0].ctrl[0].cp;
                     let ev = op.eval(pol * (v(g) - v(s)), pol * (v(d) - v(s)), pol * (v(b) - v(s)));
-                    // channel thermal noise 4 k T (2/3) gm, flicker kf id^af / (cox leff^2 f)
-                    let fl = if op.coxa > 0.0 { op.kf * ev.ids.abs().powf(op.af) / (op.coxa * op.leff * op.leff) } else { 0.0 };
-                    out.push(NoiseSource { device: name.into(), kind: "channel".into(), p: d, n: s, white: kt4 * 2.0 / 3.0 * ev.gm.abs(), flicker: fl, model: None });
+                    let (conductance,flicker,exponent)=op.channel_noise(&ev,pol*(v(d)-v(s)));
+                    out.push(NoiseSource { device:name.into(),kind:"channel".into(),p:d,n:s,white:kt4*conductance,flicker,exponent,model:None });
+                    if (op.gd>0. || op.gs>0.) && let Some(i)=self.ckt.find_device(name)
+                        && let Kind::Mosfet {d:ext_d,s:ext_s,..}=&self.ckt.devices[i].kind {
+                        if op.gd>0. {thermal(&mut out,name,"thermal rd",idx(*ext_d),d,op.gd);}
+                        if op.gs>0. {thermal(&mut out,name,"thermal rs",idx(*ext_s),s,op.gs);}
+                    }
                 }
                 _ => {}
             }
@@ -1878,10 +1897,17 @@ impl Engine {
     }
 }
 
-/// Conductance of a switch and its derivative with respect to the control
-/// voltage: a smooth step between `1/roff` and `1/ron`, centred on `vt` and
-/// `2 vh` wide (at least a millivolt).
-pub fn switch_g(m: &SwitchModel, vc: f64) -> (f64, f64) {
+fn switch_on(m:&SwitchModel, vc:f64, previous:bool) -> bool {
+    if vc>m.vt+m.vh {true} else if vc<m.vt-m.vh {false} else {previous}
+}
+
+/// Conductance and control derivative for a switch starting in its off state.
+pub fn switch_g(m:&SwitchModel,vc:f64) -> (f64,f64) {switch_state_g(m,vc,false)}
+
+fn switch_state_g(m:&SwitchModel,vc:f64,on:bool) -> (f64,f64) {
+    if m.vh>0. {
+        return (if switch_on(m,vc,on) {1./m.ron} else {1./m.roff},0.);
+    }
     let w = m.vh.abs().max(1e-3);
     let x = ((vc - m.vt) / w).clamp(-1.0, 1.0);
     let s = 0.5 + 0.75 * x - 0.25 * x * x * x;

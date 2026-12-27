@@ -156,13 +156,14 @@ fn observation(orbit:&PssResult, out:usize, reference:usize, sample:Sample) -> R
 }
 
 impl Engine {
-    fn orbit_spectra(&self, orbit:&PssResult, low:f64, high:f64) -> Result<Vec<Spectrum>> {
+    fn orbit_spectra(&mut self, orbit:&PssResult, low:f64, high:f64) -> Result<Vec<Spectrum>> {
         let steps=orbit.time.len()-1;
         let mut spectra:Vec<_>=self.noise_sources(&orbit.x[1]).into_iter().map(|source| Spectrum {
             source,white:Vec::with_capacity(steps),colored:Vec::with_capacity(steps),exponent:None,direct:false,
         }).collect();
         let has_model=spectra.iter().any(|s| s.source.model.is_some());
         for x in &orbit.x[1..] {
+            self.accept_switches(x);
             let local=self.noise_sources(x);
             let probes=if has_model {[low,(low*high).sqrt(),high].map(|f| self.model_noise(f))} else {Default::default()};
             for (p,s) in spectra.iter_mut().zip(local) {
@@ -179,7 +180,7 @@ impl Engine {
                         (0.,a/low.powf(exponent))
                     } else {p.direct=true; (0.,0.)}
                 } else {
-                    p.exponent=Some(-1.);
+                    p.exponent=Some(-s.exponent);
                     (s.white,s.flicker)
                 };
                 p.white.push(white.sqrt()); p.colored.push(colored.sqrt());
@@ -232,7 +233,7 @@ impl Engine {
                 let model=self.model_noise(fo.abs());
                 let mut psd=vec![];
                 for s in local {
-                    let d=if let Some(id)=s.model {density(&model,id)} else {s.white+if s.flicker>0. {s.flicker/fo.abs()} else {0.}};
+                    let d=if let Some(id)=s.model {density(&model,id)} else {s.white+if s.flicker>0. {s.flicker/fo.abs().powf(s.exponent)} else {0.}};
                     let at=|k:i32| if k<0 {Z::default()} else {u[k as usize]};
                     psd.push((at(s.p)-at(s.n)).norm_sqr()*d);
                 }

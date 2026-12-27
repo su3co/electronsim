@@ -462,6 +462,7 @@ impl Engine {
         // Allocate a trace only for sources with nonzero flicker on the orbit.
         let mut traces=vec![Vec::<Complex64>::new();sources.len()];
         for (j,u) in ppv.iter().enumerate() {
+            self.accept_switches(&orbit.x[j]);
             let local = self.noise_sources(&orbit.x[j]);
             let a = self.model_noise(1.);
             let b = self.model_noise(10.);
@@ -504,10 +505,11 @@ impl Engine {
                     if power==0. {continue;}
                     harmonics[k]+=power;
                     let hz=k as f64*f0;
-                    if k>0 {folded_white+=power/hz;}
+                    let exponent=sources[i].exponent;
+                    if k>0 {folded_white+=power/hz.powf(exponent);}
                     for (&offset,d) in offsets.iter().zip(&mut density) {
                         ensure!(offset!=hz,"phase-noise offset coincides with a folded 1/f pole at {hz} Hz");
-                        *d+=power*if k==0 {1./offset} else {0.5*((hz+offset).recip()+(hz-offset).abs().recip())};
+                        *d+=power*if k==0 {offset.powf(-exponent)} else {0.5*((hz+offset).powf(-exponent)+(hz-offset).abs().powf(-exponent))};
                     }
                 }
             }
@@ -524,7 +526,7 @@ impl Engine {
                 "adjoint_periods":adjoint_periods,"phase_method":if iterative {"iterative"} else {"dense"},
                 "normalization_error":normalization_error,"multipliers":multipliers,"modes":modes,
                 "projected_white":source_white,"flicker_harmonics":harmonics,
-                "corner": if total_white>0. {Some(total_flicker/total_white)} else {None},
+                "corner": if total_white>0. && sources.iter().all(|s| s.exponent==1. || s.flicker==0.) {Some(total_flicker/total_white)} else {None},
                 "white_period_jitter":(0.5*orbit.period*total_white).sqrt(),
                 "phase_diffusion":0.25*(std::f64::consts::TAU*f0).powi(2)*total_white}) })
     }

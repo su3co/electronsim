@@ -229,6 +229,8 @@ print(ckt.ptf("out", "lin", 1, 1.01e9, 1.01e9, 3, -1)["vrf"])
 print(ckt.pnoise("out", "vrf", "lin", 1, 1.01e9, 1.01e9, 3, -1)["onoise"])
 ```
 
+PAC and PTF solve the periodic envelope on every shooting-orbit sample. A cyclic second-order backward difference acts on the linearised charge. The carrier derivative is analytic. The sideband count selects the Fourier coefficients written out. Refine the orbit step count to resolve switching edges and images. PTF uses the transposed periodic system and reports gain for each independent source.
+
 With no sideband count, PNoise propagates the output sensitivity backwards through
 the shooting step factors. A complex boundary condition relates successive periods
 by the phase advance at the analysis frequency. At up to 200 MNA unknowns

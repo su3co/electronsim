@@ -63,6 +63,7 @@ diffusion charge `tf i_be / q_b`. Read but not modelled: `irb`, `rbm`, `xtf`,
 | `kp` | transconductance parameter (A/V^2) | 2e-5, or `u0 cox` |
 | `gamma` | body-effect parameter (V^0.5) | 0, or from `nsub` |
 | `phi` | surface potential (V) | 0.6, or from `nsub` |
+| `nlev` | channel thermal and flicker noise selector | 3 |
 | `lambda` | channel-length modulation (1/V) | 0 |
 | `capmod` | 0 for Meyer capacitances, 1 for conserved terminal charges | 0 |
 | `tox` | oxide thickness (m); enables the gate capacitances | none |
@@ -92,7 +93,10 @@ enter both terminals with opposite signs. AC, shooting and harmonic
 balance differentiate the same terminal charges used in transients.
 [Ward and Dutton (1978)](https://doi.org/10.1109/JSSC.1978.1051123)
 
-Other levels are rejected with a message rather than approximated.
+For `nlev=3`, the one-sided channel thermal PSD is 4kT times
+(2/3) β Vov (1+α+α²)/(1+α), with α=max(0,1−|Vds|/Vov) and the overdrive measured from the conducting source. It gives the linear channel conductance at zero Vds and the long-channel 2/3 factor at pinch-off. Selectors 0, 1 and 2 use the SPICE2 (2/3)|gm| conductance. The internal drain and source series resistors have their own 4kT/R sources.
+
+For a single device, the flicker PSD for selectors 0 and 1 is `kf |Id|^af / (f Cox A)`, with A=Leff² for 0 and A=W Leff for 1. For selectors 2 and 3 it is `kf gm² / (f^af Cox W Leff)`. Parallel copies contribute independent noise. When tox is absent the flicker calculation uses a 100 nm oxide. The circuit default combines thermal and flicker selector 3. Explicit selectors follow the ngspice MOS1 equations. [ngspice MOS1 source](https://github.com/imr/ngspice/blob/ngspice-45.2/src/spicelib/devices/mos1/mos1noi.c)
 
 ## Cryogenic charge-based MOSFET
 
@@ -138,8 +142,6 @@ multiplier `m` of the device.
 |---|---|---|
 | `ron`, `roff` | on and off resistance (ohm) | 1, 1e12 |
 | `vt` | threshold of the control voltage (V) | 0 |
-| `vh` | half-width of the transition (V) | 1e-3 |
+| `vh` | hysteresis half-width (V) | 0 |
 
-The conductance moves smoothly (in its logarithm) from off to on as the
-control voltage crosses `vt - vh` to `vt + vh`: a switch that Newton's method
-can follow, without hysteresis.
+For positive vh, control above vt+vh turns the switch on and control below vt−vh turns it off. Between the thresholds it holds the state of the last accepted point. Append `on` to the instance for an initially conducting switch. Zero vh uses a smooth 1 mV half-width. Negative vh selects a smooth transition of half-width |vh|.

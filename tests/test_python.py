@@ -614,3 +614,69 @@ C1 x 0 10n
         assert ratio == pytest.approx(expected, rel=.001)
     args = ("x","vp","lin",1,180.,180.)
     assert c.pnoise(*args)[src][0] == pytest.approx(constant.noise(*args)[src][0],rel=.001,abs=0)
+
+
+def test_a_transistor_sampling_at_zero_drain_bias_has_channel_noise():
+    kt = 1.380649e-23*300
+    net = """.temp 26.85
+Vin in 0 0 ac 1
+Vg g 0 1.5
+M1 out g in 0 m w=1u l=1u
+.model m nmos (vto=.5 kp=1m tnom=26.85)
+C1 out 0 1n"""
+    c = es.Circuit(net)
+    args = ("out","vin","lin",1,1.,1.)
+    assert c.noise(*args)["onoise"][0] == pytest.approx(4*kt/.001, rel=1e-4, abs=0)
+    legacy = es.Circuit(net.replace("kp=1m","nlev=0 kp=1m"))
+    assert legacy.noise(*args)["onoise"][0] < 1e-15*(4*kt/.001)
+    sampler = es.Circuit(net.replace("0 1.5","0 pulse(0 1.5 0 100p 100p 4.9n 10n)")+"\n.pss 10n steps=128")
+    for r in (sampler.pnoise("out","vin","dec",40,100.,50e6),sampler.sampled_noise("out",.8,"dec",40,100.,50e6)):
+        assert np.trapezoid(r["onoise"],r.frequency)/(kt/1e-9) == pytest.approx(1.,rel=.01)
+
+
+def test_a_switch_remembers_the_last_threshold_crossing():
+    c = es.Circuit("Vg g 0 pwl(0 0 1m 1 2m 0)\nVdd s 0 1\nR1 s o 1k\nS1 o 0 g 0 sw\n"
+                   ".model sw sw (ron=1 roff=1e9 vt=.5 vh=.1)")
+    tr = c.tran(1e-6,.002,tmax=1e-6)
+    changes = np.flatnonzero(np.diff(tr["v(o)"]>.5))+1
+    np.testing.assert_allclose(tr["v(g)"][changes],[.6,.4],rtol=0,atol=.001)
+    assert c.dc("vg",0,1,.01)["v(o)"][50] > .99
+    assert c.dc("vg",1,0,-.01)["v(o)"][50] < .01
+
+
+def test_a_switched_capacitor_integrator_resolves_gain_with_two_reported_images():
+    c = es.Circuit("""V1 in 0 ac 1
+Vp p 0 pulse(0 1 10n 1n 1n 478n 1u)
+Vn n 0 pulse(0 1 510n 1n 1n 478n 1u)
+S1 in top p 0 sw
+S2 top 0 n 0 sw
+S3 bot 0 p 0 sw
+S4 bot neg n 0 sw
+Cs top bot 1p
+Cf neg out 50p
+Rf neg out 1g
+Eamp out 0 0 neg 1meg
+.model sw sw (ron=100 roff=1e14 vt=.5 vh=0)
+.pss 1u steps=512""")
+    gain = c.pac("v1","lin",1,1e4,1e4,2)
+    assert abs(gain["v(out)@0"][0]) == pytest.approx(.3183,rel=.01)
+    for band in (-2,0,2):
+        adj = c.ptf("out","lin",1,1e4,1e4,2,band)
+        assert adj["v1"][0] == pytest.approx(gain[f"v(out)@{band}"][0],rel=1e-9)
+    assert c.pac("v1","lin",1,1e4,1e4,0)["v(out)@0"][0] == gain["v(out)@0"][0]
+
+
+def test_track_and_hold_image_phases_follow_a_delayed_clock():
+    net = """V1 in 0 ac 1
+Vclk p 0 pulse(0 1 510n 1n 1n 478n 1u)
+S1 in out p 0 sw
+C1 out 0 100p
+.model sw sw (ron=100 roff=1e14 vt=.5 vh=0)
+.pss 1u steps=1024"""
+    gain = es.Circuit(net).pac("v1","lin",1,2e5,2e5,2)
+    tr = es.Circuit(net.replace("ac 1","sin(0 1 200k 0 0 90)")).tran(.5e-9,15e-6,tmax=.5e-9)
+    t = 1e-5+np.arange(20000)*5e-6/20000
+    wave = np.interp(t,tr.time,tr["v(out)"])
+    for k in range(-2,3):
+        ref = 2*np.mean(wave*np.exp(-2j*np.pi*(2e5+k*1e6)*t))
+        assert abs(gain[f"v(out)@{k}"][0]/ref-1) < .01

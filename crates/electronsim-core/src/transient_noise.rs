@@ -24,7 +24,7 @@ pub struct TransientNoise {
 
 fn first_seed() -> u64 {1}
 
-struct Pole { decay:f64, innovation:f64 }
+struct Pole { corner:f64, decay:f64, innovation:f64 }
 
 struct Generator {
     rng:StdRng,
@@ -43,12 +43,12 @@ impl Generator {
         let poles=(0..modes).map(|k| {
             let corner=low*((k as f64+0.5)*log_spacing).exp();
             let a=TAU*corner*h;
-            Pole {decay:(-a).exp(),innovation:(-(-2.*a).exp_m1()).sqrt()}
+            Pole {corner,decay:(-a).exp(),innovation:(-(-2.*a).exp_m1()).sqrt()}
         }).collect();
         Self {rng:StdRng::seed_from_u64(seed),poles,states:vec![vec![];count],log_spacing}
     }
 
-    fn current(&mut self, i:usize, white:f64, flicker:f64, h:f64) -> f64 {
+    fn current(&mut self, i:usize, white:f64, flicker:f64, exponent:f64, h:f64) -> f64 {
         let mut sample=if white>0. {
             let z:f64=StandardNormal.sample(&mut self.rng);
             z*(white/(2.*h)).sqrt()
@@ -62,7 +62,10 @@ impl Generator {
             for (x,p) in states.iter_mut().zip(&self.poles) {
                 let z:f64=StandardNormal.sample(&mut self.rng);
                 *x=p.decay* *x+p.innovation*z;
-                sum+=*x;
+                // A density f^-a is a log-spaced mixture of Lorentzians,
+                // with variance proportional to corner^(1-a) sin(pi*a/2).
+                let weight=if exponent==1. {1.} else {(p.corner.powf(1.-exponent)*(TAU*exponent/4.).sin()).sqrt()};
+                sum+=*x*weight;
             }
             sample+=sum*(flicker*self.log_spacing).sqrt();
         }
@@ -134,7 +137,8 @@ impl Engine {
                 let s=&sources[i];
                 ensure!(s.white.is_finite() && s.white>=0. && s.flicker.is_finite() && s.flicker>=0.,
                     "{} {} has invalid transient noise density",s.device,s.kind);
-                let v=noise.current(i,s.white,s.flicker,h);
+                ensure!(s.flicker==0. || s.exponent>0. && s.exponent<2.,"transient flicker requires a frequency exponent between zero and two");
+                let v=noise.current(i,s.white,s.flicker,s.exponent,h);
                 if s.p>=0 {rhs[s.p as usize]-=v;}
                 if s.n>=0 {rhs[s.n as usize]+=v;}
             }
