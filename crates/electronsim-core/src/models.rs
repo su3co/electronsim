@@ -750,24 +750,40 @@ impl MosOp {
 
     /// Half the Meyer gate capacitances `(cgs, cgd, cgb)` for the gate
     /// overdrive `vgst = vgs - von`, `vds >= 0` and saturation voltage
-    /// `vdsat` (SPICE `qmeyer`): the caller sums two of them (now and the
-    /// previous time point) for the trapezoidal average.
+    /// `vdsat` (ngspice's `DEVqmeyer`): the caller sums two of them (now
+    /// and the previous time point) for the trapezoidal average.
+    ///
+    /// The gate-channel capacitance (which rises from half the surface
+    /// potential below the threshold to `2/3 cox` at it) is divided
+    /// between source and drain by the same weights below the threshold as
+    /// above it, so that the two are equal at `vds = 0` and continuous at
+    /// the threshold; the saturation voltage in the weights is at least
+    /// 25 mV.
     pub fn meyer(&self, vgst: f64, vds: f64, vdsat: f64) -> (f64, f64, f64) {
         let cox = self.cox;
         let phi = self.phi;
+        let vdsat = vdsat.max(0.025);
+        // half the gate-channel capacitance `c` (of a saturated channel) to the source and to the drain
+        let divide = |c: f64| {
+            if vdsat <= vds {
+                (c, 0.0)
+            } else {
+                let vddif = 2.0 * vdsat - vds;
+                let vddif1 = vdsat - vds;
+                let vddif2 = vddif * vddif;
+                (c * (1.0 - vddif1 * vddif1 / vddif2), c * (1.0 - vdsat * vdsat / vddif2))
+            }
+        };
         if vgst <= -phi {
             (0.0, 0.0, cox / 2.0)
         } else if vgst <= -phi / 2.0 {
             (0.0, 0.0, -vgst * cox / (2.0 * phi))
         } else if vgst <= 0.0 {
-            (vgst * cox / (1.5 * phi) + cox / 3.0, 0.0, -vgst * cox / (2.0 * phi))
-        } else if vdsat <= vds {
-            (cox / 3.0, 0.0, 0.0)
+            let (cgs, cgd) = divide(vgst * cox / (1.5 * phi) + cox / 3.0);
+            (cgs, cgd, -vgst * cox / (2.0 * phi))
         } else {
-            let vddif = 2.0 * vdsat - vds;
-            let vddif1 = vdsat - vds;
-            let vddif2 = vddif * vddif;
-            (cox * (1.0 - vddif1 * vddif1 / vddif2) / 3.0, cox * (1.0 - vdsat * vdsat / vddif2) / 3.0, 0.0)
+            let (cgs, cgd) = divide(cox / 3.0);
+            (cgs, cgd, 0.0)
         }
     }
 
@@ -1010,6 +1026,48 @@ mod tests {
             // (the current to four digits: it carries exp(eg / vt), and ngspice's constants differ in the ninth digit)
             assert!(((op.isd + op.iss) / leak - 1.0).abs() < 2e-4, "leakage at {temp} C: {}", op.isd + op.iss);
         }
+    }
+
+    /// Meyer's gate capacitances around the threshold against ngspice 45.2: the capacitance seen at
+    /// the gate (`ac lin 1 1e6 1e6`, `print imag(i(vg))/(2*pi*1e6)`) of
+    ///
+    /// ```text
+    /// Vg g 0 dc <vgs> ac 1
+    /// Vd d 0 <vds>
+    /// Vs s 0 0
+    /// M1 d g s 0 n w=10u l=1u
+    /// .model n nmos (level=1 vto=0.7 kp=110u gamma=0.45 phi=0.7 tox=20n)
+    /// ```
+    ///
+    /// (ngspice's vacuum permittivity is 3e-6 above the CODATA value: the tolerance is 1e-5.)
+    #[test]
+    fn meyer_capacitances_divide_between_source_and_drain_below_the_threshold() {
+        let m = MosOp::new(&MosModel::from_params(&params(&[("vto", 0.7), ("kp", 110e-6), ("gamma", 0.45), ("phi", 0.7), ("tox", 20e-9)]), true), 10e-6, 1e-6, 0.0, 0.0, 0.0, 0.0, 1.0, 27.0, 27.0);
+        // vgs, vds, gate capacitance (F)
+        let reference = [
+            (0.3, 0.0, 9.866125142e-15),
+            (0.4, 0.0, 9.866125142e-15),
+            (0.4, 0.01, 9.814739074e-15),
+            (0.4, 0.1, 9.043948047e-15),
+            (0.6, 0.0, 1.479918771e-14),
+            (0.6, 0.01, 1.454225737e-14),
+            (0.6, 0.1, 1.068830224e-14),
+            (0.7, 0.0, 1.726571900e-14),
+            (0.7, 0.01, 1.690601652e-14),
+            (0.71, 0.01, 1.690601652e-14),
+            (1.0, 0.01, 1.726406567e-14),
+            (1.0, 0.1, 1.703550941e-14),
+        ];
+        for (vgs, vds, total) in reference {
+            let e = m.eval(vgs, vds, 0.0);
+            let (cgs, cgd, cgb) = m.meyer(vgs - e.von, vds, e.vdsat);
+            assert!((2.0 * (cgs + cgd + cgb) / total - 1.0).abs() < 1e-5, "vgs {vgs} vds {vds}: {}", 2.0 * (cgs + cgd + cgb));
+            // a device without drain bias is symmetric
+            assert!(vds != 0.0 || cgs == cgd, "vgs {vgs}: {cgs} {cgd}");
+        }
+        // nothing jumps at the threshold
+        let (below, above) = (m.meyer(-1e-9, 0.0, 0.0), m.meyer(1e-9, 0.0, 1e-9));
+        assert!((below.0 - above.0).abs() < 1e-6 * m.cox && (below.1 - above.1).abs() < 1e-6 * m.cox && (below.2 - above.2).abs() < 1e-6 * m.cox);
     }
 
     #[test]

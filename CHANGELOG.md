@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Changed results. Meyer's gate capacitances of the level-1 MOSFET are divided between source and drain below the threshold as above it (ngspice's form, with its 25 mV floor on the saturation voltage). Just below the threshold all of the gate-channel capacitance went to the source, so that Cgs and Cgd differed without drain voltage and jumped by a third of the oxide capacitance at the threshold.
+
 - Changed results. The level-1 MOSFET follows SPICE over temperature: besides the gain, the surface potential, the threshold (`vto(T)`, tens of millivolts over 100 K) and the bulk junctions (saturation current, potential, capacitances) move with `.temp` as in ngspice ([equations](docs/reference/models.md#mosfet-model-name-nmospmos-level1-)). A circuit at the nominal temperature is unchanged. A card without `vto` takes the threshold from `tox`, `nsub`, `tpg` and `nss` as SPICE does (it was 0 V), derived at the nominal temperature; `rsh` with the instance's `nrd`, `nrs` gives the series resistances. Parameters of other MOSFET levels on a level-1 card (`xj`, `delta`, `nfs`, ...) are reported.
 
 - The pixel converter's range, an ideal gain ahead of it and its zero-signal code are settings of the pixel card and of `camera_record`. The range can be set from the simulated full-well signal with a stated margin. The camera record now includes the zero-signal code as `pedestal`. The defaults give the earlier numbers.

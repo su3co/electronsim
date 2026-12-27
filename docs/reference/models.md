@@ -112,7 +112,12 @@ vbs) - sqrt(phi))` and `beta = kp w / leff`,
 - linear: `id = beta vds (vgst - vds/2) (1 + lambda vds)`
 
 and the device is symmetric in drain and source. Gate capacitances follow
-Meyer's model by default for compatibility with ngspice. Its transient
+Meyer's model by default for compatibility with ngspice (its `DEVqmeyer`):
+from half the surface potential below the threshold the gate-channel
+capacitance rises to `2/3 cox` at the threshold, and it is divided between
+source and drain by the weights used above the threshold, with a saturation
+voltage of at least 25 mV, so that the two halves are equal without drain
+voltage and nothing jumps at the threshold. Its transient
 stamp uses the mean of two successive capacitances. With `capmod=1`, the
 gate carries the inversion and depletion charges, and linear Ward–Dutton
 partition assigns inversion charge to drain and source. Overlap charges
