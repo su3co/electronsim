@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A quadrant and a coarse sun-sensor example propagate spectral illumination through simulated junctions, noisy amplifiers and digitisation to angular resolution.
+
 - Level-1 MOSFETs include linear-region channel noise, series-resistor thermal noise and selectable flicker equations. PAC and PTF solve on the time-domain orbit. Positive switch hysteresis retains the last accepted state between thresholds.
 
 - Vertical silicon photodiodes export spectral responsivity, quantum efficiency, dark I–V, terminal C–V, bandwidth and current noise. Their circuit cards accept optical power waveforms and include independent photocurrent shot noise.

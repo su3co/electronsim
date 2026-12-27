@@ -235,3 +235,7 @@ circuits. `ring --stages 101` uses the iterated phase vector. `--impulses` compa
 negative charge pulses at 16 phases on each of two nodes.
 
 `harmonic_balance.py rectifier` compares DC through the 25th output harmonic with a two-mesh shooting reference. The `amplifier` case checks DC through the fifth harmonic of a common-source stage. The `cubic` case checks both third-order mixing lines analytically. The `intercept` case measures the common-source input intercept at 300 and 4.2 K with a two-tone transient and a Hann window. These four cases use the devices and card in the repository. [Harmonic balance](analyses.md#harmonic-balance)
+
+## Sun sensors
+
+Run `python examples/sun_sensor.py quadrant` for the square-aperture angle transfer, electrical noise budget and transient ensemble. The `coarse` case uses the cosine response of a single diode. [Detector, circuits and published geometry](sun-sensor.md)

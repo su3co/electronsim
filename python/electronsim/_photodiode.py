@@ -25,17 +25,31 @@ class PhotodiodeResult:
     bandwidth: np.ndarray
     noise: np.ndarray
 
-    def model(self, name="detector"):
-        """Emit a D model for this diode area, temperature and bias range."""
+    def model(self, name="detector", *, spectral_weights=None):
+        """Emit a D model for this area, temperature and bias range.
+
+        Optional spectral_weights give relative incident power per wavelength
+        bin for a fixed broadband source. The optical node then reads their
+        total incident power in watts.
+        """
         if not re.fullmatch(r"[a-zA-Z_][\w.]*", name):
             raise ValueError("invalid diode model name")
         order = np.argsort(self.bias)
         def vector(values):
             return ":".join(format(v, ".17g") for v in values.flat)
+        response = self.responsivity
+        wavelength = f" wavelength_nm={vector(self.wavelength_nm)}"
+        if spectral_weights is not None:
+            weights = np.asarray(spectral_weights, dtype=float)
+            if (weights.shape != self.wavelength_nm.shape or not np.all(np.isfinite(weights))
+                    or np.any(weights < 0) or not weights.sum() > 0):
+                raise ValueError("give nonnegative incident power per wavelength with a positive sum")
+            response = response @ (weights/weights.sum())
+            wavelength = ""
         return (f".model {name} d (tnom={self.temperature-273.15:.12g}\n"
                 f"+ bias_v={vector(self.bias[order])} idark={vector(self.dark_current[order])}\n"
-                f"+ capacitance={vector(self.capacitance[order])} wavelength_nm={vector(self.wavelength_nm)}\n"
-                f"+ responsivity={vector(self.responsivity[order])})")
+                f"+ capacitance={vector(self.capacitance[order])}{wavelength}\n"
+                f"+ responsivity={vector(response[order])})")
 
 
 def photodiode(temperature=300., layers=None, bias=(-0.1, -0.5, -1.), *, wavelength_nm=(450., 650., 850.),
