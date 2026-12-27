@@ -654,7 +654,7 @@ impl Deck {
                         bail!("{here}: {line}: a file name is missing");
                     }
                     let path = if Path::new(name).is_absolute() { PathBuf::from(name) } else { base.join(name) };
-                    let inner = read_text(&path).with_context(|| format!("{here}: {line}: reading {}", path.display()))?;
+                    let inner = read_text(&path).map_err(|e| anyhow!("{here}: {line}: reading {}: {e}", path.display()))?;
                     let shown = path.display().to_string();
                     let index = match self.files.iter().position(|f| *f == shown) {
                         Some(k) => k,
@@ -665,7 +665,7 @@ impl Deck {
                     };
                     let wanted = if include { None } else { wanted };
                     self.open = false;
-                    self.read(&inner, index as u32, path.parent().unwrap_or(base), depth + 1, wanted.as_deref(), false, 0).with_context(|| format!("{here}: {line}"))?;
+                    self.read(&inner, index as u32, path.parent().unwrap_or(base), depth + 1, wanted.as_deref(), false, 0).map_err(|e| anyhow!("{here}: {line}: {e:#}"))?;
                     continue;
                 }
             }
@@ -768,7 +768,8 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         }
     }
     if let Err(e) = instantiate(&top, &mut scope, "", &HashMap::new(), &mut ctx, 0) {
-        return Err(e.context(ctx.place()));
+        // (one message, the place first: callers that print only the outermost message see all of it)
+        bail!("{}: {e:#}", ctx.place());
     }
     // references by name
     for (dev, name, prefix, mult) in std::mem::take(&mut ctx.pending) {
