@@ -1,11 +1,11 @@
 # From thin films to an Earth horizon sensor
 
-A thermopile turns absorbed heat into a voltage. A thin membrane carries thermocouples in series between a cold frame and a warm absorber. This page draws such a detector from its films, compares one with a published device, and puts it into a sensor that finds the edge of the Earth. [Published bridge](../../examples/thermopile_bridge.py), [horizon sensor](../../examples/horizon_sensor.py)
+A thermopile turns absorbed heat into a voltage. A thin membrane carries thermocouples in series between a cold frame and a warm absorber. This page draws such a detector from its films, compares one with a published device, and puts it into a sensor that finds the edge of the Earth. [Published bridge](../../examples/thermopile_bridge.py), [horizon sensor](../../examples/horizon_sensor.py), [silicon beside measurements](../../examples/silicon_seebeck.py)
 
 ```sh
-python examples/thermopile_bridge.py
-python examples/horizon_sensor.py
-python examples/horizon_sensor.py --designs
+python examples/silicon_seebeck.py
+python examples/thermopile_bridge.py            # --vary for the unstated dimensions
+python examples/horizon_sensor.py               # --designs, --checks
 ```
 
 ## Heat and current in films

@@ -7,6 +7,7 @@ ends, eleven thermocouples of Bi-Te and Bi-Sb-Te lines, tested in vacuum.
 
 python examples/thermopile_bridge.py            the measurements, beside the published ones
 python examples/thermopile_bridge.py --fit      set the nitride's conductivity again from the electrical responsivity
+python examples/thermopile_bridge.py --vary     what the dimensions that the paper leaves out do to the result
 python examples/thermopile_bridge.py --plot bridge.png
 """
 import argparse
@@ -162,6 +163,20 @@ def report(out, conductivity):
           f" {100*out['shares']['fixed']:.0f} % leaves through the ends, {100*out['shares']['radiation']:.0f} % as radiation")
 
 
+def vary():
+    """The unstated dimensions changed one at a time, the nitride set again each time; then the same strip without radiation."""
+    for name, change in (("lines 280 µm", dict(line=280*um)), ("lines 320 µm", dict(line=320*um)), ("gold 0.05 µm", dict(gold=0.05*um)), ("gold 0.4 µm", dict(gold=0.4*um)),
+                         ("Lorenz number 2.44e-8", dict(lorenz=2.44e-8)), ("emissivity 0.35", dict(emissivity=0.35))):
+        k = fit(**change)
+        out = measure(conductivity=k, **change)
+        print(f"{name:24s} nitride {k:.2f} W/(m K), {out['resistance']/1e3:.1f} kΩ, {out['seebeck']*1e6:.0f} µV/K, {out['time']*1e3:.0f} ms,"
+              f" absorptivity {MEASURED['infrared']/(MEASURED['fill']*out['absorbed']):.2f}")
+    for emissivity in (EMISSIVITY, 0.):
+        out = measure(decay=False, emissivity=emissivity)
+        share = COUPLES*(P_FILM[1]-N_FILM[1])*BATH/(out["balance_current"]*out["resistance"])
+        print(f"emissivity {emissivity:g} at the same nitride: the balance reads {out['seebeck']*1e6:.0f} µV/K; {100*share:.0f} % of the Joule heat reaches the junctions")
+
+
 def plot(out, path):
     """The bridge from above, and why light and current do not give the same answer."""
     import matplotlib
@@ -199,8 +214,12 @@ def plot(out, path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--fit", action="store_true")
+    parser.add_argument("--vary", action="store_true")
     parser.add_argument("--plot")
     args = parser.parse_args()
+    if args.vary:
+        vary()
+        raise SystemExit
     conductivity = fit() if args.fit else NITRIDE_CONDUCTIVITY
     result = measure(conductivity=conductivity)
     report(result, conductivity)

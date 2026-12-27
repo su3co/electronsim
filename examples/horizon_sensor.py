@@ -7,6 +7,7 @@ limb reading, between the other two, tells how far the horizon has moved.
 
 python examples/horizon_sensor.py                 the detector, the readout and the angle error
 python examples/horizon_sensor.py --designs       other detectors for the same sensor
+python examples/horizon_sensor.py --checks         the grid, and the published effect of the limb's height
 python examples/horizon_sensor.py --plot horizon.png
 """
 import argparse
@@ -216,9 +217,18 @@ def designs():
         print(f"{'':34s} angle noise {np.degrees(a['noise_angle'])*3600:6.1f} arcsec; conductance {f.conductance*1e6:.1f} µW/K; fluctuation limit {f.fluctuation_nep*1e9:.3f} nW/√Hz")
 
 
+def checks():
+    for cell in (8*um, 4*um, 2*um):
+        f = detector(False, cell=cell).figures(absorptance=ABSORPTANCE)
+        print(f"cells of {cell/um:g} µm: {f.responsivity:.3f} V/W, {f.resistance/1e3:.3f} kΩ, {f.time_constant*1e3:.3f} ms", flush=True)
+    edge = [np.degrees(np.arcsin((EARTH+height)/(EARTH+700e3))) for height in (40e3, 45e3)]
+    print(f"5 km of limb height from 700 km: {edge[1]-edge[0]:.3f}° (published: about 0.1°)")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--designs", action="store_true")
+    parser.add_argument("--checks", action="store_true")
     parser.add_argument("--plot")
     args = parser.parse_args()
-    designs() if args.designs else main(args.plot)
+    designs() if args.designs else checks() if args.checks else main(args.plot)
