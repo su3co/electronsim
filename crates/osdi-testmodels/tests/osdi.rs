@@ -408,3 +408,19 @@ fn an_instance_parameter_on_the_model_line_is_the_default_of_its_devices() {
         assert!(e.contains("parameter r is outside its range"), "{e}");
     }
 }
+
+#[test]
+fn a_transient_from_initial_conditions_starts_with_the_charges_at_those_voltages() {
+    // The model's capacitor of 1 fF, which also holds 1 fC at zero voltage, between a source of 1.5 V
+    // and a floating node with 1 fF to ground. With `uic` every node starts at 0 V and the source jumps.
+    // The charge on the floating node is conserved, so it goes to 1.5 V * 1f / (1f + 1f) = 0.75 V
+    // whatever the charge at zero voltage; so does the same circuit from the operating point with the
+    // source ramped in a picosecond. (The 1e15 Ohm beside the capacitor leak 4e-10 of that in 1 ns.)
+    for lib in libraries() {
+        for (source, uic) in [("1.5", " uic"), ("pwl(0 0 1p 1.5)", "")] {
+            let (t, _) = run_with(&lib, &format!("u\nV1 s 0 {source}\nN1 s g cap\nC1 g 0 1f\nR1 g 0 1e15\n.model cap es_rc r=1e15 c0=1f q0=1f\n.tran 1p 1n{uic}\n"));
+            let vg = *signal(&t[0], "v(g)").last().unwrap();
+            assert!((vg - 0.75).abs() < 1e-6, "{source}{uic}: v(g) = {vg} after 1 ns");
+        }
+    }
+}
