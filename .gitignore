@@ -9,6 +9,7 @@ dist/
 kernels/*/*.ll
 kernels/*/*.ptx
 kernels/*/target/
+kernels/*/.oxide-artifacts/
 python/electronsim/*.so
 target/
 *.vtr
