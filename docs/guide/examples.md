@@ -241,3 +241,5 @@ negative charge pulses at 16 phases on each of two nodes.
 Run `python examples/sun_sensor.py quadrant` for the square-aperture angle transfer, electrical noise budget and transient ensemble. The `coarse` case uses the cosine response of a single diode. [Detector, circuits and published geometry](sun-sensor.md)
 
 Run `python examples/pixel.py record` for the digital camera record and `python examples/pixel.py photon-transfer` for the variance–mean curve. [Pinned photodiode and column](pixel.md)
+
+Run `python examples/thermopile_bridge.py` for a published thermopile measured in simulation as its authors measured it, and `python examples/horizon_sensor.py` for an Earth horizon sensor from its films to the error of its angle. [Thermopiles](thermopile.md)
