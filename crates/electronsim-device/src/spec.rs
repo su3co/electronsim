@@ -17,6 +17,7 @@ pub enum Structure {
     /// The cross-section of a planar MOSFET (contacts `source`, `drain`,
     /// `gate`, `body`).
     Mosfet(Mosfet),
+    Regions(crate::device::regions::Regions),
     ExtrudedMosfet(ExtrudedMosfet),
     Wire(Wire),
     QuantumDot(QuantumDot),
@@ -108,6 +109,7 @@ fn initialize(spec:&Spec) -> Result<(Simulation,f64,f64)> {
     if matches!(spec.structure,Structure::ExtrudedMosfet(_)|Structure::Wire(_)) {
         spec.controls.check_volume(spec.physics.quantum)?;
     }
+    let mut surfaces=None;
     let device = match &spec.structure {
         Structure::Mosfet(m) => m.build(material.gap)?,
         Structure::ExtrudedMosfet(m) => m.build(material.gap)?,
@@ -115,6 +117,7 @@ fn initialize(spec:&Spec) -> Result<(Simulation,f64,f64)> {
         Structure::QuantumDot(dot) => dot.build()?,
         Structure::Soi(s) => s.build(material.gap)?,
         Structure::Stack(s) => s.build()?,
+        Structure::Regions(r) => {let (d,s)=r.build()?; surfaces=Some(std::sync::Arc::new(s));d},
     };
     let grid_seconds=start.elapsed().as_secs_f64();
     let start=Instant::now();
@@ -126,7 +129,7 @@ fn initialize(spec:&Spec) -> Result<(Simulation,f64,f64)> {
         controls.carriers=Some("none".into());
         if controls.linear_solver==crate::solve::LinearSolver::Auto {controls.linear_solver=crate::solve::LinearSolver::Lu;}
     }
-    let mut sim = Simulation::new(device, material, controls)?;
+    let mut sim = Simulation::build(device,material,controls,false,surfaces)?;
     if let Structure::QuantumDot(dot)=&spec.structure {sim.set_empty_dot(dot)?;}
     Ok((sim,grid_seconds,start.elapsed().as_secs_f64()))
 }
@@ -174,6 +177,7 @@ fn prepare(spec:&Spec) -> Result<(Simulation,Option<RunProfile>)> {
 /// Solve every bias point of a specification.
 pub fn run(spec: &Spec) -> Result<Output> {
     spec.controls.fields.validate(spec.bias.len())?;
+    anyhow::ensure!(spec.controls.floating.is_empty() || spec.controls.floating.len()==spec.bias.len(), "floating needs one list of contact names per bias point");
     let (mut sim,mut profile)=prepare(spec)?;
     let names: Vec<String> = sim.device.contacts.iter().map(|c| c.name.clone()).collect();
     let mut points = vec![];
@@ -184,7 +188,8 @@ pub fn run(spec: &Spec) -> Result<Output> {
             to[sim.device.contact(name)?] = *v;
         }
         let start=Instant::now();
-        let effort = sim.solve(&to).with_context(|| format!("bias point {k}"))?;
+        let free=sim.floating_at(k)?;
+        let effort = sim.solve_floating(&to,&free).with_context(|| format!("bias point {k}"))?;
         if let Some(p)=&mut profile {
             p.bias_seconds+=start.elapsed().as_secs_f64();
             p.bias_steps.push(std::mem::take(&mut sim.step_profiles));
@@ -199,7 +204,7 @@ pub fn run(spec: &Spec) -> Result<Output> {
         };
         let cutoff_frequency = sim.device.contact("gate").ok().zip(sim.device.contact("drain").ok()).and_then(|(g,d)| cutoff(&spectrum,g,d));
         if let Some(control) = spec.controls.transient.as_ref().filter(|_| k==0) {
-            let mut target = to.clone();
+            let mut target = sim.bias.clone();
             let mut levels = vec![];
             for point in &spec.bias[1..] {
                 for (name,v) in point { target[sim.device.contact(name)?] = *v; }
@@ -213,7 +218,7 @@ pub fn run(spec: &Spec) -> Result<Output> {
         let export_fields=spec.controls.fields.at(k);
         let terminals=sim.terminal_currents(export_fields);
         let fields=export_fields.then(||sim.fields());
-        points.push(Point { dot,fields,bias: names.iter().cloned().zip(to).collect(), terminals, charges: sim.contact_charges(),
+        points.push(Point { dot,fields,bias: names.iter().cloned().zip(sim.bias.iter().copied()).collect(), terminals, charges: sim.contact_charges(),
             effective_mobility, effective_field, capacitance, spectrum, cutoff_frequency, heat:sim.heat.clone(), effort,linear_profile:spec.controls.profile.then(|| sim.take_linear_profile()) });
         if let Some(p)=&mut profile {p.observables_seconds+=start.elapsed().as_secs_f64();}
     }

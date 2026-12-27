@@ -6,6 +6,7 @@
 //! of it until multiplied by a width.
 
 mod volume;
+pub mod regions;
 pub use volume::{ExtrudedMosfet,Wire};
 
 use crate::material::EPS0;

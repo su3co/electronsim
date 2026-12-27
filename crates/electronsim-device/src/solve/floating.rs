@@ -1,0 +1,69 @@
+//! Solve the terminal open-circuit equations with the device equations solved
+//! at each trial voltage. Perturb only floating terminals, holding the same
+//! charge history on every trial of a transient time step.
+use super::*;
+use anyhow::ensure;
+use faer::{Mat,linalg::solvers::Solve};
+
+pub(super) fn open_circuit<T>(initial:&[f64],free:&[usize],vt:f64,tol:f64,
+    mut evaluate:impl FnMut(&[f64])->Result<(Vec<f64>,T)>) -> Result<(Vec<f64>,T)> {
+    let mut bias=initial.to_vec();
+    let nv=free.len();
+    let probe=(vt*1e-3).max(1e-8);
+    for _ in 0..100 {
+        let (residual,value)=evaluate(&bias)?;
+        if free.iter().all(|&k|residual[k]==0.) {return Ok((bias,value));}
+        let mut jac=Mat::zeros(nv,nv);
+        for (j,&k) in free.iter().enumerate() {
+            let mut shifted=bias.clone();
+            shifted[k]+=probe;
+            let (test,_)=evaluate(&shifted)?;
+            for (i,&r) in free.iter().enumerate() {jac[(i,j)]=(test[r]-residual[r])/probe;}
+        }
+        let mut rhs=Mat::zeros(nv,1);
+        for (i,&k) in free.iter().enumerate() {
+            let scale=(0..nv).map(|j|jac[(i,j)].abs()).fold(0.,f64::max);
+            ensure!(scale.is_finite() && scale>0.,"floating terminal has no resolved current response to voltage");
+            rhs[(i,0)]=-residual[k]/scale;
+            for j in 0..nv {jac[(i,j)]/=scale;}
+        }
+        let step=jac.partial_piv_lu().solve(&rhs);
+        let largest=step.col(0).iter().map(|d|d.abs()).fold(0.,f64::max);
+        ensure!(step.col(0).iter().all(|v|v.is_finite()),"singular floating terminal conductance");
+        let damping=if largest>0.1 {0.1/largest} else {1.};
+        for (j,&k) in free.iter().enumerate() {bias[k]+=step[(j,0)]*damping;}
+        if largest<=tol {
+            let (_,value)=evaluate(&bias)?;
+            return Ok((bias,value));
+        }
+    }
+    anyhow::bail!("floating terminal current did not reach zero within the voltage tolerance")
+}
+
+impl Simulation {
+    pub(crate) fn floating_at(&self,point:usize) -> Result<Vec<usize>> {
+        let Some(names)=self.controls.floating.get(point) else {return Ok(vec![]);};
+        let mut free=vec![];
+        for name in names {
+            let k=self.device.contact(name)?;
+            ensure!(self.device.contacts[k].barrier.is_none(),"floating DC potential of an insulated gate is undetermined by zero current");
+            ensure!(!free.contains(&k),"duplicate floating contact {name}");
+            free.push(k);
+        }
+        ensure!(self.device.contacts.iter().enumerate().any(|(k,c)|c.barrier.is_none() && !free.contains(&k)),
+            "a floating-contact solve needs a driven ohmic reference");
+        Ok(free)
+    }
+
+    pub(crate) fn solve_floating(&mut self,to:&[f64],free:&[usize]) -> Result<Effort> {
+        if free.is_empty() {return self.solve(to);}
+        let mut effort=Effort::default();
+        open_circuit(to,free,self.material.vt,self.material.vt*self.controls.tolerance,|bias| {
+            let e=self.solve(bias)?;
+            effort.rounds+=e.rounds;effort.factorisations+=e.factorisations;
+            effort.steps+=e.steps;effort.retries+=e.retries;
+            Ok((self.terminals().iter().map(|v|v.current).collect(),()))
+        })?;
+        Ok(effort)
+    }
+}

@@ -48,6 +48,7 @@ use electronsim_wgpu::volume::{VolumeBudget,VolumeDevice,VolumeMatrix};
 
 pub mod dot;
 pub mod fields;
+mod floating;
 mod krylov;
 pub mod dynamics;
 pub mod thermal;
@@ -80,6 +81,8 @@ pub struct Controls {
     pub patch_size:usize,
     pub profile:bool,
     pub light:Option<crate::generation::Light>,
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    pub floating:Vec<Vec<String>>,
     pub fields:fields::FieldSelection,
     /// Report quasi-static differential contact charges at each requested bias.
     pub capacitance: bool,
@@ -109,7 +112,7 @@ impl Controls {
 
 impl Default for Controls {
     fn default() -> Controls {
-        Controls { device:"auto".into(),patch_size:8,linear_solver:LinearSolver::Auto,profile:false,light:None,fields:fields::FieldSelection::All(false),carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
+        Controls { device:"auto".into(),patch_size:8,linear_solver:LinearSolver::Auto,profile:false,light:None,floating:vec![],fields:fields::FieldSelection::All(false),carriers: None, capacitance: false, noise:None, frequencies: vec![], transient: None, thermal: None, tolerance: 1e-6, max_step: 0.1, max_iterations: 400, newton_iterations: 30 }
     }
 }
 
@@ -359,6 +362,7 @@ pub struct Simulation {
     sheet_reservoir:bool,
     fixed_electrons:Vec<f64>,
     fixed_interface_charge:f64,
+    surfaces:Option<Arc<crate::device::regions::Surfaces>>,
     log_pairs:Vec<f64>,
     log_light:f64,
     seed_light:bool,
@@ -409,13 +413,13 @@ pub struct Simulation {
 
 impl Simulation {
     pub fn new(device: Device, material: Material, controls: Controls) -> Result<Simulation> {
-        Self::build(device, material, controls, false)
+        Self::build(device, material, controls, false,None)
     }
 
-    fn build(device: Device, material: Material, mut controls: Controls, dynamic: bool) -> Result<Simulation> {
+    pub(crate) fn build(device: Device, material: Material, mut controls: Controls, dynamic: bool, surfaces:Option<Arc<crate::device::regions::Surfaces>>) -> Result<Simulation> {
         if !device.z.is_empty() { controls.check_volume(material.physics.quantum)?; }
         if controls.device!="auto" && controls.device!="cpu" {
-            anyhow::ensure!(!device.z.is_empty(),"device {} requires a volume grid",controls.device);
+            anyhow::ensure!(!device.z.is_empty() || surfaces.is_some(),"device {} requires a volume grid or region mesh",controls.device);
             #[cfg(not(feature="vulkan"))]
             bail!("this build has no Vulkan volume support, build with --features vulkan");
         }
@@ -500,7 +504,7 @@ impl Simulation {
             [potential, fermi(0), fermi(1)]
         }).collect();
         let quantum_lines = if material.physics.quantum { crate::quantum::Line::build(&device, &geometry) } else { vec![] };
-        let volume=!device.z.is_empty();
+        let volume=!device.z.is_empty() || surfaces.is_some();
         let automatic=controls.device=="auto";
         let mut device_reason=None;
         if automatic {
@@ -531,7 +535,7 @@ impl Simulation {
             device,
             geometry,
             material,
-            local:vec![], empty_dot:vec![], sheet_reservoir:false, fixed_electrons:vec![], fixed_interface_charge:0., heat:None,
+            local:vec![], empty_dot:vec![], sheet_reservoir:false, fixed_electrons:vec![], fixed_interface_charge:0., surfaces, heat:None,
             controls,
             solved,
             contact_of,
@@ -559,7 +563,7 @@ impl Simulation {
             sim.attach_volume(&name,automatic,VolumeDevice::automatic_budget)?;
         }
         let iterative=sim.controls.linear_solver==LinearSolver::Gmres ||
-            sim.controls.linear_solver==LinearSolver::Auto && !sim.device.z.is_empty() && nn>=KRYLOV_VOLUME_POINTS;
+            sim.controls.linear_solver==LinearSolver::Auto && volume && nn>=KRYLOV_VOLUME_POINTS;
         #[cfg(feature="vulkan")]
         if !iterative && sim.coupled.adapter.is_some() && n>np && (128..=20000).contains(&n) {
             let (nx,ny)=(sim.device.nx(),sim.device.ny());
@@ -924,6 +928,7 @@ impl Simulation {
         let mut charge = self.charge(i, psi) * self.geometry.area[i];
         if self.sheet_reservoir {charge=charge-self.sheet_electrons(i,psi);}
         charge=charge+self.fixed_interface_charge*self.geometry.interface_length[i];
+        if let Some(q)=self.surfaces.as_ref().and_then(|s|s.charge.get(i)) {charge=charge+*q;}
         if let Some(count)=self.fixed_electrons.get(i) {charge=charge-*count/self.device.width;}
         if let Some(traps) = self.material.physics.interface_traps {
             let m = self.local.get(i).unwrap_or(&self.material);
@@ -1107,7 +1112,19 @@ impl Simulation {
         let terms = [ln_n + m.lifetime[1].ln(), ln_p + m.lifetime[0].ln(), Dual::c(ln_ni + m.lifetime[1].ln()), Dual::c(ln_ni + m.lifetime[0].ln())];
         let top = terms.iter().fold(f64::NEG_INFINITY, |t, x| t.max(x.v));
         let den = (terms[0] - top).exp() + (terms[1] - top).exp() + (terms[2] - top).exp() + (terms[3] - top).exp();
-        (ln_n + ln_p - (den.ln() + top) + self.geometry.area[i].ln(), (fp - fn_) / m.vt)
+        let bulk=ln_n + ln_p - (den.ln() + top) + self.geometry.area[i].ln();
+        let split=(fp-fn_)/m.vt;
+        let capture=self.surfaces.as_ref().and_then(|s|s.capture.get(i)).copied().unwrap_or(0.);
+        if capture==0. {return (if m.physics.recombination {bulk} else {Dual::c(f64::NEG_INFINITY)},split);}
+        // Equal electron and hole capture velocities at a midgap surface trap.
+        // Add the integrated surface and volume rates before the common
+        // (1-exp(-split)) term, so equilibrium and cold detailed balance hold.
+        let hi=ln_n.v.max(ln_p.v).max(ln_ni);
+        let den=(ln_n-hi).exp()+(ln_p-hi).exp()+2.*(ln_ni-hi).exp();
+        let surface=ln_n+ln_p-(den.ln()+hi)+capture.ln();
+        if !m.physics.recombination {return (surface,split);}
+        let hi=surface.v.max(bulk.v);
+        (((surface-hi).exp()+(bulk-hi).exp()).ln()+hi,split)
     }
 
     /// The net recombination of a point times its area, as `exp(A) * M`.
@@ -1117,7 +1134,7 @@ impl Simulation {
     }
 
     fn recombines(&self) -> bool {
-        self.solved[0] && self.solved[1] && self.material.physics.recombination
+        self.solved[0] && self.solved[1] && (self.material.physics.recombination || self.surfaces.as_ref().is_some_and(|s|!s.capture.is_empty()))
     }
 
     /// The three equations together at the present state: Poisson's in

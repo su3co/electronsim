@@ -211,7 +211,7 @@ impl Simulation {
         ensure!((1.0..=573.0).contains(&self.material.t),"thermal model covers 1–573 K baths");
         ensure!(!self.material.physics.quantum && self.controls.frequencies.is_empty() && self.controls.transient.is_none()
             && !self.controls.capacitance,"self-heating currently supports classical DC transport");
-        let mut sim = Self::new(self.device.clone(),self.material.clone(),self.controls.clone())?;
+        let mut sim = Self::build(self.device.clone(),self.material.clone(),self.controls.clone(),false,self.surfaces.clone())?;
         let mut grid = ThermalGrid::new(&sim,settings)?;
         let mut temp:Vec<_> = (0..self.device.nodes()).map(|i| self.local.get(i).unwrap_or(&self.material).t).collect();
         let mut rise:Vec<_> = temp.iter().map(|t| t-self.material.t).collect();

@@ -589,6 +589,14 @@ def soi(temperature: float, bias, *, physics: dict | None = None, controls: dict
     return run(_spec(temperature, {"soi": structure}, bias, physics, controls))
 
 
+def regions(temperature: float, bias, *, physics: dict | None = None, controls: dict | None = None, **structure) -> Result:
+    """Solve a rectangular cross-section. x, y and width are in cm.
+    Give named boundary contacts, ordered rectangles, and explicit or graded axes.
+    See the device guide for implants, interfaces and floating contacts.
+    """
+    return run(_spec(temperature, {"regions": structure}, bias, physics, controls))
+
+
 def stack(temperature: float, layers, bias, *, physics: dict | None = None, controls: dict | None = None, **structure) -> Result:
     """Layers on top of one another between the contacts `top` and `bottom`,
     in one dimension: a resistor, a diode, a capacitor. Currents are per

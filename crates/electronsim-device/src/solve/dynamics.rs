@@ -93,7 +93,7 @@ impl Simulation {
         // backend to the completed dynamic topology.
         let mut controls=self.controls.clone();
         controls.device="cpu".into();
-        let mut sim = Self::build(self.device.clone(), self.material.clone(), controls, true)?;
+        let mut sim = Self::build(self.device.clone(), self.material.clone(), controls, true,self.surfaces.clone())?;
         sim.state = self.state.clone();
         sim.bias = self.bias.clone();
         Ok(sim)
@@ -320,6 +320,7 @@ pub struct TransientProfile {
 struct TimeSolver {jacobian:SmallSignal, profile:TransientProfile}
 
 struct History {
+    bias: Vec<f64>,
     state: State,
     pop: Populations,
     charge: Vec<f64>,
@@ -382,6 +383,17 @@ impl Simulation {
                 }
             }
         }
+    }
+
+    fn terminal_step(&mut self, solver:&mut TimeSolver, old:&History, older:Option<&History>, h:f64, bias:&[f64], free:&[usize]) -> Result<(History,Vec<f64>)> {
+        if free.is_empty() {return self.time_step(solver,old,older,h,bias);}
+        let mut start=bias.to_vec();
+        for &k in free {start[k]=old.bias[k];}
+        let (_,solved)=super::floating::open_circuit(&start,free,self.material.vt,self.material.vt*self.controls.tolerance,|v| {
+            let step=self.time_step(solver,old,older,h,v)?;
+            Ok((step.1.clone(),step))
+        })?;
+        Ok(solved)
     }
 
     fn time_step(&mut self, solver:&mut TimeSolver, old: &History, older: Option<&History>, h: f64, bias: &[f64]) -> Result<(History,Vec<f64>)> {
@@ -532,7 +544,7 @@ impl Simulation {
             transferred[k] += delta;
             b.rate*(delta-b.memory*(b.old.displacement[k]+b.old.injection[k]))
         }).collect();
-        (History { state:self.state.clone(), pop, charge, displacement, injection, injected, transferred, h },current)
+        (History { bias:bias.to_vec(),state:self.state.clone(), pop, charge, displacement, injection, injected, transferred, h },current)
     }
 
     /// Ideal voltage steps following an initial DC operating point. Accepted
@@ -572,7 +584,7 @@ impl Simulation {
             profile:TransientProfile {device:self.selected_device.clone(),device_reason:self.device_reason.clone(),seconds:0.,
                 accepted_steps:0,rejected_steps:0,linear:LinearProfile::default()}};
         let zeros = vec![0.0; self.bias.len()];
-        let mut old = History { state:sim.state.clone(),pop:sim.populations(),charge:sim.contact_charges(),h:0.,displacement:zeros.clone(),injection:zeros.clone(),injected:zeros.clone(),transferred:zeros.clone() };
+        let mut old = History { bias:sim.bias.clone(),state:sim.state.clone(),pop:sim.populations(),charge:sim.contact_charges(),h:0.,displacement:zeros.clone(),injection:zeros.clone(),injected:zeros.clone(),transferred:zeros.clone() };
         let mut time = 0.0;
         let light=self.controls.light.as_ref();
         let mut trace = vec![TimePoint { time,light_scale:light.map(|l|l.dc),bias:sim.bias.clone(),charge:old.charge.clone(),current:self.terminals().iter().map(|t|t.current).collect(),injected:zeros.clone(),transferred:zeros }];
@@ -584,6 +596,7 @@ impl Simulation {
         ensure!(light.is_none_or(|l|l.levels.is_empty() || l.levels.len()==levels.len()),
             "transient light levels need one entry per bias after the initial DC point");
         for (plateau,bias) in levels.iter().enumerate() {
+            let free=self.floating_at(if self.controls.floating.len()==1 {0} else {plateau+1})?;
             ensure!(bias.len()==self.bias.len() && bias.iter().all(|v| v.is_finite()),"invalid transient bias");
             let end = time+controls.duration;
             ensure!(end.is_finite() && end>time,"transient end time is outside floating-point resolution");
@@ -611,11 +624,11 @@ impl Simulation {
                 ensure!(time+h>time,"transient step is below floating-point resolution at {time} s");
                 let attempt = (|| -> Result<_> {
                     if let Some(l)=light {sim.log_light=l.scale(plateau,time+h).ln();}
-                    let full = sim.time_step(&mut solver,&old,older.as_ref(),h,bias)?;
+                    let full = sim.terminal_step(&mut solver,&old,older.as_ref(),h,bias,&free)?;
                     if let Some(l)=light {sim.log_light=l.scale(plateau,time+h/2.).ln();}
-                    let (half,_) = sim.time_step(&mut solver,&old,older.as_ref(),h/2.,bias)?;
+                    let (half,_) = sim.terminal_step(&mut solver,&old,older.as_ref(),h/2.,bias,&free)?;
                     if let Some(l)=light {sim.log_light=l.scale(plateau,time+h).ln();}
-                    let (fine,_) = sim.time_step(&mut solver,&half,Some(&old),h/2.,bias)?;
+                    let (fine,_) = sim.terminal_step(&mut solver,&half,Some(&old),h/2.,bias,&free)?;
                     let a = &full.0.state;
                     let b = &fine.state;
                     let error = a.psi.iter().zip(&b.psi).chain(a.phi.iter().flatten().zip(b.phi.iter().flatten()))
@@ -627,7 +640,7 @@ impl Simulation {
                     Ok(((next,current),error)) => {
                         retries = 0;
                         time += h;
-                        trace.push(TimePoint { time,light_scale:light.map(|l|l.scale(plateau,time)),bias:bias.clone(),charge:next.charge.clone(),current,injected:next.injected.clone(),transferred:next.transferred.clone() });
+                        trace.push(TimePoint { time,light_scale:light.map(|l|l.scale(plateau,time)),bias:next.bias.clone(),charge:next.charge.clone(),current,injected:next.injected.clone(),transferred:next.transferred.clone() });
                         older = Some(std::mem::replace(&mut old,next));
                         // Round the proposed growth so roundoff in equivalent meshes
                         // does not drift into different output times. Each trial still
