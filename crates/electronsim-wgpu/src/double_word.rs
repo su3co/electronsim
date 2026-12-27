@@ -35,6 +35,7 @@
 use super::{CHUNK_TARGET, CHUNK_WAIT, Gpu, Kernels, THREADS, UNTOUCHED, WORK_FIRST, bytes_of, pack};
 use anyhow::{Context as _, Result, anyhow, bail};
 use electronsim_core::batch::SmallSignal;
+use electronsim_core::kept::on_own_threads;
 use electronsim_core::sparse::{Lu, Pattern};
 use num_complex::Complex64;
 use rayon::prelude::*;
@@ -214,6 +215,10 @@ impl Gpu {
     ///
     /// [`Device::solve`]: electronsim_core::batch::Device::solve
     pub fn solve_double_word(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<(Vec<Vec<Option<Vec<Complex64>>>>, Refinement)> {
+        on_own_threads(|| self.replay_and_refine(lu, pattern, samples, omegas, select))
+    }
+
+    fn replay_and_refine(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<(Vec<Vec<Option<Vec<Complex64>>>>, Refinement)> {
         let Kernels::DoubleWord { factor, solve } = &self.kernels else { bail!("{} has the kernels in double precision", self.info.name) };
         let (n, nnz, nslots, nfreq) = (lu.n, pattern.len(), lu.nslots, omegas.len());
         let systems = samples.len() * nfreq;

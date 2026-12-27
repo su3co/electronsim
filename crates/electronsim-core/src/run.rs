@@ -5,6 +5,7 @@
 use crate::analysis::{Outcome, SpResult, TranResult, sparams};
 use crate::circuit::{Analysis, DcSweep, SweepKind};
 use crate::engine::Engine;
+use crate::kept::on_own_threads;
 use crate::parse::{ParseOptions, parse_with};
 use anyhow::{Result, anyhow, bail};
 use rayon::prelude::*;
@@ -312,7 +313,7 @@ pub fn monte_carlo(netlist: &str, request: &Request, runs: usize, seed: u64, sig
 fn monte_carlo_ac(netlist: &str, request: &Request, runs: usize, seed: u64, wanted: &[String], nom: &Table, opts: &ParseOptions, dev: &dyn crate::batch::Device) -> Result<Option<Batch>> {
     let Request::Ac { .. } = request else { return Ok(None) };
     type Sample = (crate::batch::SmallSignal, crate::sparse::Pattern, Vec<Option<usize>>);
-    let per: Vec<std::result::Result<Option<Sample>, String>> = (0..runs as u64)
+    let per: Vec<std::result::Result<Option<Sample>, String>> = on_own_threads(|| (0..runs as u64)
         .into_par_iter()
         .map(|i| {
             let run = || -> Result<Option<Sample>> {
@@ -326,7 +327,7 @@ fn monte_carlo_ac(netlist: &str, request: &Request, runs: usize, seed: u64, want
             };
             run().map_err(|e| format!("{e:#}"))
         })
-        .collect();
+        .collect());
     // one pattern and the same unknowns for all, or this is not a batch
     let Some((first, pattern, select)) = per.iter().find_map(|p| p.as_ref().ok().and_then(|s| s.clone())) else { return Ok(None) };
     let Some(select): Option<Vec<usize>> = select.iter().copied().collect() else { return Ok(None) };
@@ -402,7 +403,7 @@ pub fn monte_carlo_on(netlist: &str, request: &Request, runs: usize, seed: u64, 
     };
     let (sweep, _, _, _) = grid(nom);
     type Sample = (Vec<Vec<f64>>, Option<Vec<Vec<f64>>>, Vec<String>);
-    let results: Vec<Result<Sample, String>> = (0..runs as u64)
+    let results: Vec<Result<Sample, String>> = on_own_threads(|| (0..runs as u64)
         .into_par_iter()
         .map(|i| {
             let o = ParseOptions { seed: Some(seed.wrapping_add(i)), ..opts.clone() };
@@ -425,7 +426,7 @@ pub fn monte_carlo_on(netlist: &str, request: &Request, runs: usize, seed: u64, 
                 Err(e) => Err(format!("{e:#}")),
             }
         })
-        .collect();
+        .collect());
     let np = sweep.len();
     let has_imag = nom.imag.is_some();
     let mut data = vec![Vec::with_capacity(runs); wanted.len()];

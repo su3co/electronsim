@@ -115,6 +115,9 @@ fn once_per_api<T: Clone>(kept: &Kept<(Api, T)>, api: Api, list: impl FnOnce() -
     })
 }
 
+/// The adapters of the APIs asked for so far.
+static ADAPTERS: Kept<(Api, Vec<wgpu::Adapter>)> = Kept::new();
+
 /// The adapters of an API. The driver is asked once in the life of the
 /// process, so a device string (`vulkan:0`) names the same GPU for as long
 /// as the program runs. Asking again at every call made a new driver
@@ -122,11 +125,10 @@ fn once_per_api<T: Clone>(kept: &Kept<(Api, T)>, api: Api, list: impl FnOnce() -
 /// driver 580) stops reporting its GPU after about a dozen of them in one
 /// process: `vulkan:0` then named the next device, the software one.
 fn adapters(api: Api) -> Vec<wgpu::Adapter> {
-    static KEPT: Kept<(Api, Vec<wgpu::Adapter>)> = Kept::new();
     if !Api::available().contains(&api) {
         return vec![];
     }
-    once_per_api(&KEPT, api, || {
+    once_per_api(&ADAPTERS, api, || {
         // (a platform without the API's loader has no adapters: not an error)
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = api.backends();
@@ -272,6 +274,9 @@ impl Gpu {
     }
 
     fn open(api: Api, index: usize, timestamps: bool, arithmetic: Arithmetic) -> Result<Gpu> {
+        if api == Api::Metal && ADAPTERS.inherited() {
+            bail!("metal:{index}: Metal does not work in a process forked from one that has used it: start the process afresh (Python: multiprocessing.get_context(\"spawn\"))");
+        }
         let list = adapters(api);
         let found = list.len();
         let Some(adapter) = list.into_iter().nth(index) else {

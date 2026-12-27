@@ -14,6 +14,7 @@
 //! its sweep runs frequency by frequency in [`crate::engine::Engine::ac`].
 
 use crate::engine::Engine;
+use crate::kept::on_own_threads;
 use crate::sparse::{Lu, Pattern};
 use anyhow::{Result, bail};
 use num_complex::Complex64;
@@ -86,7 +87,7 @@ impl Device for Cpu {
     }
     fn solve(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<Vec<Vec<Option<Vec<Complex64>>>>> {
         check(lu, pattern, samples)?;
-        Ok(samples
+        Ok(on_own_threads(|| samples
             .par_iter()
             .map(|s| {
                 let mut v = vec![Complex64::new(0.0, 0.0); lu.nslots];
@@ -109,7 +110,7 @@ impl Device for Cpu {
                     })
                     .collect()
             })
-            .collect())
+            .collect()))
     }
 }
 

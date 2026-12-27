@@ -199,6 +199,24 @@ def test_a_forked_process_does_not_use_its_parents_gpu():
     assert largest_error() < 1e-14
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Python forks its worker processes on Linux")
+def test_a_forked_process_runs_a_monte_carlo_batch():
+    """The threads of a process are not in one forked from it, and a batch
+    there waited for them for ever."""
+    ckt = es.Circuit("V1 a 0 1\nR1 a b {gauss(1k, 0.05, 1)}\nR2 b 0 1k\n")
+
+    def spread():
+        return ckt.monte_carlo(8, "op", seed=3)["v(b)"].tobytes()
+
+    here = spread()
+    fork = multiprocessing.get_context("fork")
+    answers = fork.Queue()
+    child = fork.Process(target=lambda: answers.put(spread()), daemon=True)
+    child.start()
+    assert answers.get(timeout=60) == here
+    child.join(30)
+
+
 def test_many_signals_at_once():
     ckt = es.Circuit("V1 a 0 3\nR1 a b 1k\nR2 b c 1k\nR3 c 0 1k\n")
     op = ckt.op()
