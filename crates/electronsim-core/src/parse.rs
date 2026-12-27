@@ -1614,12 +1614,14 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
             continue;
         }
         // `simulator lang=spice` heads the SPICE part of a file written for Spectre: nothing to do
-        let compact: String = line.split_whitespace().collect();
-        if compact.starts_with("simulatorlang=spice") {
-            continue;
-        }
-        if compact.starts_with("simulatorlang=") {
-            bail!("{line}: the Spectre netlist language is not read: a netlist is written in SPICE (`simulator lang=spice` and the SPICE lines after it are read)");
+        if head == "simulator" {
+            let compact: String = line.split_whitespace().collect();
+            if compact.starts_with("simulatorlang=spice") {
+                continue;
+            }
+            if compact.starts_with("simulatorlang=") {
+                bail!("{line}: the Spectre netlist language is not read: a netlist is written in SPICE (`simulator lang=spice` and the SPICE lines after it are read)");
+            }
         }
         let (pos, pairs) = split_pairs(&toks);
         let name = format!("{prefix}{head}");
