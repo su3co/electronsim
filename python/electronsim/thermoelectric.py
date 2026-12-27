@@ -186,12 +186,14 @@ class Sheet:
         return self
 
     def exchange(self, coefficient, box=None):
-        """Heat given to the bath per area and kelvin, W/(m² K), both faces together (a gas, for instance)."""
+        """Heat given to the bath per area and kelvin, W/(m² K), both faces together (a gas, for
+        instance). It replaces what the cells had."""
         self._exchange[self.cells(box)] = coefficient
         return self
 
     def radiate(self, emissivity, box=None):
-        """Radiation to the bath: the emissivities of the two faces added."""
+        """Radiation to the bath with an `emissivity` that is the sum of those of the two faces. It
+        replaces what the cells had."""
         self._emissivity[self.cells(box)] = emissivity
         return self
 

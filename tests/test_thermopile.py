@@ -7,6 +7,12 @@ import pytest
 from electronsim import thermoelectric as te
 from electronsim import thermopile as tp
 
+
+def close(expected, rel=1e-6):
+    """Relative only: the absolute tolerance that approx adds by itself, 1e-12, passes any two noise densities or nanowatts."""
+    return pytest.approx(expected, rel=rel, abs=0.)
+
+
 # round numbers of the right size for a CMOS membrane, not a process
 A = te.Material("a", conductivity=30., capacity=1.6e6, electrical=1.2e5, seebeck=-110e-6)
 B = te.Material("b", conductivity=30., capacity=1.6e6, electrical=5e4, seebeck=190e-6)
@@ -39,14 +45,14 @@ def test_the_couples_of_every_side_add_up_in_series(sides):
     hot = junctions(t, f.solution)
     assert hot.size == t.count == 4*sides
     # every couple gives (Sb - Sa) times the rise of its hot strap; the cold ends sit on the frame
-    assert f.voltage == pytest.approx((190e-6+110e-6)*hot.sum(), rel=.02)
+    assert f.voltage == close((190e-6+110e-6)*hot.sum(), rel=.02)
     assert f.voltage > 0
     # the resistance: 100 µm of each leg between the edges of its two straps, and a little for the
     # current that spreads under the straps
     legs = t.count*100e-6/.3e-6/8e-6*(1/1.2e5+1/5e4)
     assert 1. < f.resistance/legs < 1.04
-    assert f.noise == pytest.approx(np.sqrt(4*te.BOLTZMANN*300.*f.resistance), rel=1e-6)
-    assert f.nep == pytest.approx(f.noise/f.responsivity) and f.detectivity == pytest.approx(200e-6/f.nep)
+    assert f.noise == close(np.sqrt(4*te.BOLTZMANN*300.*f.resistance), rel=1e-6)
+    assert f.nep == close(f.noise/f.responsivity) and f.detectivity == close(200e-6/f.nep)
 
 
 def test_the_figures_follow_the_hand_estimates():
@@ -61,23 +67,23 @@ def test_the_figures_follow_the_hand_estimates():
     ring = 2*np.pi*1.3*1e-6/np.log(2.)
     radiation = 1.*4*te.STEFAN*300.**3*(200e-6**2+.5*(400e-6**2-200e-6**2))
     conductance = legs+ring+radiation
-    assert f.conductance == pytest.approx(conductance, rel=.2)
-    assert f.responsivity == pytest.approx(24*300e-6/conductance, rel=.25)
+    assert f.conductance == close(conductance, rel=.2)
+    assert f.responsivity == close(24*300e-6/conductance, rel=.25)
     # the heat capacity of the absorber and of half of what lies between it and the frame
     capacity = 1.6e6*1e-6*(200e-6**2+.5*(400e-6**2-200e-6**2))+.5*48*1.6e6*.3e-6*8e-6*100e-6+2.4e6*.5e-6*200e-6**2
-    assert f.time_constant == pytest.approx(capacity/conductance, rel=.3)
-    assert f.fluctuation_nep == pytest.approx(np.sqrt(4*te.BOLTZMANN*300.**2*f.conductance))
+    assert f.time_constant == close(capacity/conductance, rel=.3)
+    assert f.fluctuation_nep == close(np.sqrt(4*te.BOLTZMANN*300.**2*f.conductance))
     assert f.fluctuation_nep < f.nep
 
 
 def test_a_finer_grid_changes_little_and_twice_the_power_gives_twice_the_voltage():
     coarse, fine = pile(1, cell=4e-6).figures(power=1e-9), pile(1, cell=2e-6).figures(power=1e-9)
-    assert fine.responsivity == pytest.approx(coarse.responsivity, rel=.02)
-    assert fine.resistance == pytest.approx(coarse.resistance, rel=.02)
-    assert fine.time_constant == pytest.approx(coarse.time_constant, rel=.03)
+    assert fine.responsivity == close(coarse.responsivity, rel=.02)
+    assert fine.resistance == close(coarse.resistance, rel=.02)
+    assert fine.time_constant == close(coarse.time_constant, rel=.03)
     double = pile(1, cell=4e-6).figures(power=2e-9)
-    assert double.voltage == pytest.approx(2*coarse.voltage, rel=1e-7)
-    assert double.responsivity == pytest.approx(coarse.responsivity, rel=1e-7)
+    assert double.voltage == close(2*coarse.voltage, rel=1e-7)
+    assert double.responsivity == close(coarse.responsivity, rel=1e-7)
 
 
 def test_gas_and_absorptance_lower_the_responsivity():
@@ -85,9 +91,9 @@ def test_gas_and_absorptance_lower_the_responsivity():
     gas = pile(1, exchange=2*.026/300e-6).figures(power=1e-9)            # a gas of 0.026 W/(m K), 300 µm away on either face
     assert .2 < gas.responsivity/vacuum.responsivity < .8
     assert gas.time_constant < vacuum.time_constant
-    assert gas.resistance == pytest.approx(vacuum.resistance, rel=1e-9)
+    assert gas.resistance == close(vacuum.resistance, rel=1e-9)
     grey = pile(1).figures(power=1e-9, absorptance=.6)
-    assert grey.responsivity == pytest.approx(.6*vacuum.responsivity, rel=1e-9)
+    assert grey.responsivity == close(.6*vacuum.responsivity, rel=1e-9)
     assert grey.record()["absorptance"] == .6
 
 
@@ -106,9 +112,9 @@ def test_a_swept_step_lags_by_the_time_constant_and_noise_becomes_an_angle():
     power = np.array([0., 0., 25e-9, 25e-9])
     slow = tp.crossing(angle, power, 1*deg, 100., 10e-3, 50e-9, 100.)
     # a ramp much longer than the time constant comes out late by the time constant
-    assert slow["lag"] == pytest.approx(1*deg*10e-3, rel=1e-6)
-    assert slow["slope"] == pytest.approx(100.*25e-9/(.5*deg), rel=1e-6)
-    assert slow["noise"] == pytest.approx(50e-9*10.) and slow["noise_angle"] == pytest.approx(slow["noise"]/slow["slope"])
+    assert slow["lag"] == close(1*deg*10e-3, rel=1e-6)
+    assert slow["slope"] == close(100.*25e-9/(.5*deg), rel=1e-6)
+    assert slow["noise"] == close(50e-9*10.) and slow["noise_angle"] == close(slow["noise"]/slow["slope"])
     # the exact response to a ramp of duration T: half of the step is reached where r(t) - r(t-T) = T/2,
     # with r(s) = s - tau (1 - exp(-s/tau)) for s > 0
     rate, tau = 60*deg, 10e-3
@@ -119,10 +125,10 @@ def test_a_swept_step_lags_by_the_time_constant_and_noise_becomes_an_angle():
     for _ in range(200):
         mid = .5*(lo+hi)
         lo, hi = (mid, hi) if r(mid)-r(mid-T) < T/2 else (lo, mid)
-    assert fast["lag"] == pytest.approx(rate*(lo-T/2), rel=1e-4)
+    assert fast["lag"] == close(rate*(lo-T/2), rel=1e-4)
     assert abs(fast["slope"]) < abs(slow["slope"]) and fast["noise_angle"] > slow["noise_angle"]
     falling = tp.crossing(angle, power[::-1], 1*deg, 100., 10e-3, 50e-9, 100.)
-    assert falling["lag"] == pytest.approx(slow["lag"], rel=1e-6)
+    assert falling["lag"] == close(slow["lag"], rel=1e-6)
     with pytest.raises(ValueError):
         tp.crossing(angle, power*0, 1*deg, 100., 10e-3, 50e-9, 100.)
 
@@ -139,10 +145,10 @@ def test_the_published_bridge_measured_as_its_authors_did():
     out = e.measure(decay=False, step=(30e-6, 3.2e-6))
     m = e.MEASURED
     # 22 lines of 300 µm by 3 µm², half of each material: 38.5 kΩ, and what the contacts add
-    assert out["resistance"] == pytest.approx(11*300e-6/3e-12*(2.2e-5+1.3e-5), rel=.03) and out["resistance"] == pytest.approx(m["resistance"], rel=.03)
+    assert out["resistance"] == close(11*300e-6/3e-12*(2.2e-5+1.3e-5), rel=.03) and out["resistance"] == close(m["resistance"], rel=.03)
     # the balance of Joule and Peltier heat reads more than the 289 µV/K of the films, as the paper's 300 does
     assert 296e-6 < out["seebeck"] < 308e-6
-    assert out["electrical"] == pytest.approx(m["electrical"], rel=.02)
+    assert out["electrical"] == close(m["electrical"], rel=.02)
     assert m["noise"][0]*.96 < out["noise"] < m["noise"][1]
     # light heats the middle, a current the lines: the two responsivities are not the same
     assert .84 < out["absorbed"]/out["electrical"] < .92
@@ -161,8 +167,8 @@ def test_the_horizon_sensor_example():
     # far inside the disc the limb channel sees the Earth, far outside nothing
     horizon = np.arcsin(e.EARTH/(e.EARTH+e.ALTITUDE))
     level, solid = e.seen(horizon+np.radians([-20., 20.]), "summer")
-    assert level[0] == pytest.approx(5.91, rel=.02) and level[1] < 1e-3
-    assert solid == pytest.approx(2*np.pi*(np.radians(9.8)/2.35482)**2, rel=1e-4)
+    assert level[0] == close(5.91, rel=.02) and level[1] < 1e-3
+    assert solid == close(2*np.pi*(np.radians(9.8)/2.35482)**2, rel=1e-4)
     a = e.angles(f, 3.4e-8)
     assert a["season"]["summer"] < 0 < a["season"]["winter"] and .02 < np.degrees(a["season"]["winter"]) < .08
     assert .005 < np.degrees(a["noise_angle"]) < .03
