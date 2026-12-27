@@ -403,8 +403,250 @@ def test_shooting_period_harmonics_and_netlist_agree():
     assert a.meta["mismatch"] < 1e-10
     with pytest.raises(Exception, match="commensurate"):
         c.pss(.8)
+    # a frequency given as the period, which would hold 6e10 pulses
+    with pytest.raises(Exception, match="not a frequency"):
+        es.Circuit("V1 in 0 pulse(0 1 0 1n 1n 1u 4u)\nR1 in x 1k\nC1 x 0 1n").pss(250e3)
     with pytest.raises(Exception, match="did not start"):
         es.Circuit("R1 x 0 1\nC1 x 0 1").pss(1,oscillator=True)
+
+
+def _mean(result, name):
+    t, v = np.asarray(result.time), np.asarray(result[name])
+    return np.sum(.5*(v[1:]+v[:-1])*np.diff(t))/(t[-1]-t[0])
+
+
+@pytest.mark.parametrize("steps", [64, 100, 1024])
+def test_shooting_of_a_synchronous_buck_gives_the_duty_cycle_law(steps):
+    # Two transistors, written as conductances of the gate voltage, change
+    # state together halfway up and down the gate's edges, much shorter than
+    # an output interval: the upper one conducts for edge + high. The
+    # inductor holds no mean voltage and the capacitor no mean current over
+    # a period, so the mean output is D Vin/(1 + ron/R) whatever the ripple.
+    period, edge, high, ron, load = 10e-6, 20e-9, 3.313e-6, 10e-3, 2.
+    c = es.Circuit(f"""Vin in 0 12
+Vg g 0 pulse(0 1 0 {edge} {edge} {high} {period})
+B1 in sw i=v(in,sw)*(1n+{1/ron}/(1+exp((.5-v(g))/5m)))
+B2 sw 0 i=v(sw)*(1n+{1/ron}/(1+exp((v(g)-.5)/5m)))
+L1 sw out 22u
+C1 out 0 10u
+R1 out 0 {load}""")
+    r = c.pss(period, steps=steps)
+    assert _mean(r, "v(out)") == pytest.approx((edge+high)/period*12/(1+ron/load), rel=1e-4)
+
+
+def test_shooting_closes_a_period_of_large_signals_on_a_fine_mesh():
+    # A series resonance of quality factor 628 driven at 100 V: at resonance
+    # the resistor takes all of the source and the reactances hold w L/R
+    # times it, 62.8 kV. Rounding alone keeps such a period from closing to
+    # ten digits.
+    w = 2e6*np.pi
+    c = es.Circuit(f"V1 in 0 sin(0 100 1meg)\nL1 in a 100u\nC1 a out {1/(w**2*100e-6)!r}\nR1 out 0 1")
+    r = c.pss(1e-6, steps=8192)
+    assert 2*abs(r.harmonics("v(out)")[1]) == pytest.approx(100, rel=1e-5)
+    assert 2*abs(r.harmonics("v(a)")[1]) == pytest.approx(100*w*100e-6, rel=1e-5)
+
+
+@pytest.mark.parametrize("tstab", [0., 30.])
+def test_shooting_finds_discontinuous_conduction_of_a_buck_from_any_start(tstab):
+    # Erickson and Maksimovic, Fundamentals of Power Electronics, section 5.2:
+    # with K = 2L/(RT) below 1 - D the inductor current reaches zero and
+    # V/Vin = 2/(1 + sqrt(1 + 4K/D^2)). The operating point (switch off,
+    # output at zero) and thirty periods of start-up are both far from it.
+    period, duty, vin, coil, load = 10e-6, .3, 24., 10e-6, 20.
+    c = es.Circuit(f"""Vin in 0 {vin}
+Vg g 0 pulse(0 1 0 10n 10n {duty*period-10e-9} {period})
+S1 in sw g 0 sw
+.model sw sw (ron=1m roff=1e9 vt=.5 vh=.1)
+D1 0 sw ideal
+.model ideal d (is=1e-12 n=.01)
+L1 sw out {coil}
+C1 out 0 100u
+R1 out 0 {load}""")
+    k = 2*coil/(load*period)
+    assert k < 1-duty
+    r = c.pss(period, steps=500, tstab=tstab*period)
+    assert _mean(r, "v(out)") == pytest.approx(vin*2/(1+np.sqrt(1+4*k/duty**2)), rel=3e-3)
+    assert np.min(r["i(l1)"]) > -1e-3 and np.sum(np.abs(r["i(l1)"]) < 1e-3) > 100
+
+
+@pytest.mark.parametrize("load, tstab", [(200., 0.), (200., 40.), (5., 0.), (5., 40.)])
+def test_shooting_of_a_flyback_follows_the_conversion_laws(load, tstab):
+    # Erickson and Maksimovic, section 6.3.4 and problem 5.x forms: in
+    # continuous conduction V = Vin n D/(1 - D); when the magnetising
+    # current returns to zero each period the energy Lp Ipk^2/2 taken from
+    # the input goes to the load, V = Vin D sqrt(R T/(2 Lp)).
+    period, duty, vin, primary, ratio = 10e-6, .4, 24., 200e-6, .5
+    c = es.Circuit(f"""Vin in 0 {vin}
+Vg g 0 pulse(0 1 0 10n 10n {duty*period-10e-9} {period})
+L1 in d {primary}
+L2 0 a {primary*ratio**2}
+K1 L1 L2 1
+S1 d 0 g 0 sw
+.model sw sw (ron=1m roff=1e8 vt=.5 vh=.1)
+D1 a out ideal
+.model ideal d (is=1e-12 n=.01)
+C1 out 0 47u
+R1 out 0 {load}""")
+    boundary = 2*primary*ratio**2/((1-duty)**2*period)
+    expected = vin*ratio*duty/(1-duty) if load < boundary else vin*duty*np.sqrt(load*period/(2*primary))
+    r = c.pss(period, steps=500, tstab=tstab*period)
+    assert _mean(r, "v(out)") == pytest.approx(expected, rel=5e-3)
+
+
+@pytest.mark.parametrize("tstab", [0., 2.5e-6, 7e-6])
+def test_the_time_axis_of_a_shot_orbit_is_the_time_of_the_netlist(tstab):
+    # The orbit starts on a whole number of periods, so a pulse delayed by
+    # 0.3 periods rises at 0.3 periods of the orbit, and the fundamental of
+    # a delayed sine through an RC is -j/2 exp(-j w td)/(1 + j w R C).
+    c = es.Circuit("V1 in 0 pulse(0 1 300n 10n 10n 190n 1u)\nV2 s 0 sin(0 1 1meg 300n)\nR1 s x 1k\nC1 x 0 100p")
+    r = c.pss(1e-6, steps=200, tstab=tstab)
+    assert r.meta["start_time"] == pytest.approx(max(1., np.ceil(tstab/1e-6))*1e-6, rel=1e-12, abs=0.)
+    drive = np.interp(r.time, [0, 300e-9, 310e-9, 500e-9, 510e-9, 1e-6], [0, 0, 1, 1, 0, 0])
+    np.testing.assert_allclose(r["v(in)"], drive, atol=1e-9)
+    w = 2e6*np.pi
+    assert r.harmonics("v(x)")[1] == pytest.approx(-.5j*np.exp(-1j*w*300e-9)/(1+1j*w*1e-7), rel=2e-3)
+
+
+def test_shooting_a_relaxation_oscillation_takes_the_steps_of_a_transient():
+    # x'' - mu (1 - x^2) x' + x = 0 at mu = 100 spends most of the period on
+    # two slow branches and jumps between them. Dorodnitsyn's expansions
+    # (1947) for large mu, with alpha = 2.338107 the first zero of Ai(-x)
+    # and b0 = 0.1723: the period is mu (3 - 2 ln 2) + 3 alpha mu^(-1/3)
+    # - (2/3) ln(mu)/mu - 1.3246/mu = 162.838 and the amplitude is
+    # 2 + (alpha/3) mu^(-4/3) - (16/27) ln(mu)/mu^2
+    # + (3 b0 - 1 + 2 ln 2 - 8 ln 3)/(9 mu^2) = 2.00132.
+    mu = 100.
+    c = es.Circuit(f"C1 x 0 1\nL1 x 0 1\nB1 x 0 i={mu}*(v(x)**3/3-v(x))\n.ic v(x)=1")
+    alpha, b0 = 2.338107, .1723
+    period = mu*(3-2*np.log(2))+3*alpha*mu**(-1/3)-2/3*np.log(mu)/mu-1.3246/mu
+    peak = 2+alpha/3*mu**(-4/3)-16/27*np.log(mu)/mu**2+(3*b0-1+2*np.log(2)-8*np.log(3))/(9*mu**2)
+    net = f"C1 x 0 1\nL1 x 0 1\nB1 x 0 i={mu}*(v(x)**3/3-v(x))\n.ic v(x)=1"
+    for steps in (64, 256, 2048):
+        assert es.Circuit(net).pss(160., steps=steps, tstab=600., oscillator=True).period == pytest.approx(period, rel=2e-3)
+    r = es.Circuit(net+"\n.options reltol=1e-5").pss(160., steps=2048, tstab=600., oscillator=True)
+    assert r.period == pytest.approx(period, rel=3e-4)
+    assert np.max(np.abs(r["v(x)"])) == pytest.approx(peak, rel=3e-4)
+
+
+def _runge_kutta_period(rate, y, h, cycles):
+    """The last period of y' = rate(y) between rising zero crossings of y[0], by the fourth-order Runge-Kutta method."""
+    crossings, i = [], 0
+    while len(crossings) <= cycles:
+        a = rate(y); b = rate(y+h/2*a); c = rate(y+h/2*b); d = rate(y+h*c)
+        new = y+h/6*(a+2*b+2*c+d)
+        if y[0] < 0 <= new[0]:
+            crossings.append(h*(i+y[0]/(y[0]-new[0])))
+        y, i = new, i+1
+    return crossings[-1]-crossings[-2]
+
+
+def test_the_period_of_an_oscillator_does_not_depend_on_its_guess():
+    # The van der Pol oscillator at mu = 10, whose jumps need more than 64
+    # steps a period.
+    reference = _runge_kutta_period(lambda y: np.array([y[1], 10*(1-y[0]**2)*y[1]-y[0]]), np.array([2., 0.]), 1e-3, 2)
+    c = es.Circuit("C1 x 0 1\nL1 x 0 1\nB1 x 0 i=10*(v(x)**3/3-v(x))\n.ic v(x)=1\n.options reltol=1e-5")
+    runs = [c.pss(guess*reference, steps=64, tstab=100., oscillator=True) for guess in (.8, 1., 1.2)]
+    assert all(r.meta["points"] > 64 for r in runs)
+    assert all(r.period == pytest.approx(reference, rel=1e-3) for r in runs)
+    assert max(r.period for r in runs)/min(r.period for r in runs)-1 < 1e-7
+
+
+@pytest.mark.parametrize("options, tolerance", [("", 2e-2), (".options reltol=1e-5\n", 1e-3)])
+def test_shooting_finds_the_cycle_of_a_long_ring(options, tolerance):
+    # 51 inverting stages v' = -v - tanh(5 v_previous) on 256 steps, five to
+    # a stage: the step control adds what the edges need.
+    n = 51
+    start = np.zeros(n)
+    start[0] = .1
+    reference = _runge_kutta_period(lambda v: -v-np.tanh(5*np.roll(v, 1)), start, .05, 3)
+    net = "".join(f"B{i} n{(i+1)%n} 0 i=v(n{(i+1)%n})+tanh(5*v(n{i}))\nC{i} n{i} 0 1\n" for i in range(n))
+    r = es.Circuit(net+".ic v(n0)=.1\n"+options).pss(75., steps=256, oscillator=True, phase="n0")
+    assert r.period == pytest.approx(reference, rel=tolerance)
+
+
+def test_shooting_an_astable_multivibrator_runs_on_from_a_poor_start():
+    # A comparator with the output +-10 V, half of it fed back, charges C
+    # through R from one threshold to the other: 2 R C ln 3 for the ideal
+    # one. With this comparator's gain of 1000, its output resistance of
+    # 100 ohm and its time constant of 0.1 us the period is 1.0028705 times
+    # that and the peak 4.96797 V, from the equations of x and n by
+    # SciPy's solve_ivp (Radau, rtol 1e-9, atol 1e-10).
+    r, c = 10e3, 100e-9
+    ideal = 2*r*c*np.log(3)
+    ckt = es.Circuit(f"""B1 0 x i=(10*tanh(1e3*(v(p)-v(n)))-v(x))/100
+C2 x 0 1n
+R3 x p 100k
+R4 p 0 100k
+R1 x n {r}
+C1 n 0 {c}
+.ic v(n)=-1
+.options reltol=1e-6
+""")
+    orbit = ckt.pss(ideal, steps=4096, oscillator=True, phase="n")
+    assert orbit.period == pytest.approx(1.0028705*ideal, rel=1e-4)
+    assert np.max(orbit["v(n)"]) == pytest.approx(4.96797, rel=1e-3)
+
+
+def test_equal_steps_balance_the_charge_of_every_capacitor():
+    # Two pump stages behind three diodes: each period carries the load's
+    # charge through every diode, so the supply delivers the load current
+    # and the clocks, which drive capacitors only, none. A large trtol keeps
+    # the output intervals as the steps, on which the sum of every capacitor
+    # current over the period is zero.
+    c = es.Circuit("""Vin in 0 3
+Vc1 c1 0 pulse(0 3 0 10n 10n 480n 1u)
+Vc2 c2 0 pulse(3 0 0 10n 10n 480n 1u)
+D1 in a dx
+D2 a b dx
+D3 b out dx
+C1 a c1 10n
+C2 b c2 10n
+C3 out 0 10n
+I1 out 0 1m
+.model dx d(is=1e-12)
+.options trtol=1e3
+""")
+    r = c.pss(1e-6, steps=400)
+    assert r.meta["points"] == 400
+    mean = {name: np.mean(np.asarray(r[name])[:-1]) for name in ("i(vin)", "i(vc1)", "i(vc2)")}
+    assert mean["i(vin)"] == pytest.approx(-1e-3, rel=1e-8, abs=0.)
+    assert abs(mean["i(vc1)"]) < 1e-11 and abs(mean["i(vc2)"]) < 1e-11
+
+
+@pytest.mark.parametrize("delay, closed", [(.25, True), (.75, False)])
+def test_a_switch_with_hysteresis_begins_the_period_in_the_state_it_ends_it_in(delay, closed):
+    # The ramp rises for 0.5 us and falls for 0.5 us; the switch closes above
+    # 0.7 and opens below 0.3. The orbit starts on the first whole period
+    # after the delay, with the ramp near 0.5: the switch is still closed on
+    # the way down and still open on the way up. It is closed for
+    # 0.5 us of each period of 1.001 us (the ramp stays at its peak for 1 ns
+    # and crosses both thresholds 0.35 us after an end).
+    c = es.Circuit(f"Vd c 0 pulse(0 1 {delay}u .5u .5u 1n 1.001u)\nV1 in 0 1\nR1 in o 1k\nS1 o 0 c 0 sw\n"
+                   ".model sw sw(vt=.5 vh=.2 ron=1 roff=1e9)")
+    r = c.pss(1.001e-6, steps=1000)
+    on, off = 1/1001, 1/(1+1e-6)
+    v = np.asarray(r["v(o)"])
+    assert v[0] == v[-1] == pytest.approx(on if closed else off, rel=1e-6)
+    assert np.mean(v[:-1]) == pytest.approx(off+(on-off)*.501/1.001, abs=2e-3)
+
+
+def test_the_trapezoidal_rule_keeps_the_amplitude_of_a_high_q_oscillator():
+    # Lindstedt's series of the van der Pol oscillator at small mu: the
+    # frequency is 1 - mu^2/16 and the fundamental 2 (1 + mu^2/128). The
+    # tank has a quality factor of 1/mu = 200. The trapezoidal rule adds no
+    # loss of its own, and it maps a resonance at w to (2/h) atan(w h/2):
+    # with N steps a period the period is (N/pi) tan(pi/N) times the exact
+    # one.
+    mu, steps = .005, 64
+    c = es.Circuit(f"C1 x 0 1\nL1 x 0 1\nB1 x 0 i={mu}*(v(x)**3/3-v(x))\n.ic v(x)=2")
+    r = c.pss(2*np.pi, steps=steps, tstab=40*np.pi, oscillator=True, method="trap")
+    assert 2*abs(r.harmonics("v(x)")[1]) == pytest.approx(2*(1+mu**2/128), rel=1e-3)
+    assert r.period == pytest.approx(2*np.pi/(1-mu**2/16)*steps/np.pi*np.tan(np.pi/steps), rel=2e-5)
+    # The backward formula takes (w h)^3 w/4 of the amplitude per unit time,
+    # which is a conductance of (w h)^3/2 across the unit capacitor: the
+    # oscillator settles at 2 sqrt(1 - (w h)^3/(2 mu)).
+    damped = c.pss(2*np.pi, steps=steps, tstab=40*np.pi, oscillator=True)
+    assert 2*abs(damped.harmonics("v(x)")[1]) == pytest.approx(2*np.sqrt(1-(2*np.pi/steps)**3/(2*mu)), rel=2e-3)
 
 
 def test_periodic_conversion_transfer_and_folded_resistor_noise():
@@ -532,6 +774,73 @@ def test_harmonic_balance_cards_and_api_agree_on_a_charge_mixer():
     assert 2*abs(via_api) == pytest.approx(2*np.pi*.3*3*.1**2*.2/4,rel=1e-9)
     with pytest.raises(RuntimeError,match="not periodic"):
         c.hb(1.7,3)
+
+
+@pytest.mark.parametrize("spacing", [1e6, 1.])
+def test_two_tones_a_hertz_apart_keep_their_own_sources(spacing):
+    # i = a1 v + a3 v^3 into R with two tones of amplitude A: the line of
+    # each tone is R (a1 A + (9/4) a3 A^3) and the third-order products at
+    # 2 f1 - f2 and 2 f2 - f1 are (3/4) R a3 A^3, whatever the spacing.
+    f1, a1, a3, amp, load = 2.4e9, 10e-3, -5e-3, .1, 1e3
+    c = es.Circuit(f"V1 a 0 sin(0 {amp} {f1})\nV2 x a sin(0 {amp} {f1+spacing})\n"
+                   f"B1 0 y i={a1}*v(x)+{a3}*v(x)**3\nR1 y 0 {load}")
+    r = c.hb([f1, f1+spacing], [3, 3])
+    line = lambda m, n: 2*abs(r.coefficient("v(y)", m, n))
+    assert line(1, 0) == pytest.approx(load*abs(a1*amp+9/4*a3*amp**3), rel=1e-9, abs=0.)
+    assert line(0, 1) == pytest.approx(load*abs(a1*amp+9/4*a3*amp**3), rel=1e-9, abs=0.)
+    assert line(2, -1) == pytest.approx(.75*load*abs(a3)*amp**3, rel=1e-9, abs=0.)
+    assert line(-1, 2) == pytest.approx(.75*load*abs(a3)*amp**3, rel=1e-9, abs=0.)
+
+
+def test_a_source_between_two_close_tones_is_refused():
+    c = es.Circuit("V1 a 0 sin(0 .1 2400000001)\nR1 a 0 1k")
+    with pytest.raises(Exception, match="both HB tones"):
+        c.hb([2.4e9, 2.4e9+2.], [3, 3])
+
+
+@pytest.mark.parametrize("order", [63, 255])
+def test_harmonic_balance_of_a_chopper_into_a_capacitor(order):
+    # A source V chopped by a switch into R parallel C. While the switch is
+    # closed the output moves towards V R/(R + ron) with the time constant
+    # C (R || ron); while it is open it decays with R C. The two exponentials
+    # joined over the period give the mean. The balance takes 2 order + 1
+    # samples of a conductance that jumps, so it is right to about a sample
+    # of the duty cycle.
+    period, duty, volts, ron, load, cap = 1e-6, .35, 1., 1., 1e3, 2e-9
+    c = es.Circuit(f"""V1 in 0 {volts}
+Vg g 0 pulse(0 1 0 1n 1n {duty*period-1e-9} {period})
+S1 in out g 0 sw
+.model sw sw (ron={ron} roff=1e9 vt=.5 vh=0)
+R1 out 0 {load}
+C1 out 0 {cap}""")
+    top, fast, slow = volts*load/(load+ron), cap*load*ron/(load+ron), load*cap
+    a, b = np.exp(-duty*period/fast), np.exp(-(1-duty)*period/slow)
+    start = top*(1-a)*b/(1-a*b)
+    end = top+(start-top)*a
+    mean = (top*duty*period+(start-top)*fast*(1-a)+end*slow*(1-b))/period
+    r = c.hb([1/period], [order])
+    assert r.coefficient("v(out)", 0).real == pytest.approx(mean, rel=2/(2*order+1))
+
+
+def test_harmonic_balance_starts_from_a_transient_when_asked():
+    # A van der Pol oscillator with a current of 1 mA injected at its own
+    # frequency, w = 1 - mu^2/16 + 17 mu^4/3072 (Lindstedt). The circuit has
+    # two periodic states: the forced response about the unstable rest
+    # point, which a start from the operating point finds, and the locked
+    # oscillation, which a start from a transient finds. The fundamental of
+    # the free oscillation is 2 (1 + mu^2/128) (same series); the averaged
+    # amplitude equation mu a (a^2/4 - 1) = inj adds inj/(2 mu) in lock.
+    mu, inj = .2, 1e-3
+    w = 1-mu**2/16+17*mu**4/3072
+    net = f"C1 x 0 1\nL1 x 0 1\nB1 x 0 i={mu}*(v(x)**3/3-v(x))\nI1 0 x sin(0 {inj} {w/(2*np.pi)!r})"
+    rest = es.Circuit(net).hb([w/(2*np.pi)], [9])
+    assert 2*abs(rest.coefficient("v(x)", 1)) < 10*inj/mu
+    locked = es.Circuit(net).hb([w/(2*np.pi)], [9], tstab=400.)
+    assert 2*abs(locked.coefficient("v(x)", 1)) == pytest.approx(2*(1+mu**2/128)+inj/(2*mu), abs=1e-4)
+    card = es.Circuit(net+f"\n.hb {w/(2*np.pi)!r} 9 tstab=400").run()[0]
+    assert np.array_equal(card.coefficient("v(x)", 1), locked.coefficient("v(x)", 1))
+    with pytest.raises(Exception, match="one-tone"):
+        es.Circuit(net).hb([w/(2*np.pi), 1.], [3, 3], tstab=400.)
 
 
 @pytest.mark.skipif(not os.environ.get("IHP_PDK"),reason="set IHP_PDK for the PSP harmonic balance check")
@@ -785,6 +1094,55 @@ C1 out 0 50p
         during += (start-h*np.exp(1j*w*on))*np.exp(carrier*on)*integral(carrier-1/tau,track)
         after = end*np.exp(carrier*off)*integral(carrier,held)
         assert abs(result[f"v(out)@{k}"][0]*period/(during+after)-1) < 1e-4
+
+
+def test_conversion_gains_of_a_switching_mixer_do_not_depend_on_the_sidebands_requested():
+    # A switch that conducts for a fraction D of the period into a resistor
+    # multiplies the input by a rectangular wave: the gain to the sideband
+    # k is R/(R + ron) sin(pi k D)/(pi k), and D for k = 0.
+    period, edge, high, ron, load = 1e-6, 1e-9, 249e-9, 1., 1e3
+    duty = (high+edge)/period
+    c = es.Circuit(f"""V1 in 0 ac 1
+Vlo lo 0 pulse(0 1 100n {edge} {edge} {high} {period})
+S1 in out lo 0 sw
+.model sw sw (ron={ron} roff=1e12 vt=.5 vh=.1)
+R1 out 0 {load}
+.pss {period} steps=400""")
+    exact = lambda k: load/(load+ron)*(duty if k == 0 else abs(np.sin(np.pi*k*duty)/(np.pi*k)))
+    wide = c.pac("v1", "lin", 1, 130e3, 130e3, 9)
+    # (the projection onto a sideband sums over the 400 samples of the period:
+    # its error grows as (pi k/400)^2/6, 8e-4 at k = 9)
+    for k in range(-9, 10):
+        assert abs(wide[f"v(out)@{k}"][0]) == pytest.approx(exact(k), rel=1e-4 if abs(k) <= 3 else 1e-3, abs=1e-5)
+    for bands in (0, 1, 3):
+        narrow = c.pac("v1", "lin", 1, 130e3, 130e3, bands)
+        for k in range(-bands, bands+1):
+            assert narrow[f"v(out)@{k}"][0] == pytest.approx(wide[f"v(out)@{k}"][0], rel=1e-12, abs=0.)
+
+
+@pytest.mark.parametrize("bands", [0, 1, 12])
+def test_the_baseband_gain_of_a_track_and_hold_is_exact_for_any_sideband_count(bands):
+    # While the switch conducts the capacitor follows the input through
+    # ron C; while it is open the capacitor holds. For exp(j w t) at the
+    # input the output is exp(j w t) times a periodic envelope whose mean
+    # is the gain at the input frequency: the tracking and the holding
+    # segment are integrated in closed form.
+    period, edge, high, tau, w = 1e-6, 1e-9, 299e-9, 5e-9, 2*np.pi*90e3
+    on, off = 100e-9+.6*edge, 100e-9+edge+high+.6*edge
+    track = off-on
+    h = 1/(1+1j*w*tau)
+    decay = np.exp(-track/tau)
+    start = h*(np.exp(1j*w*off)-decay*np.exp(1j*w*on))/(np.exp(1j*w*period)-decay)
+    following = h*track+(start-h*np.exp(1j*w*on))*np.exp(-1j*w*on)*np.expm1((-1j*w-1/tau)*track)/(-1j*w-1/tau)
+    holding = start*np.exp(1j*w*period)*np.exp(-1j*w*off)*np.expm1(-1j*w*(period-track))/(-1j*w)
+    c = es.Circuit(f"""V1 in 0 ac 1
+Vclock clk 0 pulse(0 1 100n {edge} {edge} {high} {period})
+S1 in out clk 0 sw
+.model sw sw (ron=100 roff=1e15 vt=.5 vh=.1)
+C1 out 0 {tau/100}
+.pss {period} steps=1000""")
+    gain = c.pac("v1", "lin", 1, w/(2*np.pi), w/(2*np.pi), bands)["v(out)@0"][0]
+    assert gain == pytest.approx((following+holding)/period, rel=2e-4)
 
 
 def test_noise_draws_can_select_several_generators_and_separate_a_white_component():

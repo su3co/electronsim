@@ -311,11 +311,62 @@ defaults.
 
 ## Periodic steady state
 
-`.pss [period|auto] [osc] [steps=N] [tstab=T] [phase=node]` shoots a
-uniform BDF2 mesh. The two charge-history points at the start must equal
-the last two points. Each Newton update propagates their perturbations
-through the sparse step factors. Above 200 unknowns GMRES solves the
-boundary equations with one linearised sweep per matrix product.
+`.pss [period|auto] [osc] [steps=N] [tstab=T] [phase=node] [method=gear|trap]`
+finds the periodic state by shooting: Newton's method on the state at the
+start of the period, which one period of integration must return to
+(Aprille and Trick, Proc. IEEE 60, 1972). The period is integrated as a
+transient is: steps chosen by the local error within `reltol`, `vntol` and
+`trtol`, a step that does not converge taken again shorter, a time point on
+every corner of a source. `steps` is the number of evenly spaced output
+samples and the longest step is one output interval; the step control adds
+points where the waveform needs them (`meta["points"]` counts them all).
+Where it adds none, the orbit is a solution on equal steps: its error falls
+as the square of `steps`, and the mean of every capacitor current over the
+samples is zero to the rounding error, so mean supply currents balance. A
+large `trtol` keeps the equal steps whatever `reltol` asks, for an
+extrapolation from two values of `steps`.
+The sensitivity of the end state is carried along the same steps. Above 200
+unknowns GMRES solves the Newton equations with one linearised sweep per
+matrix product.
+
+The orbit is accepted when the Newton update of every unknown is within a
+thousandth of the tolerance of a transient step (`reltol` times the largest
+value of the unknown over the period, plus `vntol` or `abstol`), the usual
+ratio of shooting methods. Where rounding or the step control keeps the
+update from falling that far, it is accepted within the tolerance itself.
+In either case the end of the period meets its start within that
+tolerance. A Newton update is damped by halving; when no step along it
+brings the orbit nearer to closing, as when the update of one conduction
+mode points into another, the circuit runs on for one period, then two,
+then four, as a transient would, and Newton resumes from there. A
+free-running circuit runs from one rise of its phase node to the next,
+which measures its period on the way. After 50 updates or 256 such
+periods the analysis stops with the closure error. Switches with
+hysteresis end the period in the state they began it in.
+
+The period is integrated with the two-step backward differentiation
+formula (`method=gear`). Its history runs across the start of the period,
+where the orbit closes at both points of it, and across the corners of the
+sources; where the first step behind a corner misses the tolerance, the
+integration starts afresh there with a short backward-Euler step. The
+formula damps the ringing the trapezoidal rule leaves on a node
+that an ideal switch or diode has just released, which otherwise ends a
+period on either side of its true value. Its own damping acts on a
+resonator as a loss: with N steps a period a resonance loses (π/2)(2π/N)³
+of its amplitude each period, the loss of a quality factor of
+2 (N/2π)³ (135 000 at N = 256, 2100 at N = 64), and its frequency is low
+by (2π/N)²/3 (200 ppm at N = 256). `method=trap` integrates with the
+trapezoidal rule, which adds no loss and lowers the frequency by
+(2π/N)²/12 (50 ppm at N = 256). Use it for crystal and other high-Q
+oscillators, and refine `steps` for a frequency to parts per million.
+It rings on the switch node of a hard-switched converter. The choice is
+independent of `.options method`, which applies to `.tran`.
+
+A relaxation oscillator with a comparator that switches within one step is
+the hardest case for shooting, since each turn moves with the steps around
+it. The accuracy of its period follows `reltol` as in a transient. If the
+analysis stops with a closure error, change `reltol` (1e-4 or below) or
+keep equal steps with a large `trtol`.
 
 ```python
 from electronsim import Circuit
@@ -325,20 +376,27 @@ r = rc.pss(steps=512)
 print(r.period, 2*abs(r.harmonics("v(out)")[1]))
 ```
 
-The result gives one period including its endpoint. Time and Fourier phase are relative to the beginning of the orbit, recorded in seconds in `meta["start_time"]` for driven circuits. Fourier coefficients
+The result gives one period including its endpoint. A driven orbit starts on a whole number of periods: the first multiple of the period at or after `tstab` and the largest source delay, recorded in seconds in `meta["start_time"]`. Its time axis is therefore the time of the netlist less a whole number of periods, and a source edge at 0.3 periods appears at 0.3 periods of the orbit. With `tstab` the shooting starts from the end of a transient of that length, otherwise from the operating point. Fourier coefficients
 use the samples before that endpoint and the negative-exponent transform
 divided by the sample count. The peak amplitude of an interior positive
 bin is twice its magnitude. `meta["mismatch"]` is the maximum closure
 error scaled by the boundary signal magnitude with floors of 1 V and
-1 mA. Refine `steps` to check waveform accuracy independently of closure.
+1 mA. Refine `steps`, or tighten `reltol`, to check waveform accuracy
+independently of closure.
 For driven orbits, shooting includes intermediate source corners. When a switch crosses its control threshold, additional internal steps resolve the transition. The returned waveform and its FFT stay on the requested evenly spaced grid. A time-dependent formula
 requires an explicit drive period.
 
 For a free-running oscillator supply a period estimate or a startup duration, `oscillator=True`,
 and initial energy using `.ic` or an element's `ic=`. A startup transient
 locates rising crossings of the phase node (by default the external node
-with the largest swing). Newton updates the period together with the two
-boundary states. The default startup lasts twenty estimated periods.
+with the largest swing) through the middle of its swing, and the orbit
+starts on the last of them. Where the node jumps through the middle of
+its swing (faster than fifty swings per period, a relaxation oscillation),
+the orbit starts instead on the level, in tenths of the swing, that the
+node rises through most slowly: the end of a period that starts inside a
+jump moves across the whole jump for the smallest error of the period.
+Newton updates the period together with the start state. The default
+startup lasts twenty estimated periods.
 Delay lines, Touchstone blocks and bias-dependent Meyer gate capacitances
 require history beyond the terminal-charge formulation and raise an error. Set
 `capmod=1` on a level-1 MOS model to use its conserved terminal charges.
@@ -368,7 +426,7 @@ print(ckt.ptf("out", "lin", 1, 1.01e9, 1.01e9, 3, -1)["vrf"])
 print(ckt.pnoise("out", "vrf", "lin", 1, 1.01e9, 1.01e9, 3, -1)["onoise"])
 ```
 
-PAC and PTF solve the periodic envelope on every shooting-orbit sample. A cyclic second-order backward difference acts on the linearised charge. The carrier derivative is analytic. The sideband count selects the Fourier coefficients written out. For a switched orbit the derivative uses the internal step lengths and wraps both charge histories at the seam. Harmonic projection weights each internal sample by its time interval. Direct source controls are evaluated on their waveform, while other controls use crossings estimated from a preliminary orbit. Refine the requested step count to check internal controls and high images. PTF uses the transposed periodic system and reports gain for each independent source.
+PAC and PTF solve the periodic envelope on every shooting-orbit sample. A cyclic second-order backward difference acts on the linearised charge. The carrier derivative is analytic. The sideband count selects the Fourier coefficients written out and does not truncate the solution: a gain is the same with one sideband requested as with twenty. Where the orbit has internal steps (source corners, switch transitions, points the step control added) the derivative uses the internal step lengths and wraps both charge histories at the seam. Harmonic projection weights each internal sample by its time interval. Direct source controls are evaluated on their waveform, while other controls use crossings estimated from a preliminary orbit. Refine the requested step count to check internal controls and high images. PTF uses the transposed periodic system and reports gain for each independent source.
 
 With no sideband count, PNoise propagates the output sensitivity backwards through
 the shooting step factors. A complex boundary condition relates successive periods
@@ -642,7 +700,7 @@ Its normalization error was 9.4e-5 at 16,384 steps.
 
 ## Harmonic balance
 
-`.hb f1 order1 [f2 order2] [guard=N]` solves a driven circuit in the Fourier domain. Frequencies are in Hz. For each tone the result includes signed indices from minus to plus the given order. The frequency of a two-tone line is `k1*f1 + k2*f2`. The indices identify distinct mixing products even when their physical frequencies coincide. To obtain the physical spectrum of commensurate tones with the given initial phases, sum coefficients at coincident frequencies.
+`.hb f1 order1 [f2 order2] [guard=N] [tstab=T]` solves a driven circuit in the Fourier domain. Frequencies are in Hz. For each tone the result includes signed indices from minus to plus the given order. The frequency of a two-tone line is `k1*f1 + k2*f2`. The indices identify distinct mixing products even when their physical frequencies coincide. A source belongs to the tone it is a harmonic of: the tone it matches to rounding, or else the only one it is within 1e-9 of. Two tones may therefore be a hertz apart at gigahertz; a source that is within 1e-9 of both and equal to neither is refused. To obtain the physical spectrum of commensurate tones with the given initial phases, sum coefficients at coincident frequencies.
 
 ```python
 from electronsim import Circuit
@@ -655,6 +713,8 @@ r = mixer.hb([100e6, 110e6], [4, 4])
 print(2*abs(r.coefficient("v(out)", 2, -1)))  # peak volts at 90 MHz
 ```
 
-The unknowns are the harmonics of the MNA voltages and currents. The solver evaluates static currents, charges and their Jacobians on a uniform phase grid. FFTs give the residual `F[k] + j*2π*f[k]*Q[k]`. Newton uses matrix-free GMRES with a sparse factor of the mean conductance and charge Jacobians at each harmonic. A delay line uses its exact propagation phase and a Touchstone multiport uses its ordinary AC stamp at the signed harmonic frequency. Bias-dependent Meyer gate capacitances require a history-dependent charge law and raise an error. A two-tone time-dependent behavioural drive needs separate source phases, which can be supplied using independent sources at the two tones.
+The unknowns are the harmonics of the MNA voltages and currents. The solver evaluates static currents, charges and their Jacobians on a uniform phase grid. FFTs give the residual `F[k] + j*2π*f[k]*Q[k]`. Newton uses matrix-free GMRES with a sparse factor of the mean conductance and charge Jacobians at each harmonic. Where a conductance changes by orders of magnitude within the cycle (a switch into a reactance, an amplifier far into compression) the mean no longer represents the circuit and GMRES stalls; the Newton equations are then solved directly, for up to 12 000 real unknowns (grid points times MNA unknowns), at a cost that grows with the cube of that number. The balance is solved when the preconditioned residual is below 10⁻¹³, or, where rounding keeps it above that, when the Newton update of every unknown is within a thousandth of `reltol` times its swing plus `vntol` or `abstol`. A solution that is not finite is refused. A delay line uses its exact propagation phase and a Touchstone multiport uses its ordinary AC stamp at the signed harmonic frequency. Bias-dependent Meyer gate capacitances require a history-dependent charge law and raise an error. A two-tone time-dependent behavioural drive needs separate source phases, which can be supplied using independent sources at the two tones.
+
+Harmonic balance finds the periodic solution nearest its start, and starts from the operating point. A circuit that oscillates on its own and is locked to its drive (an injection-locked oscillator or divider) has two periodic solutions: the locked oscillation, and the forced response about the rest point with no oscillation, which is unstable. The start from the operating point finds the second. With `tstab=T` a one-tone analysis starts instead from the last period of a transient of that length (rounded up to whole periods, with steps of at most 1/256 of a period), and finds the state the circuit has settled in when `T` is long enough for the oscillation to build up and lock. Stability is not checked in either case; a transient shows it.
 
 Coefficients use the same Fourier convention as shooting. A single positive-frequency coefficient and its complex conjugate form a real sinusoid with peak amplitude twice the coefficient magnitude. `guard` adds solved orders along each axis beyond the requested output range. For example, `.hb 1k 25 guard=102` solves orders −127 through +127 and reports −25 through +25. Increase the internal order until the output lines of interest converge, especially with sharp diode current pulses. `meta["mismatch"]` measures the largest preconditioned residual coefficient scaled by 1 V or 1 mA. The example compares with a second-order-extrapolated shooting reference. Its single-mesh checks (`--direct`) reach relative complex errors of 8.37×10⁻⁷ through order 25 for the rectifier and 4.82×10⁻⁷ through order five for the amplifier. The direct rectifier benchmark shifts the voltage reference by 0.75 V to resolve its nanovolt lines. [Runnable comparisons](../../examples/harmonic_balance.py)
