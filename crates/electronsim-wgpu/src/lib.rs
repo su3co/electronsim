@@ -21,7 +21,7 @@
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use electronsim_core::batch::{Device, SmallSignal, check};
-use electronsim_core::kept::Kept;
+use electronsim_core::kept::{Kept, forked};
 use electronsim_core::sparse::{Lu, Pattern};
 use num_complex::Complex64;
 use std::sync::{Arc, Mutex};
@@ -52,6 +52,13 @@ impl Api {
         match self {
             Api::Vulkan => "vulkan",
             Api::Metal => "metal",
+        }
+    }
+    /// Its name in a message.
+    fn title(self) -> &'static str {
+        match self {
+            Api::Vulkan => "Vulkan",
+            Api::Metal => "Metal",
         }
     }
     /// The APIs this build can use on this platform.
@@ -124,19 +131,30 @@ static ADAPTERS: Kept<(Api, Vec<wgpu::Adapter>)> = Kept::new();
 /// instance each time, and NVIDIA's Vulkan driver for the GB10 (arm64,
 /// driver 580) stops reporting its GPU after about a dozen of them in one
 /// process: `vulkan:0` then named the next device, the software one.
-fn adapters(api: Api) -> Vec<wgpu::Adapter> {
+/// A process forked from one that has asked is refused (see [`forked`]).
+fn adapters(api: Api) -> Result<Vec<wgpu::Adapter>> {
     if !Api::available().contains(&api) {
-        return vec![];
+        return Ok(vec![]);
     }
-    once_per_api(&ADAPTERS, api, || {
+    if ADAPTERS.inherited() {
+        bail!(forked(api.title()));
+    }
+    Ok(once_per_api(&ADAPTERS, api, || {
         // (a platform without the API's loader has no adapters: not an error)
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = api.backends();
         desc.flags = wgpu::InstanceFlags::empty().with_env();
         let inst = wgpu::Instance::new(desc);
-        pollster::block_on(inst.enumerate_adapters(api.backends()))
-    })
+        let list = pollster::block_on(inst.enumerate_adapters(api.backends()));
+        let infos = list.iter().enumerate().map(|(i, a)| info_of(api, i, a)).collect();
+        LISTED.lock().unwrap_or_else(|e| e.into_inner()).push((api, infos));
+        list
+    }))
 }
+
+/// What the adapters asked for so far are: plain data, which a process
+/// forked from this one can still read.
+static LISTED: Mutex<Vec<(Api, Vec<DeviceInfo>)>> = Mutex::new(Vec::new());
 
 fn info_of(api: Api, index: usize, a: &wgpu::Adapter) -> DeviceInfo {
     let i = a.get_info();
@@ -163,7 +181,10 @@ fn info_of(api: Api, index: usize, a: &wgpu::Adapter) -> DeviceInfo {
 
 /// The devices of one API, in the order `vulkan:N` / `metal:N` count them.
 pub fn devices(api: Api) -> Vec<DeviceInfo> {
-    adapters(api).iter().enumerate().map(|(i, a)| info_of(api, i, a)).collect()
+    // (in a forked process an error, and the list is the one of its parent)
+    let _ = adapters(api);
+    let listed = LISTED.lock().unwrap_or_else(|e| e.into_inner());
+    listed.iter().find(|(a, _)| *a == api).map_or_else(Vec::new, |(_, infos)| infos.clone())
 }
 
 /// Every device of every API available here.
@@ -259,8 +280,8 @@ impl Gpu {
     /// batches on it: opening a device and building the kernel takes a
     /// fifth of a second, which a sequence of short sweeps would pay each
     /// time. The batches of a shared device run one after another. A
-    /// device that has reported an error is opened afresh, and so is one
-    /// that a forked process has inherited.
+    /// device that has reported an error is opened afresh. A process forked
+    /// from one that has used the API is refused.
     pub fn shared(api: Api, index: usize) -> Result<Arc<Gpu>> {
         SHARED.with(|shared| {
             shared.retain(|g| !g.is_spoiled());
@@ -274,15 +295,12 @@ impl Gpu {
     }
 
     fn open(api: Api, index: usize, timestamps: bool, arithmetic: Arithmetic) -> Result<Gpu> {
-        if api == Api::Metal && ADAPTERS.inherited() {
-            bail!("metal:{index}: Metal does not work in a process forked from one that has used it: start the process afresh (Python: multiprocessing.get_context(\"spawn\"))");
-        }
-        let list = adapters(api);
+        let list = devices(api);
         let found = list.len();
-        let Some(adapter) = list.into_iter().nth(index) else {
+        let Some(info) = list.into_iter().nth(index) else {
             bail!("{}:{index} was requested, but this machine has {found} {} device(s)", api.name(), api.name());
         };
-        let info = info_of(api, index, &adapter);
+        let adapter = adapters(api).with_context(|| info.id())?.swap_remove(index);
         let double = arithmetic == Arithmetic::Double;
         if double && !info.double {
             bail!("{}:{index} ({}) has no double precision in shaders, which these kernels need", api.name(), info.name);

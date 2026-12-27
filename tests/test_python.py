@@ -177,11 +177,12 @@ def test_frequency_sweeps_on_a_gpu():
 
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="this system does not fork")
 @pytest.mark.filterwarnings("ignore:This process.*multi-threaded:DeprecationWarning")
-def test_a_forked_process_does_not_use_its_parents_gpu():
-    """A process forked from one with an open GPU (what multiprocessing does
-    by default on Linux before Python 3.14) opens the GPU for itself, or is
-    told why it cannot (CUDA); the parent goes on. Two processes on one
-    Vulkan queue waited for each other for ever."""
+def test_a_forked_process_is_told_that_it_cannot_use_the_gpu():
+    """A process forked from one that has used a GPU (what multiprocessing
+    does by default on Linux before Python 3.14) has a copy of the driver's
+    memory without its threads: it waited in the driver for ever. It is
+    refused and told what to do, it can still list the devices, and the
+    parent goes on."""
     dev = os.environ.get("ELECTRONSIM_TEST_DEVICE")
     if not dev:
         pytest.skip("ELECTRONSIM_TEST_DEVICE names no GPU")
@@ -193,14 +194,17 @@ def test_a_forked_process_does_not_use_its_parents_gpu():
 
     def child(answers):
         try:
-            answers.put(max(largest_error() for _ in range(10)))
+            largest_error()
+            said = "it ran"
         except RuntimeError as e:
-            answers.put(str(e))
+            said = str(e)
+        answers.put((said, es.devices()))
 
     assert largest_error() < 1e-14
+    here = es.devices()
     fork = multiprocessing.get_context("fork")
     answers = fork.Queue()
-    children = [fork.Process(target=child, args=(answers,)) for _ in range(3)]
+    children = [fork.Process(target=child, args=(answers,), daemon=True) for _ in range(6)]
     for c in children:
         c.start()
     mine = max(largest_error() for _ in range(10))
@@ -208,8 +212,10 @@ def test_a_forked_process_does_not_use_its_parents_gpu():
     for c in children:
         c.join(30)
     assert mine < 1e-14
-    for g in got:
-        assert "forked" in g and "spawn" in g if isinstance(g, str) else g < 1e-14, g
+    for said, listed in got:
+        assert dev in said and "forked" in said and "spawn" in said, said
+        # (the CUDA driver does not list its devices to such a process)
+        assert [d for d in listed if not d.startswith("cuda:")] == [d for d in here if not d.startswith("cuda:")]
     assert largest_error() < 1e-14
 
 
