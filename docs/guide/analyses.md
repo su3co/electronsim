@@ -70,6 +70,13 @@ integrated over the band.
 `.tf v(out[,ref]) source`, `ckt.tf(output, source)`: the DC small-signal
 gain, the resistance seen by the source and the resistance at the output.
 
+The output can be a current, `.tf i(vsense) source`, `ckt.tf("i(vsense)",
+source)`: that through a voltage source (one of 0 V in series with a branch
+measures its current), an inductor or a controlled voltage source. The gain
+is then a transconductance or a current gain, and the output resistance is
+the one in series with that element, seen from it. (ngspice prints 1e20 for
+the output resistance here unless the output is the input source itself.)
+
 ## Poles and zeros
 
 `.pz v(out[,ref]) source`, `ckt.pz(output, source)`: the poles and zeros of

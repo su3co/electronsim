@@ -428,7 +428,10 @@ class Circuit:
         return SParameters(res.sweep, res.data.reshape(n, n, -1).transpose(2, 0, 1), z0s[0] if same else z0s)
 
     def tf(self, output, source, reference=None):
-        """DC small-signal gain, input resistance and output resistance."""
+        """DC small-signal gain, input resistance and output resistance.
+        `output` is a node (`"out"` or `"v(out)"`) or a current,
+        `"i(vsense)"`: that through a voltage source, an inductor or a
+        controlled voltage source."""
         return self._run({"type": "tf", "output": output, "reference": reference, "input": source})
 
     def pz(self, output, source, reference=None):

@@ -1217,20 +1217,46 @@ impl Engine {
     /// DC small-signal transfer function from a source to an output, with
     /// the input and output resistances.
     pub fn tf(&mut self, out: usize, reference: usize, input: &str) -> Result<TfResult> {
+        let output: Vec<(usize, f64)> = [(out, 1.0), (reference, -1.0)].into_iter().filter(|(n, _)| *n > 0).map(|(n, sign)| (n - 1, sign)).collect();
+        let (gain, input_resistance, output_resistance) = self.dc_transfer(&output, input)?;
+        Ok(TfResult { gain, input_resistance, output_resistance })
+    }
+
+    /// The same with the current through an element for the output (`.tf
+    /// i(name) source`): a voltage source or another element whose current
+    /// is an unknown of the circuit (an inductor, a controlled voltage
+    /// source). The output resistance is the one in series with that
+    /// element, seen from it.
+    pub fn tf_current(&mut self, branch: &str, input: &str) -> Result<TfResult> {
+        let row = self.unknown(&format!("i({branch})")).ok_or_else(|| match self.ckt.find_device(branch) {
+            Some(_) => anyhow!("tf: the current through {branch} is not an unknown of the circuit; the output i(name) is the current of a voltage source (one of 0 V in series measures a current), an inductor or a controlled voltage source"),
+            None => anyhow!("tf: no element named {branch:?} for the output i({branch})"),
+        })?;
+        let (gain, input_resistance, conductance) = self.dc_transfer(&[(row, 1.0)], input)?;
+        // the current counts from the first node through the element to the second: a voltage in series drives it backwards
+        let output_resistance = if conductance != 0.0 { -1.0 / conductance } else { f64::INFINITY };
+        Ok(TfResult { gain, input_resistance, output_resistance })
+    }
+
+    /// At the operating point: what a unit of the source `input` gives in
+    /// the combination `output` of the unknowns, the resistance the source
+    /// sees, and what a unit in the equations of `output` gives there with
+    /// the source at zero.
+    fn dc_transfer(&mut self, output: &[(usize, f64)], input: &str) -> Result<(f64, f64, f64)> {
         let op = self.op()?;
         let di = self.ckt.find_device(input).ok_or_else(|| anyhow!("tf: no source named {input:?}"))?;
         let mut solver = self.complex_solver();
         let _ = self.load_ac(&op.x, 0.0, &mut solver);
         solver.factor()?;
         let zero = Complex64::new(0.0, 0.0);
-        let vout = |x: &[Complex64]| (if out > 0 { x[out - 1] } else { zero } - if reference > 0 { x[reference - 1] } else { zero }).re;
+        let read = |x: &[Complex64]| output.iter().map(|(i, sign)| sign * x[*i].re).sum::<f64>();
         let mut rhs = vec![zero; self.n];
         let (gain, rin) = match &self.ckt.devices[di].kind {
             Kind::Vsource { .. } => {
                 let br = self.unknown(&format!("i({})", self.ckt.devices[di].name)).unwrap();
                 rhs[br] += 1.0;
                 solver.solve(&mut rhs);
-                (vout(&rhs), if rhs[br].re != 0.0 { -1.0 / rhs[br].re } else { f64::INFINITY })
+                (read(&rhs), if rhs[br].re != 0.0 { -1.0 / rhs[br].re } else { f64::INFINITY })
             }
             Kind::Isource { p, n, .. } => {
                 if *p > 0 {
@@ -1241,20 +1267,17 @@ impl Engine {
                 }
                 solver.solve(&mut rhs);
                 let vin = (if *n > 0 { rhs[*n - 1] } else { zero } - if *p > 0 { rhs[*p - 1] } else { zero }).re;
-                (vout(&rhs), vin)
+                (read(&rhs), vin)
             }
             _ => bail!("tf: {input} is not an independent source"),
         };
-        // output resistance: a unit current into the output with the input source at zero
+        // the output resistance: a unit current into the output (a unit voltage in the branch) with the source at zero
         let mut rhs = vec![zero; self.n];
-        if out > 0 {
-            rhs[out - 1] += 1.0;
-        }
-        if reference > 0 {
-            rhs[reference - 1] -= 1.0;
+        for (i, sign) in output {
+            rhs[*i] += *sign;
         }
         solver.solve(&mut rhs);
-        Ok(TfResult { gain, input_resistance: rin, output_resistance: vout(&rhs) })
+        Ok((gain, rin, read(&rhs)))
     }
 
     /// Run the analyses the netlist asks for.
@@ -1293,6 +1316,7 @@ impl Engine {
                 Analysis::Tran { tstep, tstop, tstart, tmax, uic } => Outcome::Tran(self.tran(tstep, tstop, tstart, tmax, uic)?),
                 Analysis::Noise { out: o, reference, input, kind, points, fstart, fstop } => Outcome::Noise(self.noise(o, reference, &input, kind, points, fstart, fstop)?),
                 Analysis::Tf { out: o, reference, input } => Outcome::Tf(self.tf(o, reference, &input)?),
+                Analysis::TfCurrent { branch, input } => Outcome::Tf(self.tf_current(&branch, &input)?),
                 Analysis::Sp { kind, points, fstart, fstop } => Outcome::Sp(self.sp(kind, points, fstart, fstop)?),
                 Analysis::Pz { out: o, reference, input } => Outcome::Pz(self.pz(o, reference, &input)?),
             });
@@ -1437,6 +1461,35 @@ mod tests {
         assert!((v(&e, &op.x, "i(v1)") + 2.5e-3).abs() < 1e-15);
         let tf = e.tf(e.ckt.find_node("out").unwrap(), 0, "v1").unwrap();
         assert!((tf.gain - 0.25).abs() < 1e-12 && (tf.input_resistance - 4e3).abs() < 1e-9 && (tf.output_resistance - 750.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn transfer_function_to_a_current() {
+        // R1 = 1k from the source to b, R2 = 3k to ground, R3 = 2k into the 0 V source that measures the current
+        let net = "sense\nV1 a 0 5\nR1 a b 1k\nR2 b 0 3k\nR3 b c 2k\nVout c 0 0\nI1 0 c 0\nL1 a l 1u\nRl l 0 1k\n";
+        let near = |x: f64, y: f64| (x - y).abs() <= 1e-9 * y.abs();
+        let mut e = engine(net);
+        // gain: 1 / (R1 + R2 || R3) * R2 / (R2 + R3); at the output, in series with the source: R3 + R1 || R2
+        let parallel = |a: f64, b: f64| a * b / (a + b);
+        let r = e.tf_current("vout", "v1").unwrap();
+        assert!(near(r.gain, 0.6 / (1e3 + parallel(3e3, 2e3))) && near(r.input_resistance, parallel(1e3, 1e3 + parallel(3e3, 2e3))), "{r:?}");
+        assert!(near(r.output_resistance, 2e3 + parallel(1e3, 3e3)), "{r:?}");
+        // the source itself for the output: its current is -1/R of its voltage, and both resistances are the one it sees
+        let r = e.tf_current("vout", "vout").unwrap();
+        assert!(near(r.gain, -1.0 / 2750.0) && near(r.input_resistance, 2750.0) && near(r.output_resistance, 2750.0), "{r:?}");
+        // a current gain; an inductor also has its current among the unknowns
+        assert!(near(e.tf_current("vout", "i1").unwrap().gain, 1.0) && near(e.tf_current("l1", "v1").unwrap().gain, 1e-3));
+        assert!(e.tf_current("r1", "v1").unwrap_err().to_string().contains("the current through r1 is not an unknown of the circuit"));
+        // from the netlist, on a bipolar stage. ngspice 45.2 (`tf i(vs) vb` in a .control block, reltol 1e-9, abstol 1e-15):
+        // transfer_function = 3.445365e-04, vb#input_impedance = 3.152424e+05. (Its k/q is that of CODATA 2014, 3.4e-7 below
+        // this one, which at 0.65 V / (kT/q) = 25 is 9e-6 of a junction current.)
+        let stage = "stage\n.model qn npn is=1e-16 bf=100 vaf=50\nVB vb 0 0.65\nQ1 col vb 0 qn\nVC vcc 0 5\nRC vcc x 1k\nVS x col 0\n.options reltol=1e-9 abstol=1e-15\n.tf I(VS) VB\n";
+        let Outcome::Tf(r) = engine(stage).run_all().unwrap().remove(0) else { panic!() };
+        assert!((r.gain - 3.445365e-4).abs() < 2e-5 * 3.445e-4 && (r.input_resistance - 3.152424e5).abs() < 2e-5 * 3.15e5, "{r:?}");
+        for (line, what) in [(".tf i(vx) vb", "element \"vx\" does not exist"), (".tf i(vs)", "the input source is missing"), (".tf col vb", ".tf takes v(out[,ref]) or i(element), and a source")] {
+            let text = stage.replace(".tf I(VS) VB", line);
+            assert!(format!("{:#}", parse(&text).err().unwrap()).contains(what), "{line}");
+        }
     }
 
     #[test]

@@ -29,6 +29,11 @@ def test_op_dc_ac_tran():
     assert tr["v(out)"][-1] == pytest.approx(1 - np.exp(-3e-6 / 0.5e-6), abs=2e-3)
     tf = ckt.tf("v(out)", "v1")
     assert (tf["gain"], tf["output_resistance"]) == (pytest.approx(0.5), pytest.approx(500.0))
+    # a current for the output: 1 V across 1k with the output held at 0 V
+    sense = es.Circuit("V1 a 0 1\nR1 a b 1k\nVout b 0 0\n").tf("I(Vout)", "v1")
+    assert (sense["gain"], sense["output_resistance"]) == (pytest.approx(1e-3), pytest.approx(1e3))
+    with pytest.raises(RuntimeError, match="no reference node"):
+        ckt.tf("i(v1)", "v1", reference="out")
     with pytest.raises(KeyError, match="no signal"):
         ckt.op()["v(nope)"]
     with pytest.raises(RuntimeError, match="not defined"):

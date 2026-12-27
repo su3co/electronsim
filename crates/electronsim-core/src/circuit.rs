@@ -576,6 +576,9 @@ pub enum Analysis {
     Tran { tstep: f64, tstop: f64, tstart: f64, tmax: Option<f64>, uic: bool },
     Noise { out: Node, reference: Node, input: String, kind: SweepKind, points: usize, fstart: f64, fstop: f64 },
     Tf { out: Node, reference: Node, input: String },
+    /// `.tf` with a current for its output: that through the element `branch`,
+    /// a voltage source or another element whose current is an unknown.
+    TfCurrent { branch: String, input: String },
     /// S-parameters between the RF ports of the circuit (`.sp`).
     Sp { kind: SweepKind, points: usize, fstart: f64, fstop: f64 },
     /// Poles and zeros of the transfer function from a source to an output (`.pz`).

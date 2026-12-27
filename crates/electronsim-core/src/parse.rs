@@ -1815,9 +1815,20 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             let (out, reference) = (ctx.circuit.find_node(&o).ok_or_else(|| anyhow!("{line}: node {o:?} does not exist"))?, ctx.circuit.find_node(&r).ok_or_else(|| anyhow!("{line}: node {r:?} does not exist"))?);
             ctx.circuit.analyses.push(Analysis::Noise { out, reference, input: t[0].clone(), kind: sweep_kind(&t[1])?, points: value(&t[2], scope)? as usize, fstart: value(&t[3], scope)?, fstop: value(&t[4], scope)? });
         }
+        ".tf" if line[3..].trim_start().starts_with("i(") => {
+            // the current of an element: `.tf i(vsense) source`
+            let body = line[3..].trim_start();
+            let end = body.find(')').ok_or_else(|| anyhow!("{line}: unbalanced parenthesis"))?;
+            let branch = body[2..end].trim().to_string();
+            if ctx.circuit.find_device(&branch).is_none() {
+                bail!("{line}: element {branch:?} does not exist");
+            }
+            let input = tokens(&body[end + 1..]).first().cloned().ok_or_else(|| anyhow!("{line}: the input source is missing"))?;
+            ctx.circuit.analyses.push(Analysis::TfCurrent { branch, input });
+        }
         ".tf" => {
             let refs = voltage_refs(line);
-            let (o, r) = refs.first().cloned().ok_or_else(|| anyhow!("{line}: .tf takes v(out[,ref]) source"))?;
+            let (o, r) = refs.first().cloned().ok_or_else(|| anyhow!("{line}: .tf takes v(out[,ref]) or i(element), and a source"))?;
             let after = &line[line.find(')').unwrap() + 1..];
             let t = tokens(after);
             let (out, reference) = (ctx.circuit.find_node(&o).ok_or_else(|| anyhow!("{line}: node {o:?} does not exist"))?, ctx.circuit.find_node(&r).ok_or_else(|| anyhow!("{line}: node {r:?} does not exist"))?);

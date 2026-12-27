@@ -147,6 +147,13 @@ impl Request {
                 Some(r) => node_of(e, r)?,
                 None => 0,
             }, input: input.to_ascii_lowercase(), kind: kind_of(sweep)?, points: *points, fstart: *fstart, fstop: *fstop },
+            // the output of a transfer function is a voltage, or the current of an element: `i(name)`
+            Request::Tf { output, reference, input } if output.trim().to_ascii_lowercase().starts_with("i(") => {
+                if reference.is_some() {
+                    bail!("tf: the output {output:?} is a current, which has no reference node");
+                }
+                Analysis::TfCurrent { branch: output.trim()[2..].trim_end_matches(')').trim().to_ascii_lowercase(), input: input.to_ascii_lowercase() }
+            }
             Request::Tf { output, reference, input } => Analysis::Tf { out: node_of(e, output)?, reference: match reference {
                 Some(r) => node_of(e, r)?,
                 None => 0,
