@@ -252,11 +252,12 @@ transform. The solver checks that law at the lower, geometric-mean and upper
 frequencies and evaluates other spectra by direct summation. A folded flicker
 singularity at zero frequency requires a physical low-frequency cutoff.
 
-PAC, PTF and Fourier PNoise transform the conductance and charge derivatives.
+Fourier PNoise transforms the conductance and charge derivatives.
 The charge derivative multiplies each harmonic row by its output angular
 frequency. Supplying a sideband count selects Fourier PNoise for compatibility.
-In Python, use `method="time", output_band=k` for time-domain frequency
-conversion. Refine the orbit mesh and, for Fourier noise, the sideband count.
+In Python, pass `method="time", output_band=k` to `pnoise` for output noise at
+the selected mixing product using the time-domain adjoint. Refine the orbit
+mesh and, for Fourier noise, the sideband count.
 
 In the 1 GHz four-transistor mixer, the time-domain PSP noise figure is
 10.248 dB at 300 K. The four induced gate sources together contribute
