@@ -32,6 +32,15 @@ frequencies as one batch on a GPU with double precision
 (`electronsim.devices()` lists them); the answers are the same, and on a
 CPU with many cores the CPU is the faster ([features](../features.md)).
 
+The frequencies are those of ngspice, so that the two can be compared point
+by point. `dec`: as many steps as whole `points` per decade fit between the
+two ends, spread evenly, so that the last point is `fstop`
+(`.ac dec 10 10k 5g` has 57 points with a ratio of 500000^(1/56) = 1.2641
+between them; over whole decades the ratio is 10^(1/points)). `oct`: steps
+of 2^(1/points) from `fstart`, up to the last one that is not above `fstop`
+(`.ac oct 3 1k 10k` ends at 8 kHz). `lin`: `points` frequencies from
+`fstart` to `fstop`.
+
 ## Transient
 
 `.tran tstep tstop [tstart [tmax]] [uic]`, `ckt.tran(tstep, tstop, ...)`.
@@ -63,7 +72,10 @@ resistors and series resistances, shot noise of junction currents, flicker
 noise (`kf`, `af`), channel noise of MOSFETs. Signals: `onoise` (output
 density, V^2/Hz), `inoise` (referred to the input source), `gain2`, and
 `onoise(device:kind)` for each source; `res.meta` holds the densities
-integrated over the band.
+integrated over the band. The frequencies of this sweep, and of `.sp`, are
+steps of exactly 10^(1/points) (2^(1/points)) from `fstart`, with `fstop` as
+the last point, so that the band is covered whole; ngspice takes the same
+steps and leaves out the point at `fstop` when it is not one of them.
 
 ## Transfer function
 

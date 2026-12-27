@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The frequencies of a logarithmic `.ac` sweep are those of ngspice 45.2, so that results line up point for point. Per decade, the steps are spread evenly so that the last one is the stop frequency: `.ac dec 10 10k 5g` has 57 points with a ratio of 1.2641 (before: 58 points with a ratio of 10^(1/10) = 1.2589 and the stop frequency added as a closer last point). Per octave, the sweep ends on the last step that is not above the stop frequency: `.ac oct 100 250k 10meg` has 533 points and ends at 9.9866 MHz (before: 534, the last at 10 MHz). A sweep over whole decades or octaves is not changed, nor are the values at a given frequency; the sweeps of `.noise` and `.sp` are not changed.
+
 - The lines of a netlist stand in any order: `.ic`, `.nodeset`, `.noise`, `.tf` and `.pz` may be written before the elements whose nodes they name. Before, such a line was refused with "node does not exist".
 
 - `.options scale=` is applied: it is the unit of `w`, `l`, `pd`, `ps` (and, squared, of `ad`, `as`) of a MOSFET and of `w`, `l` of a capacitor given by its geometry, as in HSPICE and ngspice. Before, the option gave a warning and the dimensions were read in metres. A warning about an option that is not used names its line.
