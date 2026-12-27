@@ -1,3 +1,6 @@
+import importlib.util
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -122,3 +125,48 @@ def test_a_swept_step_lags_by_the_time_constant_and_noise_becomes_an_angle():
     assert falling["lag"] == pytest.approx(slow["lag"], rel=1e-6)
     with pytest.raises(ValueError):
         tp.crossing(angle, power*0, 1*deg, 100., 10e-3, 50e-9, 100.)
+
+
+def _example(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).parents[1]/"examples"/f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_published_bridge_measured_as_its_authors_did():
+    e = _example("thermopile_bridge")
+    out = e.measure(decay=False, step=(30e-6, 3.2e-6))
+    m = e.MEASURED
+    # 22 lines of 300 µm by 3 µm², half of each material: 38.5 kΩ, and what the contacts add
+    assert out["resistance"] == pytest.approx(11*300e-6/3e-12*(2.2e-5+1.3e-5), rel=.03) and out["resistance"] == pytest.approx(m["resistance"], rel=.03)
+    # the balance of Joule and Peltier heat reads more than the 289 µV/K of the films, as the paper's 300 does
+    assert 296e-6 < out["seebeck"] < 308e-6
+    assert out["electrical"] == pytest.approx(m["electrical"], rel=.02)
+    assert m["noise"][0]*.96 < out["noise"] < m["noise"][1]
+    # light heats the middle, a current the lines: the two responsivities are not the same
+    assert .84 < out["absorbed"]/out["electrical"] < .92
+
+
+def test_the_horizon_sensor_example():
+    e = _example("horizon_sensor")
+    f = e.detector(False).figures(absorptance=e.ABSORPTANCE, frequencies=())
+    assert np.isnan(f.time_constant) and f.frequencies.size == 0
+    # eighty couples of 255 µV/K over the conductance would give the voltage if the junctions were as warm as the plate; with the bare strip before them about half is left
+    whole = e.ABSORPTANCE*80*255e-6/f.conductance
+    assert .4*whole < f.responsivity < .6*whole
+    # under a plate that covers them they are
+    g = e.detector(False, over=True).figures(absorptance=e.ABSORPTANCE, frequencies=())
+    assert .85*e.ABSORPTANCE*80*255e-6/g.conductance < g.responsivity < e.ABSORPTANCE*80*255e-6/g.conductance and g.nep < f.nep
+    # far inside the disc the limb channel sees the Earth, far outside nothing
+    horizon = np.arcsin(e.EARTH/(e.EARTH+e.ALTITUDE))
+    level, solid = e.seen(horizon+np.radians([-20., 20.]), "summer")
+    assert level[0] == pytest.approx(5.91, rel=.02) and level[1] < 1e-3
+    assert solid == pytest.approx(2*np.pi*(np.radians(9.8)/2.35482)**2, rel=1e-4)
+    a = e.angles(f, 3.4e-8)
+    assert a["season"]["summer"] < 0 < a["season"]["winter"] and .02 < np.degrees(a["season"]["winter"]) < .08
+    assert .005 < np.degrees(a["noise_angle"]) < .03
+    # the chopper leaves little more than the noise of the source
+    chopped, plain = e.readout(67e3)
+    source = np.sqrt(4*te.BOLTZMANN*300*67e3)
+    assert source < chopped < 1.05*source and plain > 5*source

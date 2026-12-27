@@ -161,3 +161,60 @@ def test_inputs_that_make_no_sense_are_refused():
     with pytest.raises(RuntimeError, match="singular"):
         floating.solve()
     assert np.allclose(te.lines([0., 1., 2.5], .4), [0., 1/3, 2/3, 1., 1.375, 1.75, 2.125, 2.5])
+
+
+# Seebeck coefficient of bulk silicon at 300 K in µV/K against net dopants per cm³, measured by Geballe and Hull (1955) as replotted by later papers
+MEASURED_N = {1.72e14: 1601, 2.78e14: 1551, 2.09e15: 1320, 2.02e16: 1205, 1.00e17: 1114, 1.25e17: 1031, 2.16e18: 726, 2.70e19: 297}
+MEASURED_P = {1.9e14: 1593, 2.3e15: 1270, 4.9e15: 1130, 1.0e18: 984, 1.5e19: 483}
+
+
+def test_silicon_follows_the_measured_seebeck_coefficient_and_resistivity():
+    for density, s in MEASURED_N.items():
+        assert te.silicon(donors=density).at(300.)["seebeck"]*1e6 == pytest.approx(-s, rel=.08)
+    for density, s in MEASURED_P.items():       # five crystals that scatter by more than the form can follow
+        assert te.silicon(acceptors=density).at(300.)["seebeck"]*1e6 == pytest.approx(s, rel=.20)
+    # on cooling the lightly doped crystal gains, as measured: 2069 µV/K at 194 K, 1646 at 259 K
+    cold = te.silicon(donors=2.8e14, temperature=[194.3, 259.3, 300.])
+    assert cold.at(194.3)["seebeck"]*1e6 == pytest.approx(-2069, rel=.04)
+    assert cold.at(259.3)["seebeck"]*1e6 == pytest.approx(-1646, rel=.04)
+    # not used for the fit: 6e19 donors at 300 and 400 K, 247 and 281 µV/K, which the form misses by about an eighth
+    hot = te.silicon(donors=6e19, temperature=[300., 400.])
+    assert -hot.at(300.)["seebeck"]*1e6 == pytest.approx(247, rel=.15) and -hot.at(400.)["seebeck"]*1e6 == pytest.approx(281, rel=.15)
+    # the standard resistivity at 1e16 dopants per cm³, in Ω cm, and its rise with temperature
+    assert 100*te.silicon_resistivity(1e16, "n") == pytest.approx(.537, abs=2e-3) and 100*te.silicon_resistivity(1e16, "p") == pytest.approx(1.485, abs=5e-3)
+    m = te.silicon(donors=1e16)
+    assert 1/m.at(300.)["electrical"] == pytest.approx(te.silicon_resistivity(1e16, "n"), rel=1e-9)
+    assert m.at(400.)["electrical"] < .7*m.at(300.)["electrical"]
+    # 20.05 J/(mol K), 28.0855 g/mol and 2.33 g/cm³
+    assert m.at(300.)["capacity"] == pytest.approx(20.05/28.0855*2.33e6, rel=1e-12)
+
+
+def test_silicon_without_drag_is_the_diffusive_term_alone():
+    bare, full = te.silicon(donors=9e18, drag=False), te.silicon(donors=9e18)
+    added = te.phonon_drag(9e18, 300., "n")
+    assert full.at(300.)["seebeck"] == pytest.approx(bare.at(300.)["seebeck"]-added, rel=1e-9) and 100e-6 < added < 250e-6
+    # a couple of thin films, 6e18 acceptors and 9e18 donors, measured at 570 and 590 µV/K, where the drag is lost
+    pair = te.silicon(acceptors=6e18, drag=False).at(300.)["seebeck"]-bare.at(300.)["seebeck"]
+    assert pair*1e6 == pytest.approx(580, rel=.05)
+    # hot and lightly doped, the holes take part and pull the coefficient towards zero
+    light = te.silicon(donors=1e14, temperature=[300., 500.])
+    assert light.at(500.)["seebeck"] > .6*light.at(300.)["seebeck"]
+
+
+def test_film_materials():
+    n, p = te.polysilicon("n"), te.polysilicon("p")
+    assert n == te.polysilicon("n") and n != p
+    assert n.at(300.)["seebeck"] == pytest.approx(-118e-6) and p.at(300.)["seebeck"] == pytest.approx(137e-6)
+    assert 1/n.at(300.)["electrical"] == pytest.approx(9.6e-6) and 1/n.at(350.)["electrical"] == pytest.approx(9.6e-6*(1-.0022*50))
+    assert p.at(330.)["seebeck"]/p.at(300.)["seebeck"] == pytest.approx(1.1)
+    # a measured curve is used as given
+    own = te.polysilicon("p", [280., 320.], seebeck=[100e-6, 120e-6])
+    assert own.at(300.)["seebeck"] == pytest.approx(110e-6) and 1/own.at(320.)["electrical"] == pytest.approx(15.9e-6*(1-.0017*20))
+    al = te.aluminium()
+    assert 1/al.at(300.)["electrical"] == pytest.approx(3e-8) and al.at(300.)["capacity"] == pytest.approx(24.247/26.9815386*2.699e6)
+    assert te.oxide().electrical is None and te.nitride().seebeck is None
+    assert te.nitrogen(300.) == pytest.approx(.025969) and te.nitrogen([250., 325.])[1] > te.nitrogen(250.)
+    for wrong in (lambda: te.silicon(), lambda: te.silicon(donors=1e16, acceptors=1e16), lambda: te.silicon(donors=1e16, temperature=[50., 300.]), lambda: te.polysilicon("q"),
+                  lambda: te.polysilicon("n", seebeck=1e-4), lambda: te.silicon_resistivity(1e21, "n"), lambda: te.nitrogen(100.), lambda: te.aluminium([300., 290.])):
+        with pytest.raises(ValueError):
+            wrong()

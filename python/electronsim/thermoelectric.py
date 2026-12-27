@@ -57,6 +57,11 @@ class Material:
         return v
 
     def __post_init__(self):
+        # plain tuples, so that two materials of the same values compare equal
+        for name in ("conductivity", "capacity", "electrical", "seebeck", "temperature"):
+            v = getattr(self, name)
+            if v is not None and np.ndim(v) > 0:
+                object.__setattr__(self, name, tuple(float(x) for x in np.asarray(v, dtype=float).ravel()))
         t = np.atleast_1d(np.asarray(self.temperature, dtype=float))
         if t.ndim != 1 or np.any(np.diff(t) <= 0) or np.any(t <= 0) or not np.all(np.isfinite(t)):
             raise ValueError(f"{self.name}: temperatures must be positive and increasing")
@@ -325,3 +330,157 @@ class Solution:
         taken = np.zeros(held.shape)
         taken[held] = self._fixed_heat
         return float(taken.sum() if box is None else taken[self.sheet.nodes(box)].sum())
+
+
+# Materials. The guide page on thermopiles names the measurement behind every number here.
+
+_Q = 1.602176634e-19
+_TABLE = np.arange(200., 451., 10.)
+# heat capacity of the crystal in J/(mol K) against K (thermochemical tables), molar mass in g/mol, density in g/m³
+_CP = dict(silicon=((100., 200., 250., 298.15, 300., 350., 400., 450., 500.), (7.268, 15.636, 18.221, 20.000, 20.050, 21.276, 22.142, 22.803, 23.330), 28.0855, 2.330e6),
+           aluminium=((100., 200., 250., 298.15, 300., 350., 400., 450., 500.), (12.997, 21.338, 23.084, 24.209, 24.247, 25.113, 25.784, 26.335, 26.842), 26.9815386, 2.699e6))
+# what the diffusive term leaves of the Seebeck coefficient of bulk silicon: V/K at 300 K and low doping, the power of 300/T, V/K left at high doping
+_REST = dict(n=(320e-6, 2.4, 60e-6), p=(285e-6, 3.1, 75e-6))
+_REST_DENSITY = (6.4e18, 1.2, 3.2)
+
+
+def _temperatures(temperature, low=100., high=500.):
+    t = _TABLE if temperature is None else np.atleast_1d(np.asarray(temperature, dtype=float))
+    if t.ndim != 1 or np.any(np.diff(t) <= 0) or t[0] < low or t[-1] > high:
+        raise ValueError(f"temperatures must increase and lie between {low:g} and {high:g} K, where the material tables hold")
+    return t
+
+
+def _capacity(of, t):
+    kelvin, cp, mass, density = _CP[of]
+    return np.interp(t, kelvin, cp)*density/mass
+
+
+def _carrier(carrier):
+    if carrier not in ("n", "p"):
+        raise ValueError("the carrier is 'n' or 'p'")
+    return carrier
+
+
+def silicon_resistivity(density, carrier):
+    """The resistivity in Ω m of silicon at 300 K doped with `density` (cm⁻³) of phosphorus
+    ('n') or boron ('p'): the standard fits to measurements, 1e12 to 4e20 cm⁻³ for phosphorus
+    and 1e14 to 1e20 cm⁻³ for boron."""
+    n = np.asarray(density, dtype=float)
+    if np.any(n < 1e12) or np.any(n > 4e20):
+        raise ValueError("the resistivity fits hold from 1e12 to 4e20 dopants per cm³")
+    if _carrier(carrier) == "n":
+        x = np.log10(n/1e16)
+        product = 10**((-3.0652+2.1853*x-0.61080*x**2+0.056189*x**3)/(1-0.67642*x+0.19542*x**2-0.018100*x**3))
+    else:
+        product = 0.00215+(0.02053-0.00215)/(1+(n/4.09e18)**-0.727)
+    return product/(1.602e-19*n)/100.
+
+
+def phonon_drag(density, temperature, carrier):
+    """What the diffusive term leaves of the Seebeck coefficient of bulk single-crystal silicon,
+    as a magnitude in V/K: the drag of the phonons on the carriers (strong in lightly doped
+    silicon, growing fast on cooling) and, at high doping, a constant remainder. An empirical
+    form fitted to measurements on bulk crystals with `density` dopants per cm³ between 1e14
+    and 1e20 and from 135 to 450 K; it does not hold in films thinner than the path of the
+    phonons, where the drag is lost."""
+    a, power, stays = _REST[_carrier(carrier)]
+    n0, b, q = _REST_DENSITY
+    t = np.asarray(temperature, dtype=float)/300.
+    return a*t**-power/(1+(np.asarray(density, dtype=float)/(n0*t**q))**b)+stays
+
+
+def silicon(donors=0., acceptors=0., temperature=None, scattering=-0.5, drag=True, resistivity=None, conductivity=None, name=None):
+    """Single-crystal silicon with `donors` and `acceptors` per cm³, as a material over
+    `temperature` (K; 200 to 450 K in steps of 10 without one).
+
+    The Seebeck coefficient has a computed and an empirical part. Computed: the Fermi level
+    from charge neutrality with the device solver's bands and incomplete ionisation, and from
+    it the diffusive thermopower of each band for a relaxation time that goes as the carrier
+    energy to the power `scattering` (-1/2: acoustic phonons; 3/2: ionised impurities), the
+    two bands weighted by their conductivities. Empirical: `phonon_drag`, added with `drag`
+    (the default; leave it out for thin films and for polycrystalline silicon).
+
+    The resistivity at 300 K is `resistivity` (Ω m) or, with one kind of dopant, the standard
+    relation `silicon_resistivity`; its change with temperature is that of the solver's
+    mobility model. The thermal conductivity is the solver's value for the pure crystal unless
+    `conductivity` (W/(m K), a number or one per temperature) gives that of the doped or thin
+    material, and the heat capacity is the crystal's."""
+    t = _temperatures(temperature)
+    if not (donors >= 0 and acceptors >= 0 and donors != acceptors):
+        raise ValueError("silicon needs dopant densities that are not negative and not equal")
+    ask = dict(donors=float(donors), acceptors=float(acceptors), temperature=list(t)+[300.], scattering=float(scattering))
+    raw = json.loads(_core.thermoelectric_silicon(json.dumps(ask)))
+    carrier = "n" if donors > acceptors else "p"
+    kelvin = np.array(raw["temperature"])
+    seebeck, electrical = np.array(raw["seebeck"]), np.array(raw["electrical"])
+    if drag:
+        # each band carries its own, weighted as the diffusive parts are
+        band = _Q*np.array([raw["electrons"], raw["holes"]])*np.array(raw["mobility"]).T
+        net = abs(donors-acceptors)
+        seebeck = seebeck+(band[1]*phonon_drag(net, kelvin, "p")-band[0]*phonon_drag(net, kelvin, "n"))/band.sum(axis=0)
+    if resistivity is None and min(donors, acceptors) == 0:
+        resistivity = float(silicon_resistivity(max(donors, acceptors), carrier))
+    if resistivity is not None:
+        if not resistivity > 0:
+            raise ValueError("the resistivity must be positive")
+        electrical = electrical/(electrical[-1]*resistivity)
+    thermal = np.array(raw["conductivity"])[:-1] if conductivity is None else conductivity
+    return Material(name or f"{carrier}-silicon", thermal, _capacity("silicon", t), electrical[:-1], seebeck[:-1], t)
+
+
+def polysilicon(carrier, temperature=None, resistivity=None, seebeck=None, conductivity=None, name=None):
+    """Heavily doped polycrystalline silicon, 'n' or 'p', as a material over `temperature`.
+
+    Without other values those measured on one pair of films (0.7 µm, implanted and
+    annealed): 9.6 µΩ m, -118 µV/K and 31.9 W/(m K) for n, 15.9 µΩ m, 137 µV/K and
+    33.6 W/(m K) for p, at room temperature. Films differ from process to process by more
+    than a factor of two in each: give the `resistivity` (Ω m), `seebeck` (V/K) and
+    `conductivity` (W/(m K)) of your own, as measured at 300 K.
+
+    Against temperature the resistivity follows the coefficient measured on those films
+    (-0.22 %/K for n, -0.17 %/K for p), the Seebeck coefficient goes as the temperature (as
+    the diffusive thermopower of a degenerate conductor does, +0.33 %/K at 300 K), and the
+    thermal conductivity stays; the heat capacity is that of the crystal. Measured films
+    differ here too, from +0.1 to +0.9 %/K in the Seebeck coefficient: `resistivity`,
+    `seebeck` and `conductivity` also take one value per entry of `temperature`, used as given."""
+    t = _temperatures(temperature, 150.)
+    rho, s, k, slope = dict(n=(9.6e-6, -118e-6, 31.9, -0.0022), p=(15.9e-6, 137e-6, 33.6, -0.0017))[_carrier(carrier)]
+    rho = (rho if resistivity is None else resistivity)*(1+slope*(t-300.)) if np.ndim(resistivity) == 0 else np.asarray(resistivity, dtype=float)
+    s = (s if seebeck is None else seebeck)*t/300. if np.ndim(seebeck) == 0 else np.asarray(seebeck, dtype=float)
+    if np.any(rho <= 0) or np.any((s > 0) != (carrier == "p")):
+        raise ValueError("polysilicon needs a positive resistivity and a Seebeck coefficient of the sign of its carriers")
+    return Material(name or f"{carrier}-polysilicon", k if conductivity is None else conductivity, _capacity("silicon", t), 1/rho, s, t)
+
+
+def aluminium(temperature=None, resistivity=3e-8, seebeck=-1.8e-6, conductivity=237., name="aluminium"):
+    """Aluminium as a material over `temperature`: 0.03 µΩ m and 237 W/(m K), the values of
+    the pure metal that thermopile designs use, and -1.8 µV/K. The metal lines of a chip
+    conduct less (173 to 250 W/(m K) measured); give `resistivity` and `conductivity` of the
+    process where they are known. The resistivity goes as the temperature, the heat capacity
+    is the crystal's."""
+    t = _temperatures(temperature)
+    return Material(name, conductivity, _capacity("aluminium", t), 300./(resistivity*t), seebeck, t)
+
+
+def oxide(conductivity=1.25, capacity=1.63e6, name="oxide"):
+    """Silicon dioxide as grown or deposited on a chip: 1.25 W/(m K) measured on such films,
+    1.63 MJ/(m³ K) of the glass."""
+    return Material(name, conductivity, capacity)
+
+
+def nitride(conductivity=2.3, capacity=2.2e6, name="nitride"):
+    """A silicon nitride film: 2.3 W/(m K) and 2.2 MJ/(m³ K). Reported conductivities of
+    nitride films run from 1.5 to 5.5 W/(m K) with the way they are deposited, and a membrane
+    often loses most of its heat through this film: measure it, or set it from a device."""
+    return Material(name, conductivity, capacity)
+
+
+def nitrogen(temperature=300.):
+    """The thermal conductivity of nitrogen gas at one atmosphere in W/(m K), 200 to 450 K. A
+    membrane with gas on both faces, `below` and `above` metres from a wall, gives the walls
+    `nitrogen(T)*(1/below + 1/above)` per area and kelvin: the `exchange` of a sheet."""
+    t = np.asarray(temperature, dtype=float)
+    if np.any(t < 200.) or np.any(t > 450.):
+        raise ValueError("the nitrogen table holds from 200 to 450 K")
+    return np.interp(t, (200., 250., 300., 350., 400., 450.), (0.018280, 0.022251, 0.025969, 0.029476, 0.032806, 0.035988))

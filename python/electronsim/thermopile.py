@@ -217,30 +217,36 @@ class Figures:
         return out
 
 
+def _corner(frequency, response):
+    """The frequency where the response has fallen by √2 from its first entry (at 0 Hz), nan if none does.
+    Between two frequencies 1/|r|² - 1 goes as the square of the frequency for one time constant."""
+    fall = (abs(response[0])/abs(response[1:]))**2-1
+    past = np.flatnonzero(fall >= 1)
+    if past.size == 0 or past[0] == 0 or fall[past[0]-1] <= 0:
+        return np.nan
+    k = past[0]
+    return float(np.exp(np.interp(0., np.log(fall[k-1:k+1]), np.log(frequency[k-1:k+1]))))
+
+
 def figures(sheet, power, area, absorptance=1., frequencies=None, amplifier=0.):
     """The figures of a detector drawn on `sheet`, which absorbs `power` watts and has the
     terminals `minus` (held at zero volts) and `plus` (open). `absorptance` is the absorbed share of
-    the incident power; `amplifier` an input noise in V/√Hz added to the detector's own."""
-    span = np.logspace(-1, 5, 13) if frequencies is None else np.asarray(frequencies, dtype=float)
+    the incident power; `amplifier` an input noise in V/√Hz added to the detector's own. Without
+    `frequencies` (Hz) the sweep finds the time constant by itself; with an empty list only the
+    steady figures are computed and the time constant is nan."""
+    span = np.logspace(-1, 5, 7) if frequencies is None else np.asarray(frequencies, dtype=float)
     out = sheet.solve(frequencies=np.concatenate([[0.], span]))
     plus = out.terminals["plus"]
     voltage = plus["voltage"]
     response = out.response["plus"]
-    level = abs(response[1:])/abs(response[0])
-    below = np.flatnonzero(level < np.sqrt(.5))
-    if frequencies is None and below.size and below[0] > 0:
-        # refine between the two frequencies that bracket the fall by √2
-        k = below[0]
-        fine = np.logspace(np.log10(span[k-1]), np.log10(span[k]), 7)
-        again = sheet.solve(frequencies=np.concatenate([[0.], fine]))
-        lv = abs(again.response["plus"][1:])/abs(again.response["plus"][0])
-        j = np.flatnonzero(lv < np.sqrt(.5))[0]
-        corner = np.exp(np.interp(np.log(np.sqrt(.5)), np.log(lv[j-1:j+1][::-1]), np.log(fine[j-1:j+1][::-1])))
-    elif below.size and below[0] > 0:
-        k = below[0]
-        corner = np.exp(np.interp(np.log(np.sqrt(.5)), np.log(level[k-1:k+1][::-1]), np.log(span[k-1:k+1][::-1])))
-    else:
-        corner = np.nan
+    corner = _corner(span, response)
+    if frequencies is None and np.isfinite(corner):
+        # again close to it, where the response is one time constant to a good approximation
+        near = corner*np.array([.8, 1., 1.25])
+        again = sheet.solve(frequencies=np.concatenate([[0.], near])).response["plus"]
+        order = np.argsort(np.concatenate([span, near]))
+        span, response = np.concatenate([span, near])[order], np.concatenate([response[:1], np.concatenate([response[1:], again[1:]])[order]])
+        corner = _corner(span, response)
     responsivity = absorptance*abs(voltage)/power
     noise = np.hypot(np.sqrt(plus["noise"]), amplifier)
     rise = np.nanmax(out.rise)
