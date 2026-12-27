@@ -1799,10 +1799,14 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             ctx.circuit.analyses.push(Analysis::Tran { tstep: nums[0], tstop: nums[1], tstart: nums.get(2).copied().unwrap_or(0.0), tmax: nums.get(3).copied(), uic });
         }
         ".sp" => {
-            if toks.len() < 5 {
-                bail!("{line}: .sp takes dec|oct|lin points fstart fstop");
-            }
-            ctx.circuit.analyses.push(Analysis::Sp { kind: sweep_kind(&toks[1])?, points: num(2, scope)? as usize, fstart: num(3, scope)?, fstop: num(4, scope)? });
+            let noise = match toks.get(5) {
+                None => Some(0.0),
+                Some(_) => num(5, scope).ok(),
+            };
+            let (5 | 6, Some(noise)) = (toks.len(), noise.filter(|x| *x == 0.0 || *x == 1.0)) else {
+                bail!("{line}: .sp takes dec|oct|lin points fstart fstop, and 1 after them for the noise parameters");
+            };
+            ctx.circuit.analyses.push(Analysis::Sp { kind: sweep_kind(&toks[1])?, points: num(2, scope)? as usize, fstart: num(3, scope)?, fstop: num(4, scope)?, noise: noise == 1.0 });
         }
         ".noise" => {
             let refs = voltage_refs(line);

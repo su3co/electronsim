@@ -219,4 +219,5 @@ and electronsim's of 7.8465e-9 S.
 | Transmission line | the bounce diagram of a step into a mismatched line (reflections -1/3 and +1/3) at three times, within 2e-3; a quarter-wave transformer turns 100 ohm into 50 ohm to 1e-6; steps a thousand times longer than the delay stay stable |
 | Touchstone files | the order of the entries of a two-port and of larger networks; magnitude-angle, decibel and real-imaginary forms; Y and Z parameters; the largest singular value |
 | Rational models | a rational function with one real pole and one complex pair is recovered to 1e-9, poles included; a delay is fitted with stable poles |
+| Noise parameters of a two-port | a resistor in series, one across the line and a matched attenuator against their closed forms; a bipolar stage between a 50 and a 75 ohm port against `.sp` of ngspice, noise figures within 5e-5 dB, and with flicker noise against its `.noise` |
 | S-parameters | a Butterworth low-pass: -3 dB at the cut-off and no loss, to 2e-4; its Touchstone file used as a block gives the lumped circuit's frequency response (2e-4), operating point (1e-3) and step response (5e-3) |

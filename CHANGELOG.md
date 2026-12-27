@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New: the noise parameters of a two-port. `.sp dec|oct|lin points fstart fstop 1`, ngspice's flag, and `Circuit.sparameters(..., noise=True)` give the noise figure at the reference resistance, the minimum noise figure, the noise resistance and the best source reflection coefficient (`nf`, `nfmin`, `rn`, `sopt`). Before, the flag was read as nothing and the analysis returned the S-parameters alone. A `.sp` line with anything else after its last frequency is now refused.
+
 - New: sensitivity analysis. `.sens v(out[,ref])` (or `i(name)`) and `Circuit.sens(output)` give the derivative of an output at the operating point with respect to every element value, device and model parameter, compiled models included; `.sens v(out) ac dec|oct|lin points fstart fstop` those of the small-signal response over frequency, with the shift of the operating point. The names are those of ngspice (`r1`, `m1_w`, `q1:bf`). Before, a `.sens` line was skipped with a warning, and a netlist with no other analysis returned an operating point.
 
 - New: the output of the transfer function can be a current, `.tf i(vsense) source` and `Circuit.tf("i(vsense)", source)`: that through a voltage source, an inductor or a controlled voltage source. The gain is then a transconductance or a current gain, and the output resistance the one in series with that element. Before, only voltages were taken and `i(vsense)` was "node does not exist".

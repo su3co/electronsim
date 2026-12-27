@@ -235,6 +235,46 @@ from Python. The table of the analysis has the signals `s11`, `s21`, ...;
 with `--out` the command line also writes a Touchstone file when the ports
 share one reference resistance.
 
+### Noise parameters of a two-port
+
+`.sp dec|oct|lin points fstart fstop 1` (the flag of ngspice), or
+`ckt.sparameters(..., noise=True)`, also gives the noise parameters of a
+two-port, port 1 its input: `nf`, the noise figure from a source of the
+resistance `z0` (dB); `nfmin`, the one from the best source (dB); `sopt`, the
+reflection coefficient of that source by the `z0` of port 1; and `rn`, the
+equivalent noise resistance (ohm).
+
+```python
+import electronsim as es
+
+# a 6 dB pad ahead of a transistor stage: the noise figure rises by 6 dB
+stage = """
+Vb b0 0 0.78
+Rb b0 b 2k
+Q1 c b 0 0 qn
+Vc c0 0 3
+Lc c0 c 5n
+.model qn npn is=1e-16 bf=120 rb=20 cje=0.3p cjc=0.1p tf=5p
+"""
+pad = "R1 in m 16.61\nR2 m x 16.61\nR3 m 0 66.93\n"
+alone = es.Circuit(stage + "C1 x b 100p\n").sparameters(["x", "c"], "lin", 1, 2e9, 2e9, noise=True)
+padded = es.Circuit(stage + pad + "C1 x b 100p\n").sparameters(["in", "c"], "lin", 1, 2e9, 2e9, noise=True)
+print(f"{alone['nf'][0]:.2f} dB (best source {alone['nfmin'][0]:.2f} dB), {padded['nf'][0]:.2f} dB")
+```
+
+```text
+2.94 dB (best source 1.96 dB), 8.94 dB
+```
+
+Every noise source of the circuit counts, flicker noise included (ngspice
+45.2 leaves flicker noise out of its `.sp`), except the reference resistances
+of the ports. The source that the figures are relative to is at the
+temperature of the circuit, as in ngspice; the standard noise figure is for a
+source at 290 K, `.temp 16.85`. For another temperature of the circuit,
+`F290 = 1 + (F - 1) T/290` with `T` the temperature of the circuit in kelvin
+(`sp.noise["temperature"]`), and `Rn` scales by the same `T/290`; `sopt` does
+not change.
+
 `sp.write("filter.s2p")` writes the file, `es.SParameters.read(path)` reads
 one, and `sp.block(name, nodes, path)` writes it and returns the `YLIN` line
 that puts the network in another circuit ([netlists](netlists.md#transmission-lines-and-s-parameter-blocks)).

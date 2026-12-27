@@ -157,9 +157,15 @@ class SParameters:
     over frequency. They come from
     `Circuit.sparameters`, from a Touchstone file (`SParameters.read`), or
     from a field solver's arrays (`SParameters(frequency, s)`).
+
+    `noise` holds the noise parameters of a two-port, or None: a dictionary
+    of arrays over `noise["frequency"]`, `nfmin` (dB), `rn` (ohm) and `sopt`
+    (the reflection coefficient of the best source), from an analysis also
+    `nf` (the noise figure from a source of the resistance `z0`, dB), all for
+    a source at `noise["temperature"]` kelvin. `sp["nf"]` is one of them.
     """
 
-    def __init__(self, frequency, s, z0=50.0):
+    def __init__(self, frequency, s, z0=50.0, noise=None):
         self.frequency = np.asarray(frequency, dtype=float)
         self.s = np.asarray(s, dtype=complex)
         if self.s.ndim == 1:
@@ -170,6 +176,7 @@ class SParameters:
         self.z0 = float(z0) if np.ndim(z0) == 0 else np.asarray(z0, dtype=float)
         if np.ndim(self.z0) and len(self.z0) != self.s.shape[1]:
             raise ValueError(f"{len(self.z0)} reference resistances for {self.s.shape[1]} ports")
+        self.noise = noise
 
     @property
     def ports(self):
@@ -177,6 +184,10 @@ class SParameters:
 
     def __getitem__(self, name):
         n = name.lower()
+        if n in ("nf", "nfmin", "rn", "sopt"):
+            if self.noise is None or n not in self.noise:
+                raise KeyError(f"{name!r}: these S-parameters came without it (sparameters(..., noise=True) of a two-port has it)")
+            return self.noise[n]
         if n.startswith("s(") and n.endswith(")"):
             i, j = (int(x) for x in n[2:-1].split(","))
         elif len(n) == 3 and n[0] == "s" and n[1:].isdigit():
@@ -409,7 +420,7 @@ class Circuit:
         per noise source."""
         return self._run({"type": "noise", "output": output, "reference": reference, "input": source, "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop})
 
-    def sparameters(self, ports, sweep, points, fstart, fstop, z0=50.0):
+    def sparameters(self, ports, sweep, points, fstart, fstop, z0=50.0, noise=False):
         """S-parameters seen from `ports` at the operating point: each port
         is a node name (against ground) or a pair of node names, and all have
         the reference resistance `z0`. The other analyses' sources play no
@@ -421,13 +432,21 @@ class Circuit:
         With `ports=None` the ports are the RF ports of the netlist (voltage
         sources written with `portnum N [z0 R]`), each referred to its own
         `z0`, as the `.sp` analysis of a netlist takes them.
+
+        With `noise=True` a two-port (the first port is its input) comes
+        with its noise parameters: `sp["nf"]`, `sp["nfmin"]` (dB),
+        `sp["rn"]` (ohm) and `sp["sopt"]`, for a source at the temperature
+        of the circuit.
         """
         pairs = [] if ports is None else [(p, "0") if isinstance(p, str) else (str(p[0]), str(p[1])) for p in ports]
-        res = self._run({"type": "sp", "ports": pairs, "z0": float(z0), "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop})
+        res = self._run({"type": "sp", "ports": pairs, "z0": float(z0), "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop, "noise": bool(noise)})
         n = int(res.meta["ports"])
         z0s = res.meta.get("z0s") or [z0] * n
         same = all(z == z0s[0] for z in z0s)
-        return SParameters(res.sweep, res.data.reshape(n, n, -1).transpose(2, 0, 1), z0s[0] if same else z0s)
+        found = None
+        if noise:
+            found = {"temperature": res.meta["noise_temperature"], "frequency": res.sweep, "sopt": res["sopt"], **{k: res[k].real for k in ("nf", "nfmin", "rn")}}
+        return SParameters(res.sweep, res.data[:n * n].reshape(n, n, -1).transpose(2, 0, 1), z0s[0] if same else z0s, found)
 
     def tf(self, output, source, reference=None):
         """DC small-signal gain, input resistance and output resistance.

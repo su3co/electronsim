@@ -55,7 +55,7 @@ except its bipolar transistors, which are VBIC models.
 | Gear integration | yes, variable-step BDF2 |
 | Noise with per-device contributions | yes |
 | Transfer function | yes |
-| S-parameters of a circuit (`.sp` between RF ports, or between named nodes from Python), written as a Touchstone file | yes: each port with its own reference resistance |
+| S-parameters of a circuit (`.sp` between RF ports, or between named nodes from Python), written as a Touchstone file | yes: each port with its own reference resistance; noise figure, minimum noise figure, noise resistance and best source of a two-port |
 | Pole-zero | yes, for circuits of lumped elements up to a few thousand unknowns |
 | Sensitivity to every element and model parameter, at DC and over frequency (`.sens`) | yes, not to formula sources, S-parameter blocks and cryogenic cards |
 | Distortion | no |

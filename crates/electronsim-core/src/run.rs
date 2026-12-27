@@ -2,7 +2,7 @@
 //! tables of named signals, and Monte Carlo batches of a netlist with
 //! statistical parameters.
 
-use crate::analysis::{Outcome, SpResult, TranResult, sparams};
+use crate::analysis::{Outcome, SpResult, TranResult, sparams, sparams_with_noise};
 use crate::circuit::{Analysis, DcSweep, SweepKind};
 use crate::engine::Engine;
 use crate::parse::{ParseOptions, parse_with};
@@ -61,8 +61,9 @@ pub enum Request {
     /// Poles and zeros of the transfer function from `input` to `output`.
     Pz { output: String, #[serde(default)] reference: Option<String>, input: String },
     /// S-parameters seen from `ports` (pairs of node names, the second one
-    /// often `0`), every port with the reference resistance `z0`.
-    Sp { ports: Vec<(String, String)>, #[serde(default = "fifty")] z0: f64, sweep: String, points: usize, fstart: f64, fstop: f64 },
+    /// often `0`), every port with the reference resistance `z0`; with
+    /// `noise` also the noise parameters of a two-port.
+    Sp { ports: Vec<(String, String)>, #[serde(default = "fifty")] z0: f64, sweep: String, points: usize, fstart: f64, fstop: f64, #[serde(default)] noise: bool },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,7 +88,8 @@ fn fifty() -> f64 {
 }
 
 /// The table of an S-parameter analysis: signals `s11`, `s21`, ...
-/// (`s(i,j)` beyond nine ports), and the Touchstone text under `meta`.
+/// (`s(i,j)` beyond nine ports), with a noise analysis `nf`, `nfmin` (dB),
+/// `rn` (ohm) and `sopt`, and the Touchstone text under `meta`.
 pub fn sp_table(r: &SpResult) -> Table {
     let n = r.n;
     let name = |i: usize, j: usize| if n <= 9 { format!("s{}{}", i + 1, j + 1) } else { format!("s({},{})", i + 1, j + 1) };
@@ -99,10 +101,17 @@ pub fn sp_table(r: &SpResult) -> Table {
             im.push(r.s.iter().map(|m| m[i * n + j].im).collect());
         }
     }
+    if let Some(noise) = &r.noise {
+        for (name, of) in [("nf", (|p| p.nf.into()) as fn(&crate::analysis::NoiseParameters) -> num_complex::Complex64), ("nfmin", |p| p.nfmin.into()), ("rn", |p| p.rn.into()), ("sopt", |p| p.sopt)] {
+            names.push(name.into());
+            re.push(noise.iter().map(|p| of(p).re).collect());
+            im.push(noise.iter().map(|p| of(p).im).collect());
+        }
+    }
     // a Touchstone file has one reference resistance: written when the ports share theirs
     let same = r.z0s.iter().all(|z| *z == r.z0);
     let touchstone = same.then(|| crate::touchstone::Network { n, z0: r.z0, freqs: r.freqs.clone(), s: r.s.clone() }.to_text("written by electronsim"));
-    Table { kind: "sp".into(), sweep_name: "frequency".into(), sweep: r.freqs.clone(), names, data: re, imag: Some(im), meta: json!({"ports": n, "z0": r.z0, "z0s": r.z0s, "touchstone": touchstone}) }
+    Table { kind: "sp".into(), sweep_name: "frequency".into(), sweep: r.freqs.clone(), names, data: re, imag: Some(im), meta: json!({"ports": n, "z0": r.z0, "z0s": r.z0s, "touchstone": touchstone, "noise_temperature": r.noise.as_ref().map(|_| r.kelvin)}) }
 }
 
 fn kind_of(s: &str) -> Result<SweepKind> {
@@ -295,18 +304,20 @@ pub fn simulate_on(netlist: &str, requests: &[Request], opts: &ParseOptions, dev
     if requests.iter().any(|r| matches!(r, Request::Sp { .. })) {
         let mut tables = vec![];
         for r in requests {
-            let Request::Sp { ports, z0, sweep, points, fstart, fstop } = r else {
+            let Request::Sp { ports, z0, sweep, points, fstart, fstop, noise } = r else {
                 bail!("an S-parameter analysis cannot be combined with other analyses in one call");
             };
             if ports.is_empty() {
                 // the RF ports of the netlist (voltage sources with `portnum`), each with its own reference
                 let mut e = Engine::new(ckt.clone())?;
-                tables.push(sp_table(&e.sp(kind_of(sweep)?, *points, *fstart, *fstop)?));
+                let sp = if *noise { Engine::sp_with_noise } else { Engine::sp };
+                tables.push(sp_table(&sp(&mut e, kind_of(sweep)?, *points, *fstart, *fstop)?));
                 continue;
             }
             let node = |name: &String| ckt.find_node(name.trim()).ok_or_else(|| anyhow!("node {name:?} does not exist"));
             let pn = ports.iter().map(|(p, n)| Ok((node(p)?, node(n)?))).collect::<Result<Vec<_>>>()?;
-            tables.push(sp_table(&sparams(&ckt, &pn, *z0, kind_of(sweep)?, *points, *fstart, *fstop)?));
+            let sp = if *noise { sparams_with_noise } else { sparams };
+            tables.push(sp_table(&sp(&ckt, &pn, *z0, kind_of(sweep)?, *points, *fstart, *fstop)?));
         }
         return Ok((tables, warnings));
     }
@@ -646,7 +657,7 @@ mod tests {
     fn s_parameters_round_trip_through_a_touchstone_file() {
         // third-order Butterworth low-pass, 1 GHz, 50 ohm
         let filter = "C1 a 0 3.1831p\nL1 a b 15.9155n\nC2 b 0 3.1831p\n";
-        let sp = Request::Sp { ports: vec![("a".into(), "0".into()), ("b".into(), "0".into())], z0: 50.0, sweep: "lin".into(), points: 400, fstart: 10e6, fstop: 6e9 };
+        let sp = Request::Sp { ports: vec![("a".into(), "0".into()), ("b".into(), "0".into())], z0: 50.0, sweep: "lin".into(), points: 400, fstart: 10e6, fstop: 6e9, noise: false };
         let (t, _) = simulate(&format!("filter\n{filter}"), &[sp], &ParseOptions::default()).unwrap();
         let t = &t[0];
         assert_eq!(t.names, vec!["s11", "s12", "s21", "s22"]);

@@ -1,8 +1,8 @@
 //! The analyses: operating point, DC sweep, AC, transient, noise, transfer
 //! function and sensitivities.
 
-use crate::circuit::{Analysis, Circuit, DcSweep, Kind, Node, SweepKind};
-use crate::engine::{Engine, Load};
+use crate::circuit::{Analysis, BOLTZMANN, Circuit, DcSweep, Kind, Node, SweepKind};
+use crate::engine::{Engine, Load, NoiseSource};
 use crate::sparse::Solver;
 use anyhow::{Result, anyhow, bail};
 use num_complex::Complex64;
@@ -110,6 +110,55 @@ pub struct SpResult {
     /// Reference resistance of every port (they may differ: the waves are
     /// then power waves, `a = (v + z0 i) / (2 sqrt(z0))`).
     pub z0s: Vec<f64>,
+    /// With a noise analysis of a two-port: its noise parameters at every
+    /// frequency, for a source at the temperature `kelvin`.
+    pub noise: Option<Vec<NoiseParameters>>,
+    /// Temperature of the circuit (K).
+    pub kelvin: f64,
+}
+
+/// The noise parameters of a two-port, port 1 its input, for a source at the
+/// temperature of the circuit: `F = Fmin + 4 Rn/z0 |S - Sopt|^2 / ((1 -
+/// |S|^2) |1 + Sopt|^2)` is its noise factor from a source of the
+/// reflection coefficient `S`.
+#[derive(Clone, Copy, Debug)]
+pub struct NoiseParameters {
+    /// Noise figure from a source of the reference resistance (dB).
+    pub nf: f64,
+    /// Noise figure from the best source (dB).
+    pub nfmin: f64,
+    /// Equivalent noise resistance (ohm).
+    pub rn: f64,
+    /// Reflection coefficient of the best source, by the reference
+    /// resistance of port 1.
+    pub sopt: Complex64,
+}
+
+impl NoiseParameters {
+    /// From the scattering matrix `s` (row-major) and the correlation matrix
+    /// `c` of the noise waves that leave the two ports, both referred to
+    /// matched ports, `z0` the reference resistance of port 1 and `kelvin`
+    /// the temperature of the source.
+    ///
+    /// The noise of the network is that of a voltage `e` in series with its
+    /// input and a current `i` beside it (Hillbrand and Russer, IEEE Trans.
+    /// Circuits Syst. 23, 235, 1976): `b1 = ((1 - s11) e - z0 (1 + s11) i) /
+    /// (2 sqrt(z0))`, `b2 = -s21 (e + z0 i) / (2 sqrt(z0))`.
+    fn of(s: &[Complex64], c: &[Complex64], z0: f64, kelvin: f64) -> NoiseParameters {
+        let kt4 = 4.0 * BOLTZMANN * kelvin;
+        let db = |f: f64| 10.0 * f.log10();
+        // e = sqrt(z0) (b1 - p b2), i = -(b1 + q b2) / sqrt(z0)
+        let (p, q) = ((1.0 + s[0]) / s[2], (1.0 - s[0]) / s[2]);
+        let (c11, c12, c22) = (c[0].re, c[1], c[3].re);
+        let ee = z0 * (c11 + p.norm_sqr() * c22 - 2.0 * (p.conj() * c12).re);
+        let ii = (c11 + q.norm_sqr() * c22 + 2.0 * (q.conj() * c12).re) / z0;
+        let ei = -(c11 + q.conj() * c12 - p * c12.conj() - p * q.conj() * c22);
+        // F(Y) = 1 + <|i + Y e|^2> / (4 k T Re Y), smallest at Y = (root + j Im ei) / ee
+        let root = (ee * ii - ei.im * ei.im).max(0.0).sqrt();
+        let y = Complex64::new(root, ei.im) * z0;
+        let sopt = if ee + y.norm() > 0.0 { (ee - y) / (ee + y) } else { Complex64::new(0.0, 0.0) };
+        NoiseParameters { nf: db(1.0 + 4.0 * c22 / (s[2].norm_sqr() * kt4)), nfmin: db(1.0 + 2.0 * (ei.re + root) / kt4), rn: ee / kt4, sopt }
+    }
 }
 
 /// S-parameters of `ckt` seen from `ports` (pairs of nodes), every port
@@ -118,6 +167,17 @@ pub struct SpResult {
 /// The AC values of the circuit's own sources play no part.
 #[allow(clippy::too_many_arguments)]
 pub fn sparams(ckt: &Circuit, ports: &[(Node, Node)], z0: f64, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<SpResult> {
+    sparams_of(ckt, ports, z0, false, kind, points, fstart, fstop)
+}
+
+/// [`sparams`] with the noise parameters of a two-port.
+#[allow(clippy::too_many_arguments)]
+pub fn sparams_with_noise(ckt: &Circuit, ports: &[(Node, Node)], z0: f64, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<SpResult> {
+    sparams_of(ckt, ports, z0, true, kind, points, fstart, fstop)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sparams_of(ckt: &Circuit, ports: &[(Node, Node)], z0: f64, noise: bool, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<SpResult> {
     if ports.is_empty() || !(z0 > 0.0) {
         bail!("an S-parameter analysis needs at least one port and a positive reference resistance");
     }
@@ -129,8 +189,9 @@ pub fn sparams(ckt: &Circuit, ports: &[(Node, Node)], z0: f64, kind: SweepKind, 
         c.add(&format!("r#port{}", k + 1), Kind::Resistor { a: *p, b: *n, r: z0, tc1: 0.0, tc2: 0.0 });
     }
     let mut e = Engine::new(c)?;
+    let terminations: Vec<String> = (1..=ports.len()).map(|k| format!("r#port{k}")).collect();
     let ports: Vec<(Node, Node, f64)> = ports.iter().map(|(p, n)| (*p, *n, z0)).collect();
-    e.sp_terminated(&ports, &sweep_points(kind, points, fstart, fstop)?)
+    e.sp_between(&ports, &sweep_points(kind, points, fstart, fstop)?, noise.then_some(&terminations[..]))
 }
 
 impl Engine {
@@ -140,11 +201,22 @@ impl Engine {
     /// `S_ij = 2 v_i / sqrt(z0_i z0_j) - delta_ij`. The circuit's own
     /// sources are off.
     pub fn sp_terminated(&mut self, ports: &[(Node, Node, f64)], freqs: &[f64]) -> Result<SpResult> {
+        self.sp_between(ports, freqs, None)
+    }
+
+    /// [`Engine::sp_terminated`], with the noise parameters of a two-port
+    /// when `noise` names the resistors that terminate the ports: their
+    /// noise is not that of the network.
+    fn sp_between(&mut self, ports: &[(Node, Node, f64)], freqs: &[f64], noise: Option<&[String]>) -> Result<SpResult> {
         let op = self.op()?;
         let mut solver = self.complex_solver();
         let np = ports.len();
+        if noise.is_some() && np != 2 {
+            bail!("noise parameters are those of a two-port, port 1 its input: this circuit has {np} port{}", if np == 1 { "" } else { "s" });
+        }
         let zero = Complex64::new(0.0, 0.0);
-        let mut out = SpResult { freqs: freqs.to_vec(), s: Vec::with_capacity(freqs.len()), n: np, z0: ports[0].2, z0s: ports.iter().map(|p| p.2).collect() };
+        let mut out = SpResult { freqs: freqs.to_vec(), s: Vec::with_capacity(freqs.len()), n: np, z0: ports[0].2, z0s: ports.iter().map(|p| p.2).collect(), noise: noise.map(|_| vec![]), kelvin: self.temp + 273.15 };
+        let sources = if noise.is_some() { self.noise_sources(&op.x) } else { vec![] };
         for f in freqs {
             self.load_ac(&op.x, 2.0 * std::f64::consts::PI * f, &mut solver);
             solver.factor()?;
@@ -164,6 +236,32 @@ impl Engine {
                     m[i * np + j] = (v(ports[i].0) - v(ports[i].1)) * (2.0 / (ports[i].2 * ports[j].2).sqrt()) - if i == j { 1.0 } else { 0.0 };
                 }
             }
+            if let (Some(terminations), Some(noise)) = (noise, &mut out.noise) {
+                // the wave that leaves a port into its reference resistance is v / sqrt(z0): from every
+                // equation to the wave of each port
+                let to_wave: Vec<Vec<Complex64>> = ports.iter().map(|(p, n, z0)| {
+                    let mut y = vec![zero; self.n];
+                    for (node, sign) in [(*p, 1.0), (*n, -1.0)] {
+                        if node > 0 {
+                            y[node - 1] += sign / z0.sqrt();
+                        }
+                    }
+                    solver.solve_transposed(&mut y);
+                    y
+                }).collect();
+                let mut c = [zero; 4];
+                for (source, density) in sources.iter().zip(self.densities(&sources, *f)) {
+                    if terminations.contains(&source.device) {
+                        continue;
+                    }
+                    let at = |y: &[Complex64], i: i32| if i < 0 { zero } else { y[i as usize] };
+                    let t: Vec<Complex64> = to_wave.iter().map(|y| at(y, source.n) - at(y, source.p)).collect();
+                    for k in 0..4 {
+                        c[k] += t[k / 2] * t[k % 2].conj() * density;
+                    }
+                }
+                noise.push(NoiseParameters::of(&m, &c, ports[0].2, out.kelvin));
+            }
             out.s.push(m);
         }
         Ok(out)
@@ -172,6 +270,15 @@ impl Engine {
     /// The `.sp` analysis: S-parameters between the RF ports of the circuit
     /// (voltage sources with `portnum`), each referred to its own `z0`.
     pub fn sp(&mut self, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<SpResult> {
+        self.sp_of(false, kind, points, fstart, fstop)
+    }
+
+    /// [`Engine::sp`] with the noise parameters of a two-port (`.sp ... 1`).
+    pub fn sp_with_noise(&mut self, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<SpResult> {
+        self.sp_of(true, kind, points, fstart, fstop)
+    }
+
+    fn sp_of(&mut self, noise: bool, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<SpResult> {
         let mut ports = self.ckt.ports.clone();
         if ports.is_empty() {
             bail!(".sp needs RF ports: give a voltage source `portnum 1`, another `portnum 2`, ... (and `z0` when the reference is not 50 ohm)");
@@ -183,7 +290,8 @@ impl Engine {
             }
         }
         let pn: Vec<(Node, Node, f64)> = ports.iter().map(|p| (p.p, p.n, p.z0)).collect();
-        self.sp_terminated(&pn, &sweep_points(kind, points, fstart, fstop)?)
+        let terminations: Vec<String> = ports.iter().map(|p| format!("{}#z0", p.source)).collect();
+        self.sp_between(&pn, &sweep_points(kind, points, fstart, fstop)?, noise.then_some(&terminations[..]))
     }
 }
 
@@ -614,6 +722,16 @@ impl Engine {
         Ok(res)
     }
 
+    /// The densities (A^2/Hz) of noise sources at the frequency `f`; for
+    /// those of compiled models the model gives the spectrum.
+    fn densities(&self, sources: &[NoiseSource], f: f64) -> Vec<f64> {
+        let by_model = self.model_noise(f);
+        sources.iter().map(|s| match s.model {
+            Some((e, src)) => by_model.iter().find(|(ei, _)| *ei == e).map(|(_, d)| d[src]).unwrap_or(0.0),
+            None => s.white + s.flicker / f.powf(s.exponent),
+        }).collect()
+    }
+
     /// Noise analysis: output density at the node pair, referred to the
     /// input source, with the contribution of every device.
     #[allow(clippy::too_many_arguments)]
@@ -645,14 +763,8 @@ impl Engine {
             solver.solve_transposed(&mut y);
             let at = |i: i32| if i < 0 { zero } else { y[i as usize] };
             let mut total = 0.0;
-            // sources whose spectrum a compiled model gives
-            let by_model = self.model_noise(*f);
-            for (k, s) in sources.iter().enumerate() {
+            for (k, (s, density)) in sources.iter().zip(self.densities(&sources, *f)).enumerate() {
                 let z = at(s.n) - at(s.p);
-                let density = match s.model {
-                    Some((e, src)) => by_model.iter().find(|(ei, _)| *ei == e).map(|(_, d)| d[src]).unwrap_or(0.0),
-                    None => s.white + s.flicker / f.powf(s.exponent),
-                };
                 let d = z.norm_sqr() * density;
                 r.contributions[k].2.push(d);
                 total += d;
@@ -1471,7 +1583,7 @@ impl Engine {
                 Analysis::Tf { out: o, reference, input } => Outcome::Tf(self.tf(o, reference, &input)?),
                 Analysis::TfCurrent { branch, input } => Outcome::Tf(self.tf_current(&branch, &input)?),
                 Analysis::Sens { output, ac } => Outcome::Sens(self.sens(&output, ac)?),
-                Analysis::Sp { kind, points, fstart, fstop } => Outcome::Sp(self.sp(kind, points, fstart, fstop)?),
+                Analysis::Sp { kind, points, fstart, fstop, noise } => Outcome::Sp(self.sp_of(noise, kind, points, fstart, fstop)?),
                 Analysis::Pz { out: o, reference, input } => Outcome::Pz(self.pz(o, reference, &input)?),
             });
         }
@@ -2386,6 +2498,72 @@ R2 b 0 1k
         assert!(gap.run_all().unwrap_err().to_string().contains("without a gap"));
         let mut none = Engine::new(parse("p\nV1 a 0 1\nR1 a 0 1\n.sp lin 1 1 1\n").unwrap()).unwrap();
         assert!(none.run_all().unwrap_err().to_string().contains("portnum"));
+    }
+
+    /// The noise parameters of a circuit between two RF ports, one per frequency.
+    fn two_port(netlist: &str) -> Vec<NoiseParameters> {
+        engine(netlist).run_all().unwrap().into_iter().flat_map(|o| if let Outcome::Sp(r) = o { r.noise.unwrap() } else { panic!("{o:?}") }).collect()
+    }
+
+    #[test]
+    fn noise_parameters_of_resistors() {
+        let ports = "resistors\nV1 a 0 portnum 1 z0 50\nV2 b 0 portnum 2 z0 75\n.sp lin 1 1g 1g 1\n";
+        let db = |f: f64| 10.0 * f.log10();
+        // a resistor in series: its noise voltage alone, F = 1 + R / Rs
+        let r = &two_port(&format!("{ports}R1 a b 30\n"))[0];
+        assert!((r.nf - db(1.0 + 30.0 / 50.0)).abs() < 1e-9 && (r.rn - 30.0).abs() < 1e-9, "{r:?}");
+        assert!(r.nfmin.abs() < 1e-6 && (r.sopt - 1.0).norm() < 1e-6, "{r:?}");
+        // one across the line (a coil in series is noiseless): its noise current alone, F = 1 + Rs / R
+        let r = &two_port(&format!("{ports}L1 a b 1n\nR2 a 0 200\n"))[0];
+        assert!((r.nf - db(1.0 + 50.0 / 200.0)).abs() < 1e-9 && r.rn.abs() < 1e-9, "{r:?}");
+        assert!(r.nfmin.abs() < 1e-6 && (r.sopt + 1.0).norm() < 1e-6, "{r:?}");
+        // a matched attenuator at the temperature of the source: its noise figure is its loss
+        let k = 10f64.powf(0.5);
+        let net = format!("attenuator\nV1 a 0 portnum 1\nV2 b 0 portnum 2\nR1 a m {}\nR2 m b {}\nR3 m 0 {}\n.temp 85\n.sp lin 1 1g 1g 1\n", 50.0 * (k - 1.0) / (k + 1.0), 50.0 * (k - 1.0) / (k + 1.0), 100.0 * k / (k * k - 1.0));
+        let r = &two_port(&net)[0];
+        assert!((r.nf - 10.0).abs() < 1e-9 && r.sopt.norm() < 1e-9 && (r.nfmin - 10.0).abs() < 1e-9, "{r:?}");
+        // the noise of the terminations is not that of the network
+        let r = &two_port("nothing\nV1 a 0 portnum 1\nV2 b 0 portnum 2\nL1 a b 1n\n.sp lin 1 1g 1g 1\n")[0];
+        assert!(r.nf.abs() < 1e-12 && r.nfmin.abs() < 1e-12 && r.rn.abs() < 1e-12, "{r:?}");
+        // what the line gets wrong is said, and without the flag there is no noise
+        let says = |net: &str| format!("{:#}", parse(net).and_then(Engine::new).and_then(|mut e| e.run_all()).unwrap_err());
+        assert!(says("one\nV1 a 0 portnum 1\nR1 a 0 5\n.sp lin 1 1g 1g 1\n").contains("two-port"));
+        assert!(says(&format!("{ports}R1 a b 30\n.sp lin 1 1g 1g noise\n")).contains("and 1 after them"));
+        assert!(matches!(&engine("plain\nV1 a 0 portnum 1\nR1 a 0 5\n.sp lin 1 1g 1g 0\n").run_all().unwrap()[0], Outcome::Sp(r) if r.noise.is_none()));
+    }
+
+    #[test]
+    fn noise_parameters_of_a_transistor_stage() {
+        let net = |kf: &str| format!("stage
+Vb b0 0 0.78
+Rb b0 b 2k
+C1 p1 b 100p
+V1 p1 0 dc 0 ac 1 portnum 1 z0 50
+Q1 c b e 0 qn
+Le e 0 0.5n
+Vc c0 0 3
+Lc c0 c 5n
+Rc c0 c 400
+C2 c p2 2p
+V2 p2 0 dc 0 ac 0 portnum 2 z0 75
+D1 p2 0 dm
+.model qn npn is=1e-16 bf=120 vaf=60 rb=20 re=1 rc=10 cje=0.3p cjc=0.1p tf=5p kf={kf} af=1
+.model dm d is=1e-14 cjo=0.05p
+.options reltol=1e-10 abstol=1e-16 vntol=1e-12 gmin=1e-15
+.sp lin 2 1meg 2g 1
+");
+        // ngspice 45.2, `sp lin 1 F F 1` on the same netlist at 1 MHz and at 2 GHz (kf = 0: it leaves flicker
+        // noise out of this analysis; its Boltzmann constant over the charge is 3.4e-7 below the exact one)
+        let theirs = [(15.349872, 1.3953903, 1659.418, 0.98845276, 0.060627023), (3.104348, 2.1214849, 40.013026, 0.48552756, 0.23873747)];
+        for (r, (nf, nfmin, rn, re, im)) in two_port(&net("0")).iter().zip(theirs) {
+            assert!((r.nf - nf).abs() < 5e-5 && (r.nfmin - nfmin).abs() < 5e-5, "{r:?}");
+            assert!((r.rn / rn - 1.0).abs() < 1e-5 && (r.sopt - Complex64::new(re, im)).norm() < 1e-5, "{r:?}");
+        }
+        // with flicker noise the noise figure is that of ngspice's `.noise`: the input-referred density over 4 k T
+        // 50, port 1 a source behind 50 ohm and port 2 a noiseless conductance (a G element of 1/75 S)
+        for (r, nf) in two_port(&net("1e-10")).iter().zip([32.963908, 3.108388]) {
+            assert!((r.nf - nf).abs() < 5e-5, "{r:?}");
+        }
     }
 
     #[test]

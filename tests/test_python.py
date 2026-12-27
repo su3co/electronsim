@@ -54,6 +54,22 @@ def test_sensitivities():
     assert run.kind == "sens" and run["r2"] == pytest.approx(5 / 3e3 - 5 * 2e3 / 3e3**2)
 
 
+def test_noise_parameters_of_a_two_port():
+    # a series resistor R: its noise voltage alone, F = 1 + R / z0, best source an open circuit
+    pad = es.Circuit("R1 a b 25\n")
+    sp = pad.sparameters(["a", "b"], "lin", 2, 1e6, 1e9, noise=True)
+    assert sp["nf"] == pytest.approx([10 * np.log10(1.5)] * 2) and sp["rn"] == pytest.approx([25.0] * 2)
+    assert np.allclose(sp["sopt"], 1.0, atol=1e-6) and np.allclose(sp["nfmin"], 0.0, atol=1e-6)
+    assert np.allclose(sp["s21"], 0.8) and sp.noise["temperature"] == pytest.approx(300.15)
+    with pytest.raises(KeyError, match="noise=True"):
+        pad.sparameters(["a", "b"], "lin", 1, 1e6, 1e6)["nf"]
+    with pytest.raises(RuntimeError, match="two-port"):
+        pad.sparameters(["a"], "lin", 1, 1e6, 1e6, noise=True)
+    # the flag of a netlist
+    [run] = es.Circuit("V1 a 0 portnum 1\nV2 b 0 portnum 2\nR1 a b 25\n.sp lin 1 1meg 1meg 1\n").run()
+    assert run["nf"][0].real == pytest.approx(10 * np.log10(1.5))
+
+
 def test_parameters_and_monte_carlo():
     ckt = es.Circuit(".param r=1k\nV1 in 0 1\nR1 in out {r}\nR2 out 0 1k\n")
     assert ckt.op()["v(out)"] == pytest.approx(0.5)

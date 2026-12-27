@@ -583,8 +583,9 @@ pub enum Analysis {
     /// elements: a sum of unknowns by name (`v(node)`, `i(device)`) with
     /// their factors, at the operating point or over an AC sweep.
     Sens { output: Vec<(String, f64)>, ac: Option<(SweepKind, usize, f64, f64)> },
-    /// S-parameters between the RF ports of the circuit (`.sp`).
-    Sp { kind: SweepKind, points: usize, fstart: f64, fstop: f64 },
+    /// S-parameters between the RF ports of the circuit (`.sp`), with
+    /// `noise` also the noise parameters of a two-port.
+    Sp { kind: SweepKind, points: usize, fstart: f64, fstop: f64, #[serde(default)] noise: bool },
     /// Poles and zeros of the transfer function from a source to an output (`.pz`).
     Pz { out: Node, reference: Node, input: String },
 }
