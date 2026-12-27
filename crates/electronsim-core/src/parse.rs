@@ -1301,12 +1301,31 @@ fn node_name(ctx: &Ctx, name: &str, prefix: &str, map: &HashMap<String, String>)
     format!("{prefix}{name}")
 }
 
-const WAVES: [&str; 4] = ["pulse", "sin", "pwl", "exp"];
+/// Waveforms of SPICE that are not read.
+const UNREAD_WAVES: &[&str] = &["trnoise", "trrandom", "external"];
+
+/// The waveform that a word of a source line names. HSPICE shortens PULSE
+/// to PU and writes PL for a piecewise-linear source with the value before
+/// the time; these short words, and AM, stand back when the netlist has a
+/// parameter of that name.
+fn waveform(word: &str, scope: &Scope) -> Option<&'static str> {
+    Some(match word {
+        "pulse" => "pulse",
+        "sin" => "sin",
+        "exp" => "exp",
+        "pwl" => "pwl",
+        "sffm" => "sffm",
+        "pu" | "pul" | "puls" if scope.get(word).is_none() => "pulse",
+        "pl" if scope.get(word).is_none() => "pl",
+        "am" if scope.get(word).is_none() => "am",
+        _ => return None,
+    })
+}
 
 fn read_source(toks: &[String], scope: &mut Scope, line: &str) -> Result<Source> {
     let mut s = Source::default();
     let mut i = 0;
-    let is_key = |t: &str| t == "dc" || t == "ac" || WAVES.contains(&t);
+    let is_key = |t: &str, scope: &Scope| t == "dc" || t == "ac" || waveform(t, scope).is_some() || UNREAD_WAVES.contains(&t);
     while i < toks.len() {
         let t = toks[i].as_str();
         if t == "dc" {
@@ -1315,35 +1334,102 @@ fn read_source(toks: &[String], scope: &mut Scope, line: &str) -> Result<Source>
         } else if t == "ac" {
             i += 1;
             s.ac_mag = 1.0;
-            if i < toks.len() && !is_key(&toks[i]) {
+            if i < toks.len() && !is_key(&toks[i], scope) {
                 s.ac_mag = value(&toks[i], scope)?;
                 i += 1;
-                if i < toks.len() && !is_key(&toks[i]) {
+                if i < toks.len() && !is_key(&toks[i], scope) {
                     s.ac_phase = value(&toks[i], scope)?;
                     i += 1;
                 }
             }
-        } else if WAVES.contains(&t) {
+        } else if let Some(w) = waveform(t, scope) {
+            let pwl = matches!(w, "pwl" | "pl");
+            // the numbers of the waveform; after those of a PWL its options `r =` and `td =` may follow
+            let ends = |t: &str, scope: &Scope| is_key(t, scope) || (pwl && matches!(t, "r" | "td"));
             let mut a = vec![];
             i += 1;
-            while i < toks.len() && !is_key(&toks[i]) {
+            while i < toks.len() && !ends(&toks[i], scope) {
                 a.push(value(&toks[i], scope).with_context(|| line.to_string())?);
                 i += 1;
             }
-            let g = |k: usize, d: f64| a.get(k).copied().unwrap_or(d);
-            s.wave = Some(match t {
-                "pulse" => Waveform::Pulse { v1: g(0, 0.0), v2: g(1, 0.0), td: g(2, 0.0), tr: g(3, 0.0).max(1e-15), tf: g(4, 0.0).max(1e-15), pw: g(5, f64::INFINITY), per: g(6, 0.0) },
-                "sin" => Waveform::Sin { vo: g(0, 0.0), va: g(1, 0.0), freq: g(2, 0.0), td: g(3, 0.0), theta: g(4, 0.0), phase: g(5, 0.0) },
-                "pwl" => {
-                    if a.len() % 2 != 0 {
-                        bail!("{line}: PWL needs pairs of time and value");
+            // (a parameter that is left out is zero here: it takes its default when the waveform is evaluated)
+            let g = |k: usize| a.get(k).copied().unwrap_or(0.0);
+            let most = |n: usize| -> Result<()> {
+                if a.len() > n { bail!("{line}: {} takes at most {n} numbers, {} are given", w.to_ascii_uppercase(), a.len()) } else { Ok(()) }
+            };
+            s.wave = Some(match w {
+                "pulse" => {
+                    most(8)?;
+                    if g(7) < 0.0 || g(7).fract() != 0.0 {
+                        bail!("{line}: the eighth number of PULSE is the number of pulses, a whole number (0: without end), not {}", g(7));
                     }
-                    Waveform::Pwl { points: a.chunks(2).map(|c| (c[0], c[1])).collect() }
+                    Waveform::Pulse { v1: g(0), v2: g(1), td: g(2), tr: g(3), tf: g(4), pw: g(5), per: g(6), np: g(7) }
                 }
-                _ => Waveform::Exp { v1: g(0, 0.0), v2: g(1, 0.0), td1: g(2, 0.0), tau1: g(3, 1e-9).max(1e-18), td2: g(4, f64::INFINITY), tau2: g(5, 1e-9).max(1e-18) },
+                "sin" => {
+                    most(6)?;
+                    Waveform::Sin { vo: g(0), va: g(1), freq: g(2), td: g(3), theta: g(4), phase: g(5) }
+                }
+                "exp" => {
+                    most(6)?;
+                    Waveform::Exp { v1: g(0), v2: g(1), td1: g(2), tau1: g(3), td2: g(4), tau2: g(5) }
+                }
+                "sffm" => {
+                    most(8)?;
+                    Waveform::Sffm { vo: g(0), va: g(1), fm: g(2), mdi: a.get(3).copied().unwrap_or(90.0), fc: g(4), td: g(5), phasem: g(6), phasec: g(7) }
+                }
+                "am" => {
+                    most(8)?;
+                    Waveform::Am { vo: g(0), vmo: g(1), vma: a.get(2).copied().unwrap_or(1.0), fm: g(3), fc: g(4), td: g(5), phasem: g(6), phasec: g(7) }
+                }
+                _ => {
+                    if a.is_empty() || a.len() % 2 != 0 {
+                        bail!("{line}: {} needs pairs of time and value", w.to_ascii_uppercase());
+                    }
+                    // (PL: the value stands before its time)
+                    let mut points: Vec<(f64, f64)> = a.chunks(2).map(|c| if w == "pl" { (c[1], c[0]) } else { (c[0], c[1]) }).collect();
+                    let (mut repeat, mut delay) = (None, 0.0);
+                    while i < toks.len() && matches!(toks[i].as_str(), "r" | "td") {
+                        let key = toks[i].as_str();
+                        i += 1;
+                        let x = match toks.get(i).filter(|t| !ends(t, scope)) {
+                            Some(t) => {
+                                i += 1;
+                                Some(value(t, scope).with_context(|| line.to_string())?)
+                            }
+                            None => None,
+                        };
+                        match (key, x) {
+                            // (r without a value: the whole sequence, as HSPICE has it)
+                            ("r", x) => repeat = Some(x.unwrap_or(points[0].0)),
+                            (_, Some(x)) => delay = x,
+                            _ => bail!("{line}: td needs a value"),
+                        }
+                    }
+                    let last = points[points.len() - 1].0;
+                    // r = -1: no repetition
+                    if let Some(r) = repeat.filter(|r| *r >= 0.0) {
+                        if !(r < last) || (r != 0.0 && !points.iter().any(|p| (p.0 - r).abs() <= 1e-9 * last.abs())) {
+                            bail!("{line}: r = {r} is not one of the time points before the last one (the part from r to the last point is repeated; r = 0 repeats all of it)");
+                        }
+                    }
+                    for p in &mut points {
+                        p.0 += delay;
+                    }
+                    match repeat.filter(|r| *r >= 0.0) {
+                        Some(r) => Waveform::PwlRepeat { points, from: r + delay },
+                        None => Waveform::Pwl { points },
+                    }
+                }
             });
+        } else if UNREAD_WAVES.contains(&t) {
+            bail!("{line}: the waveform {t} is not supported (the waveforms are pulse, sin, exp, pwl, sffm and am){}", if t == "trnoise" { "; noise in the time domain is the analysis .trannoise" } else { "" });
         } else {
-            s.dc = value(t, scope).with_context(|| line.to_string())?;
+            s.dc = match value(t, scope) {
+                Ok(v) => v,
+                // a bare word that is no parameter
+                Err(e) if e.downcast_ref::<UnknownName>().is_some_and(|u| u.name == t) => bail!("{line}: {t:?} is not a value, a parameter or a waveform (the waveforms are pulse, sin, exp, pwl, sffm and am)"),
+                Err(e) => return Err(e.context(line.to_string())),
+            };
             i += 1;
         }
     }
@@ -2767,6 +2853,99 @@ S10 d2 0 ctl 0 swx
         }
         // the integer division and the rounding of ngspice in a formula: 7 \ 2 = 3, nint(3.5) = 4
         assert!((op_value("t\nVa a 0 7\nB1 n 0 V=v(a)\\2 + nint(v(a)/2)\nR1 n 0 1k\n", "v(n)") - 7.0).abs() < 1e-9);
+    }
+
+    /// The source `name` of a netlist, in a transient analysis with the print step and the end `tran`.
+    fn source(c: &Circuit, name: &str, tran: (f64, f64)) -> Source {
+        match &c.devices[c.find_device(name).unwrap()].kind {
+            Kind::Vsource { src, .. } | Kind::Isource { src, .. } => Source { tran: Some(tran), ..src.clone() },
+            _ => panic!("{name} is not a source"),
+        }
+    }
+
+    /// The transient analysis of a netlist: the value of one signal at the times `at` (linear interpolation).
+    fn tran_values(netlist: &str, signal: &str, at: &[f64]) -> Vec<f64> {
+        let (tables, _) = crate::run::simulate(netlist, &[], &ParseOptions::default()).unwrap();
+        let (t, v) = (&tables[0].sweep, tables[0].signal(signal).unwrap());
+        at.iter()
+            .map(|x| {
+                let k = t.partition_point(|y| y < x).clamp(1, t.len() - 1);
+                v[k - 1] + (v[k] - v[k - 1]) * (x - t[k - 1]) / (t[k] - t[k - 1])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn waveform_parameters_left_out_take_the_defaults_of_spice() {
+        // ngspice manual 4.1: a parameter that is left out or zero takes its default, TR = TF = TSTEP,
+        // PW = PER = TSTOP, FREQ = 1/TSTOP, TAU1 = TAU2 = TSTEP, TD2 = TD1 + TSTEP. The numbers are those of
+        // ngspice 45.2 for `.tran 10u 4m 0 0.5u` (`meas tran x find v(n) at=T`).
+        let c = parse("t\nV7 g 0 pulse(0 1 1m 0 0 1m 2m)\nV8 h 0 sin(0 1)\nV9 i 0 exp(0 1 1m)\nV10 j 0 pulse(0 1)\nRg g 0 1k\nRh h 0 1k\nRi i 0 1k\nRj j 0 1k\n").unwrap();
+        let tran = (10e-6, 4e-3);
+        let at = |name: &str, t: f64| source(&c, name, tran).at(t);
+        for (t, v) in [(0.93e-3, 0.0), (1.005e-3, 0.5), (1.02e-3, 1.0), (2.25e-3, 0.0), (3.1e-3, 1.0)] {
+            assert!((at("v7", t) - v).abs() < 1e-9, "pulse with zero edges at {t}");
+        }
+        for (t, v) in [(0.3e-3, 4.539905e-1), (0.93e-3, 9.939609e-1), (2.25e-3, -3.826834e-1), (3.7e-3, -4.539905e-1)] {
+            assert!((at("v8", t) - v).abs() < 1e-6, "sin(0 1) at {t}");
+        }
+        // (equation 4.2 of the manual with TAU1 = TAU2 = 10 us and TD2 = 1.01 ms; ngspice, which interpolates
+        // between its time points, gives 0.3932798 and 0.2326168)
+        for (t, v, ngspice) in [(0.93e-3, 0.0, 0.0), (1.005e-3, 1.0 - (-0.5f64).exp(), 3.932798e-1), (1.02e-3, (-1f64).exp() - (-2f64).exp(), 2.326168e-1), (1.3e-3, 0.0, 0.0)] {
+            assert!((at("v9", t) - v).abs() < 1e-9 && (at("v9", t) - ngspice).abs() < 3e-4, "exp(0 1 1m) at {t}: {}", at("v9", t));
+        }
+        for (t, v) in [(5e-6, 0.5), (0.3e-3, 1.0), (3.7e-3, 1.0)] {
+            assert!((at("v10", t) - v).abs() < 1e-9, "pulse(0 1) at {t}");
+        }
+        // the transient analysis itself: ngspice 45.2 with `.tran 0.1n 3n` gives 0.2, 0.5 and 0.8 V
+        let v = tran_values("t\nV1 in 0 pulse(0 1 1n 0 0 5n 10n)\nR1 in 0 1k\n.tran 0.1n 3n\n", "v(in)", &[1.02e-9, 1.05e-9, 1.08e-9, 2e-9]);
+        for (got, want) in v.iter().zip([0.2, 0.5, 0.8, 1.0]) {
+            assert!((got - want).abs() < 1e-9, "{v:?}");
+        }
+        // an edge that is written is kept as it is written, however short
+        let c = parse("t\nV1 a 0 pulse(0 1 0 1e-18 1e-18 1 2)\nR1 a 0 1\n").unwrap();
+        assert!((source(&c, "v1", (1e-16, 1e-14)).at(0.5e-18) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pulse_count_and_the_other_waveforms() {
+        // ngspice 45.2, `.tran 10u 4m 0 0.5u` and `meas tran x find v(n) at=T` (manual 4.1.1, 4.1.4 to 4.1.6)
+        let c = parse("t\nV1 a 0 sffm(0.2 1 500 4 5k 0.5m 45 30)\nV2 b 0 am(0.1 1 0.5 500 5k 0.5m 45 30)\n\
+                       V3 c 0 pwl(0 0 0.2m 1 0.5m 1 0.6m 0) r=0\nV4 d 0 pwl(0 0 0.2m 1 0.5m 1 0.6m 0 0.8m 1) r=0.2m\n\
+                       V5 e 0 pwl(0 0 0.2m 1 0.5m 1 0.6m 0) td=1m\nV6 f 0 pulse(0 1 0 0.1m 0.1m 0.3m 1m 2)\n\
+                       I7 0 g PWL 0 0 1m 2m R\nV8 h 0 PL 0 0 5V 5NS\nV9 i 0 PU 0 1 1n 1n 1n 5n 20n\n\
+                       Ra a 0 1k\nRb b 0 1k\nRc c 0 1k\nRd d 0 1k\nRe e 0 1k\nRf f 0 1k\nRg g 0 1k\nRh h 0 1k\nRi i 0 1k\n").unwrap();
+        let at = |name: &str, t: f64| source(&c, name, (10e-6, 4e-3)).at(t);
+        let check = |name: &str, tol: f64, points: &[(f64, f64)]| {
+            for (t, v) in points {
+                assert!((at(name, *t) - v).abs() < tol, "{name} at {t}: {} for {v}", at(name, *t));
+            }
+        };
+        // (ngspice interpolates between its time points: three digits for the two carriers)
+        check("v1", 1e-3, &[(0.3e-3, 0.0), (0.62e-3, 1.193855), (0.7e-3, -0.7717686), (1.3e-3, 0.09803976), (3.1e-3, 0.9187614)]);
+        check("v2", 1e-3, &[(0.3e-3, 0.0), (0.62e-3, -1.232710), (0.93e-3, 1.514329), (2.25e-3, -0.7659972), (3.7e-3, 0.3530698)]);
+        check("v3", 1e-9, &[(0.3e-3, 1.0), (0.62e-3, 0.1), (0.7e-3, 0.5), (1.3e-3, 0.5), (3.1e-3, 0.5)]);
+        check("v4", 1e-9, &[(0.62e-3, 0.1), (0.93e-3, 1.0), (1.3e-3, 0.5), (1.55e-3, 1.0), (3.7e-3, 0.5)]);
+        check("v5", 1e-9, &[(0.93e-3, 0.0), (1.005e-3, 0.025), (1.02e-3, 0.1), (1.3e-3, 1.0), (1.55e-3, 0.5), (2.25e-3, 0.0)]);
+        check("v6", 1e-9, &[(0.3e-3, 1.0), (0.62e-3, 0.0), (1.005e-3, 0.05), (1.02e-3, 0.2), (1.3e-3, 1.0), (2.25e-3, 0.0), (3.1e-3, 0.0)]);
+        // HSPICE: R without a value repeats the whole sequence, PL takes the value before the time
+        // (VIN 1 0 PL 0 0 5V 5NS), and PU is PULSE
+        check("i7", 1e-12, &[(0.5e-3, 1e-3), (1.5e-3, 1e-3), (3.25e-3, 0.5e-3)]);
+        check("v8", 1e-9, &[(2.5e-9, 2.5), (1.0, 5.0)]);
+        check("v9", 1e-9, &[(4e-9, 1.0), (1.5e-9, 0.5)]);
+        // the corners of a repeated sequence and of a counted pulse are time points of the analysis
+        let b = source(&c, "v3", (10e-6, 4e-3)).breakpoints(2e-3);
+        assert!([0.8e-3, 1.1e-3, 1.2e-3, 1.8e-3].iter().all(|t| b.iter().any(|x| (x - t).abs() < 1e-15)), "{b:?}");
+        let b = source(&c, "v6", (10e-6, 4e-3)).breakpoints(4e-3);
+        assert!(b.iter().any(|x| (x - 1.5e-3).abs() < 1e-15) && !b.iter().any(|x| *x > 1.5e-3 + 1e-12), "{b:?}");
+        // what is not read says so
+        for (line, what) in [("V1 x 0 trnoise(1m 1u 0 0)", "the waveform trnoise is not supported"), ("V1 x 0 trrandom(1 1u 0 1)", "the waveform trrandom is not supported"), ("V1 x 0 nosuch", "\"nosuch\" is not a value, a parameter or a waveform"), ("V1 x 0 pulse(0 1 0 1n 1n 5n 10n 2 7)", "PULSE takes at most 8 numbers, 9 are given"), ("V1 x 0 pwl(0 0 1m 1 2m 0) r=0.5m", "r = 0.0005 is not one of the time points"), ("V1 x 0 pwl(0 0 1m)", "PWL needs pairs of time and value")] {
+            let e = parse(&format!("t\n{line}\nR1 x 0 1k\n")).unwrap_err().to_string();
+            assert!(e.contains(what), "{e}");
+        }
+        // a parameter named like a short waveform word is a value
+        let c = parse("t\n.param am=3 pl=4\nV1 a 0 am\nV2 b 0 dc pl\nR1 a b 1k\n").unwrap();
+        assert_eq!((source(&c, "v1", (1.0, 1.0)).dc, source(&c, "v2", (1.0, 1.0)).dc), (3.0, 4.0));
     }
 
     #[test]

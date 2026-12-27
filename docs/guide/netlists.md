@@ -74,8 +74,28 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Subcircuit instance | `Xname n1 n2 ... subckt [param=value ...]` |
 | Compiled model | `Nname n1 n2 ... model [param=value ...]`: a device of a model whose type is a module of an OSDI library ([compact models](compact-models.md)) |
 
-Waveforms: `pulse(v1 v2 td tr tf pw per)`, `sin(vo va freq td theta phase)`,
-`pwl(t1 v1 t2 v2 ...)`, `exp(v1 v2 td1 tau1 td2 tau2)`.
+Waveforms, with the parameters and the defaults of SPICE:
+
+| Waveform | Left out or zero |
+|---|---|
+| `pulse(v1 v2 td tr tf pw per np)` | `tr`, `tf`: TSTEP; `pw`, `per`: TSTOP; `np` (the number of pulses): without end |
+| `sin(vo va freq td theta phase)` | `freq`: 1/TSTOP |
+| `exp(v1 v2 td1 tau1 td2 tau2)` | `tau1`, `tau2`: TSTEP; `td2`: `td1` + TSTEP |
+| `pwl(t1 v1 t2 v2 ...) [r=time] [td=delay]` | `r`: the part from that time point to the last one is repeated without end (`r=0`: all of it); `td` delays the whole sequence |
+| `sffm(vo va fm mdi fc td phasem phasec)` | `fm`: 5/TSTOP; `mdi`: 90; `fc`: 500/TSTOP |
+| `am(vo vmo vma fm fc td phasem phasec)` | `vma`: 1; `fm`: 5/TSTOP; `fc`: 500/TSTOP |
+
+TSTEP and TSTOP are the print step and the end of the transient analysis
+that runs, so `pulse(0 1 1n 0 0 5n 10n)` has edges of one print step, as in
+ngspice. An edge that is written is kept as written, however short. In the
+other analyses (the operating point takes the value at time zero) a pulse
+edge that is left out takes 1 fs, a width or a period that is left out has
+no end, and a frequency that is left out is zero. `sffm` and `am` are zero
+up to their delay. Of HSPICE's forms, `pu` is `pulse`, and `pl(v1 t1 v2 t2
+...)` is a piecewise-linear source with each value before its time; `r`
+without a value repeats the whole sequence. `trnoise`, `trrandom` and
+`external` are not supported and are refused by name (noise in the time
+domain is the analysis `.trannoise`).
 
 ### Optical diode input
 

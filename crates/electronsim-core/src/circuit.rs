@@ -18,72 +18,154 @@ pub const EPS0: f64 = 8.8541878128e-12;
 pub const EPS_OX: f64 = 3.9 * EPS0;
 pub const EPS_SI: f64 = 11.7 * EPS0;
 
+/// The waveform of an independent source, with its parameters as they are
+/// written. A parameter that is left out or zero takes the SPICE default,
+/// which for the times comes from the transient analysis: its print step
+/// TSTEP and its end TSTOP.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Waveform {
-    /// PULSE(v1 v2 td tr tf pw per)
-    Pulse { v1: f64, v2: f64, td: f64, tr: f64, tf: f64, pw: f64, per: f64 },
-    /// SIN(vo va freq td theta phase)
+    /// PULSE(v1 v2 td tr tf pw per np): `tr` and `tf` default to TSTEP, `pw`
+    /// and `per` to TSTOP; `np` pulses, without end when it is 0.
+    Pulse {
+        v1: f64,
+        v2: f64,
+        td: f64,
+        tr: f64,
+        tf: f64,
+        pw: f64,
+        per: f64,
+        #[serde(default)]
+        np: f64,
+    },
+    /// SIN(vo va freq td theta phase): `freq` defaults to 1/TSTOP.
     Sin { vo: f64, va: f64, freq: f64, td: f64, theta: f64, phase: f64 },
     /// PWL(t1 v1 t2 v2 ...)
     Pwl { points: Vec<(f64, f64)> },
-    /// EXP(v1 v2 td1 tau1 td2 tau2)
+    /// PWL(t1 v1 t2 v2 ...) r=from: after the last point the part from the
+    /// time `from` to the last point is repeated without end.
+    PwlRepeat { points: Vec<(f64, f64)>, from: f64 },
+    /// EXP(v1 v2 td1 tau1 td2 tau2): the time constants default to TSTEP,
+    /// `td2` to `td1` + TSTEP.
     Exp { v1: f64, v2: f64, td1: f64, tau1: f64, td2: f64, tau2: f64 },
+    /// SFFM(vo va fm mdi fc td phasem phasec), a carrier of frequency `fc`
+    /// modulated in frequency: `fm` defaults to 5/TSTOP, `fc` to 500/TSTOP.
+    /// The phases are in degrees.
+    Sffm { vo: f64, va: f64, fm: f64, mdi: f64, fc: f64, td: f64, phasem: f64, phasec: f64 },
+    /// AM(vo vmo vma fm fc td phasem phasec), a carrier of frequency `fc`
+    /// modulated in amplitude, with the same defaults.
+    Am { vo: f64, vmo: f64, vma: f64, fm: f64, fc: f64, td: f64, phasem: f64, phasec: f64 },
+}
+
+/// `x`, or `default` when the parameter was left out or written as zero.
+fn or_default(x: f64, default: f64) -> f64 {
+    if x != 0.0 { x } else { default }
+}
+
+/// Linear interpolation in the points of a PWL source, the end values held.
+fn pwl_at(points: &[(f64, f64)], t: f64) -> f64 {
+    if points.is_empty() {
+        return 0.0;
+    }
+    if t <= points[0].0 {
+        return points[0].1;
+    }
+    for w in points.windows(2) {
+        if t <= w[1].0 {
+            let f = (t - w[0].0) / (w[1].0 - w[0].0);
+            return w[0].1 + f * (w[1].1 - w[0].1);
+        }
+    }
+    points[points.len() - 1].1
 }
 
 impl Waveform {
-    /// Value at time `t`.
+    /// Value at time `t` outside a transient analysis: an edge of a pulse
+    /// that is left out takes 1 fs, a width or a period that is left out is
+    /// without end, a frequency that is left out is zero.
     pub fn at(&self, t: f64) -> f64 {
+        self.at_in(t, None)
+    }
+
+    /// The edges, the width and the period of a pulse with their defaults.
+    fn pulse_times(tr: f64, tf: f64, pw: f64, per: f64, tran: Option<(f64, f64)>) -> (f64, f64, f64, f64) {
+        let (step, stop) = tran.unwrap_or((1e-15, f64::INFINITY));
+        (or_default(tr, step), or_default(tf, step), or_default(pw, stop), or_default(per, stop))
+    }
+
+    /// The time constants and the second delay of EXP with their defaults.
+    fn exp_times(td1: f64, tau1: f64, td2: f64, tau2: f64, tran: Option<(f64, f64)>) -> (f64, f64, f64) {
+        match tran {
+            Some((step, _)) => (or_default(tau1, step), or_default(td2, td1 + step), or_default(tau2, step)),
+            None => (or_default(tau1, 1e-9), or_default(td2, f64::INFINITY), or_default(tau2, 1e-9)),
+        }
+    }
+
+    /// Value at time `t`. `tran` is (TSTEP, TSTOP) of the transient
+    /// analysis that is running: the parameters that are left out or zero
+    /// take the SPICE defaults made of them.
+    pub fn at_in(&self, t: f64, tran: Option<(f64, f64)>) -> f64 {
+        let two_pi = 2.0 * std::f64::consts::PI;
+        // the frequencies that are left out: so many cycles in TSTOP
+        let cycles = |f: f64, n: f64| match tran {
+            Some((_, stop)) => or_default(f, n / stop),
+            None => f,
+        };
         match self {
-            Waveform::Pulse { v1, v2, td, tr, tf, pw, per } => {
-                if t < *td {
+            Waveform::Pulse { v1, v2, td, tr, tf, pw, per, np } => {
+                let (tr, tf, pw, per) = Self::pulse_times(*tr, *tf, *pw, *per, tran);
+                let x = t - td;
+                if *np > 0.0 && x > np * per {
                     return *v1;
                 }
-                let mut tt = t - td;
-                if *per > 0.0 {
-                    tt %= per;
-                }
-                if tt < *tr {
-                    v1 + (v2 - v1) * tt / tr
-                } else if tt < tr + pw {
-                    *v2
-                } else if tt < tr + pw + tf {
-                    v2 + (v1 - v2) * (tt - tr - pw) / tf
-                } else {
+                let y = if x > per { x - per * (x / per).floor() } else { x };
+                if y <= 0.0 || y >= tr + pw + tf {
                     *v1
+                } else if y >= tr && y <= tr + pw {
+                    *v2
+                } else if y < tr {
+                    v1 + (v2 - v1) * y / tr
+                } else {
+                    v2 + (v1 - v2) * (y - tr - pw) / tf
                 }
             }
             Waveform::Sin { vo, va, freq, td, theta, phase } => {
                 let ph = phase.to_radians();
-                if t < *td {
+                if t <= *td {
                     vo + va * ph.sin()
                 } else {
-                    vo + va * (2.0 * std::f64::consts::PI * freq * (t - td) + ph).sin() * (-(t - td) * theta).exp()
+                    vo + va * (two_pi * cycles(*freq, 1.0) * (t - td) + ph).sin() * (-(t - td) * theta).exp()
                 }
             }
-            Waveform::Pwl { points } => {
-                if points.is_empty() {
-                    return 0.0;
-                }
-                if t <= points[0].0 {
-                    return points[0].1;
-                }
-                for w in points.windows(2) {
-                    if t <= w[1].0 {
-                        let f = (t - w[0].0) / (w[1].0 - w[0].0);
-                        return w[0].1 + f * (w[1].1 - w[0].1);
-                    }
-                }
-                points[points.len() - 1].1
+            Waveform::Pwl { points } => pwl_at(points, t),
+            Waveform::PwlRepeat { points, from } => {
+                let last = points.last().map(|p| p.0).unwrap_or(0.0);
+                let span = last - from;
+                if t > last && span > 0.0 { pwl_at(points, from + (t - last) % span) } else { pwl_at(points, t) }
             }
             Waveform::Exp { v1, v2, td1, tau1, td2, tau2 } => {
+                let (tau1, td2, tau2) = Self::exp_times(*td1, *tau1, *td2, *tau2, tran);
                 let mut v = *v1;
                 if t > *td1 {
                     v += (v2 - v1) * (1.0 - (-(t - td1) / tau1).exp());
                 }
-                if t > *td2 {
+                if t > td2 {
                     v += (v1 - v2) * (1.0 - (-(t - td2) / tau2).exp());
                 }
                 v
+            }
+            Waveform::Sffm { vo, va, fm, mdi, fc, td, phasem, phasec } => {
+                let x = t - td;
+                if x <= 0.0 {
+                    return 0.0;
+                }
+                vo + va * (two_pi * cycles(*fc, 500.0) * x + mdi * (two_pi * cycles(*fm, 5.0) * x + phasem.to_radians()).sin() + phasec.to_radians()).sin()
+            }
+            Waveform::Am { vo, vmo, vma, fm, fc, td, phasem, phasec } => {
+                let x = t - td;
+                if x <= 0.0 {
+                    return 0.0;
+                }
+                vo + (vmo + vma * (two_pi * cycles(*fm, 5.0) * x + phasem.to_radians()).sin()) * (two_pi * cycles(*fc, 500.0) * x + phasec.to_radians()).sin()
             }
         }
     }
@@ -95,36 +177,60 @@ impl Waveform {
                 *v1 *= k;
                 *v2 *= k;
             }
-            Waveform::Sin { vo, va, .. } => {
+            Waveform::Sin { vo, va, .. } | Waveform::Sffm { vo, va, .. } => {
                 *vo *= k;
                 *va *= k;
             }
-            Waveform::Pwl { points } => points.iter_mut().for_each(|p| p.1 *= k),
+            Waveform::Am { vo, vmo, vma, .. } => {
+                // (the modulating signal multiplies the carrier: one of the two factors is scaled)
+                *vo *= k;
+                *vmo *= k;
+                *vma *= k;
+            }
+            Waveform::Pwl { points } | Waveform::PwlRepeat { points, .. } => points.iter_mut().for_each(|p| p.1 *= k),
         }
     }
 
     /// Times at which the waveform has a corner, up to `tstop`: the
     /// integrator steps onto them.
     pub fn breakpoints(&self, tstop: f64) -> Vec<f64> {
+        self.breakpoints_in(tstop, None)
+    }
+
+    /// The corners up to `tstop`, with the defaults of the transient
+    /// analysis `tran` = (TSTEP, TSTOP) as in [`Waveform::at_in`].
+    pub fn breakpoints_in(&self, tstop: f64, tran: Option<(f64, f64)>) -> Vec<f64> {
         let mut b = vec![];
         match self {
-            Waveform::Pulse { td, tr, tf, pw, per, .. } => {
-                let mut t0 = *td;
+            Waveform::Pulse { td, tr, tf, pw, per, np, .. } => {
+                let (tr, tf, pw, per) = Self::pulse_times(*tr, *tf, *pw, *per, tran);
+                let (mut t0, mut pulses) = (*td, 0.0);
                 loop {
-                    for c in [0.0, *tr, tr + pw, tr + pw + tf] {
+                    for c in [0.0, tr, tr + pw, tr + pw + tf] {
                         if t0 + c <= tstop {
                             b.push(t0 + c);
                         }
                     }
-                    if !(*per > 0.0) || t0 + per > tstop || b.len() > 200_000 {
+                    pulses += 1.0;
+                    if !(per > 0.0) || !per.is_finite() || t0 + per > tstop || b.len() > 200_000 || (*np > 0.0 && pulses >= *np) {
                         break;
                     }
                     t0 += per;
                 }
             }
-            Waveform::Sin { td, .. } => b.push(*td),
+            Waveform::Sin { td, .. } | Waveform::Sffm { td, .. } | Waveform::Am { td, .. } => b.push(*td),
             Waveform::Pwl { points } => b.extend(points.iter().map(|p| p.0).filter(|t| *t <= tstop)),
-            Waveform::Exp { td1, td2, .. } => b.extend([*td1, *td2]),
+            Waveform::PwlRepeat { points, from } => {
+                b.extend(points.iter().map(|p| p.0).filter(|t| *t <= tstop));
+                let last = points.last().map(|p| p.0).unwrap_or(0.0);
+                let span = last - from;
+                let mut t0 = last;
+                while span > 0.0 && t0 < tstop && b.len() < 200_000 {
+                    b.extend(points.iter().map(|p| p.0).filter(|t| *t > *from).map(|t| t0 + (t - from)).filter(|t| *t <= tstop));
+                    t0 += span;
+                }
+            }
+            Waveform::Exp { td1, tau1, td2, tau2, .. } => b.extend([*td1, Self::exp_times(*td1, *tau1, *td2, *tau2, tran).1]),
         }
         b
     }
@@ -138,6 +244,10 @@ pub struct Source {
     /// Degrees.
     pub ac_phase: f64,
     pub wave: Option<Waveform>,
+    /// The print step and the end of the transient analysis that is
+    /// running: the defaults of the waveform's parameters come from them.
+    #[serde(default)]
+    pub tran: Option<(f64, f64)>,
 }
 
 impl Source {
@@ -152,8 +262,15 @@ impl Source {
     /// Value at time `t` of a transient analysis.
     pub fn at(&self, t: f64) -> f64 {
         match &self.wave {
-            Some(w) => w.at(t),
+            Some(w) => w.at_in(t, self.tran),
             None => self.dc,
+        }
+    }
+    /// The corners of the waveform up to `tstop`.
+    pub fn breakpoints(&self, tstop: f64) -> Vec<f64> {
+        match &self.wave {
+            Some(w) => w.breakpoints_in(tstop, self.tran),
+            None => vec![],
         }
     }
     /// Value in DC analyses: the DC value, or the waveform at time zero.
@@ -766,7 +883,7 @@ mod tests {
 
     #[test]
     fn waveforms() {
-        let p = Waveform::Pulse { v1: 0.0, v2: 5.0, td: 1e-9, tr: 1e-9, tf: 2e-9, pw: 3e-9, per: 10e-9 };
+        let p = Waveform::Pulse { v1: 0.0, v2: 5.0, td: 1e-9, tr: 1e-9, tf: 2e-9, pw: 3e-9, per: 10e-9, np: 0.0 };
         assert_eq!(p.at(0.0), 0.0);
         assert!((p.at(1.5e-9) - 2.5).abs() < 1e-9);
         assert_eq!(p.at(3e-9), 5.0);

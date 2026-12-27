@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Source waveforms take the defaults of SPICE from the transient analysis that runs: a pulse edge that is left out or zero is one print step (it was 1 fs), a pulse width or period that is left out is the end of the analysis (it was without end and without repetition), the frequency of `sin` is 1/TSTOP (it was zero), the time constants of `exp` are the print step (they were 1 ns) and its second delay is the first plus one print step (it was never). These are the defaults of the ngspice manual, section 4.1, and what ngspice 45.2 computes; a netlist that writes all its parameters is not affected. An edge shorter than 1 fs is no longer lengthened to 1 fs.
+
+- `pulse` takes its eighth number, the number of pulses; before, it was ignored without a message. More numbers than a waveform has are an error.
+
+- New waveforms: `sffm`, `am`, and `pwl` with `r=` (repetition) and `td=` (delay); of HSPICE, `pu` and `pl`. `trnoise`, `trrandom` and `external` are refused by name, as is a word that is not a value, a parameter or a waveform.
+
 - Two elements of one name are an error that names both lines; before, both were put in the circuit without a message. Of two `.model` cards or two `.subckt` definitions of one name, the first is now used, as in ngspice, with a warning that names both lines; before, the last one was used without a message.
 
 - Expressions are evaluated as ngspice evaluates them in three places where they were not. A chain of powers goes from the left: `2**3**2` is 64 in values, parameters and formulas (it was 512). `pwr(x, y)` is `|x| ** y` in a value or a parameter as it was in a formula (it was `x ** y` there). `x ** y` with a negative `x` and a `y` that is not a whole number is `|x| ** y` in a value (it had no value). `db(x)` now carries the sign of `x`, as HSPICE defines it; for a positive `x` nothing changes.

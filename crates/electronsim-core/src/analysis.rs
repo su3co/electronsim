@@ -411,6 +411,8 @@ impl Engine {
             bail!("a transient analysis needs positive tstep and tstop");
         }
         let o = self.ckt.options.clone();
+        // (the waveform parameters that the netlist leaves out take their defaults from tstep and tstop)
+        self.source_defaults(Some((tstep, tstop)));
         let x = if uic {
             self.start_uic()
         } else {
@@ -418,7 +420,9 @@ impl Engine {
             self.start_transient(&op.x, o.gmin);
             op.x
         };
-        self.integrate(tstep,tstop,tstart,tmax,x)
+        let r = self.integrate(tstep,tstop,tstart,tmax,x);
+        self.source_defaults(None);
+        r
     }
 
     /// Same topology, DC sources, and temperature as the cached solution.
