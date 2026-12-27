@@ -614,6 +614,86 @@ impl MosModel {
     }
 }
 
+/// Parameters of the junction field-effect transistor (`njf`/`pjf`, SPICE
+/// level 1 with the doping-tail parameter `b`) and of the MESFET (`nmf`/`pmf`,
+/// level 1, the model of Statz et al.).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FetModel {
+    /// +1 for an n-channel, -1 for a p-channel.
+    pub polarity: f64,
+    /// The MESFET of Statz et al. (else the JFET).
+    pub mesfet: bool,
+    pub vto: f64,
+    pub beta: f64,
+    pub lambda: f64,
+    /// JFET: the doping-tail parameter (1: the square law). MESFET: the
+    /// doping-tail extending parameter (1/V).
+    pub b: f64,
+    /// MESFET: the saturation-voltage parameter (1/V).
+    pub alpha: f64,
+    pub rd: f64,
+    pub rs: f64,
+    pub cgs: f64,
+    pub cgd: f64,
+    pub pb: f64,
+    pub is: f64,
+    pub n: f64,
+    pub fc: f64,
+    pub kf: f64,
+    pub af: f64,
+    /// Channel thermal noise: `None`, the form that is right at zero drain
+    /// voltage and in saturation; 0 to 2, `(2/3) |gm|`; 3, ngspice's `nlev=3`.
+    pub nlev: Option<u8>,
+    pub gdsnoi: f64,
+    pub tnom: Option<f64>,
+    /// Threshold over temperature: `vtotc` (V/K) if given, else `-tcv`.
+    pub tcv: f64,
+    pub vtotc: Option<f64>,
+    /// Gain over temperature: `1.01^(betatce dT)` if given, else `(T/Tnom)^bex`.
+    pub bex: f64,
+    pub betatce: Option<f64>,
+    pub eg: f64,
+    pub xti: Option<f64>,
+}
+
+pub const JFET_KEYS: &[&str] = &["vto", "vt0", "beta", "lambda", "b", "rd", "rs", "cgs", "cgd", "pb", "is", "n", "fc", "kf", "af", "nlev", "gdsnoi", "tnom", "tcv", "vtotc", "bex", "betatce", "eg", "xti", "level"];
+pub const MESFET_KEYS: &[&str] = &["vto", "vt0", "beta", "lambda", "b", "alpha", "rd", "rs", "cgs", "cgd", "pb", "is", "fc", "kf", "af", "level"];
+
+impl FetModel {
+    /// From the parameters of a card of kind `njf`, `pjf`, `nmf` or `pmf`.
+    pub fn from_params(p: &HashMap<String, f64>, kind: &str) -> FetModel {
+        let mesfet = kind.ends_with("mf");
+        FetModel {
+            polarity: if kind.starts_with('n') { 1.0 } else { -1.0 },
+            mesfet,
+            vto: get(p, "vto", get(p, "vt0", -2.0)),
+            beta: get(p, "beta", if mesfet { 2.5e-3 } else { 1e-4 }),
+            lambda: get(p, "lambda", 0.0),
+            b: get(p, "b", if mesfet { 0.3 } else { 1.0 }),
+            alpha: get(p, "alpha", 2.0),
+            rd: get(p, "rd", 0.0),
+            rs: get(p, "rs", 0.0),
+            cgs: get(p, "cgs", 0.0),
+            cgd: get(p, "cgd", 0.0),
+            pb: get(p, "pb", 1.0),
+            is: get(p, "is", 1e-14),
+            n: get(p, "n", 1.0),
+            fc: get(p, "fc", 0.5).min(0.95),
+            kf: get(p, "kf", 0.0),
+            af: get(p, "af", 1.0),
+            nlev: p.get("nlev").map(|x| *x as u8),
+            gdsnoi: get(p, "gdsnoi", 1.0),
+            tnom: p.get("tnom").copied(),
+            tcv: get(p, "tcv", 0.0),
+            vtotc: p.get("vtotc").copied(),
+            bex: get(p, "bex", 0.0),
+            betatce: p.get("betatce").copied(),
+            eg: get(p, "eg", 1.11),
+            xti: p.get("xti").copied(),
+        }
+    }
+}
+
 /// A switch, controlled by a voltage or (`Kind::CSwitch`: `vt` and `vh` in
 /// amperes) by a current. A positive vh selects hysteresis.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -734,6 +814,8 @@ pub enum Kind {
     Ccvs { p: Node, n: Node, ctrl: usize, r: f64 },
     Diode { a: Node, k: Node, model: DiodeModel, area: f64, #[serde(default)] optical: Option<Node> },
     Bjt { c: Node, b: Node, e: Node, s: Node, model: BjtModel, area: f64 },
+    /// A JFET or a MESFET (`area`: the area factor times the multiplier).
+    Fet { d: Node, g: Node, s: Node, model: FetModel, area: f64 },
     CryoEkv { nodes: [Node; 4], card: Box<crate::models::cryo_ekv::Card>, scale: f64 },
     Mosfet { d: Node, g: Node, s: Node, b: Node, model: MosModel, w: f64, l: f64, ad: f64, as_: f64, pd: f64, ps: f64, m: f64 },
     Switch { p: Node, n: Node, cp: Node, cn: Node, model: SwitchModel, #[serde(default)] initially_on: bool },

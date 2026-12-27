@@ -8,7 +8,7 @@
 pub mod cryo_ekv;
 
 use crate::dual::Dual;
-use crate::circuit::{BjtModel, CHARGE, DiodeModel, EPS_OX, K_OVER_Q, MosModel, silicon_gap};
+use crate::circuit::{BjtModel, CHARGE, DiodeModel, EPS_OX, FetModel, K_OVER_Q, MosModel, silicon_gap};
 
 /// Largest exponent passed to `exp`.
 pub const MAX_EXP: f64 = 709.0;
@@ -603,6 +603,163 @@ impl BjtOp {
         e.qbc = m.tr * cbc + qjc;
         e.cbc = m.tr * gbc + cjc;
         e
+    }
+}
+
+/// A JFET or a MESFET at its temperature and area. Voltages are in the frame
+/// of the channel type (those of a p-channel are reversed by the caller).
+#[derive(Clone, Debug)]
+pub struct FetOp {
+    pub m: FetModel,
+    pub polarity: f64,
+    pub vto: f64,
+    pub beta: f64,
+    /// Saturation current of each gate junction and its emission voltage `n vt`.
+    pub is: f64,
+    pub vte: f64,
+    pub vcrit: f64,
+    pub cgs: f64,
+    pub cgd: f64,
+    pub pb: f64,
+    /// JFET: the slope of the doping tail, `(1 - b) / (pb - vto)`.
+    pub bfac: f64,
+    pub gd: f64,
+    pub gs: f64,
+}
+
+/// Currents, conductances and gate charges of a FET at one bias.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FetEval {
+    /// Channel current from drain to source and its derivatives in `vgs` (at
+    /// constant `vds`) and in `vds`.
+    pub id: f64,
+    pub gm: f64,
+    pub gds: f64,
+    pub igs: f64,
+    pub ggs: f64,
+    pub igd: f64,
+    pub ggd: f64,
+    /// Gate-source and gate-drain charges (JFET) and capacitances.
+    pub qgs: f64,
+    pub cgs: f64,
+    pub qgd: f64,
+    pub cgd: f64,
+    /// Conductance of the channel's thermal noise (times `4 k T`).
+    pub noise: f64,
+}
+
+impl FetOp {
+    pub fn new(m: &FetModel, area: f64, temp: f64, tnom: f64) -> FetOp {
+        let (t, tn) = (temp + 273.15, m.tnom.unwrap_or(tnom) + 273.15);
+        let (gd, gs) = (if m.rd > 0.0 { area / m.rd } else { 0.0 }, if m.rs > 0.0 { area / m.rs } else { 0.0 });
+        let mut op = FetOp { m: m.clone(), polarity: m.polarity, vto: m.vto, beta: m.beta * area, is: m.is * area, vte: K_OVER_Q * REFTEMP, vcrit: 0.0, cgs: m.cgs * area, cgd: m.cgd * area, pb: m.pb, bfac: 0.0, gd, gs };
+        if m.mesfet {
+            // (the MESFET of SPICE does not follow the temperature: its junctions are at 300.15 K)
+            op.vcrit = op.vte * (op.vte / (std::f64::consts::SQRT_2 * m.is)).ln();
+            return op;
+        }
+        let vt = K_OVER_Q * t;
+        let ratio = t / tn - 1.0;
+        op.vte = m.n * vt;
+        let is = m.is * (ratio * m.eg / op.vte).exp() * m.xti.map_or(1.0, |x| (ratio + 1.0).powf(x));
+        op.is = is * area;
+        op.vcrit = vt * (vt / (std::f64::consts::SQRT_2 * is)).ln();
+        let (pb, factor) = junction_at(m.pb, 0.5, t, tn);
+        op.pb = pb;
+        op.cgs *= factor;
+        op.cgd *= factor;
+        op.vto = m.vto + m.vtotc.unwrap_or(-m.tcv) * (t - tn);
+        op.beta *= match m.betatce {
+            Some(c) => 1.01f64.powf(c * (t - tn)),
+            None => (t / tn).powf(m.bex),
+        };
+        op.bfac = (1.0 - m.b) / (m.pb - m.vto);
+        op
+    }
+
+    /// Channel current for `vds >= 0` and its derivatives in the gate voltage and in `vds`.
+    fn channel(&self, vg: f64, vds: f64) -> (f64, f64, f64) {
+        let m = &self.m;
+        let vgst = vg - self.vto;
+        if vgst <= 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let betap = self.beta * (1.0 + m.lambda * vds);
+        if m.mesfet {
+            // Statz et al.: beta vgst^2 / (1 + b vgst), times 1 - (1 - alpha vds / 3)^3 below the knee
+            let denom = 1.0 + m.b * vgst;
+            let (sat, gm) = (vgst * vgst / denom, vgst * (1.0 + denom) / (denom * denom));
+            if vds >= 3.0 / m.alpha {
+                return (betap * sat, betap * gm, m.lambda * self.beta * sat);
+            }
+            let a = 1.0 - m.alpha * vds / 3.0;
+            let knee = 1.0 - a * a * a;
+            return (betap * sat * knee, betap * gm * knee, self.beta * sat * (m.alpha * a * a * (1.0 + m.lambda * vds) + knee * m.lambda));
+        }
+        // Shichman and Hodges with the doping tail of Parker and Skellern (`b = 1`: the square law)
+        if vgst >= vds {
+            let apart = 2.0 * m.b + 3.0 * self.bfac * (vgst - vds);
+            let cpart = vds * (vds * (self.bfac * vds - m.b) + vgst * apart);
+            (betap * cpart, betap * vds * (apart + 3.0 * self.bfac * vgst), betap * (vgst - vds) * apart + self.beta * m.lambda * cpart)
+        } else {
+            let tail = vgst * self.bfac;
+            let cpart = vgst * vgst * (m.b + tail);
+            (betap * cpart, betap * vgst * (2.0 * m.b + 3.0 * tail), m.lambda * self.beta * cpart)
+        }
+    }
+
+    /// The device at gate-source and gate-drain voltages (`gmin` across each junction).
+    pub fn eval(&self, vgs: f64, vgd: f64, gmin: f64) -> FetEval {
+        let m = &self.m;
+        let mut e = FetEval::default();
+        let (i, g) = junction(vgs, self.is, self.vte);
+        (e.igs, e.ggs) = (i + gmin * vgs, g + gmin);
+        let (i, g) = junction(vgd, self.is, self.vte);
+        (e.igd, e.ggd) = (i + gmin * vgd, g + gmin);
+        // the channel is symmetric: with the drain below the source the two change places
+        let vds = vgs - vgd;
+        let (current, gate, drain) = if vds >= 0.0 { self.channel(vgs, vds) } else { self.channel(vgd, -vds) };
+        (e.id, e.gm, e.gds) = if vds >= 0.0 { (current, gate, drain) } else { (-current, -gate, gate + drain) };
+        // Thermal noise of the channel, in the frame of the conducting direction.
+        let vgst = vgs.max(vgd) - self.vto;
+        e.noise = match m.nlev {
+            // ngspice's nlev = 3 (its `beta` is half the square-law gain factor of a JFET)
+            Some(3) if vgst > 0.0 => {
+                let a = if vgst >= vds.abs() { 1.0 - vds.abs() / vgst } else { 0.0 };
+                2.0 / 3.0 * self.beta * vgst * (1.0 + a + a * a) / (1.0 + a) * m.gdsnoi
+            }
+            Some(3) => 0.0,
+            Some(_) => 2.0 / 3.0 * gate,
+            // (2/3) gm in saturation and the channel conductance at zero drain voltage (Nyquist); between
+            // them as in a long channel, where the factor on the conductance is (2/3) (1 + 2 a) / (1 + a)
+            // with a = gch / (gm + gch). The output conductance of `lambda` is no channel conductance.
+            None => {
+                let gch = (drain - m.lambda * current / (1.0 + m.lambda * vds.abs())).max(0.0);
+                let a = if gate + gch > 0.0 { gch / (gate + gch) } else { 0.0 };
+                2.0 / 3.0 * (gate + gch * (1.0 + 2.0 * a) / (1.0 + a))
+            }
+        };
+        if m.mesfet {
+            (e.cgs, e.cgd) = self.statz(vgs, vgd);
+        } else {
+            (e.qgs, e.cgs) = depletion(vgs, self.cgs, self.pb, 0.5, m.fc);
+            (e.qgd, e.cgd) = depletion(vgd, self.cgd, self.pb, 0.5, m.fc);
+        }
+        e
+    }
+
+    /// Gate-source and gate-drain capacitances of the MESFET (Statz et al.): the derivatives of one gate
+    /// charge, a depletion charge on the larger of the two voltages and `cgd` times the smaller one, with
+    /// smooth changes of side (over `1 / alpha`) and at the threshold (over 0.2 V).
+    fn statz(&self, vgs: f64, vgd: f64) -> (f64, f64) {
+        let (width, vmax) = (1.0 / self.m.alpha, 0.5);
+        let root = ((vgs - vgd) * (vgs - vgd) + width * width).sqrt();
+        let upper = 0.5 * (vgs + vgd + root);
+        let above = ((upper - self.vto) * (upper - self.vto) + 0.04).sqrt();
+        let v = (0.5 * (upper + self.vto + above)).min(vmax);
+        let depletion = self.cgs / (1.0 - v / self.pb).sqrt() * 0.5 * (1.0 + (upper - self.vto) / above);
+        let side = (vgs - vgd) / root;
+        (depletion * 0.5 * (1.0 + side) + self.cgd * 0.5 * (1.0 - side), depletion * 0.5 * (1.0 - side) + self.cgd * 0.5 * (1.0 + side))
     }
 }
 

@@ -17,7 +17,7 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | Behavioural sources (`B`), `value = {...}` on `E` and `G`, `POLY`, `TABLE`, `.func` | yes, with exact derivatives; no `ddt`/`idt` inside a formula (a charge is written `Q = ...`) |
 | Ideal transmission line (`T`) | yes |
 | S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted rational model in the operating point and transient analyses; no noise of the block |
-| Lossy and coupled lines (`O`, `U`, `P`, W-element), JFETs, MESFETs | no |
+| Lossy and coupled lines (`O`, `U`, `P`, W-element) | no |
 | `.measure`, `.four`, `.step`, `.control` scripts | no (the Python API takes their place) |
 | Spectre and HSPICE dialects | no |
 
@@ -28,7 +28,8 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | Diode with charge storage and breakdown | yes, with the level-1 equations of ngspice: the breakdown placed by its current (`bv`, `ibv`, `nbv`), high injection (`ik`, `ikr`), recombination (`isr`, `nr`), a side wall with its own current and capacitance (`jsw`, `ns`, `cjp`, `php`, `mjsw`, the perimeter `pj`) |
 | Bipolar transistor, VBIC, HICUM, MEXTRAM built in | no (a model card of such a level is refused, not read as Gummel-Poon) |
 | Resistor whose value is a formula of voltages; capacitor from its geometry and a model (`cj`, `cjsw`) | yes |
-| Bipolar transistor, Gummel-Poon | yes, without base-resistance modulation and bias-dependent transit time |
+| Bipolar transistor, Gummel-Poon | yes, without base-resistance modulation and excess phase |
+| JFET (`J`, level 1) and MESFET (`Z`, level 1 of Statz et al.) | yes, with the equations of ngspice; other levels are refused by their level |
 | MOSFET level 1 | Meyer capacitances by default, conserved terminal charges with `capmod=1` |
 | Cryogenic four-terminal MOSFET | `CRYOEKV` with JSON cards, charge-conserving transient, AC, and selectable grid or measurement-transferred channel and flicker noise for all committed library lengths and corners. Independent uniform and local meshes agree within 4.87% on the 4.2 K noise spectra at all 40 biases. [Cold circuits](guide/device-simulation.md#circuits-with-an-extracted-card) · [Mesh comparison](guide/device-simulation.md#42-k-spatial-convergence) |
 | MOSFET levels 2, 3; BSIM3, BSIM4 built in | no |

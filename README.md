@@ -54,7 +54,8 @@ interface-trap charge, quasi-static gate C-V and inversion subbands ([device sim
   bipolar transistor (Gummel-Poon with Early effect, high-level injection,
   leakage, transit times and junction capacitances), MOSFET level 1 (body
   effect, channel-length modulation, Meyer gate capacitances, junction
-  capacitances), voltage- and current-controlled switches, coupled inductors,
+  capacitances), JFET and MESFET (level 1),
+  voltage- and current-controlled switches, coupled inductors,
   the four controlled sources.
 - **Analyses:** `.op` (with gmin and source stepping), `.dc` (one or two
   sources), `.ac`, `.tran` (trapezoidal, adaptive step, breakpoints), `.noise`

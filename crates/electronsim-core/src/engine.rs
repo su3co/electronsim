@@ -99,6 +99,9 @@ enum Elem {
     Bjt { op: BjtOp, br: Vec<Branch>, res: Vec<([usize; 4], f64)>, vbe: f64, vbc: f64, cs: Option<Branch>, cx: Option<Branch> },
     Cryo(Box<CryoElem>),
     Mos { op: MosOp, br: Vec<Branch>, meyer: Vec<Meyer>, res: Vec<([usize; 4], f64)>, vgs: f64, vds: f64, vbs: f64, ev: MosEval },
+    /// A JFET or a MESFET. `br`: the channel current, the two gate junctions and (JFET) their charges;
+    /// `meyer`: the gate capacitances of the MESFET, which are no charges of their own voltages.
+    Fet { op: FetOp, br: Vec<Branch>, meyer: Vec<Meyer>, res: Vec<([usize; 4], f64)>, vgs: f64, vgd: f64 },
     /// `width`: the half-width of the smooth step of a switch without a state (`None`: a switch with a state). `on`
     /// and `at`: the state and the control at the last accepted point; `now` and `flips`: the state in the
     /// iterations of the solution in hand and how often it changed there; `seen`: time and control at the last
@@ -529,6 +532,11 @@ impl Engine {
                         extra[di].push(if r > 0.0 { add(format!("v({}#{tag})", d.name), true) } else { -2 });
                     }
                 }
+                Kind::Fet { model, .. } => {
+                    for (r, tag) in [(model.rd, "drain"), (model.rs, "source")] {
+                        extra[di].push(if r > 0.0 { add(format!("v({}#{tag})", d.name), true) } else { -2 });
+                    }
+                }
                 Kind::Mosfet { model, .. } => {
                     for (r, tag) in [(model.rd, "drain"), (model.rs, "source")] {
                         extra[di].push(if r > 0.0 { add(format!("v({}#{tag})", d.name), true) } else { -2 });
@@ -650,6 +658,31 @@ impl Engine {
                     let cs = if op.cjs > 0.0 { Some(mk(s, ci, &[(s, ci)], Some(state()))) } else { None };
                     let cx = if op.cjx != 0.0 { Some(mk(b, ci, &[(b, ci)], Some(state()))) } else { None };
                     Elem::Bjt { vbe: op.vcrit, vbc: 0.0, op, br, res, cs, cx }
+                }
+                Kind::Fet { d: dn, g, s, model, area } => {
+                    let op = FetOp::new(model, *area, temp, tnom);
+                    let (dn, g, s) = (idx(*dn), idx(*g), idx(*s));
+                    let pick = |k: usize, ext: i32| if extra[di][k] >= 0 { extra[di][k] } else { ext };
+                    let (dp, sp) = (pick(0, dn), pick(1, s));
+                    let mut res = vec![];
+                    for (ext, int, gc) in [(dn, dp, op.gd), (s, sp, op.gs)] {
+                        if gc > 0.0 {
+                            res.push((quad(&mut pat, ext, int, ext, int), gc));
+                        }
+                    }
+                    let mut mk = |p: i32, n: i32, ctrls: &[(i32, i32)], charge: Option<usize>| Branch { p, n, ctrl: ctrls.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: quad(&mut pat, p, n, *cp, *cn) }).collect(), charge };
+                    // channel current d' -> s', the two gate junctions
+                    let mut br = vec![mk(dp, sp, &[(g, sp), (g, dp)], None), mk(g, sp, &[(g, sp)], None), mk(g, dp, &[(g, dp)], None)];
+                    let mut meyer = vec![];
+                    if !model.mesfet {
+                        br.push(mk(g, sp, &[(g, sp)], Some(state())));
+                        br.push(mk(g, dp, &[(g, dp)], Some(state())));
+                    } else if op.cgs != 0.0 || op.cgd != 0.0 {
+                        for n in [sp, dp] {
+                            meyer.push(Meyer { p: g, n, s: quad(&mut pat, g, n, g, n), st: state(), half1: 0.0, half0: 0.0, v1: 0.0, overlap: 0.0 });
+                        }
+                    }
+                    Elem::Fet { vgs: -1.0, vgd: -1.0, op, br, meyer, res }
                 }
                 Kind::CryoEkv { nodes,card,scale } => {
                     let temperature=temp+273.15;
@@ -1022,6 +1055,52 @@ impl Engine {
                         self.stamp(b, pol * q, &[c], &[pol * vx], ld);
                     }
                 }
+                Elem::Fet { op, br, meyer, res, vgs, vgd } => {
+                    for (s, g) in res.iter() {
+                        let s = *s;
+                        self.quad_add(&s, *g);
+                    }
+                    let pol = op.polarity;
+                    let (g, sp, dp) = (br[1].p, br[1].n, br[2].n);
+                    let (mut vs, mut vd) = (pol * (v(g) - v(sp)), pol * (v(g) - v(dp)));
+                    if ld.init {
+                        // (as SPICE: both junctions reverse-biased by 1 V)
+                        vs = -1.0;
+                        vd = -1.0;
+                    } else {
+                        let (l1, f1) = pnjlim(vs, *vgs, op.vte, op.vcrit);
+                        let (l2, f2) = pnjlim(vd, *vgd, op.vte, op.vcrit);
+                        let (l1, l2) = (fetlim(l1, *vgs, op.vto), fetlim(l2, *vgd, op.vto));
+                        self.noncon |= f1 || f2 || (l1 - vs).abs() > 1e-9 * (1.0 + vs.abs()) || (l2 - vd).abs() > 1e-9 * (1.0 + vd.abs());
+                        vs = l1;
+                        vd = l2;
+                    }
+                    *vgs = vs;
+                    *vgd = vd;
+                    let e = op.eval(vs, vd, ld.gmin);
+                    let (pvs, pvd) = (pol * vs, pol * vd);
+                    self.stamp(&br[0], pol * e.id, &[e.gm + e.gds, -e.gds], &[pvs, pvd], ld);
+                    self.stamp(&br[1], pol * e.igs, &[e.ggs], &[pvs], ld);
+                    self.stamp(&br[2], pol * e.igd, &[e.ggd], &[pvd], ld);
+                    if let [.., qs, qd] = &br[3..] {
+                        self.stamp(qs, pol * e.qgs, &[e.cgs], &[pvs], ld);
+                        self.stamp(qd, pol * e.qgd, &[e.cgd], &[pvd], ld);
+                    }
+                    // the gate capacitances of the MESFET, integrated as Meyer's
+                    let volts = [pvs, pvd];
+                    for (k, (m, c)) in meyer.iter_mut().zip([e.cgs, e.cgd]).enumerate() {
+                        m.half0 = 0.5 * c;
+                        if ld.dc {
+                            self.q0[m.st] = c * volts[k];
+                            self.i0[m.st] = 0.0;
+                            continue;
+                        }
+                        let c = m.half0 + m.half1;
+                        let q = self.q1[m.st] + c * (volts[k] - m.v1);
+                        let br = Branch { p: m.p, n: m.n, ctrl: vec![Ctrl { cp: m.p, cn: m.n, s: m.s }], charge: Some(m.st) };
+                        self.stamp(&br, q, &[c], &[volts[k]], ld);
+                    }
+                }
                 Elem::Cryo(m) => {
                     let actual=m.volts(x);
                     let mut volts=actual;
@@ -1362,7 +1441,7 @@ impl Engine {
         let time = self.time;
         for e in self.elems.iter_mut() {
             match e {
-                Elem::Mos { meyer, .. } => {
+                Elem::Mos { meyer, .. } | Elem::Fet { meyer, .. } => {
                     for m in meyer.iter_mut() {
                         m.half1 = m.half0;
                         m.v1 = v(m.p) - v(m.n);
@@ -1518,6 +1597,7 @@ impl Engine {
                 Elem::Tline { .. } if charge_history => "the propagating wave has a delay history outside the lumped state",
                 Elem::Nport(_) if charge_history => "the Touchstone small-signal table and transient rational fit have different states",
                 Elem::Mos { op, .. } if op.cox != 0.0 && !op.conserved_charge => "Meyer gate charge is path dependent and has no terminal charge Jacobian",
+                Elem::Fet { meyer, .. } if !meyer.is_empty() => "the gate charge of the MESFET is path dependent and has no terminal charge Jacobian",
                 _ => continue,
             };
             anyhow::bail!("{analysis} does not support {}: {why}", device.name);
@@ -1567,7 +1647,7 @@ impl Engine {
                 Elem::Diode { chg,.. } => branch(chg),
                 Elem::Bjt { br,cs,cx,.. } => br.iter().chain(cs).chain(cx).for_each(branch),
                 Elem::Cryo(m) => m.charges.iter().for_each(branch),
-                Elem::Mos { br,meyer,.. } => {
+                Elem::Mos { br,meyer,.. } | Elem::Fet { br,meyer,.. } => {
                     br.iter().for_each(branch);
                     for m in meyer { add(m.p,m.n,m.st); }
                 }
@@ -1709,6 +1789,24 @@ impl Engine {
                     if let Some(b) = cx {
                         let (_, c) = depletion(pol * (v(b.p) - v(b.n)), op.cjx, op.m.vjc, op.m.mjc, op.m.fc);
                         branch(solver, b, &[c]);
+                    }
+                }
+                Elem::Fet { op, br, meyer, res, .. } => {
+                    for (s, g) in res {
+                        quadc(solver, s, one * *g);
+                    }
+                    let pol = op.polarity;
+                    let (g, sp, dp) = (br[1].p, br[1].n, br[2].n);
+                    let ev = op.eval(pol * (v(g) - v(sp)), pol * (v(g) - v(dp)), gmin);
+                    branch(solver, &br[0], &[ev.gm + ev.gds, -ev.gds]);
+                    branch(solver, &br[1], &[ev.ggs]);
+                    branch(solver, &br[2], &[ev.ggd]);
+                    if let [.., qs, qd] = &br[3..] {
+                        branch(solver, qs, &[ev.cgs]);
+                        branch(solver, qd, &[ev.cgd]);
+                    }
+                    for (m, c) in meyer.iter().zip([ev.cgs, ev.cgd]) {
+                        quadc(solver, &m.s, j * c);
                     }
                 }
                 Elem::Cryo(m) => {
@@ -1921,6 +2019,20 @@ impl Engine {
                         }
                     }
                 }
+                Elem::Fet { op, br, .. } => {
+                    let pol = op.polarity;
+                    let (g, sp, dp) = (br[1].p, br[1].n, br[2].n);
+                    let ev = op.eval(pol * (v(g) - v(sp)), pol * (v(g) - v(dp)), gmin);
+                    // (flicker noise on the current of the drain terminal, as SPICE)
+                    out.push(NoiseSource { device: name.into(), kind: "channel".into(), p: dp, n: sp, white: kt4 * ev.noise, flicker: op.m.kf * (ev.id - ev.igd).abs().powf(op.m.af), exponent: 1., model: None });
+                    if let Some(Kind::Fet { d, s, .. }) = self.ckt.find_device(name).map(|i| &self.ckt.devices[i].kind) {
+                        for (ext, int, gc, kind) in [(idx(*d), dp, op.gd, "thermal rd"), (idx(*s), sp, op.gs, "thermal rs")] {
+                            if gc > 0.0 {
+                                thermal(&mut out, name, kind, ext, int, gc);
+                            }
+                        }
+                    }
+                }
                 Elem::Cryo(m) => {
                     let op=m.at(x);
                     let (white,flicker)=m.card.drain_noise(m.temperature,m.volts(x),&op);
@@ -2002,6 +2114,13 @@ impl Engine {
                     let ev = op.eval(vbe, vbc, gmin);
                     let (ic, ib) = (ev.it - ev.ibc, ev.ibe + ev.ibc);
                     out.push((name.to_string(), vec![("vbe", pol * vbe), ("vbc", pol * vbc), ("vce", pol * (vbe - vbc)), ("ic", pol * ic), ("ib", pol * ib), ("gm", ev.dit_dvbe + ev.dit_dvbc), ("gpi", ev.gpi), ("go", -ev.dit_dvbc), ("beta", if ib != 0.0 { ic / ib } else { 0.0 }), ("cpi", ev.cbe_dvbe), ("cmu", ev.cbc)]));
+                }
+                Elem::Fet { op, br, .. } => {
+                    let pol = op.polarity;
+                    let (g, sp, dp) = (br[1].p, br[1].n, br[2].n);
+                    let (vgs, vgd) = (pol * (v(g) - v(sp)), pol * (v(g) - v(dp)));
+                    let ev = op.eval(vgs, vgd, gmin);
+                    out.push((name.to_string(), vec![("vgs", pol * vgs), ("vds", pol * (vgs - vgd)), ("id", pol * (ev.id - ev.igd)), ("ig", pol * (ev.igs + ev.igd)), ("gm", ev.gm), ("gds", ev.gds), ("cgs", ev.cgs), ("cgd", ev.cgd)]));
                 }
                 Elem::Cryo(m) => {
                     let op=m.at(x);
@@ -2809,5 +2928,157 @@ mod tests {
         // a temperature written in terms of itself has no value
         let stop = parse("temper\nV1 a 0 1\nR1 a 0 1k\n.temp {temper+1}\n").unwrap_err();
         assert!(format!("{stop:#}").contains("temper"), "{stop:#}");
+    }
+
+    /// Base and gate currents (DC, and at 100 MHz with the gate driven) of a FET line with the model `card`
+    /// at `temp`, gate at `vg` and drain at `vd`: `[i(vd), i(vg)]` twice.
+    fn fet_numbers(line: &str, card: &str, temp: f64, vg: f64, vd: f64) -> ([f64; 2], [Complex64; 2]) {
+        let mut e = engine(&format!("fet\nVd d 0 dc {vd}\nVg g 0 dc {vg} ac 1\nVs s 0 dc 0\n{line}\n{card}\n.temp {temp}\n.options reltol=1e-7 abstol=1e-15 vntol=1e-9\n"));
+        assert!(e.ckt.warnings.is_empty(), "{:?}", e.ckt.warnings);
+        let (id, ig) = (e.unknown("i(vd)").unwrap(), e.unknown("i(vg)").unwrap());
+        let x = e.op().unwrap().x;
+        let ac = e.ac(SweepKind::Lin, 1, 1e8, 1e8).unwrap();
+        ([x[id], x[ig]], [ac.x[0][id], ac.x[0][ig]])
+    }
+
+    type FetRow = (f64, f64, f64, [f64; 2], [(f64, f64); 2]);
+
+    fn fet_agrees(line: &str, card: &str, rows: &[FetRow]) {
+        for &(temp, vg, vd, dc, ac) in rows {
+            let (got_dc, got_ac) = fet_numbers(line, card, temp, vg, vd);
+            for k in 0..2 {
+                // (a forward-biased gate carries exp(v / vt): the last digits of k/q show; picoamperes are gmin)
+                assert!((got_dc[k] - dc[k]).abs() < 1e-4 * dc[k].abs() + 1e-13, "{line} at {temp} C, vg {vg}, vd {vd}: dc current {k} {} against {}", got_dc[k], dc[k]);
+                assert!((got_ac[k].re - ac[k].0).hypot(got_ac[k].im - ac[k].1) < 1e-4 * ac[k].0.hypot(ac[k].1), "{line} at {temp} C, vg {vg}, vd {vd}: ac current {k} {} against {:?}", got_ac[k], ac[k]);
+            }
+        }
+    }
+
+    /// The JFET (level 1: Shichman and Hodges with the doping tail `b`) against ngspice 45.2 at -40, 27 and
+    /// 125 degrees C: drain and gate currents in saturation, in the linear region, with a forward gate and with
+    /// the drain below the source, and the same currents at 100 MHz (the junction capacitances).
+    ///
+    /// ```text
+    /// vd d 0 dc <vd>
+    /// vg g 0 dc <vg> ac 1
+    /// vs s 0 dc 0
+    /// j1 d g s jn area=2
+    /// .model jn njf (vto=-1.5 beta=0.8m lambda=0.03 b=0.6 rd=20 rs=15 cgs=5p cgd=2p pb=0.8 is=2e-14 n=1.2
+    /// + fc=0.6 tcv=2m bex=-1.5 xti=3 eg=1.2 tnom=25)
+    /// .temp <temp>
+    /// .control
+    /// op
+    /// print i(vd) i(vg)
+    /// ac lin 1 1e8 1e8
+    /// print i(vd) i(vg)
+    /// .endc
+    /// ```
+    #[test]
+    fn jfet_follows_ngspice_over_temperature() {
+        let card = ".model jn njf (vto=-1.5 beta=0.8m lambda=0.03 b=0.6 rd=20 rs=15 cgs=5p cgd=2p pb=0.8 is=2e-14 n=1.2 fc=0.6 tcv=2m bex=-1.5 xti=3 eg=1.2 tnom=25)";
+        let rows: [FetRow; 12] = [
+            (-40.0, -1.0, 3.0, [-2.271406768e-04, 4.999432890e-12], [(-1.268848028e-03, 1.046378913e-03), (-1.277196863e-04, -4.961383099e-03)]),
+            (-40.0, -0.5, 0.2, [-5.477857286e-04, 1.198631277e-12], [(-8.110821480e-04, 1.828415459e-03), (-1.904093162e-04, -6.373806215e-03)]),
+            (-40.0, 0.45, -0.3, [2.603261188e-03, -4.075938130e-06], [(2.003976092e-03, 4.584899384e-03), (-9.062120166e-04, -1.298222889e-02)]),
+            (-40.0, -1.0, -2.0, [1.327330865e-02, -1.554258019e-03], [(4.264508297e-02, 1.761333230e-03), (-3.720474108e-02, -6.189661563e-03)]),
+            (27.0, -1.0, 3.0, [-2.987053177e-04, 5.105038579e-12], [(-1.241823235e-03, 1.079057040e-03), (-1.402552787e-04, -5.187999635e-03)]),
+            (27.0, -0.5, 0.2, [-4.628734126e-04, 1.304607323e-12], [(-5.911559695e-04, 1.911801417e-03), (-2.141920079e-04, -6.752446243e-03)]),
+            (27.0, 0.45, -0.3, [2.681857119e-03, -6.959022493e-04], [(1.838977633e-02, 3.824001371e-03), (-1.920629291e-02, -1.334163609e-02)]),
+            (27.0, -1.0, -2.0, [1.921095171e-02, -1.065920865e-02], [(7.755865498e-02, 3.111728277e-04), (-7.722453487e-02, -4.569551889e-03)]),
+            (125.0, -1.0, 3.0, [-3.959320260e-04, 3.357869941e-09], [(-1.207219843e-03, 1.098561935e-03), (-1.536663834e-04, -5.410255305e-03)]),
+            (125.0, -0.5, 0.2, [-3.935208197e-04, 3.352525659e-09], [(-4.148096442e-04, 2.011679402e-03), (-2.448179836e-04, -7.207857508e-03)]),
+            (125.0, 0.45, -0.3, [1.084311180e-02, -9.925498141e-03], [(6.952336503e-02, 7.303110379e-04), (-7.636096405e-02, -1.226384003e-02)]),
+            (125.0, -1.0, -2.0, [3.183040756e-02, -2.601112503e-02], [(8.626053855e-02, 1.388269708e-04), (-8.695870859e-02, -4.537182519e-03)]),
+        ];
+        fet_agrees("J1 d g s jn area=2", card, &rows);
+        // the area may follow the model name, and a p-channel mirrors the n-channel
+        let (n, _) = fet_numbers("J1 d g s jn 2", card, 27.0, -1.0, 3.0);
+        assert!(close(n[0], -2.987053177e-04, 1e-6), "{}", n[0]);
+        let mut e = engine(&format!("fet\nVd d 0 dc -3\nVg g 0 dc 1\nJ1 d g 0 jp area=2\n{}\n", card.replace("jn njf", "jp pjf")));
+        assert!(close(e.op().unwrap().x[e.unknown("i(vd)").unwrap()], 2.987053177e-04, 1e-6));
+        // the square law of the manual (b = 1): beta (1 + lambda vds) vds (2 vgst - vds) and beta (1 + lambda vds) vgst^2
+        for (vg, vd) in [(-1.0, 0.4), (-1.0, 3.0), (-0.5, 1.5), (-2.5, 3.0)] {
+            let (got, _) = fet_numbers("J1 d g s jn", ".model jn njf (vto=-2 beta=1m lambda=0.02)", 27.0, vg, vd);
+            let vgst: f64 = vg + 2.0;
+            let want = if vgst <= 0.0 { 0.0 } else if vgst >= vd { 1e-3 * (1.0 + 0.02 * vd) * vd * (2.0 * vgst - vd) } else { 1e-3 * (1.0 + 0.02 * vd) * vgst * vgst };
+            assert!((-got[0] - want).abs() < 1e-9 * want + 1e-11, "vg {vg}, vd {vd}: {} against {want}", -got[0]);
+        }
+        // one level of the JFET is built in, and a model of another device is no JFET model
+        let stop = |card: &str| format!("{:#}", parse(&format!("fet\nVd d 0 3\nVg g 0 -1\nJ1 d g 0 jn\n{card}\n")).unwrap_err());
+        assert!(stop(".model jn njf (level=2 vto=-2)").contains("JFET model of level 2"), "{}", stop(".model jn njf (level=2 vto=-2)"));
+        assert!(stop(".model jn nmos (vto=1)").contains("not a JFET model"), "{}", stop(".model jn nmos (vto=1)"));
+    }
+
+    /// The MESFET (level 1: Statz et al.) against ngspice 45.2, which does not let it follow the temperature:
+    /// currents and, at 100 MHz, the gate capacitances.
+    ///
+    /// ```text
+    /// (as for the JFET)
+    /// z1 d g s mn area=2
+    /// .model mn nmf (vto=-1.8 beta=2m b=0.4 alpha=1.5 lambda=0.03 rd=10 rs=8 cgs=1p cgd=0.2p pb=0.8 is=3e-14)
+    /// ```
+    #[test]
+    fn mesfet_follows_ngspice() {
+        let card = ".model mn nmf (vto=-1.8 beta=2m b=0.4 alpha=1.5 lambda=0.03 rd=10 rs=8 cgs=1p cgd=0.2p pb=0.8 is=3e-14)";
+        let at_27: [FetRow; 4] = [
+            (27.0, -1.0, 3.0, [-2.074466273e-03, 5.117924150e-12], [(-4.524137978e-03, 2.790418724e-04), (-3.006973639e-06, -1.077665012e-03)]),
+            (27.0, -0.5, 0.2, [-1.148817999e-03, 1.318836149e-12], [(-1.392208037e-03, 5.674111455e-04), (-4.032860113e-06, -1.345025686e-03)]),
+            (27.0, 0.45, -0.3, [1.541998071e-02, -1.193615581e-02], [(1.367854662e-01, 1.465953122e-04), (-1.459578411e-01, -9.590518394e-04)]),
+            (27.0, -1.0, -2.0, [5.850800792e-02, -4.539626280e-02], [(1.795346731e-01, 2.079729905e-05), (-1.795970375e-01, -3.368434434e-04)]),
+        ];
+        fet_agrees("Z1 d g s mn area=2", card, &at_27);
+        // (ngspice prints the same numbers at 125 degrees C)
+        fet_agrees("Z1 d g s mn area=2", card, &at_27.map(|r| (125.0, r.1, r.2, r.3, r.4)));
+        // the manual's equation: beta vgst^2 / (1 + b vgst) (1 + lambda vds), times 1 - (1 - alpha vds / 3)^3 below 3 / alpha
+        for (vg, vd) in [(-1.0, 0.5), (-1.0, 3.0), (0.0, 1.0), (-2.5, 3.0)] {
+            let (got, _) = fet_numbers("Z1 d g s mn", ".model mn nmf (level=1 vto=-2 beta=1m b=0.3 alpha=2 lambda=0.02)", 27.0, vg, vd);
+            let vgst: f64 = vg + 2.0;
+            let knee = if vd < 1.5 { 1.0 - (1.0 - 2.0 * vd / 3.0f64).powi(3) } else { 1.0 };
+            let want = if vgst <= 0.0 { 0.0 } else { 1e-3 * vgst * vgst / (1.0 + 0.3 * vgst) * (1.0 + 0.02 * vd) * knee };
+            assert!((-got[0] - want).abs() < 1e-9 * want + 1e-11, "vg {vg}, vd {vd}: {} against {want}", -got[0]);
+        }
+        let stop = format!("{:#}", parse("fet\nVd d 0 3\nVg g 0 -1\nZ1 d g 0 mn\n.model mn nmf (level=2 vto=-2)\n").unwrap_err());
+        assert!(stop.contains("MESFET model of level 2"), "{stop}");
+    }
+
+    /// Channel noise of the FETs in both limits. A JFET with a 1 kohm drain resistor, gate at -1 V, output at
+    /// the drain, at 1 kHz; ngspice 45.2 (`noise v(out) vg dec 1 1e3 1e3`, `print onoise_spectrum`, V/sqrt(Hz)):
+    ///
+    /// ```text
+    /// vdd dd 0 dc <10|0>
+    /// rd dd out 1k
+    /// vg g 0 dc -1 ac 1
+    /// j1 out g 0 jn
+    /// .model jn njf (vto=-2 beta=1m lambda=0.02 <nlev>)
+    ///                         vdd = 10            vdd = 0
+    /// (no nlev), nlev=2       6.3972175929e-09    1.3571238427e-09  (the resistor alone: no channel noise)
+    /// nlev=3                  5.1530569002e-09    1.9192629438e-09
+    /// nlev=3 gdsnoi=2         6.0971791496e-09    2.3506074473e-09
+    /// ```
+    ///
+    /// Without `nlev` the channel is as noisy as its conductance at zero drain voltage (Nyquist: the output is
+    /// the resistor in parallel with the channel of `2 beta vgst` = 2 mS) and gives `(2/3) gm` in saturation.
+    #[test]
+    fn fet_channel_noise_is_right_at_zero_drain_voltage_and_in_saturation() {
+        let onoise = |device: &str, vdd: f64| {
+            noise(&format!("fet\nVdd dd 0 dc {vdd}\nRd dd out 1k\nVg g 0 dc -1 ac 1\n{device}\n"), "vg", 1e3, 1e3).output[0]
+        };
+        let jfet = |more: &str| format!("J1 out g 0 jn\n.model jn njf (vto=-2 beta=1m lambda=0.02 {more})");
+        let kt4 = 4.0 * BOLTZMANN * 300.15;
+        let nyquist = kt4 / (1e-3 + 2e-3);
+        for (more, sat, zero) in [("nlev=2", 6.3972175929e-09f64, 1.3571238427e-09f64), ("nlev=3", 5.1530569002e-09, 1.9192629438e-09), ("nlev=3 gdsnoi=2", 6.0971791496e-09, 2.3506074473e-09)] {
+            assert!(close(onoise(&jfet(more), 10.0), sat * sat, 1e-5), "{more}: {} against {}", onoise(&jfet(more), 10.0), sat * sat);
+            assert!(close(onoise(&jfet(more), 0.0), zero * zero, 1e-5), "{more}: {} against {}", onoise(&jfet(more), 0.0), zero * zero);
+        }
+        assert!(close(onoise(&jfet(""), 10.0), 6.3972175929e-09f64.powi(2), 1e-5), "{}", onoise(&jfet(""), 10.0));
+        assert!(close(onoise(&jfet(""), 0.0), nyquist, 1e-6), "{} against {nyquist}", onoise(&jfet(""), 0.0));
+        // the MESFET: (2/3) gm in saturation (ngspice: 5.7720806472e-09 V/sqrt(Hz) on the card below at vdd = 10 V)
+        // and Nyquist at zero drain voltage, where its channel is beta vgst^2 alpha / (1 + b vgst) = 1/650 S
+        let mesfet = "Z1 out g 0 mn\n.model mn nmf (vto=-2 beta=1m b=0.3 alpha=2 lambda=0.02)";
+        assert!(close(onoise(mesfet, 10.0), 5.7720806472e-09f64.powi(2), 1e-5), "{}", onoise(mesfet, 10.0));
+        assert!(close(onoise(mesfet, 0.0), kt4 / (1e-3 + 2.0 / 1.3 * 1e-3), 1e-6), "{}", onoise(mesfet, 0.0));
+        // series resistances are noisy: 4 k T / rs at the source of a FET that is off
+        let r = noise("fet\nVdd dd 0 dc 5\nRd dd out 1k\nVg g 0 dc -5 ac 1\nJ1 out g 0 jn\n.model jn njf (vto=-2 beta=1m rd=50 rs=100)\n", "vg", 1e3, 1e3);
+        assert!(r.contributions.iter().any(|(d, k, _)| d == "j1" && k == "thermal rs") && r.contributions.iter().any(|(d, k, _)| d == "j1" && k == "thermal rd"));
     }
 }

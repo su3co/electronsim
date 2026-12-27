@@ -108,6 +108,90 @@ the three junctions as for the diode: the potentials `vje`, `vjc` and `vjs`
 follow the energy gap, and the capacitances `cje`, `cjc` and `cjs` the
 potentials.
 
+## JFET: `.model name njf|pjf (...)`
+
+`Jname d g s model [area] [m=..]`: the level-1 JFET of SPICE.
+
+| Parameter | Meaning | Default |
+|---|---|---|
+| `vto` | threshold (pinch-off) voltage (V), negative for both channel types | -2 |
+| `beta` | gain factor (A/V^2) | 1e-4 |
+| `lambda` | channel-length modulation (1/V) | 0 |
+| `b` | doping-tail parameter (1: the square law) | 1 |
+| `rd`, `rs` | series resistances (ohm) | 0 |
+| `cgs`, `cgd`, `pb`, `fc` | zero-bias gate junction capacitances (F), gate potential (V), forward coefficient | 0, 0, 1, 0.5 |
+| `is`, `n` | saturation current (A) and emission coefficient of each gate junction | 1e-14, 1 |
+| `kf`, `af` | flicker noise | 0, 1 |
+| `nlev`, `gdsnoi` | channel thermal noise equation (below) | not set, 1 |
+| `tnom`, `tcv` or `vtotc`, `bex` or `betatce`, `eg`, `xti` | temperature dependence | circuit's, 0, 0, 1.11, not applied |
+
+The drain current of Shichman and Hodges, with `vgst = vgs - vto`:
+
+```text
+id = beta (1 + lambda vds) vds (2 vgst - vds)     vds < vgst
+id = beta (1 + lambda vds) vgst^2                 vds >= vgst
+```
+
+and with `b` below 1 the doping tail of Parker and Skellern as ngspice has
+it in its level 1. With the drain below the source the two change places.
+Each gate junction is a diode with a depletion capacitance of grading 0.5.
+`area` scales `beta`, `is`, `cgs` and `cgd` up and `rd`, `rs` down. A card
+of another level (`level=2`, the model of Parker and Skellern) is refused.
+
+Temperature, as ngspice: `vto + vtotc (T - Tnom)` (or `vto - tcv (T -
+Tnom)`), `beta 1.01^(betatce (T - Tnom))` (or `beta (T/Tnom)^bex`), `is
+exp((T/Tnom - 1) eg / (n vt))` (times `(T/Tnom)^xti` when the card gives
+`xti`), and the gate potential and capacitances as for the diode.
+
+Noise: the thermal noise of `rd` and `rs`, flicker noise `kf |id|^af / f`, and
+the thermal noise of the channel. Without `nlev`:
+
+```text
+4 k T (2/3) (gm + gch (1 + 2 a) / (1 + a)),   a = gch / (gm + gch)
+```
+
+with `gch` the conductance of the channel (the output conductance without
+the part of `lambda`). This is `4 k T (2/3) gm` in saturation, as SPICE, and
+Nyquist's `4 k T gch` at zero drain voltage; for the square law it is
+`4 k T (2/3) 2 beta vgst (1 + a + a^2) / (1 + a)`. ngspice's default,
+`4 k T (2/3) gm` at every bias, gives no channel noise at zero drain
+voltage; `nlev=0`, `1` or `2` selects it. `nlev=3` is ngspice's `4 k T (2/3)
+gdsnoi beta vgst (1 + a + a^2) / (1 + a)`, `a = 1 - vds / vgst`, which is
+half the square-law value unless `gdsnoi=2`.
+
+## MESFET: `.model name nmf|pmf (...)`
+
+`Zname d g s model [area] [m=..]`: the level-1 MESFET of SPICE (Statz et al.).
+
+| Parameter | Meaning | Default |
+|---|---|---|
+| `vto` | pinch-off voltage (V) | -2 |
+| `beta` | gain factor (A/V^2) | 2.5e-3 |
+| `b` | doping-tail extending parameter (1/V) | 0.3 |
+| `alpha` | saturation-voltage parameter (1/V) | 2 |
+| `lambda` | channel-length modulation (1/V) | 0 |
+| `rd`, `rs` | series resistances (ohm) | 0 |
+| `cgs`, `cgd`, `pb` | zero-bias gate capacitances (F) and gate potential (V, above 0.5) | 0, 0, 1 |
+| `is` | saturation current of each gate junction (A) | 1e-14 |
+| `kf`, `af` | flicker noise | 0, 1 |
+
+```text
+id = beta vgst^2 / (1 + b vgst) (1 + lambda vds) (1 - (1 - alpha vds / 3)^3)     vds < 3 / alpha
+id = beta vgst^2 / (1 + b vgst) (1 + lambda vds)                                 vds >= 3 / alpha
+```
+
+The gate capacitances are those of Statz's gate charge (a depletion charge
+on the larger of `vgs` and `vgd`, `cgd` times the smaller). As in SPICE they
+are capacitances, not charges of their own voltages: a transient integrates
+them with the mean of two time points, and the periodic analyses, which
+need a terminal charge, refuse the device when `cgs` or `cgd` is set (as
+they refuse a level-1 MOSFET with Meyer capacitances). As in
+ngspice the model does not follow the temperature (its junctions are at 27
+degrees C), and the area of the line is the area factor (ngspice 45 reads
+only `area=..` on a `Z` line). Other levels are refused. The channel's
+thermal noise is the two-limit form of the JFET (ngspice: `4 k T (2/3) gm`
+at every bias).
+
 ## MOSFET: `.model name nmos|pmos (level=1 ...)`
 
 | Parameter | Meaning | Default |

@@ -1370,6 +1370,37 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 };
                 ctx.circuit.add(&name, Kind::Bjt { c, b, e, s, model: BjtModel::from_params(&p, m.kind == "npn"), area: area * mult });
             }
+            'j' | 'z' => {
+                need(5)?;
+                // j d g s model [area] [off]: the JFET; z: the MESFET
+                let (what, kinds, law) = if kind == 'j' { ("JFET", ["njf", "pjf"], "Shichman and Hodges with the doping-tail parameter b") } else { ("MESFET", ["nmf", "pmf"], "Statz et al.") };
+                let m = ctx.models.get(&pos[4]).cloned().ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[4]))?;
+                if !kinds.contains(&m.kind.as_str()) {
+                    bail!("{line}: model {:?} is not a {what} model (.model name {} or {})", pos[4], kinds[0], kinds[1]);
+                }
+                // one level of each is built in: a card of another level would be read as that one
+                let level = match m.params.iter().find(|(k, _)| k == "level") {
+                    Some((_, v)) => value(v, scope).unwrap_or(1.0),
+                    None => 1.0,
+                };
+                if level != 1.0 {
+                    bail!("{line}: model {} is a {what} model of level {level}, which is not built in: the built-in {what} is level 1 ({law}). A model that is published as Verilog-A can be compiled to OSDI and used as an N device", pos[4]);
+                }
+                let (d, g, s) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map), node(ctx, &pos[3], prefix, map));
+                let p = model_params(&m, scope, if kind == 'j' { JFET_KEYS } else { MESFET_KEYS }, &[], &pos[4], &mut ctx.circuit.warnings)?;
+                unused_pairs(&name, &pairs, &["area", "m"], &mut ctx.circuit.warnings);
+                anyhow::ensure!(p.get("nlev").is_none_or(|n| matches!(*n, 0. | 1. | 2. | 3.)), "{line}: JFET nlev must be 0, 1, 2 or 3");
+                anyhow::ensure!(p.get("pb").is_none_or(|pb| *pb > if kind == 'z' { 0.5 } else { 0.0 }), "{line}: model {}: the gate potential pb must be {}", pos[4], if kind == 'z' { "above 0.5 V" } else { "positive" });
+                let area = match pos.get(5).filter(|x| x.as_str() != "off").cloned().or_else(|| pair("area")) {
+                    Some(x) => value(&x, scope)?,
+                    None => 1.0,
+                };
+                let mult = match pair("m") {
+                    Some(x) => value(&x, scope)?,
+                    None => 1.0,
+                };
+                ctx.circuit.add(&name, Kind::Fet { d, g, s, model: FetModel::from_params(&p, &m.kind), area: area * mult });
+            }
             'm' => {
                 need(6)?;
                 let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
@@ -1534,7 +1565,7 @@ fn instantiate(lines: &[String], scope: &mut Scope, prefix: &str, map: &HashMap<
                 }
                 ctx.circuit.add(&name, Kind::Osdi(osdi::Device { module, nodes, model_params, inst_params }));
             }
-            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q M S W X, and N for a model of an OSDI library)"),
+            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q J Z M S W X, and N for a model of an OSDI library)"),
         }
     }
     Ok(())
