@@ -245,7 +245,8 @@ share one reference resistance.
 two-port, port 1 its input: `nf`, the noise figure from a source of the
 resistance `z0` (dB); `nfmin`, the one from the best source (dB); `sopt`, the
 reflection coefficient of that source by the `z0` of port 1; and `rn`, the
-equivalent noise resistance (ohm).
+equivalent noise resistance (ohm). A netlist with another number of ports gets its
+S-parameters alone and a warning.
 
 ```python
 import electronsim as es

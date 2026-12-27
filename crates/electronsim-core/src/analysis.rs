@@ -1979,6 +1979,9 @@ mod tests {
             let e = parse(&format!("{net}{line}\n")).and_then(Engine::new).and_then(|mut e| e.run_all()).err().unwrap_or_else(|| panic!("{line}"));
             assert!(format!("{e:#}").contains(says), "{line}: {e:#}");
         }
+        // the form of Xyce is skipped with a warning, and the analyses beside it run
+        let ckt = parse(&format!("{net}.op\n.sens objfunc={{v(out)}} param=r2:r\n")).unwrap();
+        assert!(ckt.analyses.len() == 1 && ckt.warnings.iter().any(|w| w.contains("objfunc") && w.contains("skipped")), "{:?}", ckt.warnings);
     }
 
     #[test]
@@ -2623,7 +2626,12 @@ R2 b 0 1k
         assert!(r.nf.abs() < 1e-12 && r.nfmin.abs() < 1e-12 && r.rn.abs() < 1e-12, "{r:?}");
         // what the line gets wrong is said, and without the flag there is no noise
         let says = |net: &str| format!("{:#}", parse(net).and_then(Engine::new).and_then(|mut e| e.run_all()).unwrap_err());
-        assert!(says("one\nV1 a 0 portnum 1\nR1 a 0 5\n.sp lin 1 1g 1g 1\n").contains("two-port"));
+        // a circuit that is not a two-port has its S-parameters alone, with a warning (ngspice 45.2 gives a
+        // star of three resistors S-parameters and no NF: s_1_1 = 4.999750e-05, s_2_1 = 4.999750e-01)
+        let star = parse("three\nV1 a 0 ac 1 portnum 1 z0 50\nV2 b 0 portnum 2 z0 50\nV3 c 0 portnum 3 z0 50\nR1 a m 16.67\nR2 b m 16.67\nR3 c m 16.67\n.sp lin 1 1meg 1meg 1\n").unwrap();
+        assert!(star.warnings.iter().any(|w| w.contains("two-port") && w.contains("has 3 ports")), "{:?}", star.warnings);
+        let Outcome::Sp(r) = &Engine::new(star).unwrap().run_all().unwrap()[0] else { panic!("not an S-parameter result") };
+        assert!(r.noise.is_none() && (r.s[0][0].re - 4.999750e-5).abs() < 1e-10 && (r.s[0][3].re - 0.4999750).abs() < 1e-7, "{:?}", r.s[0]);
         assert!(says(&format!("{ports}R1 a b 30\n.sp lin 1 1g 1g noise\n")).contains("and 1 after them"));
         assert!(matches!(&engine("plain\nV1 a 0 portnum 1\nR1 a 0 5\n.sp lin 1 1g 1g 0\n").run_all().unwrap()[0], Outcome::Sp(r) if r.noise.is_none()));
     }

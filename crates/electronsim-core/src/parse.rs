@@ -618,6 +618,14 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     if ctx.circuit.devices.is_empty() {
         bail!("the netlist has no element (the first line of a netlist is its title)");
     }
+    // (as ngspice: the flag of `.sp` gives a circuit of one port, or of three, its S-parameters alone)
+    let ports = ctx.circuit.ports.len();
+    for a in &mut ctx.circuit.analyses {
+        if let Analysis::Sp { noise, .. } = a && *noise && ports != 2 {
+            *noise = false;
+            ctx.circuit.warnings.push(format!(".sp: noise parameters are those of a two-port, and this circuit has {ports} port{}: the S-parameters come without them", if ports == 1 { "" } else { "s" }));
+        }
+    }
     Ok(ctx.circuit)
 }
 
@@ -1840,6 +1848,10 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             let t = tokens(after);
             let (out, reference) = (ctx.circuit.find_node(&o).ok_or_else(|| anyhow!("{line}: node {o:?} does not exist"))?, ctx.circuit.find_node(&r).ok_or_else(|| anyhow!("{line}: node {r:?} does not exist"))?);
             ctx.circuit.analyses.push(Analysis::Tf { out, reference, input: t.first().cloned().ok_or_else(|| anyhow!("{line}: the input source is missing"))? });
+        }
+        // the form of Xyce, `.sens objfunc={...} param=...`, belongs to the analyses beside it
+        ".sens" if split_pairs(toks).1.iter().any(|(k, _)| k == "objfunc" || k == "param") => {
+            ctx.circuit.warnings.push(format!(".sens with objfunc= and param= is not supported and was skipped (.sens v(out) gives the sensitivities at the operating point): {line}"));
         }
         ".sens" => {
             // `.sens v(out[,ref]) | i(element) [dc | ac dec|oct|lin points fstart fstop]`
