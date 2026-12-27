@@ -292,7 +292,7 @@ Request `controls={"fields": True}` for every DC bias, or `{"fields": [0, 2]}` f
 | `log_electron_density`, `log_hole_density` | Natural logarithms, preserving finite values below the density underflow limit. |
 | `electron_quasi_fermi`, `hole_quasi_fermi` | Electron and hole quasi-Fermi potentials in V, using the solver's electrical sign. |
 | `electric_field` | Three components of −∇ψ in V/cm. At an interior node the adjacent edge slopes are interpolated to the node. Boundary slopes use one edge. A planar section has zero transverse component. |
-| `generation`, `recombination` | Applied optical pair generation and signed net SRH recombination in cm⁻³ s⁻¹. Negative SRH recombination represents thermal generation. |
+| `generation`, `recombination` | Applied optical pair generation and signed net SRH recombination in cm⁻³ s⁻¹. Negative SRH recombination represents thermal generation. Region-built electrostatic sections can evaluate the initial pair rate with electron and hole potentials fixed by separate reference reservoirs. |
 | `charge_density` | Net Poisson charge in C/cm³, including trapped, ionized and fixed interface charge distributed over the adjoining silicon box. |
 | `silicon_volume`, `transport_volume` | Silicon box weights in cm³ (cm³ per cm² for a stack). The transport weight excludes the imposed reservoirs and is zero when transport is disabled. |
 

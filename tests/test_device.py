@@ -1604,3 +1604,13 @@ def test_an_optical_aperture_clips_the_incident_flux_inside_a_mesh_cell():
         f = r.fields()
         return np.sum(f["silicon_volume"]*f["generation"])
     assert pairs([[.23*um, .72*um]]) == pytest.approx(.49*pairs([]), rel=1e-12)
+
+
+def test_an_empty_storage_well_generates_dark_charge_at_the_off_gate_bias():
+    from electronsim import pixel
+    pinned_rate = pixel.dark_current(300.)
+    exposed_rate = pixel.dark_current(300., pinned=False)
+    assert 100. < pinned_rate < exposed_rate < 500.
+    empty = pixel.empty_well()
+    potential, barrier = pixel.escape_barrier(empty)
+    assert np.isfinite(potential) and barrier > .5

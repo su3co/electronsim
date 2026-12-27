@@ -150,9 +150,9 @@ def spectrum(wavelength_nm, transmission, *, temperature=300., refine=1, pair=Fa
     return np.array(response)
 
 
-def empty_well(temperature=300., *, low=-.5, reset=2.5, refine=1):
+def empty_well(temperature=300., *, low=-.5, reset=2.5, refine=1, pinned=True):
     """Full-depletion limit with electrons referenced to the reset drain and holes to the substrate."""
-    return device.regions(temperature, [dict(tg=low, fd=reset)], **section(refine), physics=PHYSICS,
+    return device.regions(temperature, [dict(tg=low, fd=reset)], **section(refine, pinned=pinned), physics=PHYSICS,
                           reference=["fd", "body"], controls=dict(carriers="none", fields=True))
 
 
@@ -177,7 +177,47 @@ def well_capacity(temperature=300., *, low=-.5, photon_flux=None, wavelength_nm=
     return float(result.carrier_counts("well")[-1, 0])
 
 
-def dark_current(temperature, *, pinned=True, refine=1):
-    """Steady dark collection rate at the reset diffusion with the transfer gate conducting, e⁻/s."""
+def dark_current(temperature, *, pinned=True, refine=1, collecting=False):
+    """Initial dark generation in the empty well's silicon column, in electrons/s.
+
+    With collecting=True, return the independently solved dark terminal
+    current of the reset diffusion with the transfer gate conducting.
+    """
+    if not collecting:
+        result = empty_well(temperature, refine=refine, pinned=pinned)
+        fields = result.fields()
+        # The column under the well collects locally generated pairs. Clip
+        # the last dual box rather than assigning its full width to the well.
+        x, _ = result.axes
+        right = np.r_[(x[1:] + x[:-1])/2, x[-1]]
+        left = np.r_[x[0], (x[1:] + x[:-1])/2]
+        fraction = np.clip((2.80*UM - left)/(right - left), 0., 1.)
+        volume = fields["silicon_volume"] * fraction
+        volume[-1, :] = 0.  # Ohmic substrate reservoir.
+        return float(-np.nansum(fields["recombination"]*volume))
+
     result = simulate(temperature, [dict(tg=3.3, fd=2.5)], pinned=pinned, refine=refine)
     return float(result.current("fd")[0] / Q)
+
+
+def transfer_charge(result):
+    """Account for a transferred electron packet at each accepted time.
+
+    The three probes tile the silicon. The FD column includes the electron
+    charge delivered to its ohmic metal. A positive conventional current
+    into an n+ reservoir's silicon corresponds to electrons leaving for
+    the metal. Both gate-edge displacement and channel storage are retained.
+    """
+    trace = result.transient()
+    counts = trace["carrier_counts"]
+    fd = result.contacts.index("fd")
+
+    def change(name):
+        electrons = counts[name][:, 0]
+        return electrons - electrons[0]
+
+    departed = -change("well")
+    channel = change("channel")
+    arrived = change("diffusion") + trace["injected"][:, fd]/Q
+    return dict(time=trace["time"], voltage=trace["bias"][:, fd], remaining=counts["well"][:, 0],
+                departed=departed, channel=channel, arrived=arrived, imbalance=departed-channel-arrived)

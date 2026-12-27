@@ -86,7 +86,12 @@ impl Simulation {
             }
             charge_density[i]=Q*self.box_charge(i,self.state.psi[i]).v/area;
             generation[i]=self.log_pairs.get(i).map_or(0.,|pairs|(pairs+self.log_light-area.ln()).exp());
-            recombination[i]=if self.recombines() {
+            // The carrier populations of an empty storage well may be set
+            // by separate reference reservoirs. Their initial pair rate
+            // is still defined before transport is allowed to fill it.
+            let fixed=self.surfaces.is_some() && self.controls.carriers.as_deref()==Some("none") &&
+                (self.material.physics.recombination || self.surfaces.as_ref().is_some_and(|s|!s.capture.is_empty()));
+            recombination[i]=if self.recombines() || fixed {
                 let (capture,split)=self.recombination(i);
                 split.v.signum()*(capture.v+split.v.abs().ln()-area.ln()).exp()
             } else {0.};
