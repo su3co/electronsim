@@ -63,7 +63,7 @@ diffusion charge `tf i_be / q_b`. Read but not modelled: `irb`, `rbm`, `xtf`,
 | `kp` | transconductance parameter (A/V^2) | 2e-5, or `u0 cox` |
 | `gamma` | body-effect parameter (V^0.5) | 0, or from `nsub` |
 | `phi` | surface potential (V) | 0.6, or from `nsub` |
-| `nlev` | channel thermal and flicker noise selector | 3 |
+| `nlev`, `gdsnoi` | channel thermal and flicker noise selector (0 to 3), and a factor on the thermal noise of selector 3 | see below, 1 |
 | `lambda` | channel-length modulation (1/V) | 0 |
 | `capmod` | 0 for Meyer capacitances, 1 for conserved terminal charges | 0 |
 | `tox` | oxide thickness (m); enables the gate capacitances | none |
@@ -125,10 +125,30 @@ enter both terminals with opposite signs. AC, shooting and harmonic
 balance differentiate the same terminal charges used in transients.
 [Ward and Dutton (1978)](https://doi.org/10.1109/JSSC.1978.1051123)
 
-For `nlev=3`, the one-sided channel thermal PSD is 4kT times
-(2/3) β Vov (1+α+α²)/(1+α), with α=max(0,1−|Vds|/Vov) and the overdrive measured from the conducting source. It gives the linear channel conductance at zero Vds and the long-channel 2/3 factor at pinch-off. Selectors 0, 1 and 2 use the SPICE2 (2/3)|gm| conductance. The internal drain and source series resistors have their own 4kT/R sources.
+Channel thermal noise (one-sided PSD of the drain current, `4kT` times a
+conductance), with `Vov` the overdrive measured from the conducting source and
+`α = max(0, 1 − |Vds| / Vov)`:
 
-For a single device, the flicker PSD for selectors 0 and 1 is `kf |Id|^af / (f Cox A)`, with A=Leff² for 0 and A=W Leff for 1. For selectors 2 and 3 it is `kf gm² / (f^af Cox W Leff)`. Parallel copies contribute independent noise. When tox is absent the flicker calculation uses a 100 nm oxide. The circuit default combines thermal and flicker selector 3. Explicit selectors follow the ngspice MOS1 equations. [ngspice MOS1 source](https://github.com/imr/ngspice/blob/ngspice-45.2/src/spicelib/devices/mos1/mos1noi.c)
+| `nlev` | Conductance | At `Vds = 0` | In saturation |
+|---|---|---|---|
+| not given | `(2/3) β (1 + λ|Vds|) Vov (1+α+α²)/(1+α)` | `gds` (Nyquist) | `(2/3) gm` |
+| 3 | `(2/3) β Vov (1+α+α²)/(1+α) gdsnoi` (ngspice) | `gds` | `(2/3) gm / (1 + λ Vds)` |
+| 0, 1, 2 | `(2/3) |gm|` (SPICE2, the ngspice default) | 0 | `(2/3) gm` |
+
+The default is a deliberate difference from ngspice, whose default is the
+SPICE2 form: that form gives a channel without drain voltage (a switch that is
+on, a sampler, a MOS resistor) no noise at all, where it is a conductance in
+thermal equilibrium. The default here is right in both limits and equal to
+ngspice's default in saturation. The internal drain and source series
+resistors have their own `4kT/R` sources (`thermal rd`, `thermal rs`).
+
+Flicker noise of a single device: for selectors 0 and 1, `kf |Id|^af / (f Cox
+A)` with `A = Leff²` for 0 and `A = W Leff` for 1; for selectors 2 and 3 and
+without a selector (the ngspice default), `kf gm² / (f^af Cox W Leff)`.
+Parallel copies (`m`) contribute independent noise. When `tox` is absent the
+flicker calculation uses a 100 nm oxide, as ngspice does. Explicit selectors
+follow the ngspice MOS1 equations.
+[ngspice MOS1 source](https://github.com/imr/ngspice/blob/ngspice-45.2/src/spicelib/devices/mos1/mos1noi.c)
 
 ## Cryogenic charge-based MOSFET
 

@@ -656,10 +656,21 @@ impl MosOp {
     }
 
     /// Channel noise conductance and flicker PSD at 1 Hz with its frequency exponent.
+    ///
+    /// Thermal noise: selectors 0 to 2 give SPICE's `(2/3) |gm|`, which is
+    /// right in saturation and vanishes with the drain voltage, where the
+    /// channel is a conductance `gds` in equilibrium. Selector 3 is
+    /// ngspice's `(2/3) beta vov (1 + a + a^2) / (1 + a)` with `a = 1 -
+    /// |vds| / vdsat` (0 in saturation): the conductance `beta vov` at zero
+    /// drain voltage, and `(2/3) beta vov` in saturation, which is `(2/3)
+    /// gm` less the channel-length modulation. A card without a selector
+    /// gets that expression with the `beta (1 + lambda |vds|)` of the drain
+    /// current: `gds` at zero drain voltage and `(2/3) gm` in saturation.
     pub fn channel_noise(&self, ev:&MosEval, vd:f64) -> (f64,f64,f64) {
         let thermal=if self.nlev<3 {2./3.*ev.gm.abs()} else if ev.vdsat>0. {
             let alpha=(1.-vd.abs()/ev.vdsat).max(0.);
-            (2./3.)*self.beta*ev.vdsat*(1.+alpha+alpha*alpha)/(1.+alpha)
+            let beta=if self.nlev_given {self.beta} else {self.beta*(1.+self.lambda*vd.abs())};
+            (2./3.)*beta*ev.vdsat*(1.+alpha+alpha*alpha)/(1.+alpha)*self.gdsnoi
         } else {0.};
         let cox=if self.coxa>0. {self.coxa} else {EPS_OX/1e-7};
         let (flicker,exponent)=if self.nlev<2 {

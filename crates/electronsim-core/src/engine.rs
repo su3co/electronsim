@@ -1923,10 +1923,23 @@ fn switch_state_g(m:&SwitchModel,vc:f64,on:bool) -> (f64,f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::NoiseResult;
     use crate::parse::parse;
 
     fn engine(netlist: &str) -> Engine {
         Engine::new(parse(netlist).unwrap()).unwrap()
+    }
+
+    /// Output noise of `v(out)` over one point per decade from `f0` to `f1`.
+    fn noise(netlist: &str, input: &str, f0: f64, f1: f64) -> NoiseResult {
+        let mut e = engine(netlist);
+        let out = e.ckt.find_node("out").unwrap();
+        e.noise(out, 0, input, SweepKind::Dec, 1, f0, f1).unwrap()
+    }
+
+    /// The contribution of one source of a device, at each frequency.
+    fn part<'a>(r: &'a NoiseResult, device: &str, kind: &str) -> &'a [f64] {
+        &r.contributions.iter().find(|(d, k, _)| d == device && k == kind).unwrap_or_else(|| panic!("no {device}:{kind} among {:?}", r.contributions.iter().map(|(d, k, _)| format!("{d}:{k}")).collect::<Vec<_>>())).2
     }
 
     fn close(got: f64, want: f64, tol: f64) -> bool {
@@ -1965,5 +1978,90 @@ mod tests {
         }
         // a substrate lighter than intrinsic silicon has no surface potential
         assert!(parse("light\nVd d 0 3\nM1 d d 0 0 n w=10u l=1u\n.model n nmos (level=1 tox=20n nsub=1e9)\n").unwrap_err().to_string().contains("nsub"));
+    }
+
+    /// The drain-current noise of a level-1 MOSFET for each noise selector against ngspice 45.2
+    /// (the 1 ohm sensor `H1` makes `v(out)` the drain current):
+    ///
+    /// ```text
+    /// Vd d 0 <vds>
+    /// Vg g 0 dc 1.2 ac 1
+    /// M1 d g 0 0 nch w=10u l=1u m=2
+    /// H1 out 0 Vd 1
+    /// R9 out 0 1k
+    /// .model nch nmos (level=1 vto=0.7 kp=110u lambda=0.04 tox=14n kf=1e-25 af=1.2 ld=0.1u <nlev>)
+    /// .control
+    /// noise v(out) vg dec 1 1 100 1
+    /// setplot noise1
+    /// print onoise_m1_id[0]^2 onoise_m1_1overf[0]^2 onoise_m1_1overf[2]^2
+    /// .endc
+    /// ```
+    ///
+    /// ngspice's Boltzmann constant and vacuum permittivity differ from the CODATA values in the
+    /// seventh and sixth digit: the tolerance is 1e-5.
+    #[test]
+    fn mos_noise_selectors_follow_ngspice() {
+        let deck = |vds: f64, extra: &str| format!("noise\nVd d 0 {vds}\nVg g 0 dc 1.2 ac 1\nM1 d g 0 0 nch w=10u l=1u m=2\nH1 out 0 Vd 1\nR9 out 0 1k\n.model nch nmos (level=1 vto=0.7 kp=110u lambda=0.04 tox=14n kf=1e-25 af=1.2 ld=0.1u {extra})\n");
+        // selector, vds, thermal (A^2/Hz), flicker at 1 Hz and at 100 Hz
+        let reference = [
+            ("nlev=3", 2.0, 1.5194727287e-23, 5.5878700307e-18, 2.2245711273e-20),
+            ("nlev=3", 0.2, 1.8613540926e-23, 7.7882490739e-19, 3.1005578024e-21),
+            ("nlev=3", 0.0, 2.2792090930e-23, 0.0, 0.0),
+            ("nlev=3 gdsnoi=2", 0.2, 3.7227081853e-23, 7.7882490739e-19, 3.1005578024e-21),
+            ("nlev=2", 2.0, 1.6410305470e-23, 5.5878700307e-18, 2.2245711273e-20),
+            ("nlev=2", 0.2, 6.1265140421e-24, 7.7882490739e-19, 3.1005578024e-21),
+            ("nlev=0", 2.0, 1.6410305470e-23, 4.2181998906e-15, 4.2181998906e-17),
+            ("nlev=0", 0.2, 6.1265140421e-24, 2.2729362471e-15, 2.2729362471e-17),
+            ("nlev=1", 2.0, 1.6410305470e-23, 3.3745599124e-16, 3.3745599124e-18),
+            // a card without a selector: ngspice's default equations in saturation (thermal `(2/3) gm`, flicker of selector 2)
+            ("", 2.0, 1.6410305470e-23, 5.5878700307e-18, 2.2245711273e-20),
+        ];
+        for (selector, vds, thermal, flicker1, flicker100) in reference {
+            let r = noise(&deck(vds, selector), "vg", 1.0, 100.0);
+            let channel = part(&r, "m1", "channel");
+            assert!(close(channel[0], thermal + flicker1, 1e-5) && close(channel[2], thermal + flicker100, 1e-5), "{selector} at vds = {vds}: {channel:?}");
+        }
+    }
+
+    /// Without a selector the channel is right in both limits: Nyquist's `4kT gds` with no drain
+    /// voltage (where SPICE's `(2/3) gm` is zero), `4kT (2/3) gm` in saturation, and between them
+    /// `4kT (2/3) beta (1 + lambda vds) vov (1 + a + a^2) / (1 + a)` with `a = 1 - vds / vov`.
+    #[test]
+    fn mos_channel_noise_without_a_selector_is_nyquist_at_zero_drain_voltage() {
+        let deck = |vds: f64| format!("noise\nVd d 0 {vds}\nVg g 0 dc 1.2 ac 1\nM1 d g 0 0 nch w=10u l=1u\nH1 out 0 Vd 1\nR9 out 0 1k\n.model nch nmos (level=1 vto=0.7 kp=110u lambda=0.04)\n");
+        let kt4 = 4.0 * BOLTZMANN * 300.15;
+        let (beta, vov, lambda) = (110e-6 * 10.0, 0.5_f64, 0.04);
+        for vds in [0.0_f64, 0.2, 2.0] {
+            let a = (1.0 - vds / vov).max(0.0);
+            let want = kt4 * 2.0 / 3.0 * beta * (1.0 + lambda * vds) * vov * (1.0 + a + a * a) / (1.0 + a);
+            let r = noise(&deck(vds), "vg", 1e3, 1e3);
+            assert!(close(part(&r, "m1", "channel")[0], want, 1e-9), "vds = {vds}: {} against {want}", part(&r, "m1", "channel")[0]);
+        }
+        // the limits by their own names: the conductance of the channel, and two thirds of the transconductance
+        let r = noise(&deck(0.0), "vg", 1e3, 1e3);
+        assert!(close(part(&r, "m1", "channel")[0], kt4 * beta * vov, 1e-9));
+        let r = noise(&deck(2.0), "vg", 1e3, 1e3);
+        assert!(close(part(&r, "m1", "channel")[0], kt4 * 2.0 / 3.0 * beta * vov * 1.08, 1e-9));
+    }
+
+    /// The series resistances of a level-1 MOSFET make thermal noise. Against ngspice 45.2
+    /// (`noise v(out) vg dec 1 1e3 1e5 1`; `onoise_m1_id^2`, `onoise_m1_rs^2`, `onoise_m1_rd^2`, `onoise_spectrum^2`):
+    ///
+    /// ```text
+    /// Vd d 0 2
+    /// Vg g 0 dc 1.2 ac 1
+    /// M1 d g 0 0 nch w=10u l=1u
+    /// H1 out 0 Vd 1
+    /// R9 out 0 1k
+    /// .model nch nmos (level=1 vto=0.7 kp=110u rd=500 rs=200)
+    /// ```
+    #[test]
+    fn mos_series_resistances_make_thermal_noise() {
+        let r = noise("noise\nVd d 0 2\nVg g 0 dc 1.2 ac 1\nM1 d g 0 0 nch w=10u l=1u\nH1 out 0 Vd 1\nR9 out 0 1k\n.model nch nmos (level=1 vto=0.7 kp=110u rd=500 rs=200)\n", "vg", 1e3, 1e3);
+        assert!(close(part(&r, "m1", "channel")[0], 4.7344189441e-24, 1e-5));
+        assert!(close(part(&r, "m1", "thermal rs")[0], 7.4237655015e-25, 1e-5));
+        // (the drain resistor works into the output resistance of the channel: next to nothing)
+        assert!(part(&r, "m1", "thermal rd")[0] < 1e-35);
+        assert!(close(r.output[0], 5.4767954942e-24, 1e-5));
     }
 }
