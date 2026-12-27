@@ -21,12 +21,12 @@ const SHADER:&str=include_str!("volume.wgsl");
 const NAMES:[&str;20]=["scatter","factor","matvec","restrict_rhs","lift","substitute","rotate","schedule","partial_dot","finish_dot","project","publish_column","diagonal_tile","panel_tiles","trailing_tiles","invert_diagonal","front_factor","front_substitute","front_update","front_assemble"];
 
 /// The device of the last simulation.
-static LAST: std::sync::Mutex<Option<Arc<VolumeDevice>>> = std::sync::Mutex::new(None);
+static LAST: electronsim_core::kept::Kept<Arc<VolumeDevice>> = electronsim_core::kept::Kept::new();
 
 /// Let go of the kept volume device (see [`VolumeDevice::open`]). Returns
 /// how many were let go of.
 pub fn release() -> usize {
-    usize::from(LAST.lock().unwrap_or_else(|e|e.into_inner()).take().is_some())
+    LAST.with(std::mem::take).len()
 }
 
 pub struct VolumeDevice {
@@ -82,10 +82,11 @@ impl VolumeDevice {
         // the last compiled program; each simulation still
         // owns all factor and RHS buffers. Overlapping users get independent
         // devices so their async driver errors and polling remain isolated.
-        if let Some(dev)=LAST.lock().unwrap_or_else(|e|e.into_inner()).as_ref().filter(|dev| {
-            Arc::strong_count(dev)==1 && dev.gpu.info.api==api && dev.gpu.info.index==id
+        // One that has reported an error is not used again.
+        if let Some(dev)=LAST.with(|last|last.iter().find(|dev| {
+            Arc::strong_count(dev)==1 && !dev.gpu.is_spoiled() && dev.gpu.info.api==api && dev.gpu.info.index==id
                 && dev.profile==profile && dev.isolated==isolated
-        }).cloned() {
+        }).cloned()) {
             return Ok(dev);
         }
         let gpu=Gpu::open(api,id,profile)?;
@@ -117,7 +118,7 @@ impl VolumeDevice {
             gpu.check().with_context(|| format!("volume pipeline {name}"))?;
         }
         let dev=Arc::new(Self {profile,isolated,gpu,factor_pages,layout,pipelines});
-        *LAST.lock().unwrap_or_else(|e|e.into_inner())=Some(dev.clone());
+        let _before=LAST.with(|last|std::mem::replace(last,vec![dev.clone()]));
         Ok(dev)
     }
 }

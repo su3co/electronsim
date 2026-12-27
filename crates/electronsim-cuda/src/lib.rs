@@ -24,9 +24,11 @@
 use anyhow::{Context as _, Result, anyhow, bail};
 use cuda_core::{CudaContext, CudaModule, CudaStream, DeviceBuffer, Function, IntoResult as _, launch_kernel_on_stream};
 use electronsim_core::batch::{Device, SmallSignal, check};
+use electronsim_core::kept::Kept;
 use electronsim_core::sparse::{Lu, Pattern};
 use num_complex::Complex64;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -68,6 +70,10 @@ fn driver_problem(e: &cuda_core::DriverError) -> String {
         ),
         Some(load) => format!("there is no NVIDIA driver: its library (libcuda) could not be loaded ({load})"),
         None if e.0 == cuda_core::sys::cudaError_enum_CUDA_ERROR_NO_DEVICE => "the NVIDIA driver finds no GPU on this machine".into(),
+        None if e.0 == cuda_core::sys::cudaError_enum_CUDA_ERROR_NOT_INITIALIZED => format!(
+            "the NVIDIA driver answered: {}. CUDA does not work in a process forked from one that has used it: start the process afresh (Python: multiprocessing.get_context(\"spawn\"))",
+            said(e)
+        ),
         None => format!("the NVIDIA driver answered: {}", said(e)),
     }
 }
@@ -136,11 +142,26 @@ pub fn parse(s: &str) -> Option<usize> {
     }
 }
 
+/// Errors the driver has reported in the middle of work, in this process.
+/// After some of them (an illegal address, a failed launch) a GPU's context
+/// answers every call with the same error, for as long as anyone holds it.
+static FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Let go of every kept device that was open when the driver reported an
+/// error, of batches and of volume solves alike: they share the context of
+/// their GPU, and only the last to let go of it ends it.
+pub(crate) fn drop_failed() {
+    let _batches: Vec<_> = SHARED.with(|kept| kept.extract_if(.., |g| !g.dev.sound()).collect());
+    volume::drop_failed();
+}
+
 /// An open device: its context, one stream and what the driver says of it.
 pub(crate) struct Opened {
     pub info: DeviceInfo,
     pub ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
+    /// [`FAILURES`] when it was opened.
+    failures: u64,
 }
 
 impl Opened {
@@ -159,9 +180,15 @@ impl Opened {
         if !info.usable() {
             bail!("cuda:{index} ({}) has compute capability {}.{}, and the kernels need {}.{} or later (Ampere, Ada, Hopper, Blackwell)", info.name, info.capability.0, info.capability.1, CAPABILITY.0, CAPABILITY.1);
         }
+        let failures = FAILURES.load(Relaxed);
         let ctx = CudaContext::new(index).map_err(|e| anyhow!("opening cuda:{index} ({}): {}", info.name, said(&e)))?;
         let stream = ctx.new_stream().map_err(|e| anyhow!("opening cuda:{index} ({}): {}", info.name, said(&e)))?;
-        Ok(Opened { info, ctx, stream })
+        Ok(Opened { info, ctx, stream, failures })
+    }
+
+    /// Whether the driver has reported no error since it was opened.
+    pub fn sound(&self) -> bool {
+        self.failures == FAILURES.load(Relaxed)
     }
 
     /// Load a PTX module. A driver older than the PTX says so here.
@@ -241,6 +268,7 @@ impl Opened {
 
     /// What an error of the driver in the middle of work means.
     pub fn failed(&self, e: cuda_core::DriverError) -> anyhow::Error {
+        FAILURES.fetch_add(1, Relaxed);
         anyhow!("cuda:{} ({}): the NVIDIA driver reported: {}; the results of this call are not valid", self.info.index, self.info.name, said(&e))
     }
 }
@@ -268,37 +296,19 @@ pub struct Cuda {
     /// One batch at a time on the device's stream.
     busy: Mutex<()>,
     /// A batch has failed on it: it is not handed out again.
-    spoiled: std::sync::atomic::AtomicBool,
+    spoiled: AtomicBool,
     _module: Arc<CudaModule>,
 }
 
-/// The kept devices: index, the process that opened it, the device.
-type Shared = (usize, u32, Arc<Cuda>);
-static SHARED: Mutex<Vec<Shared>> = Mutex::new(Vec::new());
-
-/// The kept devices of this process (see [`Cuda::shared`]).
-fn shared_entries(pid: u32) -> std::sync::MutexGuard<'static, Vec<Shared>> {
-    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    if shared.iter().any(|e| e.1 != pid) {
-        // inherited through fork: the parent's handles are not valid here
-        // and must not be released either
-        for e in std::mem::take(&mut *shared) {
-            if e.1 == pid {
-                shared.push(e);
-            } else {
-                std::mem::forget(e);
-            }
-        }
-    }
-    shared
-}
+/// The devices kept between batches (see [`Cuda::shared`]).
+static SHARED: Kept<Arc<Cuda>> = Kept::new();
 
 /// Let go of the devices this process keeps between batches (see
-/// [`Cuda::shared`]) and between volume solves: each GPU's context is released, with the device
-/// memory it reserves, once nothing else uses it. The next batch on a GPU
-/// opens it again. Returns how many were let go of.
+/// [`Cuda::shared`]) and between volume solves: each GPU's context is
+/// released, with the device memory it reserves, once nothing else uses it.
+/// The next batch on a GPU opens it again. Returns how many were let go of.
 pub fn release_devices() -> usize {
-    std::mem::take(&mut *shared_entries(std::process::id())).len() + volume::release()
+    SHARED.with(std::mem::take).len() + volume::release()
 }
 
 impl Cuda {
@@ -312,23 +322,24 @@ impl Cuda {
 
     /// `cuda:index`, opened once per process and shared by the batches on
     /// it: creating the device's context and tearing it down again takes a
-    /// tenth to a third of a second, which a sequence of short sweeps would
+    /// tenth to half a second, which a sequence of short sweeps would
     /// pay each time. The batches of a shared device run one after another.
     /// An idle process therefore keeps the context's device memory reserved
     /// until it exits or calls [`release_devices`]. A device on which a
-    /// batch has failed is opened afresh, and a process forked after using
-    /// the GPU never reuses its parent's device.
+    /// batch has failed is opened afresh. A process forked after using the
+    /// GPU does not get its parent's device: CUDA itself refuses to work
+    /// there.
     pub fn shared(index: usize) -> Result<Arc<Cuda>> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let pid = std::process::id();
-        let mut shared = shared_entries(pid);
-        shared.retain(|e| !e.2.spoiled.load(Relaxed));
-        if let Some(e) = shared.iter().find(|e| e.0 == index) {
-            return Ok(e.2.clone());
-        }
-        let gpu = Arc::new(Cuda::new(index)?);
-        shared.push((index, pid, gpu.clone()));
-        Ok(gpu)
+        drop_failed();
+        SHARED.with(|shared| {
+            shared.retain(|g| !g.spoiled.load(Relaxed));
+            if let Some(g) = shared.iter().find(|g| g.dev.info.index == index) {
+                return Ok(g.clone());
+            }
+            let gpu = Arc::new(Cuda::new(index)?);
+            shared.push(gpu.clone());
+            Ok(gpu)
+        })
     }
 
     /// The device this is.
@@ -366,7 +377,7 @@ impl Device for Cuda {
         let solved = self.solve_batch(lu, pattern, samples, omegas, select);
         if solved.is_err() {
             // whatever went wrong, the next batch opens its device afresh
-            self.spoiled.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.spoiled.store(true, Relaxed);
         }
         solved
     }
@@ -448,6 +459,25 @@ impl Cuda {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After an error of the driver in the middle of work, the kept device
+    /// is not used again: neither the one it happened on nor another of the
+    /// same process, which shares its context. (On the device of
+    /// `ELECTRONSIM_CUDA_DEVICE`; without the variable nothing runs.)
+    #[test]
+    fn a_kept_device_is_opened_afresh_after_an_error() {
+        let Some(index) = std::env::var("ELECTRONSIM_CUDA_DEVICE").ok().map(|v| parse(&v).or(v.parse().ok()).expect("ELECTRONSIM_CUDA_DEVICE names cuda:N")) else { return };
+        let (batches, volumes) = (Cuda::shared(index).unwrap(), volume::VolumeDevice::open(&format!("cuda:{index}")).unwrap());
+        assert!(Arc::ptr_eq(&batches, &Cuda::shared(index).unwrap()));
+        let said = batches.dev.failed(cuda_core::DriverError(cuda_core::sys::cudaError_enum_CUDA_ERROR_ILLEGAL_ADDRESS)).to_string();
+        assert!(said.contains("not valid") && said.contains("(error 700)"), "{said}");
+        let kept = Arc::downgrade(&volumes);
+        drop(volumes);
+        assert!(kept.upgrade().is_some());
+        let again = Cuda::shared(index).unwrap();
+        assert!(!Arc::ptr_eq(&batches, &again) && again.dev.sound());
+        assert!(kept.upgrade().is_none(), "the volume device of the failed context is still kept");
+    }
 
     #[test]
     fn device_strings() {

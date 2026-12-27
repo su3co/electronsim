@@ -463,8 +463,8 @@ def devices():
 def release_gpus():
     """Let go of the GPUs this process keeps open. A GPU is opened at its
     first use and kept for the calls that follow (opening one takes a tenth
-    to a third of a second), so an idle process holds a few hundred megabytes
-    of the GPU's memory until it exits or calls this. The next call that
+    to half a second), so an idle process holds a few hundred megabytes of
+    the GPU's memory until it exits or calls this. The next call that
     names a GPU opens it again. Returns how many were let go of."""
     return int(_core.release_gpus())
 

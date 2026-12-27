@@ -17,6 +17,7 @@
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use electronsim_core::batch::{Device, SmallSignal, check};
+use electronsim_core::kept::Kept;
 use electronsim_core::sparse::{Lu, Pattern};
 use num_complex::Complex64;
 use std::sync::{Arc, Mutex};
@@ -91,14 +92,15 @@ impl DeviceInfo {
 }
 
 /// What `list` gives for `api`, asked once and kept for the life of the process.
-fn once_per_api<T: Clone>(kept: &Mutex<Vec<(Api, T)>>, api: Api, list: impl FnOnce() -> T) -> T {
-    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, l)) = kept.iter().find(|(a, _)| *a == api) {
-        return l.clone();
-    }
-    let l = list();
-    kept.push((api, l.clone()));
-    l
+fn once_per_api<T: Clone>(kept: &Kept<(Api, T)>, api: Api, list: impl FnOnce() -> T) -> T {
+    kept.with(|kept| {
+        if let Some((_, l)) = kept.iter().find(|(a, _)| *a == api) {
+            return l.clone();
+        }
+        let l = list();
+        kept.push((api, l.clone()));
+        l
+    })
 }
 
 /// The adapters of an API. The driver is asked once in the life of the
@@ -108,7 +110,7 @@ fn once_per_api<T: Clone>(kept: &Mutex<Vec<(Api, T)>>, api: Api, list: impl FnOn
 /// driver 580) stops reporting its GPU after about a dozen of them in one
 /// process: `vulkan:0` then named the next device, the software one.
 fn adapters(api: Api) -> Vec<wgpu::Adapter> {
-    static KEPT: Mutex<Vec<(Api, Vec<wgpu::Adapter>)>> = Mutex::new(Vec::new());
+    static KEPT: Kept<(Api, Vec<wgpu::Adapter>)> = Kept::new();
     if !Api::available().contains(&api) {
         return vec![];
     }
@@ -188,14 +190,14 @@ pub struct Gpu {
     spoiled: std::sync::atomic::AtomicBool,
 }
 
-type Shared = (Api, usize, Arc<Gpu>);
-static SHARED: Mutex<Vec<Shared>> = Mutex::new(Vec::new());
+/// The devices kept between batches (see [`Gpu::shared`]).
+static SHARED: Kept<Arc<Gpu>> = Kept::new();
 
 /// Let go of the devices this process keeps between batches (see
 /// [`Gpu::shared`]) and between volume solves; the next one opens its
 /// device again. Returns how many were let go of.
 pub fn release_devices() -> usize {
-    std::mem::take(&mut *SHARED.lock().unwrap_or_else(|e| e.into_inner())).len() + volume::release()
+    SHARED.with(std::mem::take).len() + volume::release()
 }
 
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
@@ -212,17 +214,18 @@ impl Gpu {
     /// batches on it: opening a device and building the kernel takes a
     /// fifth of a second, which a sequence of short sweeps would pay each
     /// time. The batches of a shared device run one after another. A
-    /// device that has reported an error is opened afresh.
+    /// device that has reported an error is opened afresh, and so is one
+    /// that a forked process has inherited.
     pub fn shared(api: Api, index: usize) -> Result<Arc<Gpu>> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        shared.retain(|e| !e.2.spoiled.load(Relaxed));
-        if let Some(e) = shared.iter().find(|e| e.0 == api && e.1 == index) {
-            return Ok(e.2.clone());
-        }
-        let gpu = Arc::new(Gpu::new(api, index)?);
-        shared.push((api, index, gpu.clone()));
-        Ok(gpu)
+        SHARED.with(|shared| {
+            shared.retain(|g| !g.is_spoiled());
+            if let Some(g) = shared.iter().find(|g| g.info.api == api && g.info.index == index) {
+                return Ok(g.clone());
+            }
+            let gpu = Arc::new(Gpu::new(api, index)?);
+            shared.push(gpu.clone());
+            Ok(gpu)
+        })
     }
 
     fn open(api:Api,index:usize,timestamps:bool) -> Result<Gpu> {
@@ -280,6 +283,11 @@ impl Gpu {
     /// The device this is.
     pub fn info(&self) -> &DeviceInfo {
         &self.info
+    }
+
+    /// Whether the device has reported an error.
+    fn is_spoiled(&self) -> bool {
+        self.spoiled.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn check(&self) -> Result<()> {
@@ -482,7 +490,7 @@ mod tests {
     /// `vulkan:0` to another device while the program runs.
     #[test]
     fn the_devices_of_an_api_are_listed_once() {
-        let kept: Mutex<Vec<(Api, Vec<&str>)>> = Mutex::new(Vec::new());
+        let kept: Kept<(Api, Vec<&str>)> = Kept::new();
         let asked = std::cell::Cell::new(0);
         for _ in 0..20 {
             let list = once_per_api(&kept, Api::Vulkan, || {

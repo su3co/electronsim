@@ -11,6 +11,7 @@ pub mod characterize;
 pub mod dual;
 pub mod engine;
 pub mod expr;
+pub mod kept;
 pub mod models;
 pub mod osdi;
 pub mod parse;

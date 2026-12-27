@@ -1,5 +1,6 @@
 """Python API and examples."""
 
+import multiprocessing
 import os
 import shutil
 import signal
@@ -158,6 +159,44 @@ def test_frequency_sweeps_on_a_gpu():
     # the GPU stays open between calls; let go of, it is opened again and answers the same
     assert es.release_gpus() == 1 and es.release_gpus() == 0
     assert np.array_equal(ckt.ac("dec", 5, 10, 1e9, device=dev).data, on.data)
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="this system does not fork")
+@pytest.mark.filterwarnings("ignore:This process.*multi-threaded:DeprecationWarning")
+def test_a_forked_process_does_not_use_its_parents_gpu():
+    """A process forked from one with an open GPU (what multiprocessing does
+    by default on Linux before Python 3.14) opens the GPU for itself, or is
+    told why it cannot (CUDA); the parent goes on. Two processes on one
+    Vulkan queue waited for each other for ever."""
+    dev = os.environ.get("ELECTRONSIM_TEST_DEVICE")
+    if not dev:
+        pytest.skip("ELECTRONSIM_TEST_DEVICE names no GPU")
+    ckt = es.Circuit("V1 in 0 dc 0 ac 1\nR1 in out 1k\nC1 out 0 1n\n")
+
+    def largest_error():
+        r = ckt.ac("dec", 500, 1e3, 1e7, device=dev)
+        return float(np.abs(r["v(out)"] - 1 / (1 + 2j * np.pi * np.asarray(r.frequency) * 1e-6)).max())
+
+    def child(answers):
+        try:
+            answers.put(max(largest_error() for _ in range(10)))
+        except RuntimeError as e:
+            answers.put(str(e))
+
+    assert largest_error() < 1e-14
+    fork = multiprocessing.get_context("fork")
+    answers = fork.Queue()
+    children = [fork.Process(target=child, args=(answers,)) for _ in range(3)]
+    for c in children:
+        c.start()
+    mine = max(largest_error() for _ in range(10))
+    got = [answers.get(timeout=60) for _ in children]
+    for c in children:
+        c.join(30)
+    assert mine < 1e-14
+    for g in got:
+        assert "forked" in g and "spawn" in g if isinstance(g, str) else g < 1e-14, g
+    assert largest_error() < 1e-14
 
 
 def test_many_signals_at_once():

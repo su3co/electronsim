@@ -18,6 +18,7 @@ mod wire;
 use crate::{Opened, ptx};
 use anyhow::{Context as _, Result, bail, ensure};
 use cuda_core::{CudaModule, DeviceBuffer, Function};
+use electronsim_core::kept::Kept;
 use electronsim_core::sparse::Pattern;
 pub use electronsim_core::volume::VolumeBudget;
 use electronsim_core::volume::budget::Reservation;
@@ -86,21 +87,18 @@ const KERNELS: [(&str, (u32, u32)); 19] = [
     ("front_assemble", (16, 16)),
 ];
 
-/// The device of the last simulation and the process that opened it.
-static LAST: Mutex<Option<(u32, Arc<VolumeDevice>)>> = Mutex::new(None);
+/// The device of the last simulation.
+static LAST: Kept<Arc<VolumeDevice>> = Kept::new();
 
 /// Let go of the kept volume device (see [`VolumeDevice::open`]). Returns
 /// how many were let go of.
 pub fn release() -> usize {
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    match last.take() {
-        Some((owner, dev)) if owner != std::process::id() => {
-            std::mem::forget(dev);
-            0
-        }
-        Some(_) => 1,
-        None => 0,
-    }
+    LAST.with(std::mem::take).len()
+}
+
+/// Let go of it if the driver has reported an error since it was opened.
+pub(crate) fn drop_failed() {
+    let _last: Vec<_> = LAST.with(|last| last.extract_if(.., |dev| !dev.gpu.sound()).collect());
 }
 
 /// One NVIDIA GPU, for the volume solves of the device simulator.
@@ -161,23 +159,15 @@ impl VolumeDevice {
         // the last loaded program; each simulation still owns all factor
         // and right-hand-side buffers. Overlapping users get devices of
         // their own, each with its own stream.
-        let pid = std::process::id();
-        {
-            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-            if last.as_ref().is_some_and(|(owner, _)| *owner != pid) {
-                // inherited through fork: the parent's handles are not valid
-                // here and must not be released either
-                std::mem::forget(last.take());
-            }
-            if let Some((_, dev)) = last.as_ref().filter(|(_, dev)| Arc::strong_count(dev) == 1 && dev.gpu.info.index == index) {
-                return Ok(dev.clone());
-            }
+        crate::drop_failed();
+        if let Some(dev) = LAST.with(|last| last.iter().find(|dev| Arc::strong_count(dev) == 1 && dev.gpu.info.index == index).cloned()) {
+            return Ok(dev);
         }
         let gpu = Opened::new(index)?;
         let module = gpu.module(&ptx("ELECTRONSIM_VOLUME_PTX", VOLUME_PTX), "volume solve")?;
         let kernels = KERNELS.iter().map(|(name, _)| module.load_function(name).with_context(|| format!("kernel {name} (rebuild the PTX with scripts/build_kernels.sh)"))).collect::<Result<Vec<_>>>()?;
         let dev = Arc::new(Self { gpu, kernels, _module: module });
-        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((pid, dev.clone()));
+        let _before = LAST.with(|last| std::mem::replace(last, vec![dev.clone()]));
         Ok(dev)
     }
 }

@@ -185,10 +185,14 @@ chunk before) and check that every chunk ran in full before its numbers are
 used.
 
 A GPU is opened at its first use and kept for the calls that follow in the
-same process: opening one takes a tenth to a third of a second, which a
+same process: opening one takes a tenth to half a second, which a
 sequence of short sweeps would otherwise pay each time. An idle process
 therefore holds a few hundred megabytes of the GPU's memory until it exits
-or calls `electronsim.release_gpus()`.
+or calls `electronsim.release_gpus()`. Batches of several threads on one GPU
+run one after another. A GPU that has reported an error is opened afresh for
+the next call. A process forked from one that has used the GPU opens it for
+itself through Vulkan; CUDA does not work in such a process and says so, so
+with Python's `multiprocessing` start the workers with `spawn`.
 
 The CUDA kernels are committed as PTX (`crates/electronsim-cuda/ptx`), so a
 build needs no kernel compiler. `scripts/build_kernels.sh` rebuilds them
