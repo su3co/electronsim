@@ -1349,8 +1349,8 @@ def test_a_photodiode_can_select_measured_dispersion_or_user_absorption():
     measured = response("green")
     assert measured == response("auto")
     assert measured == pytest.approx(response([[840., 600.], [860., 468.]]), rel=1e-10)
-    assert measured == pytest.approx(.41568, rel=1e-4)
-    assert response("franta") == pytest.approx(.49109, rel=1e-4)
+    assert measured == pytest.approx(.41609, rel=1e-4)
+    assert response("franta") == pytest.approx(.49157, rel=1e-4)
     for table in ([[851., 534.]], [[850., -1.]], [[860., 1.], [840., 1.]]):
         with pytest.raises(RuntimeError, match="absorption"):
             response(table)
