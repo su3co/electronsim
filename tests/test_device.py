@@ -1614,3 +1614,10 @@ def test_an_empty_storage_well_generates_dark_charge_at_the_off_gate_bias():
     empty = pixel.empty_well()
     potential, barrier = pixel.escape_barrier(empty)
     assert np.isfinite(potential) and barrier > .5
+
+
+def test_threshold_adjustment_opens_the_transfer_path_and_retains_an_off_barrier():
+    from electronsim import pixel
+    high = pixel.escape_barrier(pixel.empty_well(low=3.3, threshold_implant=True))[1]
+    low = pixel.escape_barrier(pixel.empty_well(threshold_implant=True))[1]
+    assert high < .06 and low > .7

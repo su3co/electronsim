@@ -28,7 +28,7 @@ def _axis(breaks, spacings, refine):
     return lines + [breaks[-1] * UM]
 
 
-def section(refine=1, *, pinned=True, pair=False):
+def section(refine=1, *, pinned=True, pair=False, threshold_implant=False):
     """Return input masks for one pixel or two adjacent pixels sharing the epi."""
     if not isinstance(refine, int) or refine < 1:
         raise ValueError("refine must be a positive integer")
@@ -60,6 +60,12 @@ def section(refine=1, *, pinned=True, pair=False):
         region(0, .14, 0, .32, "oxide")
         region(4.36, 4.5, 0, .32, "oxide")
         region(.14, 3.20, -.007, 0, "oxide")
+        if threshold_implant:
+            # Local n-type adjustment between storage well and transfer
+            # channel. Its assumed Gaussian dose is independent of the pin.
+            adjustment = dict(peak=1e17, center_y=.12*UM, depth=.09*UM,
+                              window=[offset+2.78*UM, offset+2.92*UM], straggle=.11*UM)
+            region(.30, 3.12, 0, .30, add=True, donors=adjustment)
         suffix = "2" if k else ""
         contacts.extend([dict(name="tg"+suffix, barrier=.15, **edge(2.70, 3.12, -.007)),
                          dict(name="fd"+suffix, **edge(3.20, 3.74, 0))])
@@ -68,28 +74,28 @@ def section(refine=1, *, pinned=True, pair=False):
     return dict(x=x, y=y, width=WIDTH, regions=regions, contacts=contacts, interfaces=interfaces)
 
 
-def simulate(temperature, bias, *, refine=1, pinned=True, pair=False, generation=None, **controls):
+def simulate(temperature, bias, *, refine=1, pinned=True, pair=False, threshold_implant=False, generation=None, **controls):
     """Solve each bias with the same masks and SRH lifetimes."""
     physics = dict(PHYSICS)
     if generation is not None:
         physics["generation"] = generation
     return device.regions(temperature, bias, physics=physics, controls=controls,
-                          **section(refine, pinned=pinned, pair=pair))
+                          **section(refine, pinned=pinned, pair=pair, threshold_implant=threshold_implant))
 
 
 def transfer(high, duration, *, refine=1, temperature=300., low=-.5, reset=2.5,
-             device_name="cpu", tolerance=.005, generation=None, edge=1e-10):
+             device_name="cpu", tolerance=.005, generation=None, edge=1e-10, settling=None, threshold_implant=False):
     """Release the diffusion, raise the transfer gate, then return it low for the same duration."""
     probes = {name: dict(x=[left*UM, right*UM], y=[0, 4.25*UM]) for name, left, right in
               [("well", 0, 2.80), ("channel", 2.80, 3.12), ("diffusion", 3.12, 4.5)]}
     if edge <= 0:
         raise ValueError("transfer-gate edge time must be positive")
     pulse = []
-    for level in [high, low]:
+    for level, hold in [(high, duration), (low, duration if settling is None else settling)]:
         pulse.append(dict(duration=edge, ramp=True, bias=dict(tg=level), floating=["fd"]))
-        pulse.append(dict(duration=duration, bias=dict(tg=level), floating=["fd"]))
+        pulse.append(dict(duration=hold, bias=dict(tg=level), floating=["fd"]))
     light = dict(light=dict(dc=1., levels=[0.]*len(pulse))) if generation is not None else {}
-    return simulate(temperature, [dict(fd=reset, tg=low)], refine=refine, generation=generation, **light,
+    return simulate(temperature, [dict(fd=reset, tg=low)], refine=refine, generation=generation, threshold_implant=threshold_implant, **light,
                     carrier_probes=probes, waveform=pulse, transient=dict(duration=duration, tolerance=tolerance),
                     device=device_name, profile=True)
 
@@ -122,7 +128,7 @@ def escape_barrier(result, point=0):
 
 
 def spectrum(wavelength_nm, transmission, *, temperature=300., refine=1, pair=False,
-             aperture=(.30*UM, 2.80*UM), photon_flux=1e14):
+             aperture=(.30*UM, 2.80*UM), photon_flux=1e14, threshold_implant=False):
     """External QE through the specified opening with the transfer gates conducting.
 
     The denominator counts photons incident on the clear opening before
@@ -137,7 +143,7 @@ def spectrum(wavelength_nm, transmission, *, temperature=300., refine=1, pair=Fa
         bias.update(tg2=3.3, fd2=2.5)
         names.append("fd2")
     def currents(light=None):
-        result = simulate(temperature, [bias], refine=refine, pair=pair, generation=light)
+        result = simulate(temperature, [bias], refine=refine, pair=pair, generation=light, threshold_implant=threshold_implant)
         return np.array([result.current(name)[0] for name in names])
 
     dark = currents()
@@ -150,13 +156,13 @@ def spectrum(wavelength_nm, transmission, *, temperature=300., refine=1, pair=Fa
     return np.array(response)
 
 
-def empty_well(temperature=300., *, low=-.5, reset=2.5, refine=1, pinned=True):
+def empty_well(temperature=300., *, low=-.5, reset=2.5, refine=1, pinned=True, threshold_implant=False):
     """Full-depletion limit with electrons referenced to the reset drain and holes to the substrate."""
-    return device.regions(temperature, [dict(tg=low, fd=reset)], **section(refine, pinned=pinned), physics=PHYSICS,
+    return device.regions(temperature, [dict(tg=low, fd=reset)], **section(refine, pinned=pinned, threshold_implant=threshold_implant), physics=PHYSICS,
                           reference=["fd", "body"], controls=dict(carriers="none", fields=True))
 
 
-def well_capacity(temperature=300., *, low=-.5, photon_flux=None, wavelength_nm=650., refine=1):
+def well_capacity(temperature=300., *, low=-.5, photon_flux=None, wavelength_nm=650., refine=1, threshold_implant=False):
     """Stored electrons at thermal equilibrium or stationary illuminated overflow.
 
     In the dark the body and diffusion are equipotential. For nonzero incident
@@ -166,25 +172,25 @@ def well_capacity(temperature=300., *, low=-.5, photon_flux=None, wavelength_nm=
     opening = [.30*UM, 2.80*UM]
     probes = dict(well=dict(x=[0., 2.80*UM], y=[0., 4.25*UM]))
     if photon_flux is None:
-        result = simulate(temperature, [dict(tg=low, fd=0.)], refine=refine, carrier_probes=probes)
+        result = simulate(temperature, [dict(tg=low, fd=0.)], refine=refine, carrier_probes=probes, threshold_implant=threshold_implant)
     else:
         if photon_flux <= 0:
             raise ValueError("photon_flux must be positive for illuminated overflow")
         light = dict(illumination=dict(face="y-", aperture=[opening],
                                        spectrum=[dict(wavelength_nm=wavelength_nm, photon_flux=photon_flux)]))
         result = simulate(temperature, [dict(tg=3.3, fd=2.5), dict(tg=low)], generation=light,
-                          refine=refine, carrier_probes=probes)
+                          refine=refine, carrier_probes=probes, threshold_implant=threshold_implant)
     return float(result.carrier_counts("well")[-1, 0])
 
 
-def dark_current(temperature, *, pinned=True, refine=1, collecting=False):
+def dark_current(temperature, *, pinned=True, refine=1, collecting=False, threshold_implant=False):
     """Initial dark generation in the empty well's silicon column, in electrons/s.
 
     With collecting=True, return the independently solved dark terminal
     current of the reset diffusion with the transfer gate conducting.
     """
     if not collecting:
-        result = empty_well(temperature, refine=refine, pinned=pinned)
+        result = empty_well(temperature, refine=refine, pinned=pinned, threshold_implant=threshold_implant)
         fields = result.fields()
         # The column under the well collects locally generated pairs. Clip
         # the last dual box rather than assigning its full width to the well.
@@ -196,7 +202,7 @@ def dark_current(temperature, *, pinned=True, refine=1, collecting=False):
         volume[-1, :] = 0.  # Ohmic substrate reservoir.
         return float(-np.nansum(fields["recombination"]*volume))
 
-    result = simulate(temperature, [dict(tg=3.3, fd=2.5)], pinned=pinned, refine=refine)
+    result = simulate(temperature, [dict(tg=3.3, fd=2.5)], pinned=pinned, refine=refine, threshold_implant=threshold_implant)
     return float(result.current("fd")[0] / Q)
 
 
