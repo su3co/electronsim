@@ -46,7 +46,8 @@ fn table_to_py<'py>(py: Python<'py>, t: Table) -> PyResult<Bound<'py, PyDict>> {
 }
 
 /// Run a netlist: its own analyses, or those of `requests` (JSON list).
-/// Returns the tables (dicts) and the warnings of the parser.
+/// Returns the tables (dicts) and the warnings: those of the parser, then
+/// what the CPU did in place of the device.
 #[pyfunction]
 #[pyo3(signature = (netlist, requests_json="[]", params=HashMap::new(), seed=None, base_dir=None, osdi=vec![], device=None))]
 #[allow(clippy::too_many_arguments)]
@@ -83,6 +84,7 @@ fn monte_carlo<'py>(py: Python<'py>, netlist: &str, request_json: &str, runs: us
         d.set_item("imag", im.into_iter().flatten().flatten().collect::<Vec<f64>>().into_pyarray(py).reshape([ns, runs, np])?)?;
     }
     d.set_item("failed", b.failed)?;
+    d.set_item("warnings", b.warnings)?;
     Ok(d)
 }
 

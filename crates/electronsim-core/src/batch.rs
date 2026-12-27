@@ -19,6 +19,7 @@ use crate::sparse::{Lu, Pattern};
 use anyhow::{Result, bail};
 use num_complex::Complex64;
 use rayon::prelude::*;
+use std::sync::{Arc, Mutex};
 
 /// The small-signal equations of one circuit at its operating point:
 /// `(G + j w C) x = b`, the two matrices by pattern slot.
@@ -68,13 +69,82 @@ pub trait Device: Send + Sync {
     fn accepts(&self, _lu: &Lu) -> bool {
         true
     }
+    /// Why the device leaves a system of a batch to the CPU, for the note to
+    /// the user ([`Watched`]).
+    fn leaves(&self) -> &'static str {
+        "their recorded pivots do not hold"
+    }
     /// Solve every system `(G_s + j w_k C_s) x = b_s` of the batch with the
     /// recorded program `lu` (of `pattern`) and return, per sample and
     /// frequency, the unknowns `select` of the solution; `None` for a
     /// system whose recorded pivots do not hold (the caller solves it with
-    /// a pivot search of its own). Every solution is refined once with the
-    /// residual of its matrix ([`Lu::refine`]).
+    /// a pivot search of its own). Every solution is refined at least once
+    /// with the residual of its matrix ([`Lu::refine`]).
     fn solve(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<Vec<Vec<Option<Vec<Complex64>>>>>;
+}
+
+/// The device a call names, and what becomes of the work: a device someone
+/// has asked for is never replaced silently, so the call ends with
+/// [`Watched::note`], which says what the CPU did in its place.
+pub struct Watched {
+    dev: Arc<dyn Device>,
+    seen: Mutex<Seen>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Seen {
+    /// Updates of a factorisation the device declined.
+    declined: Option<usize>,
+    /// Systems given to the device, and those it left to the CPU.
+    systems: usize,
+    left: usize,
+}
+
+impl Watched {
+    pub fn new(dev: Arc<dyn Device>) -> Arc<Watched> {
+        Arc::new(Watched { dev, seen: Mutex::new(Seen::default()) })
+    }
+
+    fn see(&self, f: impl FnOnce(&mut Seen)) {
+        f(&mut self.seen.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// What ran on the CPU although the device was asked for, in words.
+    pub fn note(&self) -> Option<String> {
+        let mut seen = Seen::default();
+        self.see(|s| seen = *s);
+        let name = self.dev.name();
+        match seen {
+            Seen { left, systems, .. } if left > 0 => Some(format!("{left} of the {systems} systems of the frequency sweep were solved on the CPU instead of {name}: {}", self.dev.leaves())),
+            Seen { systems, .. } if systems > 0 => None,
+            Seen { declined: Some(updates), .. } => Some(format!("{name} was not used and the CPU did the work: the factorisation of this circuit ({updates} updates) is longer than one thread of a GPU should run")),
+            _ => Some(format!("{name} was not used and the CPU did the work: a GPU takes the frequency sweep (.ac) of a circuit of lumped elements, and of a Monte Carlo batch whose samples have one structure")),
+        }
+    }
+}
+
+impl Device for Watched {
+    fn name(&self) -> String {
+        self.dev.name()
+    }
+    fn accepts(&self, lu: &Lu) -> bool {
+        let taken = self.dev.accepts(lu);
+        if !taken {
+            self.see(|s| s.declined = Some(lu.tslot.len()));
+        }
+        taken
+    }
+    fn leaves(&self) -> &'static str {
+        self.dev.leaves()
+    }
+    fn solve(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<Vec<Vec<Option<Vec<Complex64>>>>> {
+        let got = self.dev.solve(lu, pattern, samples, omegas, select)?;
+        self.see(|s| {
+            s.systems += samples.len() * omegas.len();
+            s.left += got.iter().flatten().filter(|x| x.is_none()).count();
+        });
+        Ok(got)
+    }
 }
 
 /// The CPU: one system per task.
@@ -125,29 +195,21 @@ pub fn check(lu: &Lu, pattern: &Pattern, samples: &[SmallSignal]) -> Result<()> 
 }
 
 /// Solve a batch on a device and finish what it leaves: a system whose
-/// recorded pivots did not hold is solved here with its own pivot search.
+/// recorded pivots did not hold is solved here with its own pivot search,
+/// on the cores of the CPU.
 pub fn solve(dev: &dyn Device, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<Vec<Vec<Vec<Complex64>>>> {
     let dev: &dyn Device = if dev.accepts(lu) { dev } else { &Cpu };
     let got = dev.solve(lu, pattern, samples, omegas, select)?;
-    let mut out = Vec::with_capacity(samples.len());
-    for (s, row) in samples.iter().zip(got) {
-        let mut done = Vec::with_capacity(omegas.len());
-        for (w, x) in omegas.iter().zip(row) {
-            done.push(match x {
-                Some(x) => x,
-                None => {
-                    let a = s.values(*w);
-                    let (own, v) = Lu::analyze(pattern, &a, &|i| format!("unknown {i}"))?;
-                    let mut x = s.b.clone();
-                    own.solve(&v, &mut x);
-                    own.refine(pattern, &a, &v, &s.b, &mut x, false);
-                    select.iter().map(|i| x[*i]).collect()
-                }
-            });
-        }
-        out.push(done);
-    }
-    Ok(out)
+    let own = |s: &SmallSignal, w: f64| -> Result<Vec<Complex64>> {
+        let a = s.values(w);
+        let (own, v) = Lu::analyze(pattern, &a, &|i| format!("unknown {i}"))?;
+        let mut x = s.b.clone();
+        own.solve(&v, &mut x);
+        own.refine(pattern, &a, &v, &s.b, &mut x, false);
+        Ok(select.iter().map(|i| x[*i]).collect())
+    };
+    let finish = |(s, row): (&SmallSignal, Vec<Option<_>>)| omegas.par_iter().zip(row).map(|(w, x)| x.map_or_else(|| own(s, *w), Ok)).collect();
+    on_own_threads(|| samples.par_iter().zip(got).map(finish).collect())
 }
 
 #[cfg(test)]
@@ -258,6 +320,51 @@ mod tests {
             let adjoint = (transfer - exact[5][n]).norm() / exact[5][n].norm();
             assert!(sweep < 1e-10 && batch < 1e-10 && adjoint < 1e-10, "{n} sections, Q = {q:e}: sweep {sweep:.1e}, batch {batch:.1e}, adjoint {adjoint:.1e}");
         }
+    }
+
+    /// A device that leaves some systems, or declines all.
+    struct Half(bool);
+    impl Device for Half {
+        fn name(&self) -> String {
+            "gpu:0 (half)".into()
+        }
+        fn accepts(&self, _: &Lu) -> bool {
+            self.0
+        }
+        fn solve(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<Vec<Vec<Option<Vec<Complex64>>>>> {
+            let mut x = Cpu.solve(lu, pattern, samples, omegas, select)?;
+            x.iter_mut().for_each(|row| row.iter_mut().step_by(2).for_each(|x| *x = None));
+            Ok(x)
+        }
+    }
+
+    /// What the CPU does in place of the device asked for is said in a
+    /// warning, and the numbers are those of the CPU.
+    #[test]
+    fn what_a_device_leaves_to_the_cpu_is_said() {
+        use crate::parse::ParseOptions;
+        use crate::run::{Request, monte_carlo_on, simulate, simulate_on};
+        let (o, line) = (ParseOptions::default(), "line\nV1 in 0 dc 0 ac 1\nRs in a 50\nT1 a 0 b 0 z0=75 td=0.5n\nRl b 0 30\n");
+        let request = Request::Ac { sweep: "dec".into(), points: 5, fstart: 1e3, fstop: 1e6 };
+        let said = |net: &str, dev: Arc<dyn Device>| {
+            let (tables, warnings) = simulate_on(net, std::slice::from_ref(&request), &o, Some(dev)).unwrap();
+            let (cpu, before) = simulate(net, std::slice::from_ref(&request), &o).unwrap();
+            for (a, b) in tables[0].data.iter().flatten().zip(cpu[0].data.iter().flatten()) {
+                assert!((a - b).abs() <= 1e-12 * cpu[0].data.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs())));
+            }
+            assert!(before.is_empty() && warnings.len() <= 1);
+            warnings.concat()
+        };
+        assert_eq!(said(AMPLIFIER, Arc::new(Cpu)), "");
+        let left = said(AMPLIFIER, Arc::new(Half(true)));
+        assert!(left.starts_with("8 of the 16 systems of the frequency sweep were solved on the CPU instead of gpu:0 (half): "), "{left}");
+        let declined = said(AMPLIFIER, Arc::new(Half(false)));
+        assert!(declined.starts_with("gpu:0 (half) was not used and the CPU did the work: the factorisation"), "{declined}");
+        let passed_by = said(line, Arc::new(Half(true)));
+        assert!(passed_by.starts_with("gpu:0 (half) was not used and the CPU did the work: a GPU takes"), "{passed_by}");
+        let batch = |dev: Option<Arc<dyn Device>>| monte_carlo_on(AMPLIFIER, &request, 3, 1, &["v(out)".into()], &o, dev).unwrap();
+        assert!(batch(None).warnings.is_empty());
+        assert!(batch(Some(Arc::new(Half(true)))).warnings.concat().starts_with("24 of the 48 systems"));
     }
 
     #[test]

@@ -440,6 +440,13 @@ impl Device for Gpu {
         lu.tslot.len() <= MAX_UPDATES
     }
 
+    fn leaves(&self) -> &'static str {
+        match self.kernels {
+            Kernels::Double(_) => "their recorded pivots do not hold",
+            Kernels::DoubleWord { .. } => "their recorded pivots do not hold, or the refinement did not bring them to the accuracy of double precision",
+        }
+    }
+
     fn solve(&self, lu: &Lu, pattern: &Pattern, samples: &[SmallSignal], omegas: &[f64], select: &[usize]) -> Result<Vec<Vec<Option<Vec<Complex64>>>>> {
         let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         let solved = self.solve_batch(lu, pattern, samples, omegas, select);

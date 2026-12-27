@@ -6,6 +6,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -153,9 +154,22 @@ def test_frequency_sweeps_on_a_gpu():
     assert a["v(c)"].shape == b["v(c)"].shape == (40, len(cpu.frequency))
     assert np.allclose(a["v(c)"], b["v(c)"], rtol=1e-9) and np.allclose(a["i(vin)"], b["i(vin)"], rtol=1e-9)
     assert abs(a["v(c)"][:, 10]).std() > 0          # the samples differ
-    # a circuit with a line is not a batch: the device is passed by, the answer is the same
+    # a circuit with a line is not a batch: the CPU gives the answer, and that is said
     line = es.Circuit("V1 in 0 dc 0 ac 1\nRs in a 50\nT1 a 0 b 0 z0=75 td=0.5n\nRl b 0 30\n")
-    assert np.array_equal(line.ac("dec", 5, 1e6, 1e9, device=dev)["v(b)"], line.ac("dec", 5, 1e6, 1e9)["v(b)"])
+    with pytest.warns(RuntimeWarning, match=f"^{dev} .* was not used and the CPU did the work"):
+        on_cpu = line.ac("dec", 5, 1e6, 1e9, device=dev)
+    assert np.array_equal(on_cpu["v(b)"], line.ac("dec", 5, 1e6, 1e9)["v(b)"])
+    # a trap that is a short at one frequency of the sweep: its recorded pivot vanishes there, the
+    # CPU solves that system with pivots of its own, and that is said
+    f0 = 1e6
+    trap = es.Circuit(f"V1 in 0 dc 0 ac 1\nR1 in a 50\nL1 a m {1 / (2 * np.pi * f0)!r}\nC1 m 0 {1 / (2 * np.pi * f0)!r}\nR2 a 0 50\n")
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        x = trap.ac("lin", 5, f0, 5 * f0, device=dev)
+    assert all("systems of the frequency sweep were solved on the CPU" in str(w.message) for w in said)
+    k = np.arange(1, 6)
+    y = 1j * (k - 1 / k)                                        # the trap: 1 ohm times this
+    assert np.allclose(x["v(a)"], y * 50 / (50 + y) / (50 + y * 50 / (50 + y)), rtol=1e-12, atol=1e-13)
     # the GPU stays open between calls; let go of, it is opened again and answers the same
     assert es.release_gpus() == 1 and es.release_gpus() == 0
     assert np.array_equal(ckt.ac("dec", 5, 10, 1e9, device=dev).data, on.data)

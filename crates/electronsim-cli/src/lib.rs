@@ -206,6 +206,9 @@ fn mc(args: &[String]) -> Result<()> {
     let device = batch_device(opt(args, "--device"))?;
     let b = electronsim_core::run::monte_carlo_on(&text, &request, runs, seed, &signals, &ParseOptions { seed: None, ..o }, device)?;
     let dt = t0.elapsed().as_secs_f64();
+    for w in &b.warnings {
+        eprintln!("warning: {w}");
+    }
     println!("{runs} runs of {} in {dt:.3} s ({:.0} runs/s), {} failed", b.kind, runs as f64 / dt, b.failed.len());
     for (s, name) in b.names.iter().enumerate() {
         // statistics of the last point of each run

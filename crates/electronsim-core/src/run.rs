@@ -244,10 +244,12 @@ pub fn simulate(netlist: &str, requests: &[Request], opts: &ParseOptions) -> Res
     simulate_on(netlist, requests, opts, None)
 }
 
-/// [`simulate`] with a batch device (a GPU) for the frequency sweeps.
+/// [`simulate`] with a batch device (a GPU) for the frequency sweeps. What
+/// the CPU did in place of the device is said in a warning.
 pub fn simulate_on(netlist: &str, requests: &[Request], opts: &ParseOptions, device: Option<std::sync::Arc<dyn crate::batch::Device>>) -> Result<(Vec<Table>, Vec<String>)> {
     let ckt = parse_with(netlist, opts)?;
-    let warnings = ckt.warnings.clone();
+    let mut warnings = ckt.warnings.clone();
+    let device = device.map(crate::batch::Watched::new);
     // S-parameters are measured on the circuit with its ports terminated: a circuit of their own
     if requests.iter().any(|r| matches!(r, Request::Sp { .. })) {
         let mut tables = vec![];
@@ -265,10 +267,11 @@ pub fn simulate_on(netlist: &str, requests: &[Request], opts: &ParseOptions, dev
             let pn = ports.iter().map(|(p, n)| Ok((node(p)?, node(n)?))).collect::<Result<Vec<_>>>()?;
             tables.push(sp_table(&sparams(&ckt, &pn, *z0, kind_of(sweep)?, *points, *fstart, *fstop)?));
         }
+        warnings.extend(device.and_then(|d| d.note()));
         return Ok((tables, warnings));
     }
     let mut e = Engine::new(ckt)?;
-    e.batch = device;
+    e.batch = device.clone().map(|d| d as _);
     if !requests.is_empty() {
         e.ckt.analyses = requests.iter().map(|r| r.to_analysis(&e)).collect::<Result<_>>()?;
     }
@@ -276,6 +279,7 @@ pub fn simulate_on(netlist: &str, requests: &[Request], opts: &ParseOptions, dev
         e.ckt.analyses.push(Analysis::Op);
     }
     let outcomes = e.run_all()?;
+    warnings.extend(device.and_then(|d| d.note()));
     Ok((outcomes.iter().map(|o| table(&e, o)).collect(), warnings))
 }
 
@@ -294,6 +298,9 @@ pub struct Batch {
     pub imag: Option<Vec<Vec<Vec<f64>>>>,
     /// Runs that failed (seed and message); their rows are NaN.
     pub failed: Vec<(u64, String)>,
+    /// What the CPU did in place of the device the batch was given.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Run one analysis for `runs` samples of the statistical parameters of a
@@ -364,7 +371,7 @@ fn monte_carlo_ac(netlist: &str, request: &Request, runs: usize, seed: u64, want
             }
         }
     }
-    Ok(Some(Batch { kind: nom.kind.clone(), sweep_name: nom.sweep_name.clone(), sweep: nom.sweep.clone(), names: wanted.to_vec(), data, imag: Some(imag), failed }))
+    Ok(Some(Batch { kind: nom.kind.clone(), sweep_name: nom.sweep_name.clone(), sweep: nom.sweep.clone(), names: wanted.to_vec(), data, imag: Some(imag), failed, warnings: vec![] }))
 }
 
 /// [`monte_carlo`] with a batch device (a GPU) for the frequency sweeps of
@@ -379,9 +386,11 @@ pub fn monte_carlo_on(netlist: &str, request: &Request, runs: usize, seed: u64, 
             bail!("signal {w:?} does not exist; the signals are {:?}", nom.names);
         }
     }
+    let device = device.map(crate::batch::Watched::new);
     if let Some(dev) = &device
-        && let Some(batch) = monte_carlo_ac(netlist, request, runs, seed, &wanted, nom, opts, dev.as_ref())?
+        && let Some(mut batch) = monte_carlo_ac(netlist, request, runs, seed, &wanted, nom, opts, dev.as_ref())?
     {
+        batch.warnings.extend(dev.note());
         return Ok(batch);
     }
     // (a sample may have another structure than the nominal circuit, an `.if` on a statistical
@@ -457,7 +466,7 @@ pub fn monte_carlo_on(netlist: &str, request: &Request, runs: usize, seed: u64, 
             }
         }
     }
-    Ok(Batch { kind: nom.kind.clone(), sweep_name: nom.sweep_name.clone(), sweep, names: wanted, data, imag: if has_imag { Some(imag) } else { None }, failed })
+    Ok(Batch { kind: nom.kind.clone(), sweep_name: nom.sweep_name.clone(), sweep, names: wanted, data, imag: if has_imag { Some(imag) } else { None }, failed, warnings: device.and_then(|d| d.note()).into_iter().collect() })
 }
 
 #[cfg(test)]

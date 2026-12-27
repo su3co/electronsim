@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -289,7 +290,12 @@ class Circuit:
         return c
 
     def _run(self, request, seed=None, device=None):
-        tables, _ = _core.simulate(self.netlist, json.dumps([request]), self.params, seed, self.base_dir, self.osdi, device)
+        tables, said = _core.simulate(self.netlist, json.dumps([request]), self.params, seed, self.base_dir, self.osdi, device)
+        if device is not None:
+            # what the CPU did in place of the device (the parser's warnings are in `self.warnings`)
+            for w in said:
+                if w not in self.warnings:
+                    warnings.warn(w, RuntimeWarning, stacklevel=3)
         return _result(tables[0])
 
     def run(self):
@@ -308,11 +314,11 @@ class Circuit:
 
     def ac(self, sweep, points, fstart, fstop, device=None):
         """Small-signal frequency response: `sweep` is "dec", "oct" or "lin".
-        `device` names a GPU (`"cuda:0"`, `"vulkan:0"`, see
-        `electronsim.devices()`) that
-        solves the frequencies as one batch; the CPU does otherwise, and for
-        a circuit whose equations are not a batch (a transmission line, an
-        S-parameter block, a mesh)."""
+        `device` names a GPU (`"cuda:0"`, `"vulkan:0"`, `"metal:0"`, see
+        `electronsim.devices()`) that solves the frequencies as one batch;
+        without it the CPU does. A circuit whose equations are not a batch
+        (a transmission line, an S-parameter block, a large mesh) stays on
+        the CPU, and a `RuntimeWarning` says so."""
         return self._run({"type": "ac", "sweep": sweep, "points": points, "fstart": fstart, "fstop": fstop}, device=device)
 
     def hb(self, frequencies, harmonics, guard=0):
@@ -446,17 +452,22 @@ class Circuit:
         arguments of that method as keywords. Transient signals come on the
         uniform grid of `tstep`. With `analysis="ac"`, `device` names a GPU
         that solves every sample at every frequency as one batch (the
-        operating points stay on the CPU)."""
+        operating points stay on the CPU); a `RuntimeWarning` says what
+        the CPU had to do in its place."""
         request = {"type": analysis, **kwargs}
-        return Batch(_core.monte_carlo(self.netlist, json.dumps(request), int(runs), int(seed), [s for s in signals], self.params, self.base_dir, self.osdi, device))
+        batch = _core.monte_carlo(self.netlist, json.dumps(request), int(runs), int(seed), [s for s in signals], self.params, self.base_dir, self.osdi, device)
+        for w in batch["warnings"]:
+            warnings.warn(w, RuntimeWarning, stacklevel=2)
+        return Batch(batch)
 
 
 def devices():
     """The devices of this machine: `"cpu"`, and the GPUs that can take the
     frequency sweeps of `Circuit.ac` and of Monte Carlo batches, as
-    `"cuda:N name"` (NVIDIA, through CUDA) and `"vulkan:N name"` (any GPU
-    with double precision, through Vulkan). A GPU that cannot be used is
-    listed with a note saying why, and is refused when asked for."""
+    `"cuda:N name"` (NVIDIA, through CUDA), `"vulkan:N name"` (any GPU with
+    double precision, through Vulkan) and `"metal:N name"` (Apple). A GPU
+    that cannot be used is listed with a note saying why, and is refused
+    when asked for."""
     return list(_core.devices())
 
 
