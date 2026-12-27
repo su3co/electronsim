@@ -178,6 +178,29 @@ const MOS: &str = "
 ";
 
 #[test]
+fn a_model_that_works_out_its_noise_in_a_noise_analysis_has_it_in_each_of_them() {
+    // the module computes the density of its channel where analysis("noise") is true, as the public BSIM4 does for
+    // tnoimod=1; the built-in transistor has the same one. Frequency sweeps before, between and after ask for the
+    // small-signal matrices at the same operating point.
+    let deck = |dev: &str| format!("n\nVdd vdd 0 3\nVg g 0 dc 1.2 ac 1\nR1 vdd d 2k\n{dev}\nC1 d 0 1p\n{MOS}.ac dec 2 1k 1g\n.noise v(d) vg dec 2 1k 1g\n.ac dec 2 1k 1g\n.noise v(d) vg dec 2 1k 1g\n");
+    let a = run(&deck("N1 d g 0 0 nmod w=10u l=1u"));
+    let b = run(&deck("M1 d g 0 0 nref w=10u l=1u").replace("lambda=0.04 cgso", "lambda=0.04 nlev=0 cgso").replace("es_mos type=1 vto=0.7 kp=110u lambda=0.04 nlev=0", "es_mos type=1 vto=0.7 kp=110u lambda=0.04"));
+    for (x, y) in a.iter().zip(&b) {
+        let name = if x.kind == "ac" { "v(d)" } else { "onoise" };
+        for (p, q) in signal(x, name).iter().zip(signal(y, name)) {
+            assert!((p - q).abs() <= 1e-6 * q.abs().max(1e-30), "{} {p} {q}", x.kind);
+        }
+    }
+    let channel = signal(&a[1], "onoise(n1:channel)");
+    assert!(channel[0] > 0.3 * signal(&a[1], "onoise")[0], "{channel:?}");
+    // the noise parameters of a two-port, the noise around a periodic steady state and in time ask the same model
+    let sp = |dev: &str| format!("n\nV1 a 0 dc 1.2 portnum 1 z0 50\nV2 c 0 dc 2 portnum 2 z0 50\n{dev}\n{MOS}.sp lin 1 1meg 1meg 1\n").replace("lambda=0.04 cgso=0.25n cgdo=0.25n\n.model pref", "lambda=0.04 nlev=0 cgso=0.25n cgdo=0.25n\n.model pref");
+    let (x, y) = (run(&sp("N1 c a 0 0 nmod w=10u l=1u")), run(&sp("M1 c a 0 0 nref w=10u l=1u")));
+    let nf = x[0].names.iter().position(|n| n.starts_with("nf")).unwrap_or_else(|| panic!("{:?}", x[0].names));
+    assert!((x[0].data[nf][0] - y[0].data[nf][0]).abs() <= 1e-6 * y[0].data[nf][0].abs(), "{} {}", x[0].data[nf][0], y[0].data[nf][0]);
+}
+
+#[test]
 fn transistor_characteristics_of_both_polarities() {
     // both devices on one drain source, each behind a meter (a source of zero volts)
     let t = run(&format!("m\nVd d 0 1\nVg g 0 2\nVa d da 0\nN1 da g 0 0 nmod w=10u l=1u\nVb d db 0\nM1 db g 0 0 nref w=10u l=1u\n{MOS}.dc Vd -0.2 3.3 0.05 Vg 0 3 1\n"));

@@ -47,6 +47,10 @@ such a value from the model into the instance by itself). ngspice does the
 same, except that it drops `m` on a `.model` line; here `m` on a `.model`
 line names a parameter of the module, if it has one.
 
+In every analysis of noise (`.noise`, the noise parameters of `.sp`, noise
+around a periodic steady state, phase noise, noise in time) the model is
+evaluated with `analysis("noise")` true, as Verilog-AMS has it.
+
 A noise density that a model returns with a negative sign counts by its
 magnitude, as in ngspice: the CMC resistor models r2_cmc and r3_cmc give
 their flicker noise the sign of the current through the resistor.
@@ -198,8 +202,29 @@ own files:
   6 V transistor 1/0.7 at -40 C; the others within 1e-5) and 0.0001
   decades. A version in three parts (`version = 4.8.0`), as many
   cards write it, is read as the number the source expects, 4.80.
-- **Noise.** The source has no `lintnoi`, which sky130 cards set: the
-  output noise of a common-source stage of that transistor at 1 kHz is
+- **Channel noise with `tnoimod=1`.** sky130 cards ask for it, and the
+  source as published gets it wrong. It works out the conductances by hand,
+  only where `analysis("noise")` is true, with a derivative left from an
+  older BSIM4 (`dsqrtPhis_dVb`): the noise of the channel comes out 1e4 times
+  too large. Take them from the drain current instead, with these lines
+  before the last `case (BSIM4tnoiMod)` of the source:
+
+  ```verilog
+  if (BSIM4tnoiMod == 1) begin
+      Gm = BSIM4type * ddx(cdrain, V(gi));
+      Gmb = BSIM4type * ddx(cdrain, V(bi));
+      if (BSIM4mode >= 0) Gds = BSIM4type * ddx(cdrain, V(di));
+      else                Gds = BSIM4type * ddx(cdrain, V(si));
+  end
+  ```
+
+  The output noise of a common-source stage of that transistor then agrees
+  with ngspice's built-in BSIM4 within 2e-5 from 1 kHz to 1 GHz, both
+  without `lintnoi`. (ngspice 45.2 does not tell a compiled model that a
+  noise analysis runs: with the source as published its channel has no
+  thermal noise.)
+- **`lintnoi`.** The source does not have this parameter, which sky130 cards
+  set. It lowers their flicker noise: at 1 kHz the stage above has
   3.68 uV/sqrt(Hz) here and 1.53 uV/sqrt(Hz) in ngspice.
 - **Fingers.** The sky130 transistor 2/0.15 with `nf=2` and 1.8 V at gate
   and drain: 1.00209 mA with `.options wnflag=1`, as ngspice in its HSPICE

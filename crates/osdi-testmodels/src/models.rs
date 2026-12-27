@@ -186,6 +186,8 @@ pub static OSDI_LIM_TABLE_LEN: u32 = 1;
 
 const BOLTZMANN: f64 = 1.380649e-23;
 const CHARGE: f64 = 1.602176634e-19;
+/// `analysis("noise")` among the flags of an evaluation.
+const ANALYSIS_NOISE: u32 = 1024;
 
 /// A simulator parameter by name (`$simparam`), or `default`.
 unsafe fn simparam(p: &OsdiSimParas, name: &[u8], default: f64) -> f64 {
@@ -583,6 +585,8 @@ const DIODE: OsdiDescriptor = OsdiDescriptor {
 // constant overlap capacitances from the gate to the source and the drain.
 // The bulk is a terminal without a current. `version` and `tnom` are there
 // for what a reader makes of them on a model card; no equation has them.
+// The noise of the channel is worked out in a noise analysis only, as the
+// public BSIM4 has it for `tnoimod=1` (`if (analysis("noise")) ...`).
 
 #[repr(C)]
 struct MosModel {
@@ -617,6 +621,7 @@ struct MosInst {
     vgs: f64,
     vds: f64,
     vth: f64,
+    noise_gm: f64,
     resist_residual: [f64; 4],
     react_residual: [f64; 4],
     lim_rhs_resist: [f64; 4],
@@ -827,6 +832,7 @@ unsafe extern "C" fn m_eval(_handle: *mut c_void, inst: *mut c_void, model: *mut
         };
         let gmin = simparam(&info.paras, b"gmin", 1e-12);
         (i.ids, i.gm, i.gds, i.vgs, i.vds, i.vth) = (ty * ids, gm, gds, ty * vgs, ty * vds, m.vto);
+        i.noise_gm = if info.flags & ANALYSIS_NOISE != 0 { gm.abs() } else { 0.0 };
         // the current from the drain to the source, in the sense of the nodes
         let cur = ty * ids + gmin * (vd - vs);
         let (cgs, cgd) = (m.cgso * i.w * i.mfactor, m.cgdo * i.w * i.mfactor);
@@ -845,7 +851,7 @@ unsafe extern "C" fn m_load_noise(inst: *mut c_void, _model: *mut c_void, _freq:
     unsafe {
         let i = &*(inst as *const MosInst);
         // thermal noise of the channel, as SPICE level 1 has it
-        *dens = 4.0 * BOLTZMANN * i.temperature * 2.0 / 3.0 * i.gm.abs();
+        *dens = 4.0 * BOLTZMANN * i.temperature * 2.0 / 3.0 * i.noise_gm;
     }
 }
 

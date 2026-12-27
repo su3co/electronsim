@@ -37,8 +37,9 @@ class Result:
     def _row(self, name):
         if self._rows is None:
             self._rows = {}
+            # names are looked up whatever their case (the noise sources of a compiled model keep theirs)
             for i, n in enumerate(self.names):
-                self._rows.setdefault(n, i)
+                self._rows.setdefault(n.lower(), i)
         try:
             return self._rows[name.lower()]
         except KeyError:

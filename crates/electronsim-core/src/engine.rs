@@ -179,8 +179,9 @@ struct OsdiState {
     /// from their large-signal residual, while retaining its Jacobian column.
     probes: Vec<NoiseProbe>,
     /// The local iterate at which the small-signal Jacobians, the noise and
-    /// the operating-point variables in `inst` were evaluated.
-    small_at: Option<Vec<f64>>,
+    /// the operating-point variables in `inst` were evaluated, and whether
+    /// that was for a noise analysis.
+    small_at: Option<(Vec<f64>, bool)>,
     /// What the model's evaluation returned (limiting, a stop it asks for).
     ret: u32,
     /// The model limits its own voltages (`$limit`): seen on a first
@@ -363,16 +364,22 @@ impl OsdiElem {
 
     /// Evaluate the model for the small-signal analyses at the solution `x`
     /// (once: the frequencies of a sweep share the operating point).
-    fn small_signal(&self, st: &mut OsdiState, x: &[f64], gmin: f64) {
+    ///
+    /// With `noise` it is evaluated as in a noise analysis: a model may work
+    /// out its densities only where `analysis("noise")` is true (the public
+    /// BSIM4 does for `tnoimod=1`, whose channel has no thermal noise
+    /// otherwise). The matrices asked for after that at the same solution
+    /// belong to the noise analysis too, and the densities stay in place.
+    fn small_signal(&self, st: &mut OsdiState, x: &[f64], gmin: f64, noise: bool) {
         let local: Vec<f64> = self.glob.iter().map(|g| if *g < 0 { 0.0 } else { x[*g as usize] }).collect();
-        if st.small_at.as_ref() == Some(&local) {
+        if st.small_at.as_ref().is_some_and(|(at, for_noise)| *at == local && (*for_noise || !noise)) {
             return;
         }
         st.inst.x.copy_from_slice(&local);
         use osdi::abi::*;
-        st.inst.eval(CALC_RESIST_JACOBIAN | CALC_REACT_JACOBIAN | CALC_NOISE | CALC_OP | ANALYSIS_AC, 0.0, gmin, 1.0);
+        st.inst.eval(CALC_RESIST_JACOBIAN | CALC_REACT_JACOBIAN | CALC_NOISE | CALC_OP | if noise { ANALYSIS_NOISE } else { ANALYSIS_AC }, 0.0, gmin, 1.0);
         st.inst.load_small_signal();
-        st.small_at = Some(local);
+        st.small_at = Some((local, noise));
     }
 }
 
@@ -2626,7 +2633,7 @@ impl Engine {
                 }
                 Elem::Osdi(o) => {
                     let mut st = o.state.borrow_mut();
-                    o.small_signal(&mut st, x, gmin);
+                    o.small_signal(&mut st, x, gmin, false);
                     for (k, sl) in o.slots.iter().enumerate() {
                         add(solver, *sl, Complex64::new(st.inst.jac[k], omega * st.inst.jac_react[k]));
                     }
@@ -2702,7 +2709,7 @@ impl Engine {
                 Elem::Osdi(o) => {
                     // the model evaluates its sources at the operating point; their densities are asked per frequency
                     let mut st = o.state.borrow_mut();
-                    o.small_signal(&mut st, x, gmin);
+                    o.small_signal(&mut st, x, gmin, true);
                     // A compiled model may give several distinct injections the
                     // same label. Keep each observable in the named result.
                     let mut labels = std::collections::HashMap::new();
@@ -2829,7 +2836,7 @@ impl Engine {
         for e in &self.elems {
             if let Elem::Osdi(o) = e {
                 let mut st = o.state.borrow_mut();
-                o.small_signal(&mut st, x, gmin);
+                o.small_signal(&mut st, x, gmin, false);
                 all.push((o.name.clone(), st.inst.opvars()));
             }
         }

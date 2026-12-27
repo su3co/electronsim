@@ -400,6 +400,14 @@ def osdi_library():
     return None
 
 
+def test_signals_are_found_whatever_the_case_of_their_names():
+    # a compiled model names its noise sources as its author wrote them ("Rs")
+    r = es.circuit.Result(dict(kind="noise", sweep_name="frequency", sweep=[1.0], names=["onoise", "onoise(n1:Rs)"], data=[[3.0], [2.0]], meta={}))
+    assert r["onoise(n1:Rs)"][0] == r["onoise(N1:rs)"][0] == 2.0 and r["ONOISE"][0] == 3.0
+    with pytest.raises(KeyError, match="no signal 'onoise\\(n1:Rd\\)'"):
+        r["onoise(n1:Rd)"]
+
+
 @pytest.mark.skipif(osdi_library() is None, reason="the OSDI test library is not built (cargo build --release -p osdi-testmodels -p osdi-testmodels-v04)")
 def test_compact_models_from_an_osdi_library():
     lib = osdi_library()
