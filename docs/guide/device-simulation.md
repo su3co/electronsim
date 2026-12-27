@@ -377,7 +377,7 @@ At 78 K and 1080 nm, the photoluminescence measurement gives approximately 0.008
 | `bandwidth` | First −3 dB crossing relative to the first frequency, in Hz. Choose a frequency grid spanning the passband and roll-off. A missing crossing gives NaN. |
 | `model(name)` | SPICE diode card for this area and temperature, using the sampled DC and capacitance curves |
 
-At −0.5 V and 850 nm the default 10.4 µm stack gives QE 0.416 with Green and 0.491 with Franta. The Green absorbed fraction at that thickness is 0.426. In a
+At −0.5 V and 850 nm the default 10.4 µm stack gives QE 0.416 with Green and 0.492 with Franta. The Green absorbed fraction at that thickness is 0.426. In a
 voltage-clamped dark-current check, the circuit solver's junction conductance
 `gmin` adds `gmin × V` to the terminal current. At −0.5 V, a 1 pS conductance
 adds −0.5 pA, which can dominate the simulated cryogenic leakage. Use
@@ -1506,11 +1506,11 @@ The `stability` example locates triple points from adjacent integer charge regio
 
 The `transport` example checks absolute conductance against Eqs. (6.3)–(6.8) of Beenakker. The resolved-level peak and both peaks of the spin doublet agree within 1.6×10⁻⁹ in relative conductance. The doublet extrema occur at opposite shifts of 0.348 kT on a 0.004 kT grid, against ln(2)/2 = 0.34657. For a dense ladder the computed conductance approaches the classical x/sinh(x) shape and its phase-space peak height. At ΔE/kT = 0.05 the worst relative difference is 0.838%. [Beenakker, Phys. Rev. B 44, 1646 (1991)](https://doi.org/10.1103/PhysRevB.44.1646)
 
-`python examples/cryo_volume.py transient --device cpu` compares a 40 nm MOSFET with its three-plane extrusion during a 100 mV gate step at 50 mV drain. All 47 accepted times agree exactly. Maximum entrywise differences are 4.01×10⁻¹² in current and 6.01×10⁻¹³ in transferred charge. A separate 20 mV step on a gate-all-around wire transfers 2.41887×10⁻¹⁹ C by 20 ps, within 0.0017% of the integral of its independently sampled static gate capacitance. The test suite checks the return edge, each terminal’s displacement and reservoir injection, and automatic fallback after a transient allocation exceeds the live budget. On a uniform 77 K silicon bar, the individual dielectric and ohmic transfers agree with CΔV and GΔVt to 4.33×10⁻¹² relative for a 20 mV edge. A 20 ps pulse on the 250 nm MOSFET has identical accepted times but reaches 1.49×10⁻⁸ relative error in its late body current.
+`python examples/cryo_volume.py transient --device cpu` compares a 40 nm MOSFET with its three-plane extrusion during a 100 mV gate step at 50 mV drain. All 45 accepted times agree exactly. Maximum entrywise differences are 5.70×10⁻¹² in current and 5.68×10⁻¹² in transferred charge. A separate 20 mV step on a gate-all-around wire transfers 2.41814×10⁻¹⁹ C by 20 ps, within 0.0016% of the integral of its independently sampled static gate capacitance. The test suite checks the return edge, each terminal’s displacement and reservoir injection, and automatic fallback after a transient allocation exceeds the live budget. On a uniform 77 K silicon bar, the individual dielectric and ohmic transfers agree with CΔV and GΔVt to 4.33×10⁻¹² relative for a 20 mV edge. A 20 ps pulse on the 250 nm MOSFET has identical accepted times but reaches 1.49×10⁻⁸ relative error in its late body current.
 
 On five wire meshes from 720 to 85,852 points, CPU and hardware Vulkan GMRES produced identical accepted times. Across all terminals and times of the 50 fs traces, the largest relative differences were 9.003×10⁻¹³ in current and 9.001×10⁻¹⁴ in transferred charge, within the 2×10⁻¹¹ Krylov tolerance. On the 720-point wire the card's 20 ps gate transfer also agreed with the static C-V integral within 0.0017%. [Transient costs and host load](#cost-of-a-volume-transient)
 
-`python examples/cryo_volume.py spectrum --device cpu` compares 0.6 µm extrusions against width-scaled 1 µm planar nMOS and pMOS sections. It checks every terminal pair at 1 Hz and 1 MHz, at equilibrium and 50 mV drain magnitude, at 300, 77 and 4.2 K. The entrywise relative limit is 2.3e−11, including charge response, diffusion, oxide and total current noise. At equilibrium each terminal also satisfies the independent SI Nyquist check at that tolerance. The volume bar test uses the analytic conductance qμnA/L on a nonuniform cross-section. The gate-all-around example halves the nominal spacing from 1.5 to 0.75 nm at 0.65 V gate and 10 mV drain. The white drain PSD changes by 0.536% at both frequencies against a 5% mesh criterion.
+`python examples/cryo_volume.py spectrum --device cpu` compares 0.6 µm extrusions against width-scaled 1 µm planar nMOS and pMOS sections. It checks every terminal pair at 1 Hz and 1 MHz, at equilibrium and 50 mV drain magnitude, at 300, 77 and 4.2 K. The entrywise relative limit is 2.3e−11 at 300 and 77 K, including charge response, diffusion, oxide and total current noise. At 4.2 K it is 2.3e−10, because rounding reaches 1e−10 in the terms of the depleted drain at any solver tolerance. At equilibrium each terminal also satisfies the independent SI Nyquist check at that tolerance. The volume bar test uses the analytic conductance qμnA/L on a nonuniform cross-section. The gate-all-around example halves the nominal spacing from 1.5 to 0.75 nm at 0.65 V gate and 10 mV drain. The white drain PSD changes by 2.69% at both frequencies against a 5% mesh criterion.
 
 `python examples/cryo_noise_limits.py resistor` checks a uniform constant-mobility silicon bar at 300 and 4.2 K on 9, 17 and 33 nodes, from equilibrium through 100 mV. Its one-sided terminal noise follows 4kT/R. `transistor` compares the saturated noise of a 2 µm Boltzmann MOSFET at 0.9 V gate and 0.8 V drain with the conductance measured at the same gate and zero drain. At 300 K the factors γ on the three meshes are 0.66545, 0.66425 and 0.66394. At 4.2 K they are 0.69409, 0.68821 and 0.68528. The finest cold mesh gives a saturated differential conductance of 0.00321 times the zero-drain value.
 
@@ -1518,17 +1518,17 @@ On five wire meshes from 720 to 85,852 points, CPU and hardware Vulkan GMRES pro
 
 `examples/cryo_volume.py parity` compares the full drain transfer and signed
 contact capacitance entries at 300, 77 and 4.2 K. The largest relative errors
-over five gate biases on the 31 × 22 × 3 grid are 7.89e−13 in drain current
-and 2.30e−11 in capacitance. Each signed derivative uses its own planar
+over five gate biases on the 31 × 22 × 3 grid are 6.57e−14 in drain current
+and 2.37e−11 in capacitance. Each signed derivative uses its own planar
 reference, including screened-body terms as small as 10⁻²⁹ F. The direct
 solve uses one compensated residual correction for each drive contact.
 A second extraction compares a 0.37 µm wide, four-plane pMOS against a
 1 µm planar reference after dividing both results by width. Its maximum
-relative errors are 1.36e−13 in current and 2.01e−11 in capacitance.
+relative errors are 5.96e−14 in current and 1.56e−11 in capacitance.
 `examples/cryo_volume.py parity --saturation` repeats the comparison at 0.6 and
 1.2 V drain (gates 0.4, 0.8 and 1.2 V) on five planes of a 0.6 µm device,
 for both polarities with the constant and the surface mobility model. The
-largest relative errors are 2.23e−11 in current and 7.84e−12 in capacitance. With the
+largest relative errors are 2.23e−11 in current and 1.30e−11 in capacitance. With the
 software Vulkan adapter, all six ordinary and all twelve saturation rows
 pass the same comparisons. Maximum current and capacitance errors were
 2.37e−12 and 2.05e−11 on the ordinary sweep, and 3.20e−11 and 4.89e−12
@@ -1540,9 +1540,9 @@ across the six ordinary cases, and 2.28e−11 and 5.06e−12 across the
 twelve saturation cases.
 
 The 30 nm gate surrounds an 8 nm square wire with 1 nm of oxide. At 300 K
-the simulated swing is 60.19 mV/dec, 0.68% above the 59.79 mV/dec estimate
+the simulated swing is 60.20 mV/dec, 0.69% above the 59.79 mV/dec estimate
 from its 2.45 nm electrostatic natural length. At 4.2 K, the swing is
-0.898 mV/dec with zero tail width and 8.415 mV/dec with a 3.5 meV tail.
+0.897 mV/dec with zero tail width and 8.415 mV/dec with a 3.5 meV tail.
 The same tail gives 8.416 mV/dec at 0.1 K. All slopes use the drain-current
 window from 10⁻¹³ to 10⁻¹⁰ A at 10 mV drain bias. The 106-point 0.1 K
 transfer took zero retried steps from −0.25 to 0.80 V on the gate. Run
@@ -1558,14 +1558,14 @@ threshold uses a drain current of 100 nA × W/L at 50 mV drain bias. Run
 
 | Active width (µm) | Threshold at 300 K (V) | Threshold at 4.2 K (V) |
 |---:|---:|---:|
-| 1.00 | 0.15784 | 0.27090 |
-| 0.50 | 0.15099 | 0.24698 |
-| 0.22 | 0.13954 | 0.22374 |
-| 0.15 | 0.13275 | 0.21783 |
+| 1.00 | 0.16837 | 0.27301 |
+| 0.50 | 0.16164 | 0.24863 |
+| 0.22 | 0.14913 | 0.22480 |
+| 0.15 | 0.14226 | 0.21925 |
 
-Narrowing the device from 1 µm to 150 nm lowers its threshold by 25.1 mV
-at 300 K and 53.1 mV at 4.2 K. Over the interval from 1 µm to 220 nm,
-the simulated room-temperature drop is 18.3 mV. Red circles in the IMEC
+Narrowing the device from 1 µm to 150 nm lowers its threshold by 26.1 mV
+at 300 K and 53.8 mV at 4.2 K. Over the interval from 1 µm to 220 nm,
+the simulated room-temperature drop is 19.2 mV. Red circles in the IMEC
 0.13 µm nMOS data give roughly 69 mV over the corresponding mask widths.
 The simulation reproduces the direction and about one quarter of that
 drop. The cold column is a prediction for the simulated geometry.
@@ -1588,7 +1588,7 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 - At 300 K the SG13 inverter, NAND2 and counter delays agree with typical PSP within 14.0%; static currents agree within a factor of 1.89. The short-device physical calibration misses the full-transfer current targets. The 77 K and 4.2 K cell comparisons are extrapolations.
 - Synthetic multi-temperature I–V and C–V recover all 20 compact parameters within 1%. Each of the three 250 nm cards meets the strong- and weak-current targets on its extraction curves down to 1e−15 A/µm. All three cards meet the interval gm/Id target at 300 K. Individual cold intervals exceed 10%. Although the inverter gains meet the 20% gate, output conductance close to the saturation knee can still miss by more than a factor of two.
 - Four-terminal circuit DC sweeps agree with the evaluator to 1e−9 relative for both polarities. AC tests exercise all 16 charge derivatives, source/drain reversal interchanges charge and its derivatives, and integrated terminal currents recover the four charge changes. Channel noise gives 4kT gds at zero drain bias. The example circuits converge at 4.2 K and 1 K with default solver tolerances.
-- With the example exponential edge band and a 100 µs relaxation time, the 10 Hz edge-plus-oxide gate-voltage spectrum is 3.77e−10 V²/Hz at 300 K and 2.19e−13 V²/Hz at 4.2 K, both at 0.1 V above the constant-current threshold. The cold/warm ratio is 0.000580. Most of the edge states are filled at the cold bias. The measured bulk NMOS shows comparable levels at matched overdrive. Trap kinetics and densities in the example are illustrative. [Kiene et al., Figs. 7–8](https://arxiv.org/abs/2405.17685)
+- With the example exponential edge band and a 100 µs relaxation time, the 10 Hz edge-plus-oxide gate-voltage spectrum is 3.85e−10 V²/Hz at 300 K and 2.25e−13 V²/Hz at 4.2 K, both at 0.1 V above the constant-current threshold. The cold/warm ratio is 0.000584. Most of the edge states are filled at the cold bias. The measured bulk NMOS shows comparable levels at matched overdrive. Trap kinetics and densities in the example are illustrative. [Kiene et al., Figs. 7–8](https://arxiv.org/abs/2405.17685)
 - The 24 example sweeps took zero retried steps. The 0.1 K SOI sweep with a 3.5 meV tail went from 1,222 factorisations to 420. Median elapsed time over three pinned runs went from 13.61 s to 2.29 s.
 
 - At 300 K the extracted 130 nm gate-referred 1/f spectra are within 2.78 dB of the kit PSP spectra at the calibration biases. The held-out warm white errors are at most 0.61 dB. Cold white and flicker transfers use published measurements in other technologies.
@@ -1607,7 +1607,7 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 - Both channel polarities reproduce hand-interpolated constant-current and maximum-gm thresholds, gm/Id, swing and DIBL. The temperature-sweep test compares extracted values with independent runs at both drain biases.
 - Low-frequency electrode charge response reproduces the static capacitance matrix within 1%. A finite trap time of 100 µs produces dispersion around 1.59 kHz. A 10 mV gate step transfers 5.705 and 6.432 nC/cm² at 300 K and 4.2 K respectively, in agreement with the static gate-charge differences. The cold test includes minority densities below 10⁻³⁰⁰ cm⁻³.
 - A silicon/oxide stack carrying a prescribed heat flux reproduces the analytical interface temperature jump to relative error below 1e-9.
-- The lattice heat balance passes at bath temperatures of 1, 4.2 and 300 K. In an 11 nm SOI film on 145 nm of buried oxide with source, drain and back held at 4.2 K, the calculated mean channel rise is 38.4 K at 0.100 mW/µm and 83.4 K at 0.501 mW/µm. The corresponding experimental rises are about 44 and 169 K. For the 10 µm-wide device, assigning each 45 nm-long source/drain contact 35,556 K/W, the back 488 K/W, and each internal Si/oxide interface 2e-4 K cm²/W gives rises of 41.1, 116.4 and 215.6 K at 0.1, 0.5 and 1 mW/µm. The measurements are 44, 169 and 255 K. The middle point misses the 25% target. The source/drain value uses an independently published UTBB contact resistivity. Its extrapolation to 4.2 K and the contact footprint are process assumptions. [Costa et al.](https://doi.org/10.29292/jics.v15i2.194) · [Triantopoulos et al., Fig. 5(a)](https://doi.org/10.1109/TED.2019.2919924)
+- The lattice heat balance passes at bath temperatures of 1, 4.2 and 300 K. In an 11 nm SOI film on 145 nm of buried oxide with source, drain and back held at 4.2 K, the calculated mean channel rise is 38.7 K at 0.100 mW/µm and 83.6 K at 0.500 mW/µm. The corresponding experimental rises are about 44 and 169 K. For the 10 µm-wide device, assigning each 45 nm-long source/drain contact 35,556 K/W, the back 488 K/W, and each internal Si/oxide interface 2e-4 K cm²/W gives rises of 41.3, 116.7 and 215.6 K at 0.1, 0.5 and 1 mW/µm. The measurements are 44, 169 and 255 K. The middle point misses the 25% target. The source/drain value uses an independently published UTBB contact resistivity. Its extrapolation to 4.2 K and the contact footprint are process assumptions. [Costa et al.](https://doi.org/10.29292/jics.v15i2.194) · [Triantopoulos et al., Fig. 5(a)](https://doi.org/10.1109/TED.2019.2919924)
 
 ## What it does not do yet
 
