@@ -446,7 +446,9 @@ class Circuit:
         arguments of that method as keywords. Transient signals come on the
         uniform grid of `tstep`. With `analysis="ac"`, `device` names a GPU
         that solves every sample at every frequency as one batch (the
-        operating points stay on the CPU)."""
+        operating points stay on the CPU). Sample `k` uses the seed
+        `seed + k`: batches that are to be independent need seeds that
+        differ by at least `runs`."""
         request = {"type": analysis, **kwargs}
         return Batch(_core.monte_carlo(self.netlist, json.dumps(request), int(runs), int(seed), [s for s in signals], self.params, self.base_dir, self.osdi, device, self._added_title))
 
