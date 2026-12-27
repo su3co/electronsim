@@ -2165,6 +2165,30 @@ Rload out 0 5
     }
 
     #[test]
+    fn an_ideal_diode_jumps_open_when_its_reverse_current_grows() {
+        // A current that grows slowly in the reverse direction of a switch controlled by its own voltage.
+        // The switch still conducts just below its threshold and carries the current with a small voltage,
+        // up to the largest current of its transition; no solution is near that one beyond it, and the
+        // voltage jumps to the current times roff, with no capacitor at the node to slow it down.
+        for (model, roff, amps) in [
+            ("ron=1m roff=1meg", 1e6, 1e-6),
+            ("ron=1m roff=1meg", 1e6, 0.1),
+            ("ron=1m", 1e12, 1e-6),
+            ("ron=1m roff=1e9 vh=-10m", 1e9, 1e-6),
+            ("ron=1m roff=1e9 vh=-10m", 1e9, 1e-3),
+            ("ron=10m roff=1e7 vh=-20m", 1e7, 1e-3),
+            ("ron=1m roff=1e6 vh=-100m", 1e6, 1e-3),
+        ] {
+            let mut e = engine(&format!("ramp\nI1 0 sw pwl(0 0 1m {amps:e})\nS1 0 sw 0 sw ideal\n.model ideal sw ({model})\n"));
+            let r = e.tran(1e-5, 1e-3, 0.0, None, false).unwrap_or_else(|why| panic!("{model}, {amps} A: {why}"));
+            let k = e.unknown("v(sw)").unwrap();
+            let last = r.x.last().unwrap()[k];
+            assert!((last / (amps * roff) - 1.0).abs() < 1e-6, "{model}, {amps} A: {last} V");
+            assert!(r.x.windows(2).all(|w| w[1][k] >= w[0][k]), "{model}, {amps} A: the voltage falls");
+        }
+    }
+
+    #[test]
     fn a_switch_inside_its_window_starts_in_the_state_of_its_line() {
         // The control sits at 1 V, between the thresholds 0.8 V and 1.2 V, where both states are
         // solutions: the `on` of the line chooses (ngspice manual, switches: the initial state is

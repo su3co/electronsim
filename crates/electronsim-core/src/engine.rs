@@ -1269,8 +1269,21 @@ impl Engine {
                         }
                         switch_state_g(model, vctl, false)
                     };
-                    *vc = vctl;
-                    self.stamp(br, g * vsw, &[g, dg * vsw], &[vsw, vctl], ld);
+                    let was = std::mem::replace(vc, vctl);
+                    // A switch that its own voltage controls (an ideal diode) carries less current the larger that
+                    // voltage while it turns off: past the largest reverse current of its transition the solution
+                    // jumps to the open switch, and the slope there leads Newton's iteration back. It is replaced
+                    // by a chord, which has the same solutions and is never negative: the conductance of the open
+                    // switch on the way there, the conductance as it is on the way back.
+                    let own = if (br.ctrl[1].cp, br.ctrl[1].cn) == (br.p, br.n) { 1.0 } else if (br.ctrl[1].cp, br.ctrl[1].cn) == (br.n, br.p) { -1.0 } else { 0.0 };
+                    let partials = if g + own * dg * vsw >= 0.0 {
+                        [g, dg * vsw]
+                    } else if g < switch_state_g(model, was, false).0 {
+                        [1.0 / model.ron.max(model.roff), 0.0]
+                    } else {
+                        [g, 0.0]
+                    };
+                    self.stamp(br, g * vsw, &partials, &[vsw, vctl], ld);
                 }
                 Elem::Behav { br, vs, prog, work, grad, xv } => {
                     for (k, c) in br.ctrl.iter().enumerate() {
