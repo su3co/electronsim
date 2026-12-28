@@ -14,9 +14,9 @@ cold = device.mosfet(
     physics={"tail_width": 0.0035},
     bias=[{"drain": 0.05}] + device.sweep("gate", np.linspace(0, 1.2, 61)),
 )
-print(cold.swing())                     # 8.8 mV per decade below threshold
+print(cold.swing())                     # 9.1 mV per decade below threshold
 print(cold.log10_current("drain")[1])   # -40.8 at 0 V on the gate
-print(cold.current("drain")[-1])        # 1.09e-4 A at 1.2 V
+print(cold.current("drain")[-1])        # 1.21e-4 A at 1.2 V
 ```
 
 Lengths are in cm, densities in cm^-3, energies in eV, voltages in V and
@@ -75,14 +75,14 @@ drain, 61 bias points on a grid of 3330 points:
 
 ```text
     T (K)  tail (meV)  log10 Id(0 V)  swing (mV/dec)  Id(1.2 V) (µA/µm)
-    300.0         0.0           -8.8           71.33              58.61
-     77.0         0.0          -24.1           16.64              89.96
-      4.2         0.0         -336.2            0.95             108.67
-    300.0         3.5           -8.8           71.35              58.68
-     77.0         3.5          -23.8           17.19              90.17
-      4.2         3.5          -40.8            8.83             109.17
-      1.0         3.5          -40.6            8.95             110.97
-      0.1         3.5          -40.4            9.09             111.57
+    300.0         0.0           -9.0           71.23              56.60
+     77.0         0.0          -24.0           17.27              99.47
+      4.2         0.0         -336.7            0.95             122.51
+    300.0         3.5           -9.0           71.25              56.65
+     77.0         3.5          -23.8           17.51              99.60
+      4.2         3.5          -40.8            9.14             120.51
+      1.0         3.5          -40.8            9.13             121.54
+      0.1         3.5          -40.8            9.12             121.83
 ```
 
 Without band tails, the swing follows the temperature down to 0.95 mV per
@@ -158,7 +158,7 @@ took.
 | `statistics` | `"fermi"` (Fermi-Dirac) or `"boltzmann"` | `"fermi"` |
 | `incomplete_ionization` | dopants freeze out; the dopant level moves to the band edge as the doping approaches the metallic density | on |
 | `tail_width`, `tail_states`, `tail_mobile` | exponential band tails | 0 (none) |
-| `mobility_model` | `"constant"`, `"bulk"`, or `"surface"`. Bulk includes lattice, ionized and neutral impurity scattering. Surface adds transverse-field scattering to lateral transport. | `"surface"` |
+| `mobility_model` | `"constant"`, `"bulk"`, or `"surface"`. Bulk includes the [lattice, dopants and carriers](#low-field-mobility). Surface adds transverse-field scattering to lateral transport. | `"surface"` |
 | `electron_mobility`, `hole_mobility` | low-field mobilities for the constant model, cm²/(V s) | 400, 150 |
 | `surface_scatterers` | sheet density of charged scatterers at a planar Si/insulator interface, cm⁻² | 0 |
 | `interface_traps` | `donor` and `acceptor` bands. Each accepts `uniform`, `edge` (cm⁻² eV⁻¹), and the exponential edge `width` (eV). | absent |
@@ -191,6 +191,28 @@ electron valleys on (100) silicon or a single heavy-hole band. It uses a
 hard wall at each oxide interface. A bulk substrate has a reflecting back boundary. A subnanometre
 surface mesh resolves the charge peak. Quantum sweeps take additional
 iterations while the subband energies and Poisson potential settle.
+
+## Low-field mobility
+
+Lattice vibrations, ionised dopants, carriers of the other kind and neutral dopants each add a scattering rate. The first three follow Klaassen's model with his constants for phosphorus and boron. Donors and acceptors scatter electrons with different strength, all carriers screen them, and electrons and holes scatter each other. [Klaassen (1992)](https://doi.org/10.1016/0038-1101(92)90325-7), [his open summary](https://in4.iue.tuwien.ac.at/pdfs/sisdep1991/pdfs/Klaassen_2.pdf), [the constants](https://www.osti.gov/servlets/purl/1871374)
+
+Four parts are not Klaassen's:
+
+- His formulas use T/300 K for the energy of the carriers, so a metal would scatter without limit towards zero temperature. The solver uses `hypot(3kT, E_F)` over its value at 300 K, with the Fermi energy at the local density. Nothing changes at 300 K, and degenerate silicon keeps its mobility when cold.
+- In a mobile band tail wider than kT, its width takes the place of kT. Carriers spread over the tail, however cold it is, and the swing then levels off as [measured in 28 nm films](https://arxiv.org/abs/1903.05409) at 4 K. Below 1 K [some transistors](https://arxiv.org/abs/2410.09276) become steeper again, which this does not describe.
+- The ratio between a repelling and an attracting centre is held at its smallest 300 K value, about 0.1. The published fit turns negative below about 75 K.
+- Neutral dopants scatter by [Sclar's formula](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nbsspecialpublication400-33.pdf), Eqs. 2.11–2.13. The rate is multiplied by the part of the dopant level that is left at that doping, which ends at the metallic density. This weight was chosen with the data below in view. No constant was fitted to them.
+
+`python examples/silicon_mobility.py` compares the result with measurements. At 300 K the bulk resistivity stays within 10% of the [standard relation](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nbsspecialpublication400-64.pdf) from 10¹⁴ to 10²⁰ cm⁻³, except +17% for boron at 3·10¹⁸. At 3·10²⁰ it is 37% (n) and 24% (p) too high. Away from 300 K the reference is 269 readings of [phosphorus](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nbsspecialpublication400-33.pdf) (Fig. 8) and [boron](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nbsspecialpublication400-47.pdf) (Fig. 6). The table gives the RMS error in resistivity.
+
+| Doping | 74 to 150 K | 150 to 250 K | 250 to 500 K |
+|---|---:|---:|---:|
+| 1.2·10¹⁴ to 5.6·10¹⁶ cm⁻³ | 20.5% | 8.5% | 10.8% |
+| 2·10¹⁷ to 3.2·10¹⁸ cm⁻³ | 31.3% | 17.9% | 8.7% |
+
+The largest cold errors are near 3·10¹⁷ cm⁻³, where the calculated resistivity is about 1.5 times the measured one below 150 K. At 1.5 K, [phosphorus at 3.5·10¹⁹ to 1.6·10²⁰ cm⁻³](https://arxiv.org/abs/cond-mat/0506045) measures 1.04, 0.63, 0.51 and 0.44 mΩ cm. The solver gives 1.46, 0.92, 0.62 and 0.52.
+
+In an inversion layer the surface terms of Lombardi's model are added. Takagi's electrons at 300 K, [as replotted](https://arxiv.org/abs/cond-mat/0411340), were not used in any choice. The RMS error in mobility is 6.8% on 2·10¹⁶ cm⁻³ and 15.1% on 3·10¹⁷. On 2.4·10¹⁸ it is 45.5%: near threshold the measured mobility falls to 156 cm²/(V s) and the calculated one is 1.77 times that. The scattering of a thin, weakly screened layer by its dopants is stronger than this bulk model says.
 
 ## Charges, capacitances and mobility
 
@@ -265,14 +287,14 @@ can lose the sign of its small conductance. The planar AC solver computes
 terminal current from the complex power summed over the finite-volume
 branches. Each resistive contribution to a diagonal is a conductance times
 a squared voltage drop. At 4.2 K and 0.4 V gate the short nMOS has a 1 Hz
-drain conductance of 4.1330, 4.7516 and 4.8390 aS on meshes with one, two
+drain conductance of 5.6151, 5.9299 and 6.0187 aS on meshes with one, two
 and four subdivisions. Across the four terminals of the nMOS and pMOS,
 both gate biases and three temperatures (300, 77 and 4.2 K), the largest
 relative difference from the independently computed one-sided noise
-divided by 4kT is 1.70 × 10⁻¹¹.
+divided by 4kT is 1.69 × 10⁻¹¹.
 The transport equations use a rounded value of k in eV/K. Using that same
 thermal voltage to convert the noise to conductance reduces the largest
-difference across the 144 comparisons to 1.06 × 10⁻¹³.
+difference across the 144 comparisons to 5.43 × 10⁻¹⁴.
 
 At each frequency the forward calculation factors the complex continuity
 and Poisson system for all terminal drives. Noise uses a separate adjoint
@@ -355,7 +377,7 @@ At 78 K and 1080 nm, the photoluminescence measurement gives approximately 0.008
 | `bandwidth` | First −3 dB crossing relative to the first frequency, in Hz. Choose a frequency grid spanning the passband and roll-off. A missing crossing gives NaN. |
 | `model(name)` | SPICE diode card for this area and temperature, using the sampled DC and capacitance curves |
 
-At −0.5 V and 850 nm the default 10.4 µm stack gives QE 0.416 with Green and 0.491 with Franta. The Green absorbed fraction at that thickness is 0.426. In a
+At −0.5 V and 850 nm the default 10.4 µm stack gives QE 0.416 with Green and 0.492 with Franta. The Green absorbed fraction at that thickness is 0.426. In a
 voltage-clamped dark-current check, the circuit solver's junction conductance
 `gmin` adds `gmin × V` to the terminal current. At −0.5 V, a 1 pS conductance
 adds −0.5 pA, which can dominate the simulated cryogenic leakage. Use
@@ -420,17 +442,17 @@ For each shipped card, the table gives the largest error across the 300, 77 and 
 
 | Card | Strong-current RMS | Weak-current maximum (decade) | gm/Id RMS | gm/Id maximum | Cgg RMS |
 |---|---:|---:|---:|---:|---:|
-| Bulk nMOS | 8.20% | 0.146 | 7.64% | 21.33% | 11.59% |
-| Bulk pMOS | 9.73% | 0.215 | 7.40% | 20.78% | 14.49% |
-| SOI nMOS | 8.78% | 0.280 | 8.59% | 21.06% | 12.58% |
+| Bulk nMOS | 9.86% | 0.257 | 8.58% | 25.09% | 10.93% |
+| Bulk pMOS | 10.38% | 0.223 | 7.65% | 20.59% | 14.33% |
+| SOI nMOS | 8.21% | 0.345 | 7.34% | 21.86% | 9.52% |
 
-At |Vgs| = |Vds| = 0.8 V, independent centered 0.1 mV grid perturbations and compact drain derivatives agree within 17.2%. Across all qualifying saturation intervals, the 20% target fails at several gate and drain biases. The table gives relative RMS errors for those intervals.
+At |Vgs| = |Vds| = 0.8 V, independent centered 0.1 mV grid perturbations and compact drain derivatives agree within 18.2%. Across all qualifying saturation intervals, the 20% target fails at several gate and drain biases. The table gives relative RMS errors for those intervals.
 
 | 250 nm device | 300 K | 77 K | 4.2 K |
 |---|---:|---:|---:|
-| Bulk nMOS | 12.7% | 31.0% | 62.1% |
-| Bulk pMOS | 9.1% | 16.9% | 21.6% |
-| SOI nMOS | 41.4% | 34.8% | 36.8% |
+| Bulk nMOS | 13.2% | 35.8% | 68.7% |
+| Bulk pMOS | 9.2% | 17.0% | 21.4% |
+| SOI nMOS | 42.6% | 40.8% | 86.9% |
 
 ### Noise of the 130 nm typical cards
 
@@ -460,7 +482,7 @@ diffusion on the grid. The oxide-trap calibration uses one effective density
 per gate bias, shared across drain biases and temperatures. It absorbs the
 bias dependence of the PSP noise into an effective trap population. It is
 not an independent determination of the oxide DOS. The maximum absolute
-calibration residuals at 300 K were 2.025 dB (n) and 2.770 dB (p)
+calibration residuals at 300 K were 2.032 dB (n) and 2.631 dB (p)
 at the five gate voltages from 0.4 to 1.2 V, three drain voltages from 0.05
 to 1.2 V and six frequencies from 1 Hz to 100 kHz. Use
 `examples/cryo_noise_cards.py --sections DIR --pdk KIT --out GRID --pol n --temperature 300`
@@ -469,16 +491,16 @@ for each polarity.
 
 `examples/cryo_noise_cards.py --pdk KIT --pol n --compare` sets the finished
 card against the kit's PSP model at 300 K. Between the grid points (gate 0.5
-to 1.1 V, drain 0.1 to 0.9 V) the flicker spectra differ by up to 1.38 dB (n)
-and 2.37 dB (p). With the measured selection (`noisemod=1`), the
+to 1.1 V, drain 0.1 to 0.9 V) the flicker spectra differ by up to 1.07 dB (n)
+and 2.27 dB (p). With the measured selection (`noisemod=1`), the
 warm white correction is PSP's white drain-current PSD divided by the EKV thermal
-PSD. The largest errors at the independent intermediate biases are 0.600 dB
-(nMOS) and 0.504 dB (pMOS). The ratio is one at zero drain bias and interpolates
+PSD. The largest errors at the independent intermediate biases are 0.590 dB
+(nMOS) and 0.503 dB (pMOS). The ratio is one at zero drain bias and interpolates
 in log space to the first calibrated point at 50 mV. This gives exactly
 4kT gd0 at equilibrium for either polarity, including pMOS for which the
 kit itself includes an excess. The stand-alone include accepts
 `.param sg13_noisemod=0` after the include to select the original grid.
-On that grid the warm white card/PSP ratios are 0.57–1.14 (n) and
+On that grid the warm white card/PSP ratios are 0.66–1.17 (n) and
 0.41–0.75 (p).
 
 The measured white model below 100 K uses
@@ -507,7 +529,7 @@ random-telegraph peaks require separate data. [Kiene et al., Fig. 7(f,h)
 and Eq. 3](https://arxiv.org/abs/2405.17685)
 
 At 4.2 K and 0.8 V gate, 1.2 V drain, the typical nMOS grid gives only
-0.00494 times full shot noise. Its diffusion sources omit injection partition
+0.00534 times full shot noise. Its diffusion sources omit injection partition
 noise and hot-carrier transport in short saturated channels. The cold flicker
 coefficient carries the room-temperature trap population and Fermi occupancy
 to low temperature. The 1/f approximation uses the low-frequency level.
@@ -515,7 +537,7 @@ Cold minority-carrier and displacement responses can depart from it near
 cutoff. Spatial refinement also changes some strong-inversion cold source
 densities appreciably. Cold circuit tables quantify the model response.
 At a gate and drain bias of 0.8 and 0.1 V, the nMOS grid gives
-S/(2qI + 4kTgds) of 0.372, 0.159 and 0.00750 at 300, 100 and 4.2 K. Its
+S/(2qI + 4kTgds) of 0.370, 0.160 and 0.00787 at 300, 100 and 4.2 K. Its
 white noise falls with temperature as thermal noise does. Ohmori and
 Amakawa measured white noise dominated by shot noise from 300 K down to
 3 K, which depends on temperature far less. Measured low-frequency noise
@@ -523,13 +545,14 @@ also depends on geometry and polarity. [Ohmori and Amakawa](https://doi.org/10.1
 
 #### 4.2 K spatial convergence
 
-Doubling the uniform subdivisions from four to eight changes four white PSDs
-and fourteen oxide coefficients by more than 5%, across seven of the 40 bias points.
+Doubling the uniform subdivisions from four to eight changes six white PSDs
+and eight oxide coefficients by more than 5%, across ten of the 40 bias points.
 The comparison uses the 1 Hz white PSD at every bias and gate-referred oxide noise
 at six frequencies for each finite drain voltage. At zero drain the DC
-transconductance vanishes. Across all 220 spectral values, the largest
-absolute change on the final mesh pairs is 4.87%, in pMOS oxide noise at
-50 mV drain and 1.2 V gate magnitude. The largest nMOS change is 2.98%.
+transconductance vanishes. Finer meshes near the surface replace both
+of the uniform ones at those points. Across all 220 spectral values, the largest
+absolute change on the final mesh pairs is 4.63%, in pMOS oxide noise at
+50 mV drain and 0.8 V gate magnitude. The largest nMOS change is 4.34%.
 
 Signed changes below are 100 × (fine/coarse − 1), at terminal voltage
 magnitudes. A dash means that a value passes the 5% limit. All bias
@@ -537,59 +560,42 @@ points omitted from the table pass on the two uniform meshes.
 
 | MOS | Drain (V) | Gate (V) | White | Oxide 1 Hz | 10 Hz | 100 Hz | 1 kHz | 10 kHz | 100 kHz |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| n | 0.05 | 0.6 | +5.67% | — | — | — | — | — | — |
-| n | 0.6 | 0.4 | +10.86% | +11.28% | +9.53% | +5.20% | -8.36% | — | +10.33% |
-| n | 1.2 | 0.4 | — | — | +25.32% | +13.10% | -6.86% | -6.24% | +11.05% |
-| n | 1.2 | 0.6 | -50.87% | — | — | — | — | — | — |
-| p | 0.6 | 0.4 | — | — | +10.14% | +5.82% | — | — | — |
-| p | 1.2 | 0.4 | — | — | — | — | +23.91% | +8.98% | — |
-| p | 1.2 | 1.2 | -10.42% | — | — | — | — | — | — |
+| n | 0.6 | 0.4 | +10.11% | — | +13.87% | — | — | — | — |
+| n | 0.6 | 1.2 | +7.19% | — | — | — | — | — | — |
+| n | 1.2 | 0.4 | — | — | — | +29.78% | +14.04% | — | — |
+| n | 1.2 | 1.2 | +8.35% | — | — | — | — | — | — |
+| p | 0.05 | 0.4 | — | — | — | — | — | — | +5.65% |
+| p | 0.6 | 0.4 | — | — | — | +7.40% | −5.77% | — | — |
+| p | 0.6 | 1 | −9.07% | — | — | — | — | — | — |
+| p | 1.2 | 0.4 | — | — | — | — | +8.49% | +11.50% | — |
+| p | 1.2 | 1 | −7.83% | — | — | — | — | — | — |
+| p | 1.2 | 1.2 | +7.07% | — | — | — | — | — | — |
 
-The −50.87% uniform change in nMOS white PSD at 1.2 V drain and
-0.6 V gate comes from a peak under the drain-side gate overlap. With eight
-uniform subdivisions and 32 in the overlaps, refining x = 196–203 nm
-to a depth of 0.4 nm from 64 to 128 subdivisions gives white PSDs of
-1.54144 × 10⁻²³ and 1.53949 × 10⁻²³ A²/Hz. The largest oxide change is
-0.000971%.
-
-This drain-side peak produces the largest white-noise correction in the
-regenerated 130 nm cards. At 4.2 K the nMOS white coefficient at 1.2 V
-drain and 0.6 V gate is 24.23 times its value in the previous family.
-The largest pMOS white correction is a factor of 2.07 at 50 mV drain
-and 0.4 V gate magnitude. Using the regenerated grid noise tables in the
-four-stage clock raises rms edge jitter from 19.35 to 19.93 fs. [Circuit noise results](analyses.md#oscillator-phase-noise)
-
-Weak-inversion noise extends into the channel. At 1.2 V drain and
-0.4 V gate, the middle 80% of the nMOS 1 Hz diffusion noise lies at
-x = 115.58–142.87 nm on the diagnostic twofold grid. The 1 Hz oxide
-contribution spans 135.07–185.25 nm, and its 10 Hz counterpart spans
-180.55–189.88 nm. For pMOS, the 1 kHz oxide interval is 135.07–146.57 nm.
-On a fourfold nMOS grid with eight subdivisions in the overlaps and
-sixteen along the channel, the middle 80% of the 1 Hz diffusion noise
-spans 118.02–148.23 nm and lies within 0.133 nm of the surface.
-Its maximum is at x = 123.38 nm. The twelve largest nodes contribute
-6.70% of the noise, compared with 82.0% on the twofold grid.
-
-The local checks below use eight uniform subdivisions. Window coordinates
-are `xmin xmax depth` in nm. Each row gives the signed white change and
-the largest absolute oxide change over six frequencies.
+The strong-inversion points need a finer mesh in the contact overlaps, and
+the weak-inversion ones along the channel. The local checks below use eight
+uniform subdivisions. Window coordinates are `xmin xmax depth` in nm. Each
+row gives the signed white change and the largest absolute oxide change over
+six frequencies.
 
 | MOS | Drain, gate magnitudes (V) | Local subdivisions, coarse → fine | White change | Maximum oxide change |
 |---|---|---|---:|---:|
-| n | 0.05, 0.6 | Overlap 8 → 16 | +0.858% | 0.0928% |
-| n | 0.6, 0.4 | Overlap 16, window `78 196 8` at 16 → 32 | +2.98% | 1.87% |
-| n | 1.2, 0.4 | Overlap 16, window `78 196 8` at 32, surface `109 192 0.4` at 32 → 64 | -0.0198% | 1.24% |
-| n | 1.2, 0.6 | Overlap 32, window `196 203 0.4` at 64 → 128 | -0.126% | 0.000971% |
-| p | 0.6, 0.4 | Overlap 16, window `78 153 8` at 16 → 32 | -0.506% | 1.05% |
-| p | 1.2, 0.4 | Overlap 16, window `78 153 8` at 32, surface `128 150 0.4` at 32 → 64 | -0.113% | 0.963% |
-| p | 1.2, 1.2 | Overlap 8 → 16 | -1.01% | 0.198% |
+| n | 0.6, 0.4 | Overlap 16, window `78 183 8` at 16 → 32 | +0.69% | 2.17% |
+| n | 0.6, 1.2 | Overlap 8 → 16 | −3.84% | 0.93% |
+| n | 1.2, 0.4 | Overlap 16, window `78 183 8` at 32, surface `100 182 0.4` at 32 → 64 | −0.10% | 1.57% |
+| n | 1.2, 1.2 | Overlap 8 → 16 | −4.34% | 0.83% |
+| p | 0.05, 0.4 | Overlap 16, window `78 153 8` at 16 → 32 | +0.08% | 0.07% |
+| p | 0.6, 0.4 | Overlap 16, window `78 153 8` at 16 → 32 | −0.52% | 1.52% |
+| p | 0.6, 1 | Overlap 8 → 16 | −0.64% | 0.11% |
+| p | 1.2, 0.4 | Overlap 16, window `78 153 8` at 16 → 32 | −0.49% | 2.68% |
+| p | 1.2, 1 | Overlap 8 → 16 | −1.98% | 0.35% |
+| p | 1.2, 1.2 | Overlap 16 → 32 | −0.42% | 0.06% |
 
 Use `python examples/cryo_noise_cards.py --sections DIR --pdk KIT --temperature 4.2 --pol P --mesh-divisions M --out GRID`
 with P set to n or p and M to 4 or 8. Add `--batch-drains` to share all 20
 points across the Rayon pool before writing that polarity’s four rows.
 Simultaneous bias points each allocate a complete system. The four
-terminal drives at one bias share its factors. A six-frequency run of the
-492,393-point nMOS channel mesh used 15.54 GiB of peak host memory.
+terminal drives at one bias share its factors. A six-frequency run used 13.0 GiB
+of peak host memory with a 32-fold window and 25.5 GiB with the 64-fold surface.
 To refine one point, set `--drain D --gate G` and write it to a separate
 directory with the desired overlap or window subdivisions.
 `--pol P --temperature 4.2 --out GRID --merge-points POINTS` then
@@ -599,42 +605,13 @@ the two independently extracted grids before running `--check-mesh`. Set
 with `python examples/cryo_noise_cards.py --pol P --temperature 4.2 --check-mesh COARSE FINE`.
 The command reports each signed change above 5% and exits with status 1 when any value exceeds the limit.
 
-At 1.2 V drain and 0.4 V gate, tightening the DC tolerance on a fixed
-twofold nMOS mesh from 10⁻⁶ to 10⁻⁸ and 10⁻¹⁰ changed the 1 Hz white
-PSD by less than 2.63 × 10⁻¹³ relative. The 1 and 10 Hz oxide values
-changed by less than 3.46 × 10⁻¹² and the drain current by less than
-6.4 × 10⁻¹⁴. On a fixed fourfold grid with eight subdivisions
-in the overlaps and sixteen along the channel, changing the adjoint
-pivot order at five residual corrections moved the 1 Hz white PSD by
-+0.311% and the oxide PSD by +0.182%. The squared gate-to-drain gain
-and access-resistor noise agreed to machine precision. Twelve compensated
-corrections in forward order and 24 in transposed order gave the same
-white PSD of 3.56888 × 10⁻³⁹ A²/Hz and gate-referred oxide PSD of
-4.94715 × 10⁻¹² V²/Hz on that grid.
-
-The numerical error grew on the 1,233 × 537 mesh with eight outer
-subdivisions, sixteen in the overlaps, and surface windows `78 196 8 32`
-and `174 192 0.4 64`. At the same DC current of 1.15013 × 10⁻¹⁹ A,
-the original five-correction adjoint gave 3.00336 × 10⁻³⁹ A²/Hz of
-white noise. The corrected adjoint gave 3.71133 × 10⁻³⁹ A²/Hz.
-The 1 Hz gate-referred oxide PSD rose from 4.34727 × 10⁻¹² to
-4.98793 × 10⁻¹² V²/Hz. At 10 Hz the oxide change was −0.00252%.
-With the corrected adjoint on both meshes, adding the narrow surface
-window moved the white PSD from 3.71382 to 3.71133 × 10⁻³⁹ A²/Hz.
-The largest oxide change across the six frequencies was +1.225% at 10 Hz.
-
-Widening the 64-fold surface window to x = 109–192 nm includes the
-channel diffusion peak and gives a 1,489 × 537 mesh. Relative to the narrow
-window, white noise changes by +0.0472% and oxide noise by at most
-0.0188%. The six-frequency run used 27.81 GiB of peak host
-memory. The calibrated family uses this wider mesh.
-
-At 0.6 V gate and 1.2 V drain on nMOS, the ten largest nodes contribute
-53.04%, 93.55% and 67.02% of the embedded intrinsic 1 Hz PSD on the twofold,
-fourfold and eightfold meshes. This uses the corrected diffusion source and
-excludes oxide traps and the series resistors’ own noise. On the eightfold
-mesh all ten nodes lie 5.61–6.74 nm beyond the nominal drain end of the
-channel, within 0.15 nm of the silicon surface under the gate overlap.
+The solver itself was checked on the cross-section extracted before the present
+mobility model, at 1.2 V drain and 0.4 V gate. Tightening the DC tolerance
+from 10⁻⁶ to 10⁻¹⁰ changed the 1 Hz white PSD by less than 2.63 × 10⁻¹³
+relative and the oxide values by less than 3.46 × 10⁻¹². Compensated residual
+corrections of the adjoint, twelve in forward order or 24 in transposed
+order, gave the same white and oxide PSD. With five uncompensated ones a
+1,233 × 537 mesh lost 19% of the white noise.
 
 ## Re-centring the SG13G2 low-voltage MOSFETs
 
@@ -648,41 +625,41 @@ The W = 10 µm, L = 0.13 µm devices give the following measured / grid values a
 
 | Device | Nominal K | Threshold magnitude (V) | Swing (mV/dec) | On-current magnitude (µA/µm) |
 |---|---:|---:|---:|---:|
-| nMOS | 233 | .324 / .372 | 63.5 / 55.4 | 481 / 439 |
-| nMOS | 300 | .268 / .308 | 78.8 / 72.1 | 443 / 417 |
-| nMOS | 398 | .177 / .204 | 105 / 100 | 390 / 386 |
-| pMOS | 233 | .355 / .361 | 63.5 / 59.6 | 204 / 179 |
-| pMOS | 300 | .291 / .300 | 79.5 / 76.6 | 193 / 167 |
-| pMOS | 398 | .193 / .204 | 107 / 104 | 180 / 152 |
+| nMOS | 233 | .324 / .363 | 63.5 / 56.3 | 481 / 417 |
+| nMOS | 300 | .268 / .300 | 78.8 / 73.0 | 443 / 400 |
+| nMOS | 398 | .177 / .195 | 105 / 101 | 390 / 373 |
+| pMOS | 233 | .355 / .360 | 63.5 / 59.7 | 204 / 179 |
+| pMOS | 300 | .291 / .300 | 79.5 / 76.7 | 193 / 167 |
+| pMOS | 398 | .193 / .204 | 107 / 104 | 180 / 151 |
 
-On the 300 K inversion-polarity transfers, the strong-current RMS error (%) and weak-current RMS error (decades) are 22.87 / .628 (n) and 13.35 / .209 (p). Typical PSP gives 16.38 / .221 and 13.39 / .158 on those same points. For the output sweeps the grid gives 20.52 / .653 and 11.02 / .168, against 14.60 / .136 and 17.27 / .224 for PSP. At opposite gate polarity the grid weak errors reach 5.23 and 5.37 decades against .353 and .205 for PSP. Validation reports counts and both gate ranges separately. The 300 K long-device output errors meet the 10% / .3-decade targets.
+On the 300 K inversion-polarity transfers, the strong-current RMS error (%) and weak-current RMS error (decades) are 21.94 / .542 (n) and 13.21 / .200 (p). Typical PSP gives 16.38 / .221 and 13.39 / .158 on those same points. For the output sweeps the grid gives 19.99 / .583 and 10.99 / .157, against 14.60 / .136 and 17.27 / .224 for PSP. At opposite gate polarity the grid weak errors reach 5.18 and 5.38 decades against .353 and .205 for PSP. Validation reports counts and both gate ranges separately. The 300 K long-device output errors meet the 10% / .3-decade targets.
 
-At 27 °C and zero body bias, the measured nMOS threshold at 50 mV drain bias rises from 264 mV (10 µm long) to 321 mV (130 nm). At 1.2 V it rises from 225 to 268 mV. Raising the drain bias thus lowers the short-device threshold by 53 mV, compared with 30 mV in the laterally uniform channel-implant fit. This supports testing a pocket of counterdoping near each junction. These transfers alone do not identify its profile. The pMOS threshold at 50 mV instead falls from 583 to 342 mV with decreasing length. At that drain bias removing the fitted pMOS access resistance raises the short-device on-current from 21.1 to 24.9 µA/µm, past the measured 21.9. A change in access resistance alone cannot be inferred from the high-drain on-current deficit. With both contacts ideal, the high-drain current is 176 µA/µm. Disabling velocity saturation gives 276 µA/µm and adding quantum confinement gives 109 µA/µm, each with the original contacts. The measurement is 193 µA/µm. These tests distinguish the directions of the corrections but do not determine a high-field mobility coefficient.
+At 27 °C and zero body bias, the measured nMOS threshold at 50 mV drain bias rises from 264 mV (10 µm long) to 321 mV (130 nm). At 1.2 V it rises from 225 to 268 mV. Raising the drain bias thus lowers the short-device threshold by 53 mV, compared with 36 mV in the laterally uniform channel-implant fit. This supports testing a pocket of counterdoping near each junction. These transfers alone do not identify its profile. The pMOS threshold at 50 mV instead falls from 583 to 342 mV with decreasing length. At that drain bias removing the fitted pMOS access resistance raises the short-device on-current from 21.5 to 23.1 µA/µm, past the measured 21.9. A change in access resistance alone cannot be inferred from the high-drain on-current deficit. With both contacts ideal, the high-drain current is 172 µA/µm. Disabling velocity saturation gives 283 µA/µm and adding quantum confinement gives 111 µA/µm, each with the original contacts. The measurement is 193 µA/µm. These tests distinguish the directions of the corrections but do not determine a high-field mobility coefficient.
 
-The room-temperature pocket fit reached 3.25 × 10¹⁸ cm⁻³ with a lateral 1/e width of 15.6 nm and a fixed 30 nm depth. The effective gate length and junction depth reached their lower bounds of 100 nm and 20 nm. Its high-drain threshold is 292 mV (24 mV high) and swing is 82.9 mV/dec (5.2% high). The warm current errors improve, but the 398 K strong-transfer error rises from 24.1% to 34.6%. The cold extraction also encountered a grid bias without a finite solution. The timing libraries use the previous nMOS profile. The pMOS 15 nm implant trial gave 15.47% / .215 decade on the 300 K transfers. The selected 30 nm trial gave 13.35% / .209 decade. It met both threshold and swing targets, matched the PSP strong-transfer error and improved on both output errors. Its weak-transfer error remains above PSP's .158 decade. Its access resistance reached 180 Ω·µm and the overlap and effective length reached 2 and 70 nm. These bounds and the on-current deficit limit the physical interpretation of the fit. The long sections are identical across trials. To reproduce the three candidates, run `--profile-trials OUTPUT` after `--calibrate OUTPUT`.
+The room-temperature pocket fit reached 3.35 × 10¹⁸ cm⁻³ with a lateral 1/e width of 15.1 nm and a fixed 30 nm depth. The effective gate length and junction depth reached their lower bounds of 100 nm and 20 nm. Its high-drain threshold is 289 mV (21 mV high), swing is 83.8 mV/dec (6.3% high) and on-current is 456 µA/µm against 443 measured. The errors at 233 and 300 K improve, but the 398 K strong-transfer error rises from 21.4% to 32.6%. The timing libraries use the laterally uniform nMOS profile. Its effective length and overlap also reached their lower bounds of 100 and 2 nm, and its access resistance reached zero. The pMOS 15 nm implant trial gave 14.48% / .198 decade on the 300 K transfers. The selected 30 nm trial gave 13.21% / .200 decade. It met both threshold and swing targets, matched the PSP strong-transfer error and improved on both output errors. Its weak-transfer error remains above PSP's .158 decade. Its overlap and effective length reached their lower bounds of 2 and 70 nm, with 79 Ω·µm of access resistance per terminal. These bounds and the on-current deficit limit the physical interpretation of the fit. The long sections are identical across trials. To reproduce the three candidates, run `--profile-trials OUTPUT` after `--calibrate OUTPUT`.
 
 | Short-device trial | K | Inversion transfer, % / decades | Inversion output, % / decades | Opposite-gate transfer, decades |
 |---|---:|---:|---:|---:|
-| Selected nMOS | 233 | 26.06 / 1.312 | 27.93 / 1.109 | 9.617 |
-| Selected nMOS | 300 | 22.87 / .628 | 20.52 / .653 | 5.234 |
-| Selected nMOS | 398 | 24.09 / .259 | 18.93 / .285 | 1.285 |
-| nMOS pocket | 233 | 21.74 / .721 | 25.70 / .566 | 8.039 |
-| nMOS pocket | 300 | 18.62 / .265 | 15.72 / .243 | 4.279 |
-| nMOS pocket | 398 | 34.64 / .372 | 29.94 / .253 | 1.053 |
-| Selected pMOS | 233 | 18.48 / .763 | 15.18 / .231 | 8.957 |
-| Selected pMOS | 300 | 13.35 / .209 | 11.02 / .168 | 5.374 |
-| Selected pMOS | 398 | 10.19 / .099 | 8.81 / .113 | 2.063 |
+| Selected nMOS | 233 | 26.02 / 1.185 | 27.02 / .999 | 9.381 |
+| Selected nMOS | 300 | 21.94 / .542 | 19.99 / .583 | 5.184 |
+| Selected nMOS | 398 | 21.38 / .200 | 16.68 / .235 | 1.355 |
+| nMOS pocket | 233 | 20.97 / .677 | 23.96 / .511 | 7.894 |
+| nMOS pocket | 300 | 18.37 / .283 | 15.43 / .236 | 4.212 |
+| nMOS pocket | 398 | 32.63 / .392 | 27.76 / .270 | 1.102 |
+| Selected pMOS | 233 | 19.84 / .747 | 16.70 / .201 | 8.932 |
+| Selected pMOS | 300 | 13.21 / .200 | 10.99 / .157 | 5.381 |
+| Selected pMOS | 398 | 9.80 / .096 | 8.61 / .111 | 2.100 |
 
 Run `python examples/cryo_recenter.py --pdk DIR --extract OUTPUT` after calibration to extract one card per polarity and drawn standard-cell length. A 3 meV mobile band tail and the peak and integrated in-gap density of localized edge states come from published 28 nm bulk nMOS measurements. Each exponential has a peak of 3.99 × 10¹³ cm⁻² eV⁻¹ and a decay energy of 12.53 meV. Transferring the parameters across processes and reflecting the states about the valence edge for pMOS are assumptions. The kit's lowest measurement temperature is 233 K. [Beckers, Jazaeri and Enz, Fig. 4](https://arxiv.org/abs/2309.13667)
 
 | Polarity | Grid temperature (K) | Threshold magnitude (V) | Swing (mV/dec) | On-current magnitude (µA/µm) |
 |---|---:|---:|---:|---:|
-| nMOS | 300 / 77 / 4.2 | .308 / .500 / .541 | 72.0 / 24.1 / 19.5 | 417 / 507 / 551 |
-| pMOS | 300 / 77 / 4.2 | .300 / .487 / .530 | 76.6 / 27.3 / 22.3 | 167 / 212 / 245 |
+| nMOS | 300 / 77 / 4.2 | .300 / .485 / .535 | 73.0 / 24.1 / 20.7 | 400 / 456 / 484 |
+| pMOS | 300 / 77 / 4.2 | .300 / .480 / .528 | 76.7 / 27.3 / 22.8 | 167 / 222 / 257 |
 
-In a measured 160 nm bulk nMOS, cooling from 300 to 4 K raised threshold from 0.40 to 0.55 V, reduced swing from 87.0 to 22.8 mV/dec and raised on-current from 1.5 to 2.0 mA at 1.8 V. The SG13 grid gives a larger threshold shift (+233 mV), a similar swing reduction (3.69×) and a similar fractional on-current increase (1.32×) at 1.2 V. The same paper’s 1.6 µm-long pMOS gives about 40 mV/dec at 4 K. Length, bias and extraction conventions differ. This comparison uses no cold data for fitting. At 4.2 K the compact cards give 15.1 / 17.1 mV/dec and 574 / 243 µA/µm (n / p). [Incandela et al., Table III and Fig. 14](https://doi.org/10.1109/JEDS.2018.2821763)
+In a measured 160 nm bulk nMOS, cooling from 300 to 4 K raised threshold from 0.40 to 0.55 V, reduced swing from 87.0 to 22.8 mV/dec and raised on-current from 1.5 to 2.0 mA at 1.8 V. The SG13 grid gives a larger threshold shift (+235 mV against +150), a similar swing reduction (3.53× against 3.82×) and a smaller on-current increase (1.21× at 1.2 V against 1.33×). The same paper’s 1.6 µm-long pMOS gives about 40 mV/dec at 4 K. Length, bias and extraction conventions differ. This comparison uses no cold data for fitting. At 4.2 K the compact cards give 15.6 / 17.3 mV/dec and 512 / 258 µA/µm (n / p). [Incandela et al., Table III and Fig. 14](https://doi.org/10.1109/JEDS.2018.2821763)
 
-At 77 K, measurements on the 130 nm SKY130 process also show larger maximum on-current for an 8 µm nMOS and a 2 µm pMOS at 1.85 V. The SG13 short-device grids give increases of 22% and 27% at 1.2 V. [Beall et al., Fig. 2](https://doi.org/10.1088/1748-0221/21/11/P11014)
+At 77 K, measurements on the 130 nm SKY130 process also show larger maximum on-current for an 8 µm nMOS and a 2 µm pMOS at 1.85 V. The SG13 short-device grids give increases of 14% and 33% at 1.2 V. [Beall et al., Fig. 2](https://doi.org/10.1088/1748-0221/21/11/P11014)
 
 ### Transfer of the process description across gate lengths
 
@@ -690,26 +667,26 @@ After calibration, `--check-lengths OUTPUT` changes the grid gate length by the 
 
 | Nominal K | Measured L (nm) | MOS | Grid transfer | PSP transfer | Grid output | PSP output |
 |---:|---:|---|---:|---:|---:|---:|
-| 233 | 130 | n | 26.06 / 1.312 | 19.97 / 0.283 | 27.93 / 1.109 | 25.90 / 0.269 |
-| 233 | 130 | p | 18.48 / 0.763 | 14.57 / 0.244 | 15.18 / 0.231 | 18.52 / 0.299 |
-| 233 | 180 | n | 58.11 / 2.711 | 13.35 / 0.219 | 66.10 / 2.485 | 14.65 / 0.102 |
-| 233 | 180 | p | 54.12 / 2.424 | 21.26 / 0.298 | 59.74 / 2.033 | 24.53 / 0.361 |
-| 300 | 130 | n | 22.87 / 0.628 | 16.38 / 0.221 | 20.52 / 0.653 | 14.60 / 0.136 |
-| 300 | 130 | p | 13.35 / 0.209 | 13.39 / 0.158 | 11.02 / 0.168 | 17.27 / 0.224 |
-| 300 | 150 | n | 32.55 / 0.957 | 31.60 / 0.409 | 38.64 / 0.929 | 26.09 / 0.300 |
-| 300 | 150 | p | 38.64 / 1.048 | 21.76 / 0.221 | 41.70 / 0.989 | 25.37 / 0.329 |
-| 300 | 180 | n | 54.66 / 1.810 | 24.55 / 0.299 | 62.42 / 1.747 | 22.24 / 0.221 |
-| 300 | 180 | p | 53.28 / 1.669 | 22.92 / 0.235 | 58.60 / 1.573 | 26.29 / 0.323 |
-| 300 | 500 | n | 77.34 / 3.672 | 41.84 / 0.355 | 83.25 / 3.606 | 53.31 / 0.350 |
-| 300 | 500 | p | 68.55 / 2.608 | 10.43 / 0.230 | 75.47 / 2.466 | 13.42 / 0.265 |
-| 300 | 1200 | n | 81.17 / 4.204 | 34.13 / 0.384 | 85.54 / 4.075 | 50.47 / 0.357 |
-| 300 | 1200 | p | 70.25 / 2.810 | 5.06 / 0.193 | 74.85 / 2.566 | 5.41 / 0.181 |
-| 398 | 130 | n | 24.09 / 0.259 | 36.82 / 0.263 | 18.93 / 0.285 | 25.58 / 0.164 |
-| 398 | 130 | p | 10.19 / 0.099 | 8.35 / 0.288 | 8.81 / 0.113 | 8.77 / 0.079 |
-| 398 | 180 | n | 47.87 / 1.170 | 58.54 / 0.425 | 55.31 / 1.118 | 56.65 / 0.396 |
-| 398 | 180 | p | 51.16 / 1.202 | 15.48 / 0.351 | 56.32 / 1.152 | 18.68 / 0.154 |
+| 233 | 130 | n | 26.02 / 1.185 | 19.97 / 0.283 | 27.02 / 0.999 | 25.90 / 0.269 |
+| 233 | 130 | p | 19.84 / 0.747 | 14.57 / 0.244 | 16.70 / 0.201 | 18.52 / 0.299 |
+| 233 | 180 | n | 59.32 / 2.735 | 13.35 / 0.219 | 67.09 / 2.514 | 14.65 / 0.102 |
+| 233 | 180 | p | 53.42 / 2.386 | 21.26 / 0.298 | 59.03 / 1.994 | 24.53 / 0.361 |
+| 300 | 130 | n | 21.94 / 0.542 | 16.38 / 0.221 | 19.99 / 0.583 | 14.60 / 0.136 |
+| 300 | 130 | p | 13.21 / 0.200 | 13.39 / 0.158 | 10.99 / 0.157 | 17.27 / 0.224 |
+| 300 | 150 | n | 34.72 / 0.946 | 31.60 / 0.409 | 40.57 / 0.925 | 26.09 / 0.300 |
+| 300 | 150 | p | 38.36 / 1.033 | 21.76 / 0.221 | 41.42 / 0.975 | 25.37 / 0.329 |
+| 300 | 180 | n | 56.52 / 1.856 | 24.55 / 0.299 | 64.10 / 1.794 | 22.24 / 0.221 |
+| 300 | 180 | p | 52.99 / 1.651 | 22.92 / 0.235 | 58.31 / 1.556 | 26.29 / 0.323 |
+| 300 | 500 | n | 78.18 / 3.774 | 41.84 / 0.355 | 83.85 / 3.705 | 53.31 / 0.350 |
+| 300 | 500 | p | 68.23 / 2.591 | 10.43 / 0.230 | 75.22 / 2.450 | 13.42 / 0.265 |
+| 300 | 1200 | n | 81.77 / 4.309 | 34.13 / 0.384 | 85.97 / 4.179 | 50.47 / 0.357 |
+| 300 | 1200 | p | 69.93 / 2.793 | 5.06 / 0.193 | 74.58 / 2.549 | 5.41 / 0.181 |
+| 398 | 130 | n | 21.38 / 0.200 | 36.82 / 0.263 | 16.68 / 0.235 | 25.58 / 0.164 |
+| 398 | 130 | p | 9.80 / 0.096 | 8.35 / 0.288 | 8.61 / 0.111 | 8.77 / 0.079 |
+| 398 | 180 | n | 50.39 / 1.216 | 58.54 / 0.425 | 57.75 / 1.163 | 56.65 / 0.396 |
+| 398 | 180 | p | 51.19 / 1.194 | 15.48 / 0.351 | 56.36 / 1.146 | 18.68 / 0.154 |
 
-The laterally uniform channel implant increasingly overestimates the threshold as length grows. At 500 nm and 300 K the nMOS threshold at 1.2 V drain bias is 418 mV in the grid versus 199 mV measured, with 129 versus 255 µA/µm on-current. The short-device implant extends across the entire longer channel, while the independently calibrated 10 µm section uses the background doping. The measurements constrain the missing length dependence but do not determine a unique lateral dopant profile. The cold cards inherit this systematic error.
+The laterally uniform channel implant increasingly overestimates the threshold as length grows. At 500 nm and 300 K the nMOS threshold at 1.2 V drain bias is 424 mV in the grid versus 199 mV measured, with 127 versus 255 µA/µm on-current. The short-device implant extends across the entire longer channel, while the independently calibrated 10 µm section uses the background doping. The measurements constrain the missing length dependence but do not determine a unique lateral dopant profile. The cold cards inherit this systematic error.
 
 #### Joint fit with a held-out gate length
 
@@ -717,36 +694,36 @@ The joint trial uses the long-device background doping and fitted work function 
 
 | K | L (nm) | MOS | Pocket transfer | PSP transfer | Pocket output | PSP output |
 |---:|---:|---|---:|---:|---:|---:|
-| 233 | 130 | n | 25.20 / 0.856 | 19.97 / 0.283 | 19.48 / 0.706 | 25.90 / 0.269 |
-| 233 | 130 | p | 20.97 / 0.670 | 14.57 / 0.244 | 18.55 / 0.157 | 18.52 / 0.299 |
-| 233 | 180 | n | 17.41 / 0.928 | 13.35 / 0.219 | 20.78 / 0.734 | 14.65 / 0.102 |
-| 233 | 180 | p | 23.52 / 0.763 | 21.26 / 0.298 | 24.39 / 0.100 | 24.53 / 0.361 |
-| 233 | 10000 | n | 19.73 / 0.584 | 9.09 / 0.299 | 22.79 / 0.527 | 13.48 / 0.256 |
-| 233 | 10000 | p | 3.42 / 1.346 | 4.76 / 0.214 | 3.96 / 0.081 | 5.18 / 0.107 |
-| 300 | 130 | n | 31.10 / 0.283 | 16.38 / 0.221 | 23.71 / 0.348 | 14.60 / 0.136 |
-| 300 | 130 | p | 15.24 / 0.143 | 13.39 / 0.158 | 14.09 / 0.117 | 17.27 / 0.224 |
-| 300 | 150 | n | 22.86 / 0.312 | 31.60 / 0.409 | 25.52 / 0.366 | 26.09 / 0.300 |
-| 300 | 150 | p | 13.16 / 0.169 | 21.76 / 0.221 | 12.47 / 0.095 | 25.37 / 0.329 |
-| 300 | 180 | n | 16.76 / 0.373 | 24.55 / 0.299 | 19.30 / 0.405 | 22.24 / 0.221 |
-| 300 | 180 | p | 16.43 / 0.199 | 22.92 / 0.235 | 17.34 / 0.059 | 26.29 / 0.323 |
-| 300 | 500 | n | 14.40 / 0.145 | 41.84 / 0.355 | 14.00 / 0.201 | 53.31 / 0.350 |
-| 300 | 500 | p | 11.72 / 0.358 | 10.43 / 0.230 | 15.03 / 0.109 | 13.42 / 0.265 |
-| 300 | 1200 | n | 7.64 / 0.213 | 34.13 / 0.384 | 10.00 / 0.246 | 50.47 / 0.357 |
-| 300 | 1200 | p | 5.23 / 0.394 | 5.06 / 0.193 | 6.05 / 0.070 | 5.41 / 0.181 |
-| 300 | 10000 | n | 8.57 / 0.276 | 4.46 / 0.197 | 13.30 / 0.284 | 8.74 / 0.167 |
-| 300 | 10000 | p | 1.71 / 0.597 | 3.46 / 0.161 | 1.69 / 0.031 | 3.64 / 0.132 |
-| 398 | 130 | n | 45.17 / 0.151 | 36.82 / 0.263 | 41.22 / 0.145 | 25.58 / 0.164 |
-| 398 | 130 | p | 11.78 / 0.070 | 8.35 / 0.288 | 11.55 / 0.085 | 8.77 / 0.079 |
-| 398 | 180 | n | 25.33 / 0.114 | 58.54 / 0.425 | 28.61 / 0.161 | 56.65 / 0.396 |
-| 398 | 180 | p | 11.11 / 0.044 | 15.48 / 0.351 | 12.03 / 0.041 | 18.68 / 0.154 |
-| 398 | 10000 | n | 11.80 / 0.146 | 7.69 / 0.222 | 11.49 / 0.130 | 6.79 / 0.173 |
-| 398 | 10000 | p | 1.94 / 0.203 | 4.10 / 0.640 | 1.41 / 0.009 | 4.27 / 0.175 |
+| 233 | 130 | n | 39.59 / 0.650 | 19.97 / 0.283 | 31.85 / 0.449 | 25.90 / 0.269 |
+| 233 | 130 | p | 25.91 / 0.658 | 14.57 / 0.244 | 22.92 / 0.107 | 18.52 / 0.299 |
+| 233 | 180 | n | 30.82 / 0.884 | 13.35 / 0.219 | 29.39 / 0.671 | 14.65 / 0.102 |
+| 233 | 180 | p | 24.97 / 0.778 | 21.26 / 0.298 | 25.36 / 0.077 | 24.53 / 0.361 |
+| 233 | 10000 | n | 19.05 / 0.518 | 9.09 / 0.299 | 21.46 / 0.438 | 13.48 / 0.256 |
+| 233 | 10000 | p | 3.75 / 1.340 | 4.76 / 0.214 | 4.43 / 0.091 | 5.18 / 0.107 |
+| 300 | 130 | n | 38.31 / 0.149 | 16.38 / 0.221 | 28.84 / 0.160 | 14.60 / 0.136 |
+| 300 | 130 | p | 18.62 / 0.130 | 13.39 / 0.158 | 17.04 / 0.090 | 17.27 / 0.224 |
+| 300 | 150 | n | 27.22 / 0.203 | 31.60 / 0.409 | 24.33 / 0.238 | 26.09 / 0.300 |
+| 300 | 150 | p | 14.15 / 0.205 | 21.76 / 0.221 | 12.98 / 0.132 | 25.37 / 0.329 |
+| 300 | 180 | n | 22.06 / 0.350 | 24.55 / 0.299 | 20.35 / 0.369 | 22.24 / 0.221 |
+| 300 | 180 | p | 16.79 / 0.208 | 22.92 / 0.235 | 17.20 / 0.031 | 26.29 / 0.323 |
+| 300 | 500 | n | 17.80 / 0.095 | 41.84 / 0.355 | 15.78 / 0.126 | 53.31 / 0.350 |
+| 300 | 500 | p | 12.16 / 0.361 | 10.43 / 0.230 | 15.49 / 0.115 | 13.42 / 0.265 |
+| 300 | 1200 | n | 9.33 / 0.162 | 34.13 / 0.384 | 9.45 / 0.183 | 50.47 / 0.357 |
+| 300 | 1200 | p | 5.13 / 0.394 | 5.06 / 0.193 | 5.94 / 0.075 | 5.41 / 0.181 |
+| 300 | 10000 | n | 8.77 / 0.244 | 4.46 / 0.197 | 12.98 / 0.260 | 8.74 / 0.167 |
+| 300 | 10000 | p | 1.69 / 0.595 | 3.46 / 0.161 | 1.77 / 0.034 | 3.64 / 0.132 |
+| 398 | 130 | n | 46.86 / 0.225 | 36.82 / 0.263 | 40.19 / 0.143 | 25.58 / 0.164 |
+| 398 | 130 | p | 13.96 / 0.059 | 8.35 / 0.288 | 13.49 / 0.072 | 8.77 / 0.079 |
+| 398 | 180 | n | 17.06 / 0.090 | 58.54 / 0.425 | 17.74 / 0.122 | 56.65 / 0.396 |
+| 398 | 180 | p | 11.20 / 0.032 | 15.48 / 0.351 | 11.62 / 0.018 | 18.68 / 0.154 |
+| 398 | 10000 | n | 10.51 / 0.134 | 7.69 / 0.222 | 10.27 / 0.117 | 6.79 / 0.173 |
+| 398 | 10000 | p | 2.31 / 0.208 | 4.10 / 0.640 | 1.84 / 0.010 | 4.27 / 0.175 |
 
-The nMOS fit converged in 30 iterations at 9.42 × 10¹⁷ cm⁻³, 72.0 nm lateral reach, 74.2 nm electrical length at drawn 130 nm and 112.2 Ω·µm access resistance per terminal. At the held-out 180 nm length and 300 K, the strong-transfer error falls from 54.66% to 16.76%. At 130 nm the supply on-current improves from 416.56 to 432.78 µA/µm against 442.70 measured, but the full strong-transfer error grows from 22.87% to 31.10%, versus 16.38% for PSP. Weak-transfer error improves from 0.628 to 0.283 decades, versus 0.221 for PSP. The room-temperature nMOS gap remains.
+The nMOS fit converged in 17 iterations at 8.54 × 10¹⁷ cm⁻³, 76.4 nm lateral reach, 73.2 nm electrical length at drawn 130 nm and the lower bound of zero access resistance. At the held-out 180 nm length and 300 K, the strong-transfer error falls from 56.52% to 22.06%, below the 24.55% of PSP. At 130 nm the weak-transfer error improves from 0.542 to 0.149 decades, versus 0.221 for PSP. The strong-transfer error grows from 21.94% to 38.31%, versus 16.38% for PSP, and the supply on-current falls from 400 to 313 µA/µm against 443 measured. With no access resistance left to remove, the pocket model lacks nMOS drive at 180 nm (323 against 402 µA/µm) and below.
 
-The pMOS fit converged in 15 iterations at 1.19 × 10¹⁸ cm⁻³, 30.7 nm lateral reach, 61.3 nm electrical length at drawn 130 nm and the lower bound of zero access resistance. At 180 nm and 300 K the strong transfer/output errors fall from 53.28%/58.60% to 16.43%/17.34%. All 24 pMOS strong-inversion errors meet the 1.5× PSP bound. Four weak-inversion errors exceed 0.5 decade. At 130 nm and 300 K, the strong-transfer and output errors worsen from 13.35%/11.02% to 15.24%/14.09%, and on-current falls from 166.83 to 154.26 µA/µm against 193.24 measured. Across both polarities, 9 of the 48 inversion sweep groups exceed the 1.5× PSP strong-error bound and 10 exceed 0.5 decade in weak inversion. Both 130 nm sections also regress. The existing typical and process cards remain the basis for the ten timing libraries.
+The pMOS fit converged in 13 iterations at 9.78 × 10¹⁷ cm⁻³, 36.1 nm lateral reach, 63.2 nm electrical length at drawn 130 nm and zero access resistance. At 180 nm and 300 K the strong transfer/output errors fall from 52.99%/58.31% to 16.79%/17.20%. At 130 nm and 300 K they worsen from 13.21%/10.99% to 18.62%/17.04%, and on-current falls from 167 to 148 µA/µm against 193 measured. Three pMOS strong-inversion errors exceed the 1.5× PSP bound, all at 130 nm. Across both polarities, 13 of the 48 inversion sweep groups exceed that bound and 8 exceed 0.5 decade in weak inversion. Both 130 nm sections also regress in strong inversion. The existing typical and process cards remain the basis for the ten timing libraries.
 
-The measured low-drain nMOS threshold falls from 321 mV at 130 nm to 226 mV at 500 nm, then rises to 264 mV at 10 µm. The pMOS threshold magnitudes at those lengths are 342, 350 and 583 mV. The curves constrain this length dependence more strongly than the shape of either pocket. At each fitted section we perturbed the four parameters by their finite-difference steps and evaluated the same 160 weighted current residuals. After normalizing each sensitivity vector to unit length, the dot products for pocket concentration and lateral reach are 0.987 (nMOS) and 0.993 (pMOS). A higher concentration can therefore compensate locally for a shorter reach.
+The measured low-drain nMOS threshold falls from 321 mV at 130 nm to 226 mV at 500 nm, then rises to 264 mV at 10 µm. The pMOS threshold magnitudes at those lengths are 342, 350 and 583 mV. The curves constrain this length dependence more strongly than the shape of either pocket. At each fitted section we perturbed the four parameters by their finite-difference steps and evaluated the same 160 weighted current residuals. After normalizing each sensitivity vector to unit length, the dot products for pocket concentration and lateral reach are 0.987 (nMOS) and 0.991 (pMOS). A higher concentration can therefore compensate locally for a shorter reach.
 
 ### Standard cells
 
@@ -755,16 +732,16 @@ Run `python examples/cryo_recenter.py --pdk DIR` to compare the extracted cards 
 | Cell and model | K | Falling / rising delay or clock-to-Q3 (ps) | Static supply current (pA, input low / high or counter reset) | Supply energy (fJ per transition or increment) |
 |---|---:|---:|---:|---:|
 | Inverter, PSP | 300 | 24.75 / 28.58 | 35.63 / 70.82 | 5.45 |
-| Inverter, card | 300 | 22.06 / 31.43 | 18.89 / 52.03 | 5.17 |
+| Inverter, card | 300 | 22.71 / 31.16 | 19.14 / 52.14 | 5.10 |
 | NAND2, PSP | 300 | 44.35 / 31.36 | 56.07 / 141.64 | 6.15 |
-| NAND2, card | 300 | 38.44 / 34.89 | 61.36 / 104.06 | 5.83 |
-| Counter, PSP / card | 300 | 193.62 / 166.67 | 2376 / 1808 | 174.78 / 148.59 |
-| Inverter, card | 77 | 19.61 / 25.95 | 18.20 / 44.36 | 5.11 |
-| NAND2, card | 77 | 32.52 / 28.62 | 60.68 / 88.72 | 5.76 |
-| Counter, card | 77 | 136.25 | 1649 | 141.70 |
-| Inverter, card | 4.2 | 18.09 / 22.83 | 18.20 / 44.36 | 5.07 |
-| NAND2, card | 4.2 | 29.08 / 25.14 | 60.68 / 88.72 | 5.72 |
-| Counter, card | 4.2 | 117.63 | 1649 | 139.86 |
+| NAND2, card | 300 | 39.14 / 34.58 | 61.62 / 104.27 | 5.74 |
+| Counter, PSP / card | 300 | 193.62 / 159.97 | 2376 / 1815 | 174.78 / 139.78 |
+| Inverter, card | 77 | 20.36 / 24.59 | 18.20 / 44.36 | 5.03 |
+| NAND2, card | 77 | 33.61 / 27.09 | 60.68 / 88.72 | 5.68 |
+| Counter, card | 77 | 127.91 | 1649 | 133.53 |
+| Inverter, card | 4.2 | 18.99 / 21.45 | 18.20 / 44.36 | 4.99 |
+| NAND2, card | 4.2 | 30.41 / 23.58 | 60.68 / 88.72 | 5.64 |
+| Counter, card | 4.2 | 110.51 | 1649 | 131.71 |
 
 The inverter and NAND drive 5 fF at 1.2 V with 20 ps input edges. Delay uses the half-supply crossings, and switching energy integrates VDD current over two full periods. The NAND’s other input is held high. Static high inputs are tied to VDD. The four-bit counter uses the original 1 GHz clock, reset, and 2 fF on each bit. Its energy averages 16 increments and its delay averages the clock edges on which Q3 changes. All three card temperatures count correctly through wraparound. At 4.2 K, typical PSP gives inverter and NAND output minima of 1.163 and 1.200 V. Neither produces a falling transition. The PSP counter operating point fails with a singular matrix.
 
@@ -830,45 +807,45 @@ Repeating the correction with the input-source currents from separate DC state s
 
 | Generated library | PicoRV32 | Accumulator | PicoRV32 max load violations |
 |---|---:|---:|---:|
-| card_300K | 4821.39 | 1628.36 | 0 |
-| card_4p2K | 3583.41 | 1100.66 | 4 |
-| card_77K | 4047.19 | 1338.97 | 3 |
-| card_ff_4p2K | 2245.31 | 737.42 | 0 |
-| card_ff_77K | 2497.22 | 839.35 | 1 |
-| card_ss_4p2K | 6716.17 | 1978.51 | 9 |
-| card_ss_77K | 9052.90 | 2475.91 | 4 |
+| card_300K | 4582.13 | 1561.80 | 0 |
+| card_4p2K | 3220.43 | 1020.07 | 5 |
+| card_77K | 3495.28 | 1213.66 | 1 |
+| card_ff_4p2K | 2056.41 | 689.42 | 0 |
+| card_ff_77K | 2338.32 | 799.43 | 0 |
+| card_ss_4p2K | 6897.33 | 1969.37 | 4 |
+| card_ss_77K | 6345.16 | 1996.38 | 1 |
 | psp_298p15K | 5707.77 | 1875.89 | 0 |
 | psp_ff_233p15K | 3808.51 | 1235.19 | 1 |
 | psp_ss_398p15K | 9179.59 | 2964.28 | 0 |
 
-The typical PSP PicoRV32 period moves from 5,245.12 to 5,707.77 ps against the kit’s 5,480.45 ps. Mapping again against the settled-charge libraries gives 8,412 cells and clears all load and slew violations. With this netlist the five transistor paths at 4.2 K are shorter than STA by 13.75–14.25% at typical, 17.35–22.95% at slow and 8.64–8.94% at fast. The sign of the typical PSP period error changes with the integration window. In the regression fixture a 2 fF input to ground plus 1 fF of feedback on an inverting output gives 4 fF of settled input charge per volt. Re-running all 50,078 typical PSP delay and slew points reproduced every tabulated value. Against the kit, median rising / falling delay errors were 2.39% / 2.95% and median rising / falling slew errors were 1.10% / 1.68%. [Buffered design and transistor checks](#a-design-through-synthesis-and-timing)
+The typical PSP PicoRV32 period moves from 5,245.12 to 5,707.77 ps against the kit’s 5,480.45 ps. Mapping again against the settled-charge libraries gives 8,408 cells and clears all load and slew violations. With this netlist the five transistor paths at 4.2 K are shorter than STA by 12.17–12.93% at typical, 20.11–20.71% at slow and 5.67–6.09% at fast. The sign of the typical PSP period error changes with the integration window. In the regression fixture a 2 fF input to ground plus 1 fF of feedback on an inverting output gives 4 fF of settled input charge per volt. Re-running all 50,078 typical PSP delay and slew points reproduced every tabulated value. Against the kit, median rising / falling delay errors were 2.39% / 2.95% and median rising / falling slew errors were 1.10% / 1.68%. [Buffered design and transistor checks](#a-design-through-synthesis-and-timing)
 
 ### Timing with the cold cards
 
-The typical card libraries now contain all 84 cells at 300, 77 and 4.2 K. The original measurements using the kit’s power groups took 117,734 solves each and omitted the same 11 unreachable leakage states as PSP. The original 130 nm-only card libraries included 75 cells. Six additional kit cells contain a transistor drawn at a length outside the 130 nm extraction. They are `decap_4`, `decap_8`, `dlygate4sd2_1`, `dlygate4sd3_1`, `o21ai_1` and `sighold`. The length-specific wrapper now selects a separate extracted card for each of these geometries. For the matched delay points, changing from 25 °C PSP to the 300 K cards costs 6.33% median / 17.04% P95 on rising delays and 8.51% / 16.58% on falling delays. Rising-slew differences are 11.90% / 16.93% and falling-slew differences 6.51% / 16.43%.
+The typical card libraries now contain all 84 cells at 300, 77 and 4.2 K. The original measurements using the kit’s power groups took 117,734 solves each and omitted the same 11 unreachable leakage states as PSP. The original 130 nm-only card libraries included 75 cells. Six additional kit cells contain a transistor drawn at a length outside the 130 nm extraction. They are `decap_4`, `decap_8`, `dlygate4sd2_1`, `dlygate4sd3_1`, `o21ai_1` and `sighold`. The length-specific wrapper now selects a separate extracted card for each of these geometries. For the matched delay points, changing from 25 °C PSP to the 300 K cards costs 7.16% median / 20.03% P95 on rising delays and 7.88% / 21.22% on falling delays. Rising-slew differences are 12.61% / 20.71% and falling-slew differences 2.10% / 17.90%.
 
-With the length-specific cards, all six additional cells run at 300, 77 and 4.2 K. The 300 K delay comparison below uses PSP at exactly 300 K, identical schematics, input slews and loads. The two decaps and the signal keeper have no propagation arcs. The longer delay gate exceeds the typical-cell delay differences on both edges. The rising-delay tail of the O21AI also exceeds the earlier 17.04% comparison.
+With the length-specific cards, all six additional cells run at 300, 77 and 4.2 K. The 300 K delay comparison below uses PSP at exactly 300 K, identical schematics, input slews and loads. The two decaps and the signal keeper have no propagation arcs. The longer delay gate exceeds the typical-cell delay differences on both edges. So does the rising-delay tail of the O21AI.
 
 | Cell | Points per edge | Rising delay median / P95 error | Falling delay median / P95 error |
 |---|---:|---:|---:|
-| dlygate4sd2_1 | 49 | 7.49% / 16.73% | 3.93% / 10.41% |
-| dlygate4sd3_1 | 49 | 27.47% / 42.94% | 15.13% / 32.87% |
-| o21ai_1 | 196 | 10.88% / 22.40% | 5.10% / 11.73% |
+| dlygate4sd2_1 | 49 | 8.14% / 17.32% | 2.77% / 10.91% |
+| dlygate4sd3_1 | 49 | 23.66% / 35.86% | 12.24% / 26.83% |
+| o21ai_1 | 196 | 10.98% / 24.13% | 7.20% / 10.14% |
 
 Each entry below gives **rising delay (ps) / output slew (ps) / mean state leakage (pW)**. All five drive 1 fF at 1.2 V with 18.6 ps input slew. The XOR uses A with B low. The flip-flop uses CLK to Q. Leakage averages the published state-group values. The PSP column uses exactly 300 K.
 
 | Cell and arc | PSP 300 K | Card 300 K | Card 77 K | Card 4.2 K |
 |---|---:|---:|---:|---:|
-| `inv_1` A→Y | 19.41 / 11.02 / 63.87 | 19.39 / 11.53 / 42.55 | 17.41 / 9.03 / 37.54 | 15.95 / 8.10 / 37.54 |
-| `nand2_1` A→Y | 22.13 / 14.14 / 81.37 | 22.75 / 14.66 / 65.33 | 19.92 / 11.14 / 60.00 | 18.07 / 9.83 / 59.99 |
-| `nor2_1` A→Y | 43.85 / 28.95 / 83.14 | 41.67 / 28.14 / 73.12 | 32.30 / 20.36 / 67.96 | 27.59 / 16.83 / 67.93 |
-| `xor2_1` A→X | 69.50 / 31.56 / 184.31 | 60.28 / 29.79 / 147.49 | 50.20 / 21.56 / 135.56 | 44.24 / 17.82 / 135.47 |
-| `dfrbp_1` CLK→Q | 181.00 / 19.41 / 558.70 | 154.83 / 16.35 / 447.79 | 126.24 / 11.06 / 406.50 | 107.82 / 9.09 / 406.48 |
+| `inv_1` A→Y | 19.41 / 11.02 / 63.87 | 19.08 / 11.47 / 42.77 | 16.60 / 8.70 / 37.54 | 15.14 / 7.81 / 37.54 |
+| `nand2_1` A→Y | 22.13 / 14.14 / 81.37 | 22.41 / 14.56 / 65.53 | 18.97 / 10.65 / 60.00 | 17.16 / 9.25 / 59.99 |
+| `nor2_1` A→Y | 43.85 / 28.95 / 83.14 | 40.67 / 27.30 / 73.34 | 30.01 / 18.35 / 67.97 | 25.36 / 14.82 / 67.94 |
+| `xor2_1` A→X | 69.50 / 31.56 / 184.31 | 59.13 / 29.07 / 148.01 | 48.59 / 19.58 / 135.57 | 42.95 / 15.92 / 135.47 |
+| `dfrbp_1` CLK→Q | 181.00 / 19.41 / 558.70 | 147.59 / 15.68 / 449.47 | 116.25 / 10.30 / 406.51 | 98.78 / 8.58 / 406.48 |
 
 | `dfrbp_1`, rising D and CLK, 18.6 ps slew on each | PSP 300 K | Card 300 K | Card 77 K | Card 4.2 K |
 |---|---:|---:|---:|---:|
-| Setup (ps) | 121.02 | 88.97 | 68.22 | 57.32 |
-| Hold (ps) | −43.62 | −41.62 | −35.11 | −32.18 |
+| Setup (ps) | 121.02 | 86.57 | 67.56 | 57.05 |
+| Hold (ps) | −43.62 | −41.89 | −36.04 | −33.51 |
 
 ### Four-bit counter in OpenSTA
 
@@ -877,67 +854,67 @@ Add `--counter` to run OpenSTA and the matching transistor netlist. The example 
 | Model | Clock→Q3, STA / transient (ps) | Minimum period, STA (ps) | Transient failing / passing period (ps) | Absolute error, delay / period |
 |---|---:|---:|---:|---:|
 | PSP 300 K | 203.93 / 205.49 | 601.75 | 591.54 / 592.41 | 0.76% / 1.58% |
-| Card 300 K | 178.06 / 178.84 | 524.22 | 504.57 / 505.45 | 0.44% / 3.71% |
-| Card 77 K | 145.27 / 145.98 | 417.32 | 400.04 / 400.92 | 0.48% / 4.09% |
-| Card 4.2 K | 124.64 / 125.37 | 354.04 | 338.55 / 339.43 | 0.58% / 4.30% |
+| Card 300 K | 169.70 / 170.76 | 497.09 | 480.85 / 481.73 | 0.62% / 3.19% |
+| Card 77 K | 133.60 / 134.56 | 380.76 | 371.93 / 372.81 | 0.71% / 2.13% |
+| Card 4.2 K | 114.10 / 115.15 | 319.95 | 313.96 / 314.83 | 0.91% / 1.63% |
 
 OpenSTA read all generated corners without library warnings. All eight comparisons meet the 10% target against the corresponding transistor model. Period errors use the passing edge of the transient bracket. Agreement here tests the Liberty representation of each circuit model; cold silicon timing remains unmeasured.
 
 ### Counter power from measured switching activity
 
-A sequential cell's characterisation report lists each reachable input edge, its initial pin and stored state, the outputs that switch, and the unloaded supply energy at the first slew. The supply integral removes leakage using DC solutions conditioned into the states on either side of the edge. In the opaque slow 4.2 K latch a rising data edge draws 0.925 fJ. Treating the last transient source current as leakage gave −22.07 fJ for the same edge. A hidden edge has its own input-pin energy. A visible edge has zero input-pin energy. Each switching output carries its share of the unloaded event plus the change in internal energy when its load is attached. Charging the external load is accounted for in switching power. The generated conditional groups cover clock, data, scan and asynchronous controls on both clock phases.
+A sequential cell's characterisation report lists each reachable input edge, its initial pin and stored state, the outputs that switch, and the unloaded supply energy at the first slew. The supply integral removes leakage using DC solutions conditioned into the states on either side of the edge. In the opaque slow 4.2 K latch a rising data edge draws 0.929 fJ. Treating the last transient source current as leakage gives −12.92 fJ for the same edge. A hidden edge has its own input-pin energy. A visible edge has zero input-pin energy. Each switching output carries its share of the unloaded event plus the change in internal energy when its load is attached. Charging the external load is accounted for in switching power. The generated conditional groups cover clock, data, scan and asynchronous controls on both clock phases.
 
 OpenSTA reads measured pin activity over 16 counter increments at 1 GHz and 12 accumulator cycles at 125 MHz. Both fixtures drive 2 fF on each output. A seeded input sequence exercises the mapped 12-bit accumulator and its word is checked each cycle. Supply integration and VCD annotation use the same interval. Entries are OpenSTA / transistor energy in fJ per cycle.
 
 | Library | Counter | Difference | Accumulator | Difference |
 |---|---:|---:|---:|---:|
-| card_300K | 158.32 / 148.59 | +6.55% | 684.52 / 710.73 | -3.69% |
-| card_4p2K | 153.51 / 139.86 | +9.76% | 639.60 / 659.60 | -3.03% |
-| card_77K | 150.32 / 141.70 | +6.09% | 648.46 / 670.69 | -3.31% |
-| card_ff_4p2K | 188.74 / 176.61 | +6.87% | 826.69 / 843.72 | -2.02% |
-| card_ff_77K | 189.58 / 179.57 | +5.57% | 837.66 / 857.16 | -2.27% |
-| card_ss_4p2K | 114.42 / 109.92 | +4.10% | 492.35 / 508.98 | -3.27% |
-| card_ss_77K | 118.81 / 111.27 | +6.77% | 506.24 / 516.69 | -2.02% |
+| card_300K | 149.41 / 139.78 | +6.89% | 646.22 / 668.91 | -3.39% |
+| card_4p2K | 141.56 / 131.71 | +7.47% | 608.68 / 620.36 | -1.88% |
+| card_77K | 144.45 / 133.53 | +8.18% | 610.22 / 632.41 | -3.51% |
+| card_ff_4p2K | 181.53 / 168.37 | +7.81% | 778.98 / 802.46 | -2.93% |
+| card_ff_77K | 184.91 / 171.63 | +7.73% | 799.11 / 818.21 | -2.33% |
+| card_ss_4p2K | 108.50 / 102.65 | +5.70% | 457.70 / 475.68 | -3.78% |
+| card_ss_77K | 110.03 / 103.77 | +6.02% | 466.52 / 482.49 | -3.31% |
 | psp_298p15K | 186.02 / 174.75 | +6.45% | 799.42 / 830.48 | -3.74% |
 | psp_ff_233p15K | 233.24 / 218.27 | +6.86% | 1000.76 / 1034.94 | -3.30% |
 | psp_ss_398p15K | 146.05 / 138.88 | +5.17% | 629.04 / 662.35 | -5.03% |
 
-All ten counters and all ten accumulators meet the 15% target. The largest differences are 9.76% on the typical 4.2 K counter and 5.03% on the slow PSP accumulator. The kit typical tables give 375.15 fJ when driven by the typical PSP counter trace, against 174.75 fJ from its transistor transient. On the 300 K card trace the earlier generated tables gave 289.33 fJ, including duplicate clock and complementary-output energy.
+All ten counters and all ten accumulators meet the 15% target. The largest differences are 8.18% on the 77 K counter and 5.03% on the slow PSP accumulator. The kit typical tables give 375.15 fJ when driven by the typical PSP counter trace, against 174.75 fJ from its transistor transient.
 
 The individual-cell test uses 32 clock cycles at 125 MHz, seed 17, a 50 ps full input ramp and a 2 fF load on each output. A single randomly selected input can change in either clock phase. The expected stored and output states are checked against the transient. The event sum evaluates the groups for the actual sequence and adds external charging energy. OpenSTA uses the VCD-derived activity and duty at each pin. These marginal activities lose the correlation between a particular input edge and the stored bit.
 
 | 300 K card cell | OpenSTA (fJ) | Event sum (fJ) | Transistor (fJ) | OpenSTA difference |
 |---|---:|---:|---:|---:|
-| dfrbp_1 | 29.88 | 31.53 | 31.29 | -4.50% |
-| dfrbp_2 | 32.24 | 33.87 | 33.58 | -3.99% |
-| dfrbpq_1 | 27.95 | 29.60 | 29.36 | -4.80% |
-| dfrbpq_2 | 28.96 | 30.60 | 30.36 | -4.61% |
-| dlhq_1 | 35.32 | 34.48 | 34.46 | +2.48% |
-| dlhr_1 | 34.28 | 33.54 | 33.31 | +2.92% |
-| dlhrq_1 | 27.28 | 26.54 | 26.30 | +3.74% |
-| dllr_1 | 35.44 | 34.57 | 34.04 | +4.11% |
-| dllrq_1 | 28.99 | 27.36 | 27.04 | +7.20% |
-| lgcp_1 | 34.14 | 32.52 | 32.69 | +4.42% |
-| sdfbbp_1 | 31.20 | 30.35 | 29.43 | +6.04% |
-| sdfrbp_1 | 34.26 | 35.54 | 34.95 | -1.97% |
-| sdfrbp_2 | 36.98 | 38.25 | 37.60 | -1.65% |
-| sdfrbpq_1 | 30.89 | 32.21 | 31.64 | -2.37% |
-| sdfrbpq_2 | 32.29 | 33.62 | 33.00 | -2.16% |
-| slgcp_1 | 35.32 | 31.76 | 32.15 | +9.86% |
+| dfrbp_1 | 28.10 | 29.65 | 29.42 | -4.47% |
+| dfrbp_2 | 30.33 | 31.85 | 31.57 | -3.94% |
+| dfrbpq_1 | 26.25 | 27.78 | 27.56 | -4.78% |
+| dfrbpq_2 | 27.21 | 28.73 | 28.50 | -4.53% |
+| dlhq_1 | 33.30 | 32.49 | 32.48 | +2.54% |
+| dlhr_1 | 32.42 | 31.69 | 31.47 | +3.01% |
+| dlhrq_1 | 25.73 | 24.99 | 24.77 | +3.87% |
+| dllr_1 | 33.49 | 32.65 | 32.19 | +4.05% |
+| dllrq_1 | 27.33 | 25.78 | 25.49 | +7.22% |
+| lgcp_1 | 32.19 | 30.67 | 30.82 | +4.43% |
+| sdfbbp_1 | 29.38 | 28.58 | 27.68 | +6.13% |
+| sdfrbp_1 | 32.25 | 33.47 | 32.92 | -2.02% |
+| sdfrbp_2 | 34.82 | 36.04 | 35.41 | -1.67% |
+| sdfrbpq_1 | 29.05 | 30.31 | 29.77 | -2.41% |
+| sdfrbpq_2 | 30.37 | 31.63 | 31.05 | -2.19% |
+| slgcp_1 | 33.30 | 29.95 | 30.30 | +9.89% |
 
-All 16 typical 300 K cells pass the 10% OpenSTA target. The largest difference is 9.86% on the scan clock gate. Evaluating the groups on each known event agrees with integrated supply energy within 3.14% on every cell. OpenSTA averages rise and fall energy against the pin’s transition density. Conditioning an output group on its previous logic level leaves just one physical direction. Both directional tables therefore contain the same measured conditional energy. In an integrated clock gate the external gated-clock pin exposes the stored enable during the opaque phase. These conditions use activity on observable nets. [Sequential power example](../../examples/cryo_design_power.py)
+All 16 typical 300 K cells pass the 10% OpenSTA target. The largest difference is 9.89% on the scan clock gate. Evaluating the groups on each known event agrees with integrated supply energy within 3.26% on every cell. OpenSTA averages rise and fall energy against the pin’s transition density. Conditioning an output group on its previous logic level leaves just one physical direction. Both directional tables therefore contain the same measured conditional energy. In an integrated clock gate the external gated-clock pin exposes the stored enable during the opaque phase. These conditions use activity on observable nets. [Sequential power example](../../examples/cryo_design_power.py)
 
-Across all ten libraries, 152 of the 160 individual-cell OpenSTA comparisons meet the 10% target. The eight misses all occur on the scan clock gate, `slgcp_1`. Its largest error is +11.40% at fast 4.2 K. The direct event sum follows every cell transient within 3.91%. Each library contains the full 1,764 reachable event records across its sequential cells.
+Across all ten libraries, 153 of the 160 individual-cell OpenSTA comparisons meet the 10% target. The seven misses all occur on the scan clock gate, `slgcp_1`. Its largest error is +11.45% at fast 4.2 K. The direct event sum follows every cell transient within 3.91%. Each library contains the full 1,764 reachable event records across its sequential cells.
 
 | Library | Cells within 10% | Largest OpenSTA error | Largest absolute event-sum error |
 |---|---:|---:|---:|
-| card_300K | 16/16 | +9.86% | 3.14% |
-| card_4p2K | 15/16 | +10.42% | 2.54% |
-| card_77K | 15/16 | +10.05% | 2.79% |
-| card_ff_4p2K | 15/16 | +11.40% | 2.14% |
-| card_ff_77K | 15/16 | +11.15% | 2.19% |
-| card_ss_4p2K | 15/16 | +10.38% | 2.20% |
-| card_ss_77K | 16/16 | +9.72% | 2.50% |
+| card_300K | 16/16 | +9.89% | 3.26% |
+| card_4p2K | 15/16 | +10.45% | 2.64% |
+| card_77K | 15/16 | +10.44% | 2.73% |
+| card_ff_4p2K | 15/16 | +11.45% | 1.75% |
+| card_ff_77K | 15/16 | +11.25% | 2.01% |
+| card_ss_4p2K | 16/16 | +9.94% | 2.27% |
+| card_ss_77K | 16/16 | +9.80% | 2.52% |
 | psp_298p15K | 15/16 | +10.81% | 3.24% |
 | psp_ff_233p15K | 15/16 | +11.31% | 2.77% |
 | psp_ss_398p15K | 15/16 | +10.43% | 3.91% |
@@ -963,39 +940,39 @@ The delay distributions meet the 5% median and 15% P95 targets at all three oper
 
 The oxide thickness and external access resistance follow the corner-to-typical ratios of `toxo` and `rsw1`. An effective surface-implant density represents changes to PSP's surface-potential and electrostatic terms (`dphib*` and `ctl`). A multiplier of the silicon saturation velocity represents the residual change in high-field drive, including mobility and velocity terms (`themuo`, `thesat*` and width dependence). These two fitted quantities describe the 130 nm DUT and cannot uniquely identify changes to a fabricated implant or transport coefficient. The external junction area and perimeter capacitances follow `cjorbot`, `cjorsti` and `cjorgat`. The per-side Miller estimate scales inversely with `toxovo`. The gate leakage and the empirical narrow-width threshold correction retain their typical calibrations.
 
-The 300 K comparisons below list PSP / physical grid at the same biases. The largest threshold-shift discrepancy is 0.67 mV. The largest on-current-shift discrepancy is 0.062 µA/µm, or 0.064% of that PSP shift.
+The 300 K comparisons below list PSP / physical grid at the same biases. The largest threshold-shift discrepancy is 0.66 mV. The largest on-current-shift discrepancy is 0.10 µA/µm, or 0.21% of that PSP shift.
 
 | Process | MOS | Δ threshold magnitude (mV) | Δ on-current magnitude (µA/µm) | Grid current error vs target | Effective implant (cm⁻³) | Velocity factor |
 |---|---|---:|---:|---:|---:|---:|
-| ff | n | -57.71 / -57.44 | +101.47 / +101.47 | -0.000% | 1.19e+18 | 1.143 |
-| ff | p | -71.35 / -70.89 | +58.16 / +58.16 | -0.001% | 1.25e+18 | 1.305 |
-| fs | n | -28.81 / -28.67 | +49.03 / +49.03 | -0.000% | 1.28e+18 | 1.071 |
-| fs | p | +39.54 / +39.29 | -21.78 / -21.78 | +0.000% | 1.7e+18 | 0.918 |
-| sf | n | +34.53 / +34.20 | -51.65 / -51.65 | +0.000% | 1.47e+18 | 0.929 |
-| sf | p | -35.52 / -35.28 | +26.97 / +26.97 | -0.000% | 1.4e+18 | 1.139 |
-| ss | n | +68.64 / +67.97 | -96.89 / -96.83 | +0.019% | 1.57e+18 | 0.869 |
-| ss | p | +78.69 / +78.17 | -41.69 / -41.68 | +0.001% | 1.86e+18 | 0.831 |
+| ff | n | -57.71 / -57.43 | +101.47 / +101.47 | -0.000% | 1.23e+18 | 1.167 |
+| ff | p | -71.35 / -70.89 | +58.16 / +58.16 | -0.000% | 1.25e+18 | 1.398 |
+| fs | n | -28.81 / -28.67 | +49.03 / +49.13 | +0.022% | 1.32e+18 | 1.083 |
+| fs | p | +39.54 / +39.30 | -21.78 / -21.78 | -0.000% | 1.7e+18 | 0.907 |
+| sf | n | +34.53 / +34.21 | -51.65 / -51.65 | +0.000% | 1.51e+18 | 0.912 |
+| sf | p | -35.52 / -35.28 | +26.97 / +26.97 | -0.000% | 1.4e+18 | 1.171 |
+| ss | n | +68.64 / +67.98 | -96.89 / -96.83 | +0.020% | 1.61e+18 | 0.836 |
+| ss | p | +78.69 / +78.18 | -41.69 / -41.68 | +0.001% | 1.86e+18 | 0.813 |
 
 All lengths and temperatures use the same physical changes. No cold SG13G2 process-corner device or timing measurements are available. The cold distributions are extrapolations. [Extraction example](../../examples/cryo_process.py)
 
-The slow 150 nm pMOS exposed a local minimum in compact extraction. Its first fit gave 8.17 µA/µm at 4.2 K for a 143.19 µA/µm grid endpoint, preventing six O21AI rise tables from completing at the slow supply. The extractor retries a corner fit from the nominal card of the same length when a supply endpoint exceeds the 10% current-residual scale. It keeps the lower weighted residual across the original observations. The corrected card gives 143.21 µA/µm at 4.2 K and 122.37 versus 123.95 µA/µm at 77 K. Both O21AI sweeps then recovered every timing table. Across the six cold libraries, all 84 cells have the same 1,199 propagation, transition and constraint tables as their kit references. Each library omits only the same 11 unreachable leakage states.
+A compact extraction can stop in a local minimum that loses most of the drive on cooling. The extractor therefore retries a corner fit from the nominal card of the same length when a supply endpoint misses by more than 10%, and keeps the lower weighted residual across the original observations. One of the 48 corner fits used the second start. Across the six cold libraries, all 84 cells have the same 1,199 propagation, transition and constraint tables as their kit references. Each library omits only the same 11 unreachable leakage states.
 
-Across the eight 130 nm corner devices, the largest compact-card error relative to its own grid is 5.29 mV in threshold and 4.56% in on-current at 300 K. At 77 K the corresponding maxima are 1.14 mV and 2.04%, and at 4.2 K they are 6.00 mV and 5.28%. Comparing the cells at exactly 300 K gives the following median / P95 absolute delay differences (%) between card and PSP at the same process and voltage. Each edge uses all reference slews and loads. The FF comparison reaches 26.99% P95 for inverter falling delay.
+Across the eight 130 nm corner devices, the largest compact-card error relative to its own grid is 5.41 mV in threshold and 3.64% in on-current at 300 K. At 77 K the corresponding maxima are 2.15 mV and 5.25%, and at 4.2 K they are 6.50 mV and 7.78%. Comparing the cells at exactly 300 K gives the following median / P95 absolute delay differences (%) between card and PSP at the same process and voltage. Each edge uses all reference slews and loads. The largest P95 is 39.56%, for the falling delay of the FS inverter.
 
 | Process | Cell | Points per edge | Rise median / P95 | Fall median / P95 |
 |---|---|---:|---:|---:|
-| FF | inv_1 | 49 | 6.03 / 21.03 | 8.02 / 26.99 |
-| FF | nand2_1 | 98 | 5.89 / 20.36 | 9.62 / 22.37 |
-| FF | dfrbp_1 | 147 | 7.40 / 18.54 | 10.69 / 20.04 |
-| FS | inv_1 | 49 | 10.00 / 23.14 | 7.81 / 31.22 |
-| FS | nand2_1 | 98 | 9.84 / 23.20 | 10.87 / 24.50 |
-| FS | dfrbp_1 | 147 | 8.12 / 19.60 | 11.92 / 23.07 |
-| SF | inv_1 | 49 | 8.69 / 24.85 | 3.91 / 10.00 |
-| SF | nand2_1 | 98 | 8.67 / 18.92 | 3.51 / 12.09 |
-| SF | dfrbp_1 | 147 | 6.38 / 13.43 | 9.26 / 16.49 |
-| SS | inv_1 | 49 | 8.91 / 16.70 | 3.05 / 7.34 |
-| SS | nand2_1 | 98 | 8.43 / 16.61 | 3.52 / 10.92 |
-| SS | dfrbp_1 | 147 | 6.58 / 13.03 | 9.85 / 15.59 |
+| FF | inv_1 | 49 | 6.88 / 22.21 | 6.49 / 31.95 |
+| FF | nand2_1 | 98 | 6.68 / 21.81 | 8.23 / 25.91 |
+| FF | dfrbp_1 | 147 | 8.51 / 22.34 | 10.23 / 24.07 |
+| FS | inv_1 | 49 | 11.82 / 26.08 | 6.16 / 39.56 |
+| FS | nand2_1 | 98 | 10.69 / 25.95 | 9.18 / 32.52 |
+| FS | dfrbp_1 | 147 | 9.63 / 24.38 | 12.50 / 29.08 |
+| SF | inv_1 | 49 | 9.15 / 21.48 | 2.51 / 11.51 |
+| SF | nand2_1 | 98 | 8.86 / 19.26 | 1.97 / 13.65 |
+| SF | dfrbp_1 | 147 | 7.90 / 17.16 | 10.64 / 19.11 |
+| SS | inv_1 | 49 | 12.25 / 22.86 | 3.00 / 11.39 |
+| SS | nand2_1 | 98 | 11.58 / 22.72 | 4.06 / 16.04 |
+| SS | dfrbp_1 | 147 | 8.73 / 17.21 | 12.63 / 18.03 |
 
 ### Threshold and current-factor mismatch
 
@@ -1005,9 +982,9 @@ The table gives the sample standard deviation of rising / falling propagation de
 
 | Cell | PSP 300 K (ps) | Card 300 K (ps) | Card 4.2 K, kit coefficients (ps) | Card 4.2 K, scaled coefficients (ps) |
 |---|---:|---:|---:|---:|
-| Inverter | 5.94 / 6.69 | 3.91 / 6.14 | 3.06 / 5.90 | 4.21 / 7.48 |
-| NAND2 | 6.02 / 9.01 | 3.94 / 8.93 | 3.09 / 7.84 | 4.26 / 9.93 |
-| NOR2 | 8.51 / 6.92 | 5.28 / 6.31 | 3.96 / 5.92 | 5.29 / 7.52 |
+| Inverter | 5.94 / 6.69 | 3.95 / 6.25 | 2.93 / 5.95 | 4.02 / 7.60 |
+| NAND2 | 6.02 / 9.01 | 3.98 / 8.96 | 2.96 / 8.02 | 4.06 / 10.20 |
+| NOR2 | 8.51 / 6.92 | 5.28 / 6.42 | 3.74 / 5.99 | 4.97 / 7.68 |
 
 In 40 nm bulk CMOS, ’t Hart et al. found that Pelgrom area scaling persists at 4.2 K. Section IV-B reports average increases of 22% in the threshold coefficient and 75% in the current-factor coefficient over three geometries and both polarities. Applying those ratios to the 130 nm SG13G2 coefficients is a cross-process extrapolation. The example applies the chosen multipliers only at the specified temperature. [’t Hart et al., Section IV-B](https://pure.tudelft.nl/ws/portalfiles/portal/71537207/09015956.pdf#page=5) · [Monte Carlo example](../../examples/cryo_mismatch.py)
 
@@ -1019,25 +996,25 @@ The offline example is a 12-bit enabled sample accumulator with asynchronous res
 |---|---:|---:|---:|---:|---:|---:|
 | Kit TT | 1.20 | 298.15 | 1787.44 | 258.57 | 180.24 | 15.854 |
 | PSP TT | 1.20 | 298.15 | 1717.51 | 234.72 | 171.58 | 14.949 |
-| Card TT | 1.20 | 300.00 | 1506.82 | 216.48 | 169.41 | 12.991 |
-| Card TT | 1.20 | 77.00 | 1169.58 | 167.57 | 208.36 | 11.919 |
-| Card TT | 1.20 | 4.20 | 984.66 | 142.99 | 246.62 | 11.916 |
+| Card TT | 1.20 | 300.00 | 1433.25 | 207.18 | 166.06 | 13.030 |
+| Card TT | 1.20 | 77.00 | 1075.37 | 155.99 | 212.53 | 11.919 |
+| Card TT | 1.20 | 4.20 | 901.25 | 131.82 | 252.20 | 11.916 |
 | Kit SS | 1.08 | 398.15 | 2811.48 | 405.19 | 86.89 | 70.895 |
-| Card SS | 1.08 | 4.20 | 1745.62 | 242.87 | 95.10 | 6.880 |
-| Card SS | 1.08 | 77.00 | 2011.60 | 275.91 | 84.01 | 6.880 |
+| Card SS | 1.08 | 4.20 | 1605.00 | 225.23 | 96.00 | 6.880 |
+| Card SS | 1.08 | 77.00 | 1726.03 | 238.30 | 91.19 | 6.880 |
 | PSP SS | 1.08 | 398.15 | 2694.94 | 366.29 | 79.83 | 70.158 |
 | Kit FF | 1.32 | 233.15 | 1183.04 | 175.92 | 354.35 | 35.374 |
-| Card FF | 1.32 | 4.20 | 673.23 | 99.98 | 506.22 | 19.616 |
-| Card FF | 1.32 | 77.00 | 792.58 | 116.17 | 427.98 | 19.624 |
+| Card FF | 1.32 | 4.20 | 634.41 | 94.54 | 507.20 | 19.616 |
+| Card FF | 1.32 | 77.00 | 745.94 | 110.13 | 430.12 | 19.626 |
 | PSP FF | 1.32 | 233.15 | 1148.13 | 157.41 | 346.05 | 34.275 |
 
 At each 4.2 K corner the critical path runs from the launch register through 13 combinational cells to the capture D pin. The transient drives the launch register with two clock pulses, holds each shared side net at a consistent sensitising value, and adds the capacitance of every off-path and capture input. The next on-path transistor input supplies its own load. The measured interval includes clock-to-Q. The setup period above also includes the capture setup constraint.
 
 | 4.2 K process | OpenSTA clock-to-D (ps) | Transistor clock-to-D (ps) | Transistor vs OpenSTA |
 |---|---:|---:|---:|
-| TT | 918.20 | 917.64 | -0.06% |
-| SS | 1605.00 | 1627.69 | +1.41% |
-| FF | 635.30 | 623.81 | -1.81% |
+| TT | 845.40 | 845.76 | +0.04% |
+| SS | 1486.00 | 1506.61 | +1.39% |
+| FF | 597.10 | 575.53 | -3.61% |
 
 All three paths meet the 10% cross-check against their transistor models. These results assume the room-temperature physical process shifts persist on cooling. SG13G2 has no cold silicon timing data for this comparison. [Synthesis and timing example](../../examples/cryo_design_timing.py)
 
@@ -1049,29 +1026,29 @@ OpenSTA reports **zero maximum capacitance and maximum slew violations in all th
 |---|---:|---|
 | typ_1p20V_25C | 5480.45 | 0 |
 | psp_298p15K | 5245.12 | 0 |
-| card_300K | 4477.26 | 0 |
-| card_77K | 3512.32 | 0 |
-| card_4p2K | 3016.83 | 0 |
+| card_300K | 4238.78 | 0 |
+| card_77K | 3270.31 | 0 |
+| card_4p2K | 2814.64 | 0 |
 | slow_1p08V_125C | 8754.29 | 0 |
-| card_ss_4p2K | 5416.61 | 0 |
-| card_ss_77K | 6233.13 | 0 |
+| card_ss_4p2K | 5194.80 | 0 |
+| card_ss_77K | 5437.56 | 0 |
 | psp_ss_398p15K | 8339.98 | 0 |
 | fast_1p32V_m40C | 3649.79 | 0 |
-| card_ff_4p2K | 2018.83 | 0 |
-| card_ff_77K | 2332.83 | 0 |
+| card_ff_4p2K | 1915.51 | 0 |
+| card_ff_77K | 2206.52 | 0 |
 | psp_ff_233p15K | 3541.75 | 0 |
 
 At typical supply the PSP period is 4.29% shorter than the kit period, down from 24.1% before repair. Substituting the kit’s input capacitances and their rise/fall ranges into the PSP library raises its period from 5,245.12 to 5,420.11 ps on the same netlist. Pin load accounts for 175.00 ps of the 235.33 ps difference. The remaining 60.34 ps comes from the timing tables at matched loads.
 
-The five worst register paths end at the same five distinct pins in each 4.2 K process corner. Entries give OpenSTA and transistor clock-to-D in ps. The largest difference is 2.90% at slow process. Reconvergent side inputs connect to their upstream transistor net when the other side inputs keep the arc sensitised for either logic value.
+The five worst register paths end at the same five distinct pins in each 4.2 K process corner. Entries give OpenSTA and transistor clock-to-D in ps. The largest difference is 3.57% at slow process. Reconvergent side inputs connect to their upstream transistor net when the other side inputs keep the arc sensitised for either logic value.
 
 | Endpoint | Typical | Slow | Fast |
 |---|---:|---:|---:|
-| `_14244_/D` | 2943 / 2872.67 | 5265 / 5117.06 | 1977 / 1959.41 |
-| `_14243_/D` | 2924 / 2848.58 | 5227 / 5075.39 | 1966 / 1942.17 |
-| `_14242_/D` | 2881 / 2814.73 | 5150 / 5010.63 | 1937 / 1920.26 |
-| `_14241_/D` | 2828 / 2756.02 | 5055 / 4911.34 | 1901 / 1878.85 |
-| `_14240_/D` | 2784 / 2719.59 | 4977 / 4842.68 | 1871 / 1854.87 |
+| `_14244_/D` | 2753 / 2681.63 | 5066 / 4887.70 | 1880 / 1864.65 |
+| `_14243_/D` | 2732 / 2656.87 | 5018 / 4839.10 | 1867 / 1846.80 |
+| `_14242_/D` | 2693 / 2625.87 | 4951 / 4781.73 | 1840 / 1826.20 |
+| `_14241_/D` | 2643 / 2570.35 | 4854 / 4682.47 | 1806 / 1786.53 |
+| `_14240_/D` | 2602 / 2536.86 | 4785 / 4621.41 | 1778 / 1764.13 |
 
 ## Circuits with an extracted card
 
@@ -1096,12 +1073,12 @@ The example uses a 0.8 V supply, 1 µm-wide devices and 5 fF of external load on
 
 | T (K) | Circuit switching point (V) | Device-grid switching point (V) | Gain (V/V) | Static current at switch (µA) | Ring (GHz) | Energy per stage transition (fJ) |
 |---:|---:|---:|---:|---:|---:|---:|
-| 300 | 0.32276 | 0.32314 | −72.9 | 12.48 | 1.143 | 3.82 |
-| 77 | 0.36553 | 0.36394 | −182.6 | 9.24 | 2.047 | 3.64 |
-| 4.2 | 0.37311 | 0.37131 | −181.8 | 14.99 | 2.797 | 3.67 |
-| 1 | 0.37299 | — | −179.9 | 15.58 | 2.832 | 3.67 |
+| 300 | 0.32745 | 0.32866 | −74.6 | 11.60 | 1.121 | 3.76 |
+| 77 | 0.36510 | 0.36300 | −187.0 | 9.27 | 2.121 | 3.60 |
+| 4.2 | 0.37297 | 0.37150 | −181.2 | 14.95 | 2.864 | 3.64 |
+| 1 | 0.37274 | — | −179.1 | 15.54 | 2.899 | 3.64 |
 
-The 10 µA current mirror at 4.2 K gives 10.261 µA, incremental current gain 0.998 and input noise 1.54e−25 A²/Hz. A 20 µA differential pair with two 20 kΩ loads gives 0.600 V at both drains, differential gain 7.34 and input noise 1.19e−18 V²/Hz. Both spectra are at 1 kHz with the 250 nm cards’ default thermal noise. Circuit gain, delay and noise are predictions of the fitted cards. The two grids give inverter gains of −81.3, −187.5 and −224.1 at their unity crossings.
+The 10 µA current mirror at 4.2 K gives 10.269 µA, incremental current gain 0.998 and input noise 1.64e−25 A²/Hz. A 20 µA differential pair with two 20 kΩ loads gives 0.600 V at both drains, differential gain 7.46 and input noise 1.22e−18 V²/Hz. Both spectra are at 1 kHz with the 250 nm cards’ default thermal noise. Circuit gain, delay and noise are predictions of the fitted cards. The two grids give inverter gains of −83.1, −188.0 and −223.6 at their unity crossings.
 
 ### Three-dimensional devices
 
@@ -1494,11 +1471,11 @@ The `stability` example locates triple points from adjacent integer charge regio
 
 The `transport` example checks absolute conductance against Eqs. (6.3)–(6.8) of Beenakker. The resolved-level peak and both peaks of the spin doublet agree within 1.6×10⁻⁹ in relative conductance. The doublet extrema occur at opposite shifts of 0.348 kT on a 0.004 kT grid, against ln(2)/2 = 0.34657. For a dense ladder the computed conductance approaches the classical x/sinh(x) shape and its phase-space peak height. At ΔE/kT = 0.05 the worst relative difference is 0.838%. [Beenakker, Phys. Rev. B 44, 1646 (1991)](https://doi.org/10.1103/PhysRevB.44.1646)
 
-`python examples/cryo_volume.py transient --device cpu` compares a 40 nm MOSFET with its three-plane extrusion during a 100 mV gate step at 50 mV drain. All 47 accepted times agree exactly. Maximum entrywise differences are 4.01×10⁻¹² in current and 6.01×10⁻¹³ in transferred charge. A separate 20 mV step on a gate-all-around wire transfers 2.41887×10⁻¹⁹ C by 20 ps, within 0.0017% of the integral of its independently sampled static gate capacitance. The test suite checks the return edge, each terminal’s displacement and reservoir injection, and automatic fallback after a transient allocation exceeds the live budget. On a uniform 77 K silicon bar, the individual dielectric and ohmic transfers agree with CΔV and GΔVt to 4.33×10⁻¹² relative for a 20 mV edge. A 20 ps pulse on the 250 nm MOSFET has identical accepted times but reaches 1.49×10⁻⁸ relative error in its late body current.
+`python examples/cryo_volume.py transient --device cpu` compares a 40 nm MOSFET with its three-plane extrusion during a 100 mV gate step at 50 mV drain. All 45 accepted times agree exactly. Maximum entrywise differences are 5.70×10⁻¹² in current and 5.68×10⁻¹² in transferred charge. A separate 20 mV step on a gate-all-around wire transfers 2.41814×10⁻¹⁹ C by 20 ps, within 0.0016% of the integral of its independently sampled static gate capacitance. The test suite checks the return edge, each terminal’s displacement and reservoir injection, and automatic fallback after a transient allocation exceeds the live budget. On a uniform 77 K silicon bar, the individual dielectric and ohmic transfers agree with CΔV and GΔVt to 4.33×10⁻¹² relative for a 20 mV edge. A 20 ps pulse on the 250 nm MOSFET has identical accepted times but reaches 1.49×10⁻⁸ relative error in its late body current.
 
 On five wire meshes from 720 to 85,852 points, CPU and hardware Vulkan GMRES produced identical accepted times. Across all terminals and times of the 50 fs traces, the largest relative differences were 9.003×10⁻¹³ in current and 9.001×10⁻¹⁴ in transferred charge, within the 2×10⁻¹¹ Krylov tolerance. On the 720-point wire the card's 20 ps gate transfer also agreed with the static C-V integral within 0.0017%. [Transient costs and host load](#cost-of-a-volume-transient)
 
-`python examples/cryo_volume.py spectrum --device cpu` compares 0.6 µm extrusions against width-scaled 1 µm planar nMOS and pMOS sections. It checks every terminal pair at 1 Hz and 1 MHz, at equilibrium and 50 mV drain magnitude, at 300, 77 and 4.2 K. The entrywise relative limit is 2.3e−11, including charge response, diffusion, oxide and total current noise. At equilibrium each terminal also satisfies the independent SI Nyquist check at that tolerance. The volume bar test uses the analytic conductance qμnA/L on a nonuniform cross-section. The gate-all-around example halves the nominal spacing from 1.5 to 0.75 nm at 0.65 V gate and 10 mV drain. The white drain PSD changes by 0.536% at both frequencies against a 5% mesh criterion.
+`python examples/cryo_volume.py spectrum --device cpu` compares 0.6 µm extrusions against width-scaled 1 µm planar nMOS and pMOS sections. It checks every terminal pair at 1 Hz and 1 MHz, at equilibrium and 50 mV drain magnitude, at 300, 77 and 4.2 K. The entrywise relative limit is 2.3e−11 at 300 and 77 K, including charge response, diffusion, oxide and total current noise. At 4.2 K it is 2.3e−10, because rounding reaches 1e−10 in the terms of the depleted drain at any solver tolerance. At equilibrium each terminal also satisfies the independent SI Nyquist check at that tolerance. The volume bar test uses the analytic conductance qμnA/L on a nonuniform cross-section. The gate-all-around example halves the nominal spacing from 1.5 to 0.75 nm at 0.65 V gate and 10 mV drain. The white drain PSD changes by 2.69% at both frequencies against a 5% mesh criterion.
 
 `python examples/cryo_noise_limits.py resistor` checks a uniform constant-mobility silicon bar at 300 and 4.2 K on 9, 17 and 33 nodes, from equilibrium through 100 mV. Its one-sided terminal noise follows 4kT/R. `transistor` compares the saturated noise of a 2 µm Boltzmann MOSFET at 0.9 V gate and 0.8 V drain with the conductance measured at the same gate and zero drain. At 300 K the factors γ on the three meshes are 0.66545, 0.66425 and 0.66394. At 4.2 K they are 0.69409, 0.68821 and 0.68528. The finest cold mesh gives a saturated differential conductance of 0.00321 times the zero-drain value.
 
@@ -1506,38 +1483,38 @@ On five wire meshes from 720 to 85,852 points, CPU and hardware Vulkan GMRES pro
 
 `examples/cryo_volume.py parity` compares the full drain transfer and signed
 contact capacitance entries at 300, 77 and 4.2 K. The largest relative errors
-over five gate biases on the 31 × 22 × 3 grid are 7.89e−13 in drain current
-and 2.30e−11 in capacitance. Each signed derivative uses its own planar
+over five gate biases on the 31 × 22 × 3 grid are 6.57e−14 in drain current
+and 2.37e−11 in capacitance. Each signed derivative uses its own planar
 reference, including screened-body terms as small as 10⁻²⁹ F. The direct
 solve uses one compensated residual correction for each drive contact.
 A second extraction compares a 0.37 µm wide, four-plane pMOS against a
 1 µm planar reference after dividing both results by width. Its maximum
-relative errors are 1.36e−13 in current and 2.01e−11 in capacitance.
+relative errors are 5.96e−14 in current and 1.56e−11 in capacitance.
 `examples/cryo_volume.py parity --saturation` repeats the comparison at 0.6 and
 1.2 V drain (gates 0.4, 0.8 and 1.2 V) on five planes of a 0.6 µm device,
 for both polarities with the constant and the surface mobility model. The
-largest relative errors are 2.23e−11 in current and 7.84e−12 in capacitance. With the
+largest relative errors are 2.23e−11 in current and 1.30e−11 in capacitance. With the
 software Vulkan adapter, all six ordinary and all twelve saturation rows
 pass the same comparisons. Maximum current and capacitance errors were
-2.37e−12 and 2.05e−11 on the ordinary sweep, and 3.20e−11 and 4.89e−12
+8.97e−14 and 2.04e−11 on the ordinary sweep, and 3.20e−11 and 1.19e−11
 in saturation.
 
-With eight host threads on the discrete card at `cab0fd6`, the maximum
-relative errors in current and capacitance were 2.37e−12 and 2.20e−11
-across the six ordinary cases, and 2.28e−11 and 5.06e−12 across the
-twelve saturation cases.
+With eight host threads on the discrete card, the maximum relative errors
+in current and capacitance were 8.97e−14 and 2.63e−11 across the six
+ordinary cases, and 2.28e−11 and 1.37e−11 across the twelve saturation
+cases.
 
 The 30 nm gate surrounds an 8 nm square wire with 1 nm of oxide. At 300 K
-the simulated swing is 60.19 mV/dec, 0.68% above the 59.79 mV/dec estimate
+the simulated swing is 60.20 mV/dec, 0.69% above the 59.79 mV/dec estimate
 from its 2.45 nm electrostatic natural length. At 4.2 K, the swing is
-0.898 mV/dec with zero tail width and 8.415 mV/dec with a 3.5 meV tail.
+0.897 mV/dec with zero tail width and 8.415 mV/dec with a 3.5 meV tail.
 The same tail gives 8.416 mV/dec at 0.1 K. All slopes use the drain-current
 window from 10⁻¹³ to 10⁻¹⁰ A at 10 mV drain bias. The 106-point 0.1 K
 transfer took zero retried steps from −0.25 to 0.80 V on the gate. Run
 `python examples/cryo_volume.py wire --curve wire.csv` for all four curves. Save a second file with `--device vulkan:0`
 and run `wire --compare-curves cpu.csv gpu.csv`. Including the refined
 swing points, 433 signed currents above 10⁻³⁰ A agree with the CPU
-within 5.71e−11 relative on the discrete card and 9.00e−11 on the software
+within 1.60e−10 relative on the discrete card and 7.47e−11 on the software
 Vulkan adapter. All 619 points have zero retries on both adapters.
 
 The isolated nMOS has a 250 nm gate and two 50 nm side trenches. The
@@ -1546,14 +1523,14 @@ threshold uses a drain current of 100 nA × W/L at 50 mV drain bias. Run
 
 | Active width (µm) | Threshold at 300 K (V) | Threshold at 4.2 K (V) |
 |---:|---:|---:|
-| 1.00 | 0.15784 | 0.27090 |
-| 0.50 | 0.15099 | 0.24698 |
-| 0.22 | 0.13954 | 0.22374 |
-| 0.15 | 0.13275 | 0.21783 |
+| 1.00 | 0.16837 | 0.27301 |
+| 0.50 | 0.16164 | 0.24863 |
+| 0.22 | 0.14913 | 0.22480 |
+| 0.15 | 0.14226 | 0.21925 |
 
-Narrowing the device from 1 µm to 150 nm lowers its threshold by 25.1 mV
-at 300 K and 53.1 mV at 4.2 K. Over the interval from 1 µm to 220 nm,
-the simulated room-temperature drop is 18.3 mV. Red circles in the IMEC
+Narrowing the device from 1 µm to 150 nm lowers its threshold by 26.1 mV
+at 300 K and 53.8 mV at 4.2 K. Over the interval from 1 µm to 220 nm,
+the simulated room-temperature drop is 19.2 mV. Red circles in the IMEC
 0.13 µm nMOS data give roughly 69 mV over the corresponding mask widths.
 The simulation reproduces the direction and about one quarter of that
 drop. The cold column is a prediction for the simulated geometry.
@@ -1564,30 +1541,30 @@ preserves the contact list. The library regression checks equilibrium and both
 noise selections for all 60 committed transistor cards. All 40 operating points at 4.2 K meet the 5% limit on the mesh pairs in the
 [cold grid comparison](#42-k-spatial-convergence).
 
-- The kit's five-stage ring and cross-coupled LC oscillator were checked against long transients with PSP at 300 K and the cards at 300, 77 and 4.2 K. On the 300 K cards, charge pulses at 16 phases on each of two nodes agreed with the oscillator phase vector within 0.063% for the ring and 0.0084% for the LC. [Periodic analyses](analyses.md#oscillator-phase-noise)
+- The kit's five-stage ring and cross-coupled LC oscillator were checked against long transients with PSP at 300 K and the cards at 300, 77 and 4.2 K. On the 300 K cards, charge pulses at 16 phases on each of two nodes agreed with the oscillator phase vector within 0.058% for the ring and 0.0075% for the LC. [Periodic analyses](analyses.md#oscillator-phase-noise)
 
 - State-resolved internal energy passes the 10% OpenSTA check on all 16 typical 300 K sequential cells. The ten counters and ten whole accumulators pass their 15% target. [Power measurements](#counter-power-from-measured-switching-activity)
-- On the buffered PicoRV32, all thirteen libraries pass maximum load and slew checks. The five worst endpoints at each 4.2 K process corner agree with transistor delay within 2.90%.
-- Ten generated libraries match all 1,199 propagation, transition and constraint tables in each applicable 84-cell reference. One 87-cell netlist runs against those ten and the three kit references. Its 4.2 K critical path agrees with transistor timing within 1.42% at the three process corners. [Design results](#a-design-through-synthesis-and-timing)
+- On the buffered PicoRV32, all thirteen libraries pass maximum load and slew checks. The five worst endpoints at each 4.2 K process corner agree with transistor delay within 3.57%.
+- Ten generated libraries match all 1,199 propagation, transition and constraint tables in each applicable 84-cell reference. One 87-cell netlist runs against those ten and the three kit references. Its 4.2 K critical path agrees with transistor timing within 3.61% at the three process corners. [Design results](#a-design-through-synthesis-and-timing)
 - The 84-cell typical Liberty library round-trips, and a hand-written RC fixture recovers its input capacitance and output rise time at two loads using the reference units. Kit-conditional regressions cover gated clocks, asynchronous set/reset, three-state drivers and the corner reference operating points. [Library measurements](#characterising-cells-to-liberty)
 
 The Rust device and core tests, Python tests and extraction example cover the following cases.
 
-- At 300 K the SG13 inverter, NAND2 and counter delays agree with typical PSP within 14.0%; static currents agree within a factor of 1.89. The short-device physical calibration misses the full-transfer current targets. The 77 K and 4.2 K cell comparisons are extrapolations.
-- Synthetic multi-temperature I–V and C–V recover all 20 compact parameters within 1%. Each of the three 250 nm cards meets the strong- and weak-current targets on its extraction curves down to 1e−15 A/µm. All three cards meet the interval gm/Id target at 300 K. Individual cold intervals exceed 10%. Although the inverter gains meet the 20% gate, output conductance close to the saturation knee can still miss by more than a factor of two.
+- At 300 K the SG13 inverter and NAND2 delays agree with typical PSP within 11.8%. The counter is 17.4% faster, outside the 15% target. Static currents agree within a factor of 1.87. The short-device physical calibration misses the full-transfer current targets. The 77 K and 4.2 K cell comparisons are extrapolations.
+- Synthetic multi-temperature I–V and C–V recover all 20 compact parameters within 1%. The 250 nm cards were fitted for 10% RMS in strong inversion and 0.3 decade at every weak-current point down to 1e−15 A/µm. The nMOS card meets both. At 4.2 K the pMOS card reaches 10.4% and the SOI card 0.345 decade. All three cards meet the interval gm/Id target at 300 K. Individual cold intervals exceed 10%. Although the inverter gains meet the 20% gate, output conductance close to the saturation knee can still be five times too high (SOI card, 1.2 V gate, 4.2 K).
 - Four-terminal circuit DC sweeps agree with the evaluator to 1e−9 relative for both polarities. AC tests exercise all 16 charge derivatives, source/drain reversal interchanges charge and its derivatives, and integrated terminal currents recover the four charge changes. Channel noise gives 4kT gds at zero drain bias. The example circuits converge at 4.2 K and 1 K with default solver tolerances.
-- With the example exponential edge band and a 100 µs relaxation time, the 10 Hz edge-plus-oxide gate-voltage spectrum is 3.77e−10 V²/Hz at 300 K and 2.19e−13 V²/Hz at 4.2 K, both at 0.1 V above the constant-current threshold. The cold/warm ratio is 0.000580. Most of the edge states are filled at the cold bias. The measured bulk NMOS shows comparable levels at matched overdrive. Trap kinetics and densities in the example are illustrative. [Kiene et al., Figs. 7–8](https://arxiv.org/abs/2405.17685)
+- With the example exponential edge band and a 100 µs relaxation time, the 10 Hz edge-plus-oxide gate-voltage spectrum is 3.85e−10 V²/Hz at 300 K and 2.25e−13 V²/Hz at 4.2 K, both at 0.1 V above the constant-current threshold. The cold/warm ratio is 0.000584. Most of the edge states are filled at the cold bias. The measured bulk NMOS shows comparable levels at matched overdrive. Trap kinetics and densities in the example are illustrative. [Kiene et al., Figs. 7–8](https://arxiv.org/abs/2405.17685)
 - The 24 example sweeps took zero retried steps. The 0.1 K SOI sweep with a 3.5 meV tail went from 1,222 factorisations to 420. Median elapsed time over three pinned runs went from 13.61 s to 2.29 s.
 
-- At 300 K the extracted 130 nm gate-referred 1/f spectra are within 2.78 dB of the kit PSP spectra at the calibration biases. The held-out warm white errors are at most 0.61 dB. Cold white and flicker transfers use published measurements in other technologies.
-- The typical 130 nm nMOS and pMOS input-referred flicker spectra match the warm PSP calibration grid within 2.03 and 2.78 dB, respectively.
+- At 300 K the extracted 130 nm gate-referred 1/f spectra are within 2.63 dB of the kit PSP spectra at the calibration biases. The held-out warm white errors are at most 0.59 dB. Cold white and flicker transfers use published measurements in other technologies.
+- The typical 130 nm nMOS and pMOS input-referred flicker spectra match the warm PSP calibration grid within 2.03 and 2.63 dB, respectively.
 - Noise checks cover 4kT/R at 300 and 4.2 K, zero-drain-bias transistor noise, the strong-inversion long-channel saturation factor of 2/3 and ideal forward diode shot noise. A discrete trap reproduces its Lorentzian charge plateau and corner. Uniform oxide traps in a 1 µm channel give a gate-referred PSD within 1% of the number-fluctuation expression from 1 Hz to 10 kHz at 300 K. With the same bias and oxide parameters, the predicted gate-referred flicker PSD falls by a factor of eleven at 4.2 K. Measurements of 40 nm bulk NMOS showed much less change at matched overdrive. [Kiene et al.](https://arxiv.org/abs/2405.17685)
 - A constant-mobility resistor obeys Ohm's law to 1e-9. A junction diode follows the ideal law within 5%.
 - Classical MOS charge satisfies the first integral of Poisson's equation within 1% from 300 K down to 0.1 K.
-- Room-temperature electron mobility agrees within 14.0% at ten measured fields spanning 0.1–1 MV/cm. The comparison uses sheet charge to determine effective field. [Takagi et al. (1994)](https://doi.org/10.1109/16.337449), [measurements reproduced in Sano, Fig. 4(b)](https://arxiv.org/abs/2604.22155).
-- At 1 mV drain bias, the peak effective electron mobility in inversion rises from 517 to 2882 cm²/(V s) between 300 K and 4.2 K. The ratio of 5.58 lies between the measured ratios of about 4.5 and 6.9 for two conventional bulk devices. Inversion starts when the central surface electron density reaches the substrate doping. [Wong et al., Fig. 4, STD](https://in4.iue.tuwien.ac.at/pdfs/sispad2023/SISPAD2023_P-14.pdf) · [Thomas, Fig. 5.19, (100)](https://warwick.ac.uk/fac/sci/physics/research/condensedmatt/silicon/papers/theses/stephen_thomas_phd_thesis.pdf)
+- Room-temperature electron mobility agrees within 13.4% at ten measured fields spanning 0.1–1 MV/cm. The comparison uses sheet charge to determine effective field. [Takagi et al. (1994)](https://doi.org/10.1109/16.337449), [measurements reproduced in Sano, Fig. 4(b)](https://arxiv.org/abs/2604.22155).
+- At 1 mV drain bias, the peak effective electron mobility in inversion rises from 471 to 2587 cm²/(V s) between 300 K and 4.2 K. The ratio of 5.50 lies between the measured ratios of about 4.5 and 6.9 for two conventional bulk devices. Inversion starts when the central surface electron density reaches the substrate doping. [Wong et al., Fig. 4, STD](https://in4.iue.tuwien.ac.at/pdfs/sispad2023/SISPAD2023_P-14.pdf) · [Thomas, Fig. 5.19, (100)](https://warwick.ac.uk/fac/sci/physics/research/condensedmatt/silicon/papers/theses/stephen_thomas_phd_thesis.pdf)
 - At 300 K, the hole mobility is within 6% of the measured (100) curve over the plotted 0.10–0.95 MV/cm range, using the hole sheet-charge coefficient 1/3. [Takagi et al., Fig. 2](https://doi.org/10.1109/16.337449)
-- A uniform trap band gives 85.46 mV/decade at 300 K against 83.63 from the depletion-plus-trap capacitance formula. At 4.2 K a 3.5 meV exponential edge band produces a local 9.13 mV/decade. A separate 1 µeV edge-band test gives 36.7, 37.1 and 38.6 mV/decade over 0.340–0.345 V at 4.2, 1 and 0.1 K. Deep-subthreshold slopes depend on the sampled gate interval.
+- A uniform trap band gives 85.46 mV/decade at 300 K against 83.63 from the depletion-plus-trap capacitance formula. At 4.2 K a 3.5 meV exponential edge band produces a local 9.13 mV/decade. A separate 1 µeV edge-band test with constant mobility gives 41.9, 41.3 and 40.5 mV/decade over 0.340–0.345 V at 4.2, 1 and 0.1 K. Deep-subthreshold slopes depend on the sampled gate interval.
 - A classical 30 nm oxide capacitor reaches 98.77% of oxide capacitance in accumulation and 98.92% in inversion at 300 K. The depletion value agrees with the series formula within 0.03%. A four-contact biased transistor passes the row-sum and independent charge-difference checks.
 - At a sheet density of 1e10 cm⁻², confinement shifts the gate voltage by 80.1 mV at 300 K and 106.3 mV at 4.2 K. Triangular-well estimates are 91.4 and 101.8 mV. Charge peaks at 1.27 nm at both temperatures, compared with 1.36 and 1.29 nm. Quantized transistor transport reaches inversion at 300, 77, 4.2, 1 and 0.1 K.
 - In a 7 nm depleted film on 25 nm of buried oxide, the computed back-gate factors are −0.09146 at 300 K and −0.09130 at 4.2 K. A 5 nm film gives a 16.30 meV ground-state shift against the square-well estimate of 16.42 meV.
@@ -1595,7 +1572,7 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 - Both channel polarities reproduce hand-interpolated constant-current and maximum-gm thresholds, gm/Id, swing and DIBL. The temperature-sweep test compares extracted values with independent runs at both drain biases.
 - Low-frequency electrode charge response reproduces the static capacitance matrix within 1%. A finite trap time of 100 µs produces dispersion around 1.59 kHz. A 10 mV gate step transfers 5.705 and 6.432 nC/cm² at 300 K and 4.2 K respectively, in agreement with the static gate-charge differences. The cold test includes minority densities below 10⁻³⁰⁰ cm⁻³.
 - A silicon/oxide stack carrying a prescribed heat flux reproduces the analytical interface temperature jump to relative error below 1e-9.
-- The lattice heat balance passes at bath temperatures of 1, 4.2 and 300 K. In an 11 nm SOI film on 145 nm of buried oxide with source, drain and back held at 4.2 K, the calculated mean channel rise is 38.4 K at 0.100 mW/µm and 83.4 K at 0.501 mW/µm. The corresponding experimental rises are about 44 and 169 K. For the 10 µm-wide device, assigning each 45 nm-long source/drain contact 35,556 K/W, the back 488 K/W, and each internal Si/oxide interface 2e-4 K cm²/W gives rises of 41.1, 116.4 and 215.6 K at 0.1, 0.5 and 1 mW/µm. The measurements are 44, 169 and 255 K. The middle point misses the 25% target. The source/drain value uses an independently published UTBB contact resistivity. Its extrapolation to 4.2 K and the contact footprint are process assumptions. [Costa et al.](https://doi.org/10.29292/jics.v15i2.194) · [Triantopoulos et al., Fig. 5(a)](https://doi.org/10.1109/TED.2019.2919924)
+- The lattice heat balance passes at bath temperatures of 1, 4.2 and 300 K. In an 11 nm SOI film on 145 nm of buried oxide with source, drain and back held at 4.2 K, the calculated mean channel rise is 38.7 K at 0.100 mW/µm and 83.6 K at 0.500 mW/µm. The corresponding experimental rises are about 44 and 169 K. For the 10 µm-wide device, assigning each 45 nm-long source/drain contact 35,556 K/W, the back 488 K/W, and each internal Si/oxide interface 2e-4 K cm²/W gives rises of 41.3, 116.7 and 215.6 K at 0.1, 0.5 and 1 mW/µm. The measurements are 44, 169 and 255 K. The middle point misses the 25% target. The source/drain value uses an independently published UTBB contact resistivity. Its extrapolation to 4.2 K and the contact footprint are process assumptions. [Costa et al.](https://doi.org/10.29292/jics.v15i2.194) · [Triantopoulos et al., Fig. 5(a)](https://doi.org/10.1109/TED.2019.2919924)
 
 ## What it does not do yet
 
@@ -1620,7 +1597,7 @@ The measured-length joint pocket fit improves the 180 nm holdout, but its 130 nm
 
 The compact card represents a single drawn length. SG13 extraction includes two body biases, while the default 250 nm cards use zero body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. SG13G2 corners, narrow-device cold width dependence, cold mismatch coefficients, junction dynamics and process-specific flicker noise require additional measurements. The SG13 wrapper models integrated layout charge and gate leakage empirically. The Verilog-A source accompanies the cards. Its compiled OSDI parity check awaits an OpenVAF build.
 
-The scan clock gate exceeds the 10% individual-cell power target at eight of ten libraries, reaching +11.40% at fast 4.2 K. OpenSTA uses per-pin activity and duty, and the event-by-event transistor comparison gives the remaining difference after allowing for correlations. [Counter energy measurements](#counter-power-from-measured-switching-activity)
+The scan clock gate exceeds the 10% individual-cell power target at seven of ten libraries, reaching +11.45% at fast 4.2 K. OpenSTA uses per-pin activity and duty, and the event-by-event transistor comparison gives the remaining difference after allowing for correlations. [Counter energy measurements](#counter-power-from-measured-switching-activity)
 
 Design timing assumes ideal clocks and zero wire parasitics. The six cold libraries cover the critical-path loads and slews on the accumulator and PicoRV32. Other loads and drive patterns require a fresh check of the table bounds. [PicoRV32 measurements](#a-design-through-synthesis-and-timing)
 

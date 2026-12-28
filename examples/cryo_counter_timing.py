@@ -69,7 +69,9 @@ def activity_vcd(path, result, start, end, vdd):
 
 def transistor(pdk, models, osdi, kelvin, period, *, vdd=VDD, vcd=None):
     body,n=netlist(pdk,models=models,period=period,clock_ramp=RAMP,load=LOAD,vdd=vdd)
-    circuit=Circuit(f".temp {kelvin-273.15:.12g}\n"+body,osdi=osdi)
+    # At a few kelvin the transistors switch so steeply that the operating
+    # point can take more than the default 100 iterations.
+    circuit=Circuit(f".temp {kelvin-273.15:.12g}\n.options itl1=1000\n"+body,osdi=osdi)
     result=circuit.tran(min(period/100,5e-12),(n+1)*period)
     outputs=[result[f"v(q{k})"] for k in range(4)]
     # Sample just before the next rising clock ramp. All 18 increments,

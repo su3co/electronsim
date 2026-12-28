@@ -4,7 +4,7 @@ These electronsim cards come from 2-D device grids calibrated to the 27 °C meas
 
 The supplied kit tree contains no upstream Git revision. The SHA-256 of its 704 LV measurement files is `df39c9faad537ffdc9f479ce816c85399f1c11574c11e4b4a903caa705418711`. In sorted order for `libs.doc/meas/MOS/SG13_?mosXm1Y3/*.mdm`, hash the kit-relative POSIX path in UTF-8, a zero byte, and the original file bytes.
 
-At 300 K the short pMOS grid uses a 30 nm Gaussian channel implant refined at zero and 1.2 V reverse body bias. Its inversion-polarity transfer errors are 13.35% in strong inversion and 0.209 decade in weak inversion. The corresponding typical PSP errors are 13.39% and 0.158 decade. The 15 nm implant trial gave larger errors.
+At 300 K the short pMOS grid uses a 30 nm Gaussian channel implant refined at zero and 1.2 V reverse body bias. Its inversion-polarity transfer errors are 13.21% in strong inversion and 0.200 decade in weak inversion. The corresponding typical PSP errors are 13.39% and 0.158 decade. A 15 nm implant gave 14.48% and 0.198 decade.
 
 The card fit uses simulated transfer and output currents and quasi-static gate capacitance at 300, 77 and 4.2 K. The two cold temperatures extrapolate below the kit's lowest measured temperature of 233 K. Reported warm fit errors and the external cryogenic comparison determine how these cards can be used. [Calibration, validation and limits](../../../docs/guide/device-simulation.md#re-centring-the-sg13g2-low-voltage-mosfets)
 

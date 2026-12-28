@@ -17,6 +17,10 @@ curve and its switching into a second inverter.
 
 ![An inverter: transfer curve and switching](../img/inverter.svg)
 
+## Silicon mobility
+
+`silicon_mobility.py` compares the device solver's low-field mobility with measured silicon: bulk resistivity against doping at 300 K and against temperature from 74 to 500 K, metallic phosphorus at 1.5 K, and electrons in an inversion layer at 300 K. [Model and errors](device-simulation.md#low-field-mobility)
+
 ## Cryogenic CMOS circuits
 
 `cryo_inverter.py` uses extracted bulk cards in a 0.8 V inverter, five-stage ring oscillator, current mirror and differential pair at 300, 77, 4.2 and 1 K. The example returns the inverter transfer curve and reports switching point, gain, static currents, ring frequency, energy per transition and input-referred noise. [Results and geometry](device-simulation.md#circuits-with-an-extracted-card)
