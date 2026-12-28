@@ -215,7 +215,6 @@ class Cell:
         self.experiments = {}
         self.static_points = {}
         self.windows = {}
-        self.condition_loaded_output = self.clock_gate
         self.dest = []
         self.errors = []
         self.records = []
@@ -366,7 +365,9 @@ class Cell:
         else:
             external_load=load
         scale=self.window(slew,load)
-        wave,start=self.prepare(s,q,3*scale if self.condition_loaded_output else 0.)
+        # The output must have settled under its load when the measured edge
+        # comes. A latch or a flip-flop has just been set to its state.
+        wave,start=self.prepare(s,q,3*scale)
         ramp=self.c.ramp(slew,direction)
         center=start+ramp
         wave.edge(src,after[src],center,ramp,fraction=self.c.levels[direction][0]/self.c.vdd)
@@ -834,9 +835,6 @@ def extend_timing_axes(measured, cell_file, model_include, *, osdi=(), threads=1
             if cell.label not in plans:
                 plans[cell.label]=Cell(cell,cfg,ports[cell.label.lower()],model_include,cell_file,celsius)
             plan=plans[cell.label]
-            # A heavily loaded latch must reach its rail before a fast input
-            # edge or its first output threshold may already be behind it.
-            plan.condition_loaded_output = bool(plan.seq)
             src=arc.attr("related_pin",pin.label)
             kind=arc.attr("timing_type","combinational")
             edge="rise" if "rise" in tab.name else "fall"
