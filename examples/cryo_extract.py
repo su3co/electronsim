@@ -2,6 +2,8 @@
 
 Run as python examples/cryo_extract.py OUTPUT_DIR. The three files are JSON
 cards accepted by electronsim.device.evaluate_ekv. Overwrites those cards.
+With --check, OUTPUT_DIR holds the cards: each is compared with its device on
+bias curves that the fit did not use.
 """
 import argparse
 import json
@@ -64,12 +66,36 @@ def errors(curves, fit):
               f"{rms(gm):8.2%}   {max(np.abs(gm)):8.2%}   {rms(cv):8.2%}")
 
 
+def check(kind, card):
+    """Relative errors above 1e-7 A/um on curves between the fitted ones."""
+    run = device.soi if kind == "soi" else device.mosfet
+    geometry = {} if kind == "soi" else {"polarity": kind}
+    sign = -1 if kind == "p" else 1
+    for t in (300., 77., 4.2):
+        sweeps = [device.sweep("gate", sign*np.linspace(.3, 1.2, 37), drain=sign*vd) for vd in (.2, .8)]
+        sweeps += [device.sweep("drain", sign*np.linspace(.01, .8, 17), gate=sign*vg) for vg in (.4, .5, .7, 1.)]
+        curves = [run(t, sweep, **geometry).extraction_curve() for sweep in sweeps]
+        volts, current = np.vstack([c["volts"] for c in curves]), np.concatenate([c["id"] for c in curves])
+        strong = np.abs(current) > 1e-7
+        volts, current = volts[strong], current[strong]
+        error = np.array([p["id"] for p in device.evaluate_ekv(card, t, volts)])/current-1
+        worst, near = np.argmax(np.abs(error)), np.abs(current) < 1e-5
+        rms = lambda e: np.sqrt(np.mean(e**2))
+        print(f"{t:5.1f} K   {rms(error[near]):8.2%}   {rms(error[~near]):8.2%}   {error[worst]:+8.2%} at "
+              f"{abs(volts[worst, 1]):.3f} V gate and {abs(volts[worst, 0]):.2f} V drain", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_dir", type=Path)
+    parser.add_argument("--check", action="store_true", help="compare the cards in OUTPUT_DIR with curves that were not fitted")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for kind, filename in [("n", "bulk-n.json"), ("p", "bulk-p.json"), ("soi", "soi-n.json")]:
+        if args.check:
+            print(filename, "   RMS from 0.1 to 10 uA/um   RMS above   largest")
+            check(kind, json.loads((args.output_dir/filename).read_text()))
+            continue
         curves = curves_for(kind)
         fit = device.extract_ekv(curves, length_um=0.25, fit_gm_over_id=True, initial={"polarity": "p" if kind == "p" else "n"})
         if not fit["converged"]:
