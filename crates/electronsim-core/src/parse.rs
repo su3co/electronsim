@@ -2996,7 +2996,8 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                         None => Ok(d),
                     }
                 };
-                let (w, l) = (geom("w", 1e-4, 1)?, geom("l", 1e-4, 1)?);
+                // (a size on the card stands for the one missing on the line, in metres whatever the scale, as in ngspice)
+                let (w, l) = (geom("w", p.get("w").copied().unwrap_or(1e-4), 1)?, geom("l", p.get("l").copied().unwrap_or(1e-4), 1)?);
                 let mut model = MosModel::from_params(&p, m.kind == "nmos");
                 // squares of the sheet resistance in series with drain and source
                 if let Some(rsh) = p.get("rsh") {
@@ -3572,6 +3573,30 @@ fn with_given_parameters(mut toks: Vec<String>, name: &str, ctx: &mut Ctx) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The length and the width of a MOSFET card stand for those missing on the line, whatever `scale` is
+    /// (currents of ngspice 45.2 for the same netlist).
+    #[test]
+    fn a_mosfet_takes_its_size_from_the_card() {
+        for (level, options, want) in [(1, "", [2.1e-4, 1.05e-4, 4.2e-4, 1e-5]), (1, ".options scale=0.5", [2.1e-4, 1.05e-4, 4.2e-4, 1e-5]), (3, "", [2.05231e-4, 9.55816e-5, 4.10463e-4, 8.54097e-6])] {
+            let k = if options.is_empty() { 1.0 } else { 2.0 };
+            let (tables, warnings) = crate::run::simulate(
+                &format!(
+                    "t\n{options}\nVg g 0 1\nV1 d1 0 1\nV2 d2 0 1\nV3 d3 0 1\nV4 d4 0 1\nM1 d1 g 0 0 nm\nM2 d2 g 0 0 nm l={}u\nM3 d3 g 0 0 nm w={}u\nM4 d4 g 0 0 nn\n.model nm nmos(level={level} l=2u w=42u kp=20u vto=0 nsub=1e15 tox=1e-7)\n.model nn nmos(level={level} kp=20u vto=0 nsub=1e15 tox=1e-7)",
+                    4.0 * k,
+                    84.0 * k
+                ),
+                &[crate::run::Request::Op],
+                &ParseOptions::default(),
+            )
+            .unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            for (n, want) in want.iter().enumerate() {
+                let i = -tables[0].signal(&format!("i(v{})", n + 1)).unwrap()[0];
+                assert!((i / want - 1.0).abs() < 1e-5, "level {level} {options}: transistor {}: {i} A, not {want} A", n + 1);
+            }
+        }
+    }
 
     #[test]
     fn reads_elements_sources_and_analyses() {

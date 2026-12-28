@@ -201,6 +201,7 @@ at every bias).
 | `gamma` | body-effect parameter (V^0.5) | 0, or from `nsub` |
 | `phi` | surface potential (V) | 0.6, or from `nsub` |
 | `nlev`, `gdsnoi` | channel thermal and flicker noise selector (0 to 3), and a factor on the thermal noise of selector 3 | see below, 1 |
+| `l`, `w` | length and width of a transistor whose line does not give them (m; `.options scale` does not apply) | 1e-4, 1e-4 |
 | `lambda` | channel-length modulation (1/V) | 0 |
 | `capmod` | 0 for Meyer capacitances, 1 for conserved terminal charges | 0 |
 | `tox` | oxide thickness (m); enables the gate capacitances | none |

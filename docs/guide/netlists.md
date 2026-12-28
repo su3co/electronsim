@@ -401,6 +401,10 @@ first card whose ranges hold its length and width (min <= value < max). A
 card of a level that is not built in is refused with a message that names
 the level, before anything is said about its other parameters.
 
+`l` and `w` on the card of a MOSFET (levels 1 to 3) are the length and the
+width of a transistor whose line does not give them; without either they are
+100 µm. `.options scale` applies to the sizes on the element line only.
+
 A name is defined once. Two elements of one name are an error (the name
 of an element is its identity in the results). Of two `.model` cards or two
 `.subckt` definitions of one name in the same place, the first is used, as

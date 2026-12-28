@@ -696,7 +696,7 @@ pub fn silicon_gap(t: f64) -> f64 {
     1.16 - 7.02e-4 * t * t / (t + 1108.0)
 }
 
-pub const MOS_KEYS: &[&str] = &["level", "vto", "vt0", "kp", "gamma", "phi", "lambda", "rd", "rs", "cbd", "cbs", "is", "pb", "cgso", "cgdo", "cgbo", "cj", "mj", "cjsw", "mjsw", "js", "tox", "ld", "fc", "kf", "af", "tnom", "u0", "uo", "nsub", "tpg", "nss", "rsh", "capmod", "nlev", "gdsnoi"];
+pub const MOS_KEYS: &[&str] = &["level", "vto", "vt0", "kp", "gamma", "phi", "lambda", "rd", "rs", "cbd", "cbs", "is", "pb", "cgso", "cgdo", "cgbo", "cj", "mj", "cjsw", "mjsw", "js", "tox", "ld", "fc", "kf", "af", "tnom", "u0", "uo", "nsub", "tpg", "nss", "rsh", "capmod", "nlev", "gdsnoi", "l", "w"];
 /// Parameters of the other levels: a level-1 card that sets them is told
 /// that they do nothing.
 pub const MOS_UNMODELLED: &[&str] = &["xj", "delta", "nfs", "vmax", "neff", "ucrit", "uexp", "utra", "theta", "eta", "kappa", "xd"];
