@@ -444,11 +444,17 @@ pub(crate) enum Rule {
 }
 
 impl LocalError {
+    /// With no point yet. `peak`: the largest amounts so far.
+    pub(crate) fn new(peak: Vec<f64>) -> LocalError {
+        let n = peak.len();
+        let point = || Point { held: vec![Held::default(); n], mean: vec![0.0; n], step: 0.0 };
+        LocalError { peak, now: point(), past: [point(), point()], known: 0, known_closed: 0, rings: false }
+    }
+
     /// From the point the engine has accepted last. `known`: its currents
     /// are those of the circuit there.
     pub(crate) fn from(e: &Engine, known: bool) -> LocalError {
-        let point = || Point { held: vec![Held::default(); e.n], mean: vec![0.0; e.n], step: 0.0 };
-        let mut error = LocalError { peak: vec![0.0; e.n], now: point(), past: [point(), point()], known: 0, known_closed: 0, rings: false };
+        let mut error = LocalError::new(vec![0.0; e.n]);
         e.held(false, &mut error.past[0].held);
         if known {
             error.corner();
@@ -503,6 +509,30 @@ impl LocalError {
         }
         let (one, two) = (0.9 / first.sqrt(), 0.9 / second.cbrt());
         (self.known > 0).then_some(if one < two { (one, rule == Rule::Euler) } else { (two, true) })
+    }
+
+    /// The point `x` that lies `step` behind the one before it, or is the
+    /// first, joins the past. The engine has loaded it with the charges held
+    /// (`a0` of zero): what the rest of the circuit then leaves in an
+    /// equation is the current of its charges.
+    pub(crate) fn join(&mut self, e: &Engine, x: &[f64], step: Option<f64>) {
+        let left = e.remainder(x);
+        e.held(true, &mut self.now.held);
+        for &i in e.holding() {
+            let now = &mut self.now.held[i];
+            now.current = left[i];
+            self.now.mean[i] = step.map_or(0.0, |h| (now.charge - self.past[0].held[i].charge) / h);
+        }
+        self.now.step = step.unwrap_or(0.0);
+        self.accept();
+        if step.is_none() {
+            self.corner();
+        }
+    }
+
+    /// The largest amount of each charge and flux so far.
+    pub(crate) fn peak(&self) -> &[f64] {
+        &self.peak
     }
 
     /// The step just judged is accepted.

@@ -1243,6 +1243,16 @@ impl Engine {
         }
     }
 
+    /// What the last load leaves of its equations at `x`: the right-hand
+    /// side less the matrix times `x`.
+    pub(crate) fn remainder(&self, x: &[f64]) -> Vec<f64> {
+        let mut left = self.rhs.clone();
+        for (&(r, c), g) in self.solver.pattern.entries.iter().zip(&self.solver.values) {
+            left[r as usize] -= g * x[c as usize];
+        }
+        left
+    }
+
     /// The equations that hold a charge or a flux.
     pub(crate) fn holding(&self) -> &[usize] {
         &self.storage.held

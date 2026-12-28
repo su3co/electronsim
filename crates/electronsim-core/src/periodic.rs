@@ -9,7 +9,7 @@
 //! the two-step backward differentiation formula, which needs the charge at
 //! two points, also at the seam of the period.
 
-use crate::analysis::TranResult;
+use crate::analysis::{LocalError, Rule, TranResult};
 use crate::circuit::{Kind, Waveform};
 use crate::engine::{Engine, Load};
 use crate::sparse::StepFactor;
@@ -245,18 +245,11 @@ struct Start {
     /// two-step formula takes its first step with. Without it the period
     /// starts with a short backward-Euler step.
     prior: Option<Vec<f64>>,
-    /// The point before that one and the interval between the two, for the
-    /// error estimate of the first step.
-    behind: Option<(Vec<f64>,f64)>,
     /// What the switches with hysteresis remember.
     memory: Vec<bool>,
-    /// The largest magnitude each unknown has had.
-    peak: Vec<f64>,
+    /// The largest amount each charge and flux has had (zero: not known).
+    held: Vec<f64>,
 }
-
-/// The integration formula of one step of the period sweep.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Rule { Euler, Trap, Gear }
 
 /// One accepted step of the period sweep, with what its linearisation
 /// needs: A dx = alpha C1 dx1 - beta C2 dx2, and - G1 dx1 for the
@@ -318,6 +311,8 @@ struct Period {
     start_charge: [Vec<f64>;2],
     // Largest magnitude of each unknown over the period.
     peak: Vec<f64>,
+    // Largest amount of each charge and flux, over this period and those before it.
+    held: Vec<f64>,
     // What the switches with hysteresis remembered before the period and
     // what they remember after it.
     memory: [Vec<bool>;2],
@@ -368,9 +363,8 @@ impl Period {
         Start {
             state: self.wave[ns].clone(),
             prior: two_step.then(|| self.wave[ns-1].clone()),
-            behind: Some((self.wave[ns-2].clone(),self.phase[ns-1]-self.phase[ns-2])),
             memory: self.memory[1].clone(),
-            peak: self.peak.clone(),
+            held: self.held.clone(),
         }
     }
 
@@ -580,28 +574,30 @@ impl Engine {
         let mut ac = self.complex_solver_for_batch();
         let mut start_charge = [vec![],vec![]];
         let mut xprev: Option<(Vec<f64>,f64)> = None;
-        let mut older: Option<(Vec<f64>,f64)> = None;
+        let mut error = LocalError::new(from.held.clone());
+        // (the point `x` before the first step, `step` after the one before it)
+        let start_at = |e: &mut Engine, error: &mut LocalError, x: &[f64], time: f64, step: Option<f64>| -> Result<()> {
+            e.load_at_bias(x,&Load { time, tran_op: true, ..Load::dc(gmin) })?;
+            e.load(x,&Load { dc: false, time, ..Load::dc(gmin) });
+            error.join(e,x,step);
+            e.accept(x);
+            Ok(())
+        };
         if let Some(prior) = &from.prior {
-            self.load_at_bias(prior,&Load { time: base-setup.seam()*period, tran_op: true, ..Load::dc(gmin) })?;
-            self.accept(prior);
+            start_at(self,&mut error,prior,base-setup.seam()*period,None)?;
             self.load_ac(prior,1.0,&mut ac);
             start_charge[0] = ac.values.iter().map(|z| z.im).collect();
             xprev = Some((prior.clone(),seconds(setup.seam())));
-            older = from.behind.as_ref().map(|(x,width)| (x.clone(),seconds(*width)));
         }
         // A switch with hysteresis starts the period in the state the period before left it in.
         self.set_switch_memory(&from.memory);
-        self.load_at_bias(&from.state,&Load { time: base, tran_op: true, ..Load::dc(gmin) })?;
-        self.accept(&from.state);
+        start_at(self,&mut error,&from.state,base,xprev.as_ref().map(|(_,seam)| *seam))?;
         self.take_breakpoints();
         self.load_ac(&from.state,1.0,&mut ac);
         start_charge[1] = ac.values.iter().map(|z| z.im).collect();
         let check_time = self.ckt.devices.iter().any(|d| matches!(&d.kind,Kind::Behav {prog,..} if prog.uses_time()));
         let mut x = from.state.clone();
-        let mut run = Period { phase: vec![0.0], wave: vec![x.clone()], legs: vec![], history: false, start_charge, peak: x.iter().map(|v| v.abs()).collect(), memory: [from.memory.clone(),vec![]] };
-        // the largest magnitude each voltage has had (over the last period, and so far in this one)
-        let mut vmax: Vec<f64> = (0..n).map(|i| if self.is_voltage[i] { x[i].abs().max(from.peak[i]) } else { 0.0 }).collect();
-        let mut vglob = vmax.iter().copied().fold(0.0f64,f64::max);
+        let mut run = Period { phase: vec![0.0], wave: vec![x.clone()], legs: vec![], history: false, start_charge, peak: x.iter().map(|v| v.abs()).collect(), held: vec![], memory: [from.memory.clone(),vec![]] };
         let mut marks = setup.marks.clone();
         let mut next_mark = 0usize;
         let mut plan = plan;
@@ -622,7 +618,7 @@ impl Engine {
             while next_mark < marks.len() && marks[next_mark].0 <= t*(1.0+1e-12)+1e-300 { next_mark += 1; }
             if std::mem::take(&mut afresh) {
                 xprev = None;
-                older = None;
+                if self.jumps.1 { error.forget(); } else { error.corner(); }
                 trap = false;
                 h = if t == 0.0 { hmax/START as f64 } else {
                     let gap = marks[next_mark..].iter().find(|m| m.1).map_or(1.0,|m| m.0)-t;
@@ -638,13 +634,13 @@ impl Engine {
             let after_crossing = run.legs.last().is_some_and(Leg::moves);
             let (mut width,mut tn,rule,corner,crosses,follows) = if let Some(p) = plan {
                 let leg = &p.legs[done];
-                if leg.fresh { (xprev,older) = (None,None); }
+                if leg.fresh && xprev.take().is_some() { error.corner(); }
                 let planned = p.phase[done+1]+if leg.moves() { drift } else { 0.0 };
                 (planned-t,planned,leg.rule,leg.corner,leg.crossing.is_some(),leg.follows)
             } else {
                 h = h.min(hmax);
                 let (target,corner) = marks.get(next_mark).copied().unwrap_or((1.0,false));
-                let rule = if xprev.is_none() || use_trap && !trap { Rule::Euler } else if use_trap { Rule::Trap } else { Rule::Gear };
+                let rule = if xprev.is_none() || use_trap && !trap { Rule::Euler } else if use_trap && !error.rings { Rule::Trap } else { Rule::Gear };
                 // Equal steps to the next time to step onto: one step where
                 // the step control, which takes a step again only when it
                 // should have been markedly shorter, can be expected to
@@ -675,33 +671,12 @@ impl Engine {
                 continue;
             }
             // The local error of the step, by the measure of the transient analysis.
-            let third = rule != Rule::Euler && older.is_some();
-            let floor = 0.01*vglob;
-            let mut err = 0.0f64;
-            if third {
-                let ((x1,h1),(x2,h2)) = (xprev.as_ref().unwrap(),older.as_ref().unwrap());
-                let scale = if rule == Rule::Gear { dt*(dt+h1)/ld.a0 } else { dt*dt*dt/2.0 }/(dt+h1+h2);
-                for i in 0..n {
-                    if self.is_voltage[i] {
-                        let (d1a,d1b,d1c) = ((xn[i]-x[i])/dt,(x[i]-x1[i])/h1,(x1[i]-x2[i])/h2);
-                        let (d2a,d2b) = ((d1a-d1b)/(dt+h1),(d1b-d1c)/(h1+h2));
-                        let tol = o.reltol*xn[i].abs().max(vmax[i]).max(floor)+o.vntol;
-                        err = err.max(scale*(d2a-d2b).abs()/tol);
-                    }
-                }
-            } else if let Some(xp) = &xp {
-                for i in 0..n {
-                    if self.is_voltage[i] {
-                        let tol = o.reltol*xn[i].abs().max(xp[i].abs()).max(vmax[i]).max(floor)+o.vntol;
-                        err = err.max((xn[i]-xp[i]).abs()/tol);
-                    }
-                }
-            }
-            let ratio = err/o.trtol;
-            let fit = if ratio > 0.0 { 0.9/if third { ratio.cbrt() } else { ratio.sqrt() } } else { 2.0 };
-            if fit < if third { 0.6 } else { 0.45 } && width > 32.0*hmin {
+            let (fit,own) = error.fit(self,&ld,dt,rule).unwrap_or((2.0,true));
+            // (the steps of a plan were chosen on an orbit beside this one: they stand up to twice that error)
+            let least = if own && rule != Rule::Euler { 0.6 } else { 0.45 }*if plan.is_some() { 0.8 } else { 1.0 };
+            if fit < least && width > 32.0*hmin {
                 plan = None;
-                if edge { afresh = true; } else { h = width*fit.clamp(0.2,0.7); }
+                if edge && !fresh { afresh = true; } else { h = width*fit.clamp(0.2,0.7); }
                 continue;
             }
             // Where the step ends on the crossing of a switch, its end is moved to
@@ -731,13 +706,13 @@ impl Engine {
                     if self.newton(&mut moved,shifted,o.itl4.max(30)).is_err() { break; }
                     (xn,ld,dt,tn,time,width) = (moved,shifted,to.0,to.1,base+to.1*period,width+shift/period);
                 }
+                error.fit(self,&ld,dt,rule);
             }
             let mut period_rhs = vec![];
             if setup.autonomous {
                 // minus the static residual: the charge derivative of the step, which scales with 1/period
                 self.load(&xn,&Load { a0: 0.0, a2: 0.0, trap: false, ..ld });
-                let mut now = self.rhs.clone();
-                for (&(r,c),g) in self.solver.pattern.entries.iter().zip(&self.solver.values) { now[r as usize] -= g*xn[c as usize]; }
+                let now = self.remainder(&xn);
                 period_rhs.clone_from(&now);
                 if rule == Rule::Trap { for (a,b) in period_rhs.iter_mut().zip(&last_static) { *a += b; } }
                 last_static = now;
@@ -748,6 +723,7 @@ impl Engine {
             self.load(&xn,&ld);
             if check_time { self.check_formula_period(period)?; }
             self.accept(&xn);
+            error.accept();
             if !self.jumps.1 { crossing = None; }
             if crosses && crossing.is_none() { plan = None; }
             let key = ld.a0.to_bits();
@@ -768,15 +744,10 @@ impl Engine {
             if let Some(p) = plan { drift = tn-p.phase[done+1]; }
             for i in 0..n {
                 run.peak[i] = run.peak[i].max(xn[i].abs());
-                if self.is_voltage[i] && xn[i].abs() > vmax[i] {
-                    vmax[i] = xn[i].abs();
-                    vglob = vglob.max(vmax[i]);
-                }
             }
             t = tn;
             run.phase.push(tn);
             run.wave.push(xn.clone());
-            older = xprev.take();
             xprev = Some((std::mem::replace(&mut x,xn),dt));
             h = width*fit.clamp(0.3,2.0);
             edge = corner;
@@ -796,6 +767,14 @@ impl Engine {
                 let f = (wanted-base)/period;
                 // (the plan has this crossing, and will find where it is now)
                 if crosses && plan.is_some_and(|p| (done+1..p.legs.len().min(done+5)).any(|i| p.legs[i].crossing.is_some() && (p.phase[i+1]+drift-f).abs() < width)) { continue; }
+                // The crossing was asked for a millionth of the way beyond the threshold. Where the switching instants
+                // were located before, one of their times is the same instant, and a step from one to the other would
+                // be too short for the conductances in it to count beside the capacitances.
+                if crosses {
+                    let sample = |m: f64| (m*steps as f64-(m*steps as f64).round()).abs() < 1e-8;
+                    marks.retain(|m| m.0 <= t || m.1 || sample(m.0) || (m.0-f).abs() > 3e-6*(f-t));
+                    next_mark = next_mark.min(marks.len());
+                }
                 let i = marks.partition_point(|m| m.0 < f);
                 let near = |m: Option<&(f64,bool)>| m.is_some_and(|m| (m.0-f).abs() <= 1e-9*hmax);
                 if f <= t+10.0*hmin || f >= 1.0 || near(marks.get(i)) || i > 0 && near(marks.get(i-1)) { continue; }
@@ -805,6 +784,7 @@ impl Engine {
             }
         }
         run.memory[1] = self.switch_memory();
+        run.held = error.peak().to_vec();
         Ok(run)
     }
 
@@ -905,13 +885,11 @@ impl Engine {
         let mut level = 0.0;
         // The orbit a transient ends on: its state at `time`, the one before it, and the largest values of its last period.
         let from_transient = |tr: &TranResult, time: f64, period: f64, seam: f64, memory: Vec<bool>| {
-            let first = tr.time.partition_point(|t| *t < time-period);
             Start {
                 state: interpolate(tr,time),
                 prior: two_step.then(|| interpolate(tr,time-seam*period)),
-                behind: None,
                 memory,
-                peak: (0..n).map(|i| tr.x[first..].iter().map(|x| x[i].abs()).fold(0.0,f64::max)).collect(),
+                held: vec![0.0; n],
             }
         };
         let mut at = if opts.oscillator {
@@ -934,7 +912,7 @@ impl Engine {
                 from_transient(&tr,setup.base,period,setup.seam(),self.switch_memory())
             } else {
                 let x = self.op_for(true)?.x;
-                Start { peak: x.iter().map(|v| v.abs()).collect(), prior: two_step.then(|| x.clone()), state: x, behind: None, memory: self.switch_memory() }
+                Start { prior: two_step.then(|| x.clone()), state: x, memory: self.switch_memory(), held: vec![0.0; n] }
             }
         };
         // Switch transitions are located on a first orbit and resolved on a second.
@@ -1013,7 +991,7 @@ impl Engine {
                     let accepted = loop {
                         let mut prior: Vec<_> = (0..m).map(|i| point[i]+damping*correction[i]).collect();
                         let state = prior.split_off(m-n);
-                        let trial = Start { state, prior: run.history.then_some(prior), behind: at.behind.clone(), memory: run.memory[1].clone(), peak: run.peak.clone() };
+                        let trial = Start { state, prior: run.history.then_some(prior), memory: run.memory[1].clone(), held: run.held.clone() };
                         let trial_period = if opts.oscillator { period*(damping*correction[m]).clamp(-0.5,0.5).exp() } else { period };
                         // A trial the sweep cannot integrate, or cannot start from, is a step too long.
                         if let Ok(next) = self.sweep(&setup,&trial,trial_period,Some(&run)) && (!run.history || setup.closes_history(&next)) {
@@ -1043,7 +1021,6 @@ impl Engine {
                             slow = damping == 1.0 && reduction > 0.5 && !natural;
                             stuck = 0;
                             at = trial;
-                            at.behind = run.end(&setup).behind;
                             period = trial_period;
                             run = next;
                             updated = true;
@@ -1113,7 +1090,7 @@ impl Engine {
                     if resolved.len() > setup.marks.len() {
                         setup.marks = resolved;
                         let mut next = run.end(&setup);
-                        (next.prior,next.behind) = (two_step.then(|| run.at(1.0-setup.seam())),None);
+                        next.prior = two_step.then(|| run.at(1.0-setup.seam()));
                         at = next;
                         run = self.free_sweep(&setup,&at,period).context("PSS, resolving the switch transitions")?;
                         (slow,updated,settled) = (false,false,true);
@@ -1193,7 +1170,7 @@ mod tests {
             state[e.unknown("v(a)").unwrap()] = 10.0;
             state[k] = 5.0;
             state[e.unknown("i(v1)").unwrap()] = -5e-4;
-            let start = Start { state, prior: None, behind: None, memory: vec![false], peak: vec![0.0;n] };
+            let start = Start { state, prior: None, memory: vec![false], held: vec![0.0;n] };
             let period = 8.5e-5;
             let run = e.sweep(&setup,&start,period,None).unwrap();
             assert_eq!(run.legs.iter().filter(|l| l.crossing.is_some()).count(),2);
@@ -1214,6 +1191,27 @@ mod tests {
                 // (the instants are found to some 1e-8 V, and the differences are of 1e-4 V)
                 assert!((differences/tangent-1.0).abs() < 1e-4,"{differences} {tangent}");
             }
+        }
+    }
+
+    #[test]
+    fn a_period_with_capacitors_between_open_switches() {
+        // C1 takes a charge from the supply through the output and gives it to the output, once in 1 us each. Between
+        // the two it hangs on the off conductances of the switches, and the voltage it has against ground moves by
+        // volts from step to step; no charge depends on it.
+        let mut e = Engine::new(parse("converter\nVin in 0 5\nVp1 p1 0 pulse(0 1 9n 2n 2n 478n 1u)\nVp2 p2 0 pulse(0 1 509n 2n 2n 478n 1u)\n\
+            S1 in a p1 0 sw\nS2 b out p1 0 sw\nS3 a out p2 0 sw\nS4 b 0 p2 0 sw\nC1 a b 10n\nCo out 0 1u\nRl out 0 250\n.model sw sw (ron=1 roff=1e12 vt=0.5 vh=0.1)\n").unwrap()).unwrap();
+        for method in [PssMethod::Gear,PssMethod::Trap] {
+            let r = e.pss(&PssOptions { steps: 200, method, ..Default::default() }).unwrap();
+            let [a,b,out] = ["v(a)","v(b)","v(out)"].map(|k| e.unknown(k).unwrap());
+            let (time,x) = match &r.resolved { Some((mesh,x)) => (mesh.time.as_slice(),x.as_slice()), None => (r.time.as_slice(),r.x.as_slice()) };
+            let mean = time.windows(2).zip(x.windows(2)).map(|(t,x)| (t[1]-t[0])*(x[0][out]+x[1][out])/2.0).sum::<f64>()/1e-6;
+            // the output is half the supply behind 1 / (4 f C1) = 25 ohm (the transfers are complete)
+            assert!((mean/(2.5*250.0/275.0)-1.0).abs() < 2e-3,"{method:?}: {mean} V");
+            // what the load takes in a period is what C1 brings, twice the charge it moves
+            let held: Vec<f64> = x.iter().map(|x| x[a]-x[b]).collect();
+            let swing = held.iter().copied().fold(f64::MIN,f64::max)-held.iter().copied().fold(f64::MAX,f64::min);
+            assert!((2.0*10e-9*swing/(mean/250.0*1e-6)-1.0).abs() < 1e-3,"{method:?}: {swing} V on C1");
         }
     }
 
