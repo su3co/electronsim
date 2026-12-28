@@ -431,6 +431,14 @@ const INSTANT: f64 = 1e-8;
 /// than this one, as after a corner, the charges show that one. So the
 /// larger counts up to [`APART`] times the smaller.
 ///
+/// At a corner of a source a current can jump, or settle within a small part
+/// of the first step: the voltage of an inductor in series with a current
+/// source that starts to rise. Backward Euler goes on with the new current
+/// and makes no error to speak of, but its estimate, half the change of the
+/// current times the step, never gets small beside the charge the step
+/// brings. A step taken again tells: a change that is the same in a shorter
+/// step is a jump, and does not count.
+///
 /// An error is judged relative to the largest charge that the capacitances
 /// of the node have held (a logic node that rests near 0 V between its
 /// swings would otherwise ask for steps that resolve microvolts), plus the
@@ -452,6 +460,13 @@ pub(crate) struct LocalError {
     /// How many of the two have a slope behind them that a voltage without a
     /// charge continues: none at a corner.
     known_free: usize,
+    /// The step behind a corner that was last tried, and the current of each
+    /// equation at its end.
+    tried: Option<(f64, Vec<f64>)>,
+    /// The equations whose current has jumped at the corner behind the step
+    /// last judged, and the voltages without a charge that jumped in the
+    /// step before.
+    jumped: [Vec<usize>; 2],
     /// The currents count beside the charges.
     currents: bool,
     /// In the step last judged some current rang about the right value.
@@ -489,7 +504,7 @@ impl LocalError {
     pub(crate) fn new(peak: Vec<[f64; 2]>) -> LocalError {
         let n = peak.len();
         let point = || Point { held: vec![Held::default(); n], mean: vec![0.0; n], step: 0.0, x: vec![0.0; n], slope: vec![0.0; n] };
-        LocalError { peak, now: point(), past: [point(), point()], known: 0, known_closed: 0, known_free: 0, currents: false, rings: false }
+        LocalError { peak, now: point(), past: [point(), point()], known: 0, known_closed: 0, known_free: 0, tried: None, jumped: Default::default(), currents: false, rings: false }
     }
 
     /// From the point `x` that the engine has accepted last. `known`: its
@@ -511,7 +526,7 @@ impl LocalError {
     /// backward Euler. `None`: nothing is known to judge it by.
     pub(crate) fn fit(&mut self, e: &Engine, x: &[f64], ld: &Load, h: f64, rule: Rule) -> Option<(f64, bool)> {
         let o = &e.ckt.options;
-        let LocalError { peak, now, past: [a, b], .. } = self;
+        let LocalError { peak, now, past: [a, b], tried, jumped, .. } = self;
         e.held(true, &mut now.held);
         now.x.copy_from_slice(x);
         now.step = h;
@@ -524,6 +539,7 @@ impl LocalError {
         let (per_step_before, per_two_before) = (1.0 / a.step, 1.0 / (a.step + b.step));
         let (mut first, mut second) = (0.0f64, 0.0f64);
         self.rings = false;
+        jumped.iter_mut().for_each(Vec::clear);
         for &i in e.holding() {
             let (new, old, older) = (&now.held[i], &a.held[i], &b.held[i]);
             now.mean[i] = (new.charge - old.charge) * per_step;
@@ -536,6 +552,15 @@ impl LocalError {
             let bend = (now.mean[i] - a.mean[i]) * per_two;
             let tolerance = o.trtol * (o.reltol * peak[i][0].max(new.amount) + new.least);
             if rule == Rule::Euler || known == 1 {
+                // A current that settles with the time constant tau changes by J h / (h + tau) in a step of backward
+                // Euler. From the changes in two such steps: it has jumped if tau is a tenth of the shorter or less.
+                if let (true, Some((before, tried))) = (a.step == 0.0, &*tried) {
+                    let (part, shorter) = ((new.current - old.current) / (tried[i] - old.current), h / before);
+                    if 10.0 * (1.0 - part).abs() < part - shorter {
+                        jumped[0].push(i);
+                        continue;
+                    }
+                }
                 let error = 0.5 * h * h * slope.abs().min(2.0 * bend.abs());
                 first = first.max(if error > 0.0 { error / tolerance } else { 0.0 });
                 continue;
@@ -559,12 +584,22 @@ impl LocalError {
             let tolerance = o.trtol * (o.reltol * peak[i][1].max(x[i].abs()) + o.vntol);
             let bend = now.slope[i] - a.slope[i];
             if self.known_free == 1 || rule == Rule::Euler {
-                // (the distance to the straight line through the two points before)
-                first = first.max(h * bend.abs() / tolerance);
+                // The distance to the straight line through the two points before. In the step before, behind a corner,
+                // the voltage may have jumped (with the slope of a source, or in no time): then it moves by less now.
+                let jump = self.known_free == 1 && now.slope[i].abs() < bend.abs();
+                if jump {
+                    jumped[1].push(i);
+                }
+                first = first.max(h * if jump { now.slope[i] } else { bend }.abs() / tolerance);
             } else {
                 let bend_before = (a.slope[i] - b.slope[i]) * per_two_before;
                 second = second.max(left * 6.0 * ((bend * per_two - bend_before) * per_three).abs() / tolerance);
             }
+        }
+        if a.step == 0.0 {
+            let (step, currents) = tried.get_or_insert_with(|| (h, vec![0.0; x.len()]));
+            *step = h;
+            currents.iter_mut().zip(&now.held).for_each(|(current, held)| *current = held.current);
         }
         let (one, two) = (0.9 / first.sqrt(), 0.9 / second.cbrt());
         (self.known > 0).then_some(if one < two { (one, rule == Rule::Euler) } else { (two, true) })
@@ -605,6 +640,14 @@ impl LocalError {
             *p = [p[0].max(held.amount), p[1].max(x.abs())];
         }
         let [a, b] = &mut self.past;
+        // (what follows continues the current and the slope behind the jump)
+        for i in self.jumped[0].drain(..) {
+            (a.held[i].current, a.mean[i]) = (self.now.held[i].current, self.now.held[i].current);
+        }
+        for i in self.jumped[1].drain(..) {
+            a.slope[i] = self.now.slope[i];
+        }
+        self.tried = None;
         std::mem::swap(a, b);
         std::mem::swap(&mut self.now, a);
         self.known = (self.known + 1).min(2);
@@ -3352,6 +3395,33 @@ Q1 c b e qn
         let r = e.tran(1e-3, 20e-3, 0.0, None, false).unwrap();
         let end = at(&r, e.unknown("v(a)").unwrap(), 1e-6);
         assert!((end - (-1f64).exp()).abs() < 2e-3, "{end} V at the end of the ramp");
+    }
+
+    #[test]
+    fn the_voltage_of_a_coil_jumps_with_the_slope_of_a_current_source() {
+        // Coils that carry the current of a source, 0 to 5 A and back in 1 ms each: the voltage across them is L dI/dt,
+        // 50 V, 0 and -50 V, from one instant to the next, and no time step makes that jump small. With coupled coils
+        // one after the other it is (L1 + L2 + 2 M) dI/dt. (ngspice 45.2: 160 points with `.tran 0.1m 12m` for the first.)
+        for (body, l) in [("L1 a 0 10m\n", 10e-3), ("R0 a b 1m\nL1 b 0 10m\n", 10e-3), ("L1 a c 4m\nR0 c b 1\nL2 b 0 1m\nK1 L1 L2 0.5\n", 7e-3)] {
+            for options in ["", ".options method=gear\n", ".options reltol=1e-6\n"] {
+                let mut e = engine(&format!("coil\nI1 0 a pulse(0 5 1m 1m 1m 5m 20m)\n{body}{options}"));
+                let r = e.tran(0.1e-3, 12e-3, 0.0, None, false).unwrap_or_else(|why| panic!("{body}{options}: {why}"));
+                assert!(r.time.len() < 200, "{body}{options}: {} points", r.time.len());
+                let a = e.unknown("v(a)").unwrap();
+                let series = if body.contains("R0 c b 1\n") { 1.0 } else if body.contains("R0") { 1e-3 } else { 0.0 };
+                for (t, x) in r.time.iter().zip(&r.x) {
+                    let (current, slope) = match *t {
+                        t if t <= 1e-3 * (1.0 + 1e-9) => (0.0, 0.0),
+                        t if t <= 2e-3 * (1.0 + 1e-9) => (5e3 * (t - 1e-3), 5e3),
+                        t if t <= 7e-3 * (1.0 + 1e-9) => (5.0, 0.0),
+                        t if t <= 8e-3 * (1.0 + 1e-9) => (5.0 - 5e3 * (t - 7e-3), -5e3),
+                        _ => (0.0, 0.0),
+                    };
+                    let exact = l * slope + series * current;
+                    assert!((x[a] - exact).abs() < 1e-6 * 50.0, "{body}{options}: {} V at {t} s, exact {exact} V", x[a]);
+                }
+            }
+        }
     }
 
     #[test]
