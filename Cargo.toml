@@ -16,7 +16,7 @@ exclude = ["kernels", "vendor/faer_gmres"]
 default-members = ["crates/electronsim-core", "crates/electronsim-cli"]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 license = "MIT"
 authors = ["SU3 Labs"]
