@@ -446,6 +446,14 @@ For each shipped card, the table gives the largest error across the 300, 77 and 
 | Bulk pMOS | 10.38% | 0.223 | 7.65% | 20.59% | 14.33% |
 | SOI nMOS | 8.21% | 0.345 | 7.34% | 21.86% | 9.52% |
 
+Between the fitted curves the cards are less accurate, mostly just above threshold when cold. `python examples/cryo_extract.py examples/data/cryo-ekv --check` compares each card with its device at drain voltages of 0.2 and 0.8 V and gate voltages of 0.4, 0.5, 0.7 and 1.0 V, none of them fitted. The first number is the RMS current error from 0.1 to 10 µA/µm, the second the RMS error above that.
+
+| Card | 300 K | 77 K | 4.2 K | Largest single error |
+|---|---:|---:|---:|---|
+| Bulk nMOS | 4.80% / 4.63% | 18.46% / 7.60% | 15.61% / 9.96% | −26% at 77 K, 0.325 V gate |
+| Bulk pMOS | 3.59% / 2.29% | 11.81% / 6.41% | 11.32% / 5.34% | +38% at 4.2 K, 0.325 V gate |
+| SOI nMOS | 3.05% / 5.85% | 17.68% / 6.44% | 8.04% / 7.86% | −19% at 77 K, 0.700 V gate |
+
 At |Vgs| = |Vds| = 0.8 V, independent centered 0.1 mV grid perturbations and compact drain derivatives agree within 18.2%. Across all qualifying saturation intervals, the 20% target fails at several gate and drain biases. The table gives relative RMS errors for those intervals.
 
 | 250 nm device | 300 K | 77 K | 4.2 K |
@@ -1551,7 +1559,7 @@ noise selections for all 60 committed transistor cards. All 40 operating points 
 The Rust device and core tests, Python tests and extraction example cover the following cases.
 
 - At 300 K the SG13 inverter and NAND2 delays agree with typical PSP within 11.8%. The counter is 17.4% faster, outside the 15% target. Static currents agree within a factor of 1.87. The short-device physical calibration misses the full-transfer current targets. The 77 K and 4.2 K cell comparisons are extrapolations.
-- Synthetic multi-temperature I–V and C–V recover all 20 compact parameters within 1%. The 250 nm cards were fitted for 10% RMS in strong inversion and 0.3 decade at every weak-current point down to 1e−15 A/µm. The nMOS card meets both. At 4.2 K the pMOS card reaches 10.4% and the SOI card 0.345 decade. All three cards meet the interval gm/Id target at 300 K. Individual cold intervals exceed 10%. Although the inverter gains meet the 20% gate, output conductance close to the saturation knee can still be five times too high (SOI card, 1.2 V gate, 4.2 K).
+- Synthetic multi-temperature I–V and C–V recover all 20 compact parameters within 1%. The 250 nm cards were fitted for 10% RMS in strong inversion and 0.3 decade at every weak-current point down to 1e−15 A/µm. On the fitted curves the nMOS card meets both. At 4.2 K the pMOS card reaches 10.4% and the SOI card 0.345 decade. All three cards meet the interval gm/Id target at 300 K. Individual cold intervals exceed 10%. Although the inverter gains meet the 20% gate, output conductance close to the saturation knee can still be five times too high (SOI card, 1.2 V gate, 4.2 K).
 - Four-terminal circuit DC sweeps agree with the evaluator to 1e−9 relative for both polarities. AC tests exercise all 16 charge derivatives, source/drain reversal interchanges charge and its derivatives, and integrated terminal currents recover the four charge changes. Channel noise gives 4kT gds at zero drain bias. The example circuits converge at 4.2 K and 1 K with default solver tolerances.
 - With the example exponential edge band and a 100 µs relaxation time, the 10 Hz edge-plus-oxide gate-voltage spectrum is 3.85e−10 V²/Hz at 300 K and 2.25e−13 V²/Hz at 4.2 K, both at 0.1 V above the constant-current threshold. The cold/warm ratio is 0.000584. Most of the edge states are filled at the cold bias. The measured bulk NMOS shows comparable levels at matched overdrive. Trap kinetics and densities in the example are illustrative. [Kiene et al., Figs. 7–8](https://arxiv.org/abs/2405.17685)
 - The 24 example sweeps took zero retried steps. The 0.1 K SOI sweep with a 3.5 meV tail went from 1,222 factorisations to 420. Median elapsed time over three pinned runs went from 13.61 s to 2.29 s.
