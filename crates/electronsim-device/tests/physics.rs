@@ -892,6 +892,33 @@ fn joule_heat_flows_through_the_lattice_and_the_contact_to_the_bath() {
 }
 
 #[test]
+fn a_resistor_keeps_the_bath_temperature_at_rest_and_its_heat_balance_under_bias() {
+    use electronsim_device::solve::thermal::ThermalControls;
+    // Between two ends at the bath temperature the middle is warmer by
+    // V^2 sigma/(8 kappa). Silicon conducts 1.48 W/(cm K) at 300 K.
+    let sigma = Q*400.*1e17;
+    for micrometres in [2.,15.,20.,30.] {
+        let length = micrometres*1e-4;
+        let bar = stack(vec![layer("silicon",length,1e17,0.)],"a","b").build().unwrap();
+        let contacts = [("a".into(),0.),("b".into(),0.)].into();
+        let controls = Controls {thermal:Some(ThermalControls {contacts,thin_film:false,interface_resistivity:0.}),..Default::default()};
+        let mut sim = Simulation::new(bar,Material::silicon(300.,&textbook()).unwrap(),controls).unwrap();
+        for v in [0.,1e-6,0.1,0.] {
+            sim.solve(&[v,0.]).unwrap_or_else(|e| panic!("{micrometres} um at {v} V: {e:#}"));
+            let heat = sim.heat.as_ref().unwrap();
+            let out:f64 = heat.heat_out.values().sum();
+            let warmest = heat.temperature.iter().flatten().fold(0.0f64,|a,&t|a.max(t))-300.;
+            println!("{micrometres} um at {v} V: {} iterations, {:.6e} W/cm2 in, {out:.6e} out, {warmest:.6e} K",heat.iterations,heat.joule_power);
+            if v==0. { assert!(warmest==0. && heat.joule_power<1e-20); } else {
+                assert!((heat.joule_power/(v*v*sigma/length)-1.).abs()<1e-3);
+                assert!((out/heat.joule_power-1.).abs()<=1e-4);
+            }
+            if v==0.1 { assert!((warmest/(v*v*sigma/(8.*1.48))-1.).abs()<0.02); }
+        }
+    }
+}
+
+#[test]
 fn the_heated_soi_channel_has_a_measured_scale_of_temperature_rise() {
     use electronsim_device::device::Soi;
     use electronsim_device::solve::thermal::ThermalControls;

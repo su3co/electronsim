@@ -223,7 +223,17 @@ impl Simulation {
         for iteration in 1..=sim.controls.max_iterations {
             let power = sim.power_density_boxes();
             let joule:f64 = power.iter().sum();
-            let (target,out) = grid.conduction(&sim,&rise,&power,settings.thin_film)?;
+            let (mut target,mut out) = grid.conduction(&sim,&rise,&power,settings.thin_film)?;
+            // A rise in the last digit of the bath temperature changes no
+            // material property, and `target` solves the heat equation. At
+            // zero bias the power is the rounding of the potentials, which
+            // differs from one electrical solution to the next.
+            let hidden = |rise:&[f64]| rise.iter().all(|r| r.abs()<=f64::EPSILON*sim.material.t);
+            if hidden(&rise) && hidden(&target) {
+                rise = target;
+                for (t,r) in temp.iter_mut().zip(&rise) { *t = sim.material.t + r; }
+                (target,out) = grid.conduction(&sim,&rise,&power,settings.thin_film)?;
+            }
             let error = target.iter().zip(&rise).map(|(a,b)| (a-b).abs()/(sim.material.t+b)).fold(0.,f64::max);
             let lost:f64 = out.values().sum();
             // Retain the rise separately even when adding it to the bath
