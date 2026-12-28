@@ -285,6 +285,7 @@ not UTF-8 are read as Latin-1.
 | `.temp celsius`, `.options key=value ...` (also `.option`, `.opt`, `.opts`) | temperature; `gmin reltol abstol vntol trtol itl1 itl2 itl4 gminsteps srcsteps tnom`, `solver`, and `scale` |
 | `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient (held in its operating point, or with `uic` its starting voltages); nodes held in a first pass of the operating point, to choose among several |
 | `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf`, `.sens`, `.pz`, `.sp` | [analyses](analyses.md) |
+| `.measure` (also `.meas`), `.four` | [numbers taken from the results](#measurements) |
 | `.print`, `.plot`, `.save`, `.probe` | accepted; every signal is kept |
 | `.end` | end of the netlist |
 
@@ -299,7 +300,7 @@ HSPICE and ngspice: with it `M1 ... w=10 l=1` is a transistor of 10 um by
 lengths of a model card (`ld`) are not scaled. An option that is not used
 gives a warning with its line.
 
-Lines that electronsim does not act on (`.measure`, `.four`, `.step`,
+Lines that electronsim does not act on (`.step`,
 `.control` blocks besides their `pre_osdi` lines) are skipped with a
 warning: `ckt.warnings` lists them, and after a run what the analyses had
 to say of their solutions ([operating point](analyses.md#operating-point)).
@@ -318,6 +319,77 @@ file of `+` lines continues the statement written before the `.include`,
 and a `.end` line in an included file (a model file that was written as a
 whole netlist) ends nothing. A `.lib` call for a section the file does not
 have is an error that lists the file's sections.
+
+## Measurements
+
+`.measure` takes numbers from the results of an analysis, `.four` the
+harmonics of a transient. They are evaluated after every analysis of their
+kind, whether the netlist's own line or a method of `Circuit` asked for it:
+
+```python
+ckt = es.Circuit("""
+V1 in 0 pulse(0 1 0.1m 1n 1n 1.5m 4m)
+R1 in out 1k
+C1 out 0 100n
+.measure tran trise TRIG v(out) VAL=0.1 RISE=1 TARG v(out) VAL=0.9 RISE=1
+.measure tran late WHEN v(out)=2
+""")
+res = ckt.tran(1e-6, 3e-3, tmax=1e-6)
+print(res.measures)       # {'trise': 0.0002197..., 'late': nan}
+print(ckt.warnings)       # line 6: the measurement late failed: v(out) does not cross 2
+```
+
+`res.measures` is a dictionary, name to value, and `res.four` one of the
+signals of `.four` to a `Fourier` object with `frequency`, `magnitude`,
+`phase`, `normalized_magnitude`, `normalized_phase` and `thd`. The command
+line prints them after the analysis and, with `--out`, writes
+`tran.measure.csv` and `tran.four.csv` beside `tran.csv`.
+
+The forms are those of the ngspice manual:
+
+| Line | Value |
+|---|---|
+| `.measure tran name TRIG v(a) VAL=x RISE=n TARG v(b) VAL=y FALL=n` | the distance from the first event to the second; `AT=x` stands for an event |
+| `.measure tran name WHEN v(a)=x RISE=n`, `WHEN v(a)=v(b)` | where it happens |
+| `.measure tran name FIND v(c) WHEN v(a)=x`, `FIND v(c) AT=x` | the value of a signal there |
+| `.measure tran name DERIV v(c) WHEN v(a)=x`, `DERIV v(c) AT=x` | its slope there, of the parabola through the three points around it |
+| `.measure tran name AVG v(a) FROM=x TO=y` | also `RMS`, `INTEG`, `MIN`, `MAX`, `PP` (peak to peak), `MIN_AT`, `MAX_AT` (where the extreme is) |
+| `.measure tran name param='expression'` | an expression of parameters and of other measurements |
+
+The analysis is `tran`, `ac`, `dc`, `noise` or `sp`; without one the
+measurement is taken in each of these. Events are counted with `RISE=`,
+`FALL=` or `CROSS=` (either way), a number or `LAST`; without a count the
+first crossing is taken. `FROM=`, `TO=` and, in a transient, `TD=` limit the
+search. A number may be an expression in quotes and use the name of another
+measurement, wherever that stands. In place of a signal an expression may be written, in
+`par('...')`, in quotes, or as it is (`MAX v(a)*v(b)`); the names of the
+sweep (`time`, `frequency`, the swept source) are signals too.
+
+A signal is taken as straight lines between the points of the analysis, and
+a window is cut exactly at its ends. (The average, the minimum and the
+maximum of ngspice 45.2 go from point to point, so its averages differ by up
+to one time step.) `INTEG` and `RMS` use Simpson's rule where the points are
+evenly spaced and the trapezoidal rule elsewhere, as ngspice does. A signal
+that starts at the value of a crossing counts as above it. When two sources
+are swept, the events of the inner sweeps are counted on from one to the next.
+
+In an AC or S-parameter analysis `vm(a)`, `vdb(a)`, `vp(a)`, `vr(a)` and
+`vi(a)` are the magnitude, the magnitude in decibels, the phase in radians
+(as in ngspice; other simulators use degrees), the real and the imaginary
+part, and `im(v1)` and `sdb(2,1)` those of a current and of an S-parameter. `v(a)` alone is its real part, as in
+ngspice, with a warning; in an expression the part has to be named.
+
+A measurement that finds nothing to measure (no such crossing, a window
+outside the sweep, a signal that does not exist) has no value: it is NaN in
+Python, `null` in the JSON document and `failed` on the command line, and a
+warning says why. `ERR` measurements and the optimiser's `goal=` are not
+computed.
+
+`.four 1k v(a) v(b)` interpolates the last period of the transient onto 200
+equally spaced times and gives the mean and nine harmonics: peak
+magnitudes, phases in degrees referred to a sine, and the total harmonic
+distortion in percent, as ngspice's `.four`. An output may be an expression,
+`name=par('v(a)-v(b)')`.
 
 ## Netlists written for Xyce
 

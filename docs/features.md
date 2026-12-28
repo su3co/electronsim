@@ -18,7 +18,8 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | Ideal transmission line (`T`) | yes |
 | S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted rational model in the operating point and transient analyses; the noise parameters of a two-port file in noise analyses, not in transient noise |
 | Lossy and coupled lines (`O`, `U`, `P`, W-element) | no |
-| `.measure`, `.four`, `.step`, `.control` scripts | no (the Python API takes their place) |
+| `.measure` for transient, AC, DC, noise and S-parameter analyses; `.four` | yes, with the forms of the ngspice manual, `DERIV` included; `ERR` no |
+| `.step`, `.control` scripts | no (the Python API takes their place) |
 | HSPICE forms | partly: those the [netlist guide](guide/netlists.md) names (numbers such as `1.5x` and `1d3`, `$` comments, functions in `.param`, `.options scale`, `vcvs` and `vccs` with `min` and `max`, the waveforms `pu` and `pl`) |
 | Spectre netlist language | no: a line of it is refused with a message that names the language |
 
@@ -330,7 +331,7 @@ In the order planned:
    there, so that operating points and transients of Monte Carlo batches run
    on it. The measurement below sets the bar: a GPU thread per system only
    matches some tens of CPU threads.
-3. `.measure`, lossy and coupled lines.
+3. Lossy and coupled lines.
 4. Co-simulation with atomsim: a MEMS device as a circuit element with its
    mechanics solved alongside.
 

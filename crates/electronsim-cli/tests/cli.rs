@@ -66,3 +66,25 @@ fn s_parameters_of_a_netlist_with_ports() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn measurements_are_printed_and_written_beside_the_signals() {
+    let dir = std::env::temp_dir().join(format!("electronsim-cli-meas-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("sine.cir");
+    std::fs::write(&p, "sine\nV1 a 0 sin(0 1 1k)\nR1 a 0 1k\n.tran 1u 2m 0 1u\n.meas tran period trig v(a) val=0.5 rise=1 targ v(a) val=0.5 rise=2\n.meas tran none when v(a)=2\n.four 1k v(a)\n.end\n").unwrap();
+    let json = dir.join("out.json");
+    let st = Command::new(env!("CARGO_BIN_EXE_electronsim")).arg(&p).arg("--out").arg(&dir).arg("--json").arg(&json).output().unwrap();
+    let (said, warned) = (String::from_utf8_lossy(&st.stdout).to_string(), String::from_utf8_lossy(&st.stderr).to_string());
+    assert!(st.status.success(), "{warned}");
+    let words = |text: &str, name: &str| -> Vec<String> { text.lines().find(|l| l.trim_start().starts_with(name)).unwrap_or_else(|| panic!("{name}: {text}")).split_whitespace().map(String::from).collect() };
+    assert!((words(&said, "period")[1].parse::<f64>().unwrap() - 1e-3).abs() < 1e-8 && words(&said, "none")[1] == "failed", "{said}");
+    assert!(said.contains("Fourier analysis of v(a)") && warned.contains("line 6: the measurement none failed"), "{said}{warned}");
+    let table = std::fs::read_to_string(dir.join("tran.measure.csv")).unwrap();
+    assert!(table.starts_with("name,value\nperiod,") && table.contains("\nnone,nan\n"), "{table}");
+    let four = std::fs::read_to_string(dir.join("tran.four.csv")).unwrap();
+    let first: Vec<&str> = four.lines().nth(2).unwrap().split(',').collect();
+    assert!(four.lines().count() == 11 && first[..2] == ["v(a)", "1"] && (first[3].parse::<f64>().unwrap() - 1.0).abs() < 1e-4, "{four}");
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+    assert!(doc["tables"][0]["meta"]["measures"][1]["name"] == "none" && doc["tables"][0]["meta"]["measures"][1]["value"].is_null());
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -1386,3 +1386,41 @@ def test_common_noise_draws_keep_a_quiet_generator_from_shifting_the_other_sourc
     assert np.allclose(inverse["v(b)"], -a["v(b)"], rtol=1e-12, atol=1e-18)
     a, b = [c.transient_noise(1e-10, 2e-8, **args) for c in (on, off)]
     assert not np.array_equal(a["v(b)"], b["v(b)"])
+
+
+def test_measurements_and_four_of_a_netlist(tmp_path):
+    net = """V1 in 0 pulse(0 1 0.1m 1n 1n 1.5m 4m)
+R1 in out 1k
+C1 out 0 100n
+V2 s 0 sin(0 2 1k)
+R2 s c 1k
+D1 c 0 dclip
+D2 0 c dclip
+.model dclip d (is=1e-14 n=1)
+.measure tran trise TRIG v(out) VAL=0.1 RISE=1 TARG v(out) VAL=0.9 RISE=1
+.meas tran vavg AVG v(out) FROM=0.1m TO=1.1m
+.MEASURE TRAN vclip MAX v(c) FROM=2m TO=3m
+.measure tran late WHEN v(out)=2
+.four 1k v(c)
+"""
+    tau = 1e-4
+    # started by a method, and by the netlist's own line
+    ckt = es.Circuit(net)
+    assert ckt.warnings == []
+    res = ckt.tran(1e-6, 3e-3, tmax=1e-6)
+    deck = es.Circuit(net + ".tran 1u 3m 0 1u\n").run()[0]
+    for r in (res, deck):
+        assert list(r.measures) == ["trise", "vavg", "vclip", "late"]
+        assert r.measures["trise"] == pytest.approx(tau * np.log(9), rel=2e-4, abs=0.0)
+        assert r.measures["vavg"] == pytest.approx(1 - 0.1 * (1 - np.exp(-10)), rel=1e-5, abs=0.0)
+        # ngspice 45.2 (`ngspice -b`): vclip = 6.626368e-01, .four of v(c)
+        assert r.measures["vclip"] == pytest.approx(0.6626368, rel=1e-5, abs=0.0)
+        assert np.isnan(r.measures["late"])
+        f = r.four["v(c)"]
+        assert np.allclose(f.magnitude[1::2], [0.814295, 0.21499, 0.0909853, 0.0374667, 0.0106146], rtol=0.0, atol=2e-5)
+        assert f.thd == pytest.approx(29.0652, abs=2e-3) and np.array_equal(f.frequency, 1e3 * np.arange(10))
+    assert len(ckt.warnings) == 1 and "late failed" in ckt.warnings[0] and ckt.warnings[0].startswith("line 12:")
+    # an analysis they are not for has none; the S-parameter object has its own
+    assert ckt.op().measures == {} and ckt.op().four == {}
+    pad = es.Circuit("R1 a m 16.6667\nR2 m 0 66.6667\nR3 m b 16.6667\n.meas sp loss max sdb(2,1)\n")
+    assert pad.sparameters(["a", "b"], "lin", 2, 1e6, 2e6).measures["loss"] == pytest.approx(-6.0206, abs=1e-3)

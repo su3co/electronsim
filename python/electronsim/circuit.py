@@ -17,7 +17,8 @@ class Result:
     `res["v(out)"]` is the signal as an array over `res.sweep` (time,
     frequency, or the swept source); AC signals are complex. `res.names`
     lists the signals; `res.meta` holds the scalars (iterations, device
-    operating points, noise totals).
+    operating points, noise totals). `res.measures` and `res.four` hold what
+    the `.measure` and `.four` lines of the netlist gave for this analysis.
     """
 
     def __init__(self, table):
@@ -78,8 +79,47 @@ class Result:
         """Operating points of the nonlinear devices (after `op`)."""
         return self.meta.get("devices", {})
 
+    @property
+    def measures(self):
+        """The `.measure` (`.meas`) lines of the netlist for this kind of
+        analysis: name -> value, in the order of the netlist. One that found
+        nothing to measure is NaN (the reason is among the warnings of the
+        circuit)."""
+        return {m["name"]: _number(m["value"]) for m in self.meta.get("measures", ())}
+
+    @property
+    def four(self):
+        """The `.four` lines of the netlist (after a transient analysis):
+        name of the signal -> `Fourier`."""
+        return {f["name"]: Fourier(f) for f in self.meta.get("four", ())}
+
     def as_dict(self):
         return {n: self[n] for n in self.names}
+
+
+def _number(x):
+    return float("nan") if x is None else float(x)
+
+
+class Fourier:
+    """Harmonics of a signal over the last period of a transient, as `.four`
+    of a netlist computes them: the mean and nine harmonics of the signal
+    taken at 200 equally spaced times.
+
+    `frequency`, `magnitude` (peak) and `phase` (degrees, of a sine) have one
+    entry per harmonic, the mean first; `normalized_magnitude` and
+    `normalized_phase` are referred to the fundamental, and `thd` is the total
+    harmonic distortion in percent. When the transient is shorter than one
+    period the arrays are empty and `thd` is NaN.
+    """
+
+    def __init__(self, table):
+        for k in ("frequency", "magnitude", "phase", "normalized_magnitude", "normalized_phase"):
+            setattr(self, k, np.array([_number(x) for x in table[k]]))
+        self.thd = _number(table["thd"])
+
+    def __repr__(self):
+        return f"Fourier({len(self.frequency)} harmonics, thd={self.thd:g} %)"
 
 
 class PeriodicResult(Result):
@@ -165,6 +205,9 @@ class SParameters:
     (the reflection coefficient of the best source), from an analysis also
     `nf` (the noise figure from a source of the resistance `z0`, dB), all for
     a source at `noise["temperature"]` kelvin. `sp["nf"]` is one of them.
+
+    `measures` holds what the `.measure sp` lines of the netlist gave (name
+    -> value).
     """
 
     def __init__(self, frequency, s, z0=50.0, noise=None):
@@ -179,6 +222,7 @@ class SParameters:
         if np.ndim(self.z0) and len(self.z0) != self.s.shape[1]:
             raise ValueError(f"{len(self.z0)} reference resistances for {self.s.shape[1]} ports")
         self.noise = noise
+        self.measures = {}
 
     @property
     def ports(self):
@@ -476,7 +520,9 @@ class Circuit:
         found = None
         if noise:
             found = {"temperature": res.meta["noise_temperature"], "frequency": res.sweep, "sopt": res["sopt"], **{k: res[k].real for k in ("nf", "nfmin", "rn")}}
-        return SParameters(res.sweep, res.data[:n * n].reshape(n, n, -1).transpose(2, 0, 1), z0s[0] if same else z0s, found)
+        sp = SParameters(res.sweep, res.data[:n * n].reshape(n, n, -1).transpose(2, 0, 1), z0s[0] if same else z0s, found)
+        sp.measures = res.measures
+        return sp
 
     def tf(self, output, source, reference=None):
         """DC small-signal gain, input resistance and output resistance.

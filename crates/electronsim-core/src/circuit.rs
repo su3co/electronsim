@@ -1181,6 +1181,9 @@ pub struct Circuit {
     pub outputs: Vec<String>,
     /// RF ports (voltage sources with `portnum`), for `.sp`.
     pub ports: Vec<Port>,
+    /// What `.measure` and `.four` ask for (not written with the circuit).
+    #[serde(skip)]
+    pub statements: std::sync::Arc<crate::measure::Statements>,
     /// `nodes` and `devices` by name (a netlist of a hundred thousand nodes
     /// names each of them several times).
     #[serde(skip)]

@@ -21,9 +21,13 @@ option without its value, a second netlist. Nothing is read or run then.
 when it has none). It prints the operating point with the bias of every
 device and, with `--out`, writes one CSV file per analysis (`op.csv`,
 `tran.csv`, ...; complex signals as `re(...)` and `im(...)` columns).
+What the `.measure` and `.four` lines of the netlist give is printed after
+their analysis and written to `tran.measure.csv` (`name,value`, `nan` for a
+measurement that failed) and `tran.four.csv`
+([measurements](../guide/netlists.md#measurements)).
 `--json` writes one JSON document for programs: every table with its signal
 names, sweep, values (`data`, and `imag` for complex signals) and scalars
-(`meta`), the warnings, and the signals the netlist asks for with `.print`,
+(`meta`, with the lists `measures` and `four`), the warnings, and the signals the netlist asks for with `.print`,
 `.plot`, `.save` or `.probe` (`outputs`; the tables hold every signal, these
 are the ones to show). `--param` replaces the value of a `.param`;
 `--seed` draws one sample of the statistical parameters. `--osdi` loads a

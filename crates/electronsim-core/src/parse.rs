@@ -4,8 +4,9 @@
 //! (nested, with parameters), `.param`, `.func`, `.include`, `.lib`,
 //! `.if/.elseif/.else/.endif`, `.global`, `.temp`, `.options`, `.ic`,
 //! `.nodeset`, the analyses `.op .dc .ac .tran .noise .tf .pz .sp`, and
-//! `.print/.plot/.save/.probe`. The first line is the title, as in every
-//! SPICE. Expressions go in braces or quotes.
+//! `.print/.plot/.save/.probe`, and `.measure` and `.four` (see
+//! [`crate::measure`]). The first line is the title, as in every SPICE.
+//! Expressions go in braces or quotes.
 //!
 //! Compact models compiled from Verilog-A: `.osdi FILE` (or `pre_osdi FILE`
 //! in a `.control` block, as ngspice takes it) loads an OSDI library, a
@@ -3109,7 +3110,12 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                 }
             }
         }
-        ".measure" | ".meas" | ".four" | ".step" | ".width" | ".csparam" => ctx.circuit.warnings.push(format!("{head} is not supported and was skipped: {line}")),
+        ".measure" | ".meas" | ".four" => {
+            let place = ctx.place();
+            let said = std::sync::Arc::make_mut(&mut ctx.circuit.statements).read(line, place, scope);
+            ctx.circuit.warnings.extend(said);
+        }
+        ".step" | ".width" | ".csparam" => ctx.circuit.warnings.push(format!("{head} is not supported and was skipped: {line}")),
         _ => ctx.circuit.warnings.push(format!("unknown directive skipped: {line}")),
     }
     Ok(())

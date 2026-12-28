@@ -171,10 +171,20 @@ fn run(args: &[String]) -> Result<()> {
             }
             k => println!("{k}: {} points of {} signals", t.sweep.len(), t.names.len()),
         }
+        print!("{}", electronsim_core::measure::report(t));
         if let Some(dir) = &out {
-            let p = dir.join(format!("{}{}.csv", t.kind, if tables.iter().filter(|x| x.kind == t.kind).count() > 1 { format!("{i}") } else { String::new() }));
+            let stem = format!("{}{}", t.kind, if tables.iter().filter(|x| x.kind == t.kind).count() > 1 { format!("{i}") } else { String::new() });
+            let p = dir.join(format!("{stem}.csv"));
             write_csv(&p, t)?;
             println!("  wrote {}", p.display());
+            // what .measure and .four gave, beside the signals they were taken from
+            let (measures, four) = electronsim_core::measure::csv(t);
+            for (what, text) in [("measure", measures), ("four", four)] {
+                let Some(text) = text else { continue };
+                let p = dir.join(format!("{stem}.{what}.csv"));
+                std::fs::write(&p, text).with_context(|| format!("writing {}", p.display()))?;
+                println!("  wrote {}", p.display());
+            }
             // the S-parameters as a Touchstone file too, when the ports share a reference resistance
             if let (true, Some(text)) = (t.kind == "sp", t.meta["touchstone"].as_str()) {
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("sp");

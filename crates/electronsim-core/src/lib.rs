@@ -12,6 +12,7 @@ pub mod dual;
 pub mod engine;
 pub mod expr;
 pub mod kept;
+pub mod measure;
 pub mod models;
 pub mod osdi;
 pub mod parse;

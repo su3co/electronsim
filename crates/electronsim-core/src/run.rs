@@ -336,6 +336,7 @@ pub fn simulate_noting(netlist: &str, requests: &[Request], opts: &ParseOptions,
             let sp = if *noise { sparams_with_noise } else { sparams };
             tables.push(sp_table(&sp(&ckt, &pn, *z0, kind_of(sweep)?, *points, *fstart, *fstop)?));
         }
+        ckt.statements.apply(&mut tables, &mut warnings);
         return Ok((tables, warnings, device.and_then(|d| d.note())));
     }
     let mut e = Engine::new(ckt)?;
@@ -349,7 +350,13 @@ pub fn simulate_noting(netlist: &str, requests: &[Request], opts: &ParseOptions,
     let outcomes = e.run_all()?;
     warnings.extend(e.warnings.iter().cloned());
     let note = device.and_then(|d| d.note());
-    Ok((outcomes.iter().map(|o| table(&e, o)).collect(), warnings, note))
+    let mut tables: Vec<Table> = outcomes.iter().map(|o| table(&e, o)).collect();
+    if requests.is_empty() {
+        let kinds: Vec<&str> = tables.iter().map(|t| t.kind.as_str()).collect();
+        warnings.extend(e.ckt.statements.without_analysis(&kinds));
+    }
+    e.ckt.statements.apply(&mut tables, &mut warnings);
+    Ok((tables, warnings, note))
 }
 
 /// The signals of a Monte Carlo batch.
