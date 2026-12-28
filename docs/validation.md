@@ -20,8 +20,8 @@ Output of the script (the development version after electronsim 0.1.2 against ng
 | Nmos output characteristics | `i(vd)` | 0.0000 % |
 | Cmos inverter transfer curve | `v(out)` | 0.0228 % |
 | Common-source amplifier frequency response | `v(out)` | 0.0000 % |
-| Rlc step response | `v(out)` | 0.0001 % |
-| Diode rectifier with a filter | `v(out)` | 0.0298 % |
+| Rlc step response | `v(out)` | 0.0002 % |
+| Diode rectifier with a filter | `v(out)` | 0.0186 % |
 | Cmos inverter switching | `v(out)` | 0.0054 % |
 | Bjt switching | `v(c)` | 0.0616 % |
 | Transmission line: step into a mismatched line | `v(a)` | 0.0005 % |
