@@ -1578,6 +1578,8 @@ impl Engine {
             };
             match self.newton(&mut xn, ld, iterations) {
                 Err(e) => {
+                    // (a step that is short already has not had the longer search yet: it gets it at the least step)
+                    let searched = iterations >= ITERATIONS;
                     iterations = iterations.max(ITERATIONS);
                     hard = t + h;
                     entry = None;
@@ -1585,7 +1587,10 @@ impl Engine {
                     h /= 8.0;
                     trap = false;
                     if h < hmin {
-                        bail!("transient analysis: the time step fell below {hmin:.3e} s at t = {t:.6e} s ({e})");
+                        if searched {
+                            bail!("transient analysis: the time step fell below {hmin:.3e} s at t = {t:.6e} s ({e})");
+                        }
+                        h = hmin;
                     }
                     continue;
                 }
@@ -2848,9 +2853,9 @@ mod tests {
     #[test]
     fn a_string_of_diodes_without_junction_capacitance_turns_off_at_any_tolerance() {
         // the charge of a transit time runs out in no time, and the voltages between the diodes jump
-        let net = |reltol: f64, diode: &str| format!("string\nV1 in 0 pulse(0 4 1n 1n 1n 20n 40n)\nVc 5 0 5\nR1 in a 50\nC1 a 0 5p\nR5 1 5 7.5k\nD1 1 a dm\nD2 1 3 dm\nD3 3 2 dm\nD4 2 0 dm\n.model dm d tt=0.75n rs=909 {diode}\n.options reltol={reltol}\n");
+        let net = |reltol: f64, rs: f64, diode: &str| format!("string\nV1 in 0 pulse(0 4 1n 1n 1n 20n 40n)\nVc 5 0 5\nR1 in a 50\nC1 a 0 5p\nR5 1 5 7.5k\nD1 1 a dm\nD2 1 3 dm\nD3 3 2 dm\nD4 2 0 dm\n.model dm d tt=0.75n rs={rs} {diode}\n.options reltol={reltol}\n");
         let run = |reltol: f64, diode: &str| {
-            let mut e = engine(&net(reltol, diode));
+            let mut e = engine(&net(reltol, 909.0, diode));
             let r = e.tran(1e-10, 60e-9, 0.0, None, false).unwrap();
             let k = e.unknown("v(1)").unwrap();
             [10e-9, 21.5e-9, 30e-9, 45e-9, 59e-9].map(|t| {
@@ -2862,6 +2867,14 @@ mod tests {
         for reltol in [1e-3, 1e-4, 1e-5, 1e-6, 1e-7] {
             let v = run(reltol, "");
             assert!(v.iter().zip(&small).all(|(a, b)| (a - b).abs() < 2e-3), "{reltol:e}: {v:?} {small:?}");
+        }
+        // a step that is close to the shortest one when it first does not converge gets the longer search too: one
+        // resistance in ten stopped without it, another one on every machine
+        for reltol in [1e-5, 1e-6, 1e-7] {
+            for rs in (0..24).map(|k| 890.0 + 2.0 * k as f64) {
+                let r = engine(&net(reltol, rs, "")).tran(1e-10, 60e-9, 0.0, None, false);
+                assert!(r.is_ok(), "{reltol:e}, {rs} ohm: {}", r.err().unwrap());
+            }
         }
     }
 

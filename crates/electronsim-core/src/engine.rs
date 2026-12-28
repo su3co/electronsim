@@ -4022,7 +4022,7 @@ mod tests {
         assert!((part(0.02 - 1e-12).0 - part(0.02).0).abs() < 1e-11 && (part(0.02 - 1e-12).1 - part(0.02).1).abs() < 1e-9);
         assert!((part(0.0).0 - 1.0).abs() < 1e-15 && part(std::f64::consts::FRAC_PI_2 + 5e-6).0.abs() < 1e-8);
         for z in [0.01, 0.1, 0.7, 1.3, 1.55] {
-            let slope = (part(z + 1e-6).0 - part(z - 1e-6).0) / 2e-6;
+            let slope = (part(z + 2e-5).0 - part(z - 2e-5).0) / 4e-5;
             assert!((part(z).1 - slope).abs() < 1e-8, "{z}: {} against {slope}", part(z).1);
         }
     }

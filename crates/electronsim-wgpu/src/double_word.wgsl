@@ -9,7 +9,7 @@
 // precision.
 //
 // Sums and products are error-free transformations (Dekker 1971, Knuth's
-// TwoSum, the product with a fused multiply-add), put together as in
+// TwoSum, the product with a fused multiply-add or in halves), put together as in
 // Joldes, Muller, Popescu, "Tight and rigorous error bounds for basic
 // building blocks of double-word arithmetic", ACM TOMS 44 (2017). They hold
 // only if the compiler evaluates them as written, and shader compilers do
@@ -67,10 +67,26 @@ fn two_sum(a: vec2<f32>, b: vec2<f32>) -> vec4<f32> {
     return vec4(s, keep(a - aa) + keep(b - bb));
 }
 
-// a * b exactly
+// a * b exactly, by one of the two functions below. Not every driver's `fma` rounds once: WGSL and Vulkan allow a
+// product and a sum. The host tries `fused` first and takes `split` where that does not keep the arithmetic.
 fn two_prod(a: vec2<f32>, b: vec2<f32>) -> vec4<f32> {
+    return PRODUCT(a, b);
+}
+fn fused(a: vec2<f32>, b: vec2<f32>) -> vec4<f32> {
     let h = keep(a * b);
     return vec4(h, fma(a, b, -h));
+}
+// the factors cut into halves of 12 bits, whose products are exact (Dekker)
+fn split(a: vec2<f32>, b: vec2<f32>) -> vec4<f32> {
+    let h = keep(a * b);
+    let ca = keep(4097.0 * a);
+    let cb = keep(4097.0 * b);
+    let ah = keep(ca - keep(ca - a));
+    let bh = keep(cb - keep(cb - b));
+    let al = keep(a - ah);
+    let bl = keep(b - bh);
+    let e = keep(keep(ah * bh) - h);
+    return vec4(h, keep(keep(keep(e + keep(ah * bl)) + keep(al * bh)) + keep(al * bl)));
 }
 
 // the two real products of the high words of a complex product, and the
@@ -111,7 +127,8 @@ fn inverse(a0: vec4<f32>) -> vec4<f32> {
     let d = two_sum(s.xx, keep(s.zz + ((q.zz + q.ww) + 2.0 * (a.xx * a.zz + a.yy * a.ww))));
     // its reciprocal: one Newton step on the quotient in single precision
     let t = keep(1.0 / d.xx);
-    let e = fma(-t, d.xx, vec2(1.0)) - t * d.zz;
+    let u = two_prod(-t, d.xx);
+    let e = (keep(1.0 + u.xy) + u.zw) - t * d.zz;
     let r = two_sum(t, keep(t * e));
     // conj(a) r
     let c = vec4(a.x, -a.y, a.z, -a.w);

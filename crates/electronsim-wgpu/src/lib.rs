@@ -215,7 +215,8 @@ const UNTOUCHED: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arithmetic {
     Double,
-    DoubleWord,
+    /// Pairs of f32, with that function of `double_word.wgsl` for the exact product.
+    DoubleWord(&'static str),
 }
 
 /// The kernels of a batch, built for a device.
@@ -269,10 +270,13 @@ impl Gpu {
     /// Open a device with the kernels in pairs of f32, whether or not it
     /// has double precision: how the kernels of Metal are tested on other
     /// GPUs. A device whose shader compiler does not keep their arithmetic
-    /// is refused.
+    /// is refused; one whose `fma` rounds twice (Mesa's software Vulkan up
+    /// to 25.2) multiplies in halves.
     pub fn new_double_word(api: Api, index: usize) -> Result<Gpu> {
-        let gpu = Self::open(api, index, false, Arithmetic::DoubleWord)?;
-        gpu.check_double_word()?;
+        let gpu = Self::open(api, index, false, Arithmetic::DoubleWord("fused"))?;
+        let Err(first) = gpu.check_double_word() else { return Ok(gpu) };
+        let gpu = Self::open(api, index, false, Arithmetic::DoubleWord("split"))?;
+        gpu.check_double_word().map_err(|_| first)?;
         Ok(gpu)
     }
 
@@ -330,8 +334,12 @@ impl Gpu {
                 *g = Some(msg);
             }
         }));
+        let source = match arithmetic {
+            Arithmetic::Double => KERNEL.into(),
+            Arithmetic::DoubleWord(product) => DOUBLE_WORD.replace("PRODUCT(", &format!("{product}(")).into(),
+        };
         // (the kernel indexes its buffers with the program's own indices, as the CPU does: no bounds checks)
-        let module = unsafe { device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("small-signal batch"), source: wgpu::ShaderSource::Wgsl(if double { KERNEL } else { DOUBLE_WORD }.into()) }, wgpu::ShaderRuntimeChecks::unchecked()) };
+        let module = unsafe { device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("small-signal batch"), source: wgpu::ShaderSource::Wgsl(source) }, wgpu::ShaderRuntimeChecks::unchecked()) };
         let read_only = [true, true, true, true, true, false, false, false];
         let entries: Vec<wgpu::BindGroupLayoutEntry> = read_only
             .iter()
