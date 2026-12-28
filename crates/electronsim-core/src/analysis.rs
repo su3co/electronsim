@@ -605,8 +605,9 @@ impl LocalError {
             if self.known_free == 0 || !e.judged[i] || peak[i][0] > 0.0 || now.held[i].least > 0.0 {
                 continue;
             }
-            // (after a step in which currents rang, a voltage that rang with them goes back to the right value)
-            if self.rings && now.slope[i] * a.slope[i] <= 0.0 && now.slope[i].abs() * h <= a.slope[i].abs() * a.step {
+            // (after a step in which currents rang, a voltage that went to and fro with them goes back to the right value)
+            let [last, before] = [a.slope[i] * a.step, b.slope[i] * b.step];
+            if self.rings && last * before < 0.0 && last.abs() <= 2.0 * before.abs() && now.slope[i] * last <= 0.0 && now.slope[i].abs() * h <= last.abs() {
                 continue;
             }
             let tolerance = o.trtol * (o.reltol * peak[i][1].max(x[i].abs()) + o.vntol);
