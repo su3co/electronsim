@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import electronsim as es
+from electronsim import device
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "examples"))
@@ -1511,3 +1512,21 @@ R2 t 0 1k tc1=0.01
     assert np.allclose(sw["v(t)"], [1.0, 2.0, 3.0, 2.0, 4.0, 6.0], rtol=1e-9, atol=0.0) and sw.meta["outer"]["name"] == "temp"
     with pytest.raises(Exception, match="step r = 0"):
         es.Circuit("V1 a 0 1\nR1 a 0 {r}\n.step param r 0 1 1\n.param r=5\n").run()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Python forks its worker processes on Linux")
+def test_a_forked_process_simulates_devices():
+    """The band tail, the confinement shifts, the blocks of the iterative
+    solver, the adjoints of a noise spectrum and the bias points of a grid
+    are divided among threads."""
+    section = dict(structure=dict(width=1e-4, growth=1.6, coarsest=.22, junction_spacing=5e-7, surface_spacing=2e-7), physics={})
+
+    def results():
+        layers = [dict(material="oxide", thickness=2.5e-7), dict(material="silicon", thickness=1.5e-5, acceptors=5e17)]
+        cold = device.stack(77., layers, device.sweep("top", [0., .8]), physics=dict(quantum=True, tail_width=3e-3),
+                            controls=dict(capacitance=True))
+        wire = device.wire(300., [dict(gate=.4, drain=.01)], spacing=3e-7, controls=dict(device="cpu", linear_solver="gmres"))
+        grid = device.grid_spectrum(section, 300., [[0., .1, .6, 0.], [0., .1, .8, 0.]], [1e3], noise={})
+        return repr((cold.capacitance("top").tobytes(), wire.current("drain"), grid.admittance().tobytes()))
+
+    assert in_a_fork(results) == results()
