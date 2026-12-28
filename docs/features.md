@@ -16,8 +16,10 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | `.ic`, `.nodeset`, `uic` | yes |
 | Behavioural sources (`B`), `value = {...}` on `E` and `G`, `POLY`, `TABLE`, `.func` | yes, with exact derivatives; no `ddt`/`idt` inside a formula (a charge is written `Q = ...`) |
 | Ideal transmission line (`T`) | yes |
-| S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted rational model in the operating point and transient analyses; the noise parameters of a two-port file in noise analyses, not in transient noise |
-| Lossy and coupled lines (`O`, `U`, `P`, W-element) | no |
+| Lossy transmission line (`O` with an `ltra` model, `Y` with a `txl` model) | yes: r, l, g and c per length, constant over frequency; the telegraph equations in small-signal analyses, a fitted recursive convolution in time; its thermal noise |
+| S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted passive model of delays and rational functions in the operating point and transient analyses; the noise parameters of a two-port file in noise analyses, not in transient noise |
+| Coupled lines (`P` with a `cpl` model) | yes: any number of conductors with the matrices r, l, g and c per length; modes without losses, the matrix equations in small-signal analyses, one fitted passive model in time; their thermal noise |
+| Lines `U` and the W-element | no |
 | `.measure`, `.four`, `.step`, `.control` scripts | no (the Python API takes their place) |
 | HSPICE forms | partly: those the [netlist guide](guide/netlists.md) names (numbers such as `1.5x` and `1d3`, `$` comments, functions in `.param`, `.options scale`, `vcvs` and `vccs` with `min` and `max`, the waveforms `pu` and `pl`) |
 | Spectre netlist language | no: a line of it is refused with a message that names the language |
@@ -60,7 +62,7 @@ except its bipolar transistors, which are VBIC models.
 | Transfer function | yes |
 | S-parameters of a circuit (`.sp` between RF ports, or between named nodes from Python), written as a Touchstone file | yes: each port with its own reference resistance; noise figure, minimum noise figure, noise resistance and best source of a two-port |
 | Pole-zero | yes, for circuits of lumped elements up to a few thousand unknowns |
-| Sensitivity to every element and model parameter, at DC and over frequency (`.sens`) | yes, not to formula sources, S-parameter blocks and cryogenic cards |
+| Sensitivity to every element and model parameter, at DC and over frequency (`.sens`) | yes, not to formula sources, coupled lines, S-parameter blocks and cryogenic cards |
 | Distortion | no |
 | Periodic steady state | Shooting for driven and autonomous charge-based lumped circuits |
 | Periodic AC and transfer | driven-orbit sideband gains |
@@ -330,7 +332,7 @@ In the order planned:
    there, so that operating points and transients of Monte Carlo batches run
    on it. The measurement below sets the bar: a GPU thread per system only
    matches some tens of CPU threads.
-3. `.measure`, lossy and coupled lines.
+3. `.measure`.
 4. Co-simulation with atomsim: a MEMS device as a circuit element with its
    mechanics solved alongside.
 

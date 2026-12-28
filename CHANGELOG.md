@@ -327,6 +327,20 @@
   charges and opt-in quasi-static capacitance matrices and gate C-V
   curves. [Device simulation](docs/guide/device-simulation.md).
 
+- The model of a Touchstone block (`YLIN`) in the operating point and the transient analysis takes the delays out before it fits: every S-parameter is a sum of delays, each with a rational function of few poles behind it. Before, one rational function with at most 40 states per port had to follow the whole phase, which a channel of many wavelengths turns further than 40 states can. The far end of a line of 10.5 ns with skin effect between 50 ohm resistors was at 0.025 V instead of 0.481 V in the operating point, and got a tenth of a tone of 2.5 GHz, with a warning; now both are met to 1e-3. The number of states follows from the error, `order=` limits it only when it is given, and the corners of a wave get time points where they arrive at the other end.
+
+- The model of a passive Touchstone file is passive at every frequency: its largest singular value is bounded between the points of the file and beyond them, and where it exceeds one the model is moved by the smallest change that ends that. Before, nothing kept the fitted model passive. A file with a singular value above 1.001 is taken for an active network and its model is left as fitted.
+
+- The warning about a Touchstone block whose model misses `tol` names the S-parameter and the frequency of the largest deviation, the root-mean-square one, and the analyses that are affected. A `tol` that is not positive and an `order` below one are refused.
+
+- Between the frequencies of a Touchstone file whose model has delays, the small-signal analyses interpolate what the model leaves of the file, no longer the S-parameters: a straight line across a phase that turns by 40 degrees from one point to the next loses 6 % of the amplitude in the middle. Outside the range of a file they use the model; before, the first or the last matrix of the file. Between the points of a file whose model has no delay the interpolation is linear, as before.
+
+- The states of a Touchstone block are no longer unknowns of the circuit: the signals `v(yname#x1_1)` are gone from the tables.
+
+- New: the lossy transmission line of SPICE, `O` with a `.model name ltra` (`r`, `l`, `g`, `c` per length and `len`), and `Y` with a `txl` model for the same line in ngspice's other notation. It takes lines with any losses, lines without inductance and lines of `r` and `g`. The small-signal analyses, the operating point and the noise solve the telegraph equations; the transient analysis takes the delays out and convolves with decaying exponentials, which follows the exact answer to a step within 1e-3 over a hundred reflections. Before, both elements were refused. The words of the card that steer the convolution of SPICE have no effect; `ic=` is not used, with a warning.
+
+- New: coupled transmission lines, `P` with a `.model name cpl` in ngspice's notation: the matrices `r`, `l`, `g` and `c` per length by their upper triangles, and the length. Lines without losses are taken apart into their modes; with losses the small-signal analyses, the operating point and the noise solve the matrix equations, and the transient analysis uses one passive model of delays and exponentials for all conductors. Before, the element was refused. `c` and `g` are Maxwell's matrices, with negative values beside the diagonal; a positive one gives a warning. The time points of a bundle follow `reltol`: a corner of a wave that bends too little for the step control to notice gets none.
+
 ## 0.1.2
 
 - The Windows wheel carries the Vulkan backend for frequency sweeps on a GPU

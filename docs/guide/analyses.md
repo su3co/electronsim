@@ -259,7 +259,7 @@ size cannot be told apart in double precision and count as cancelled. A root
 is as good as the matrix entries it comes from: 1 fF beside 1 uF at one node
 is known to seven digits, and so is a pole that it makes. The eigenvalue steps work on dense matrices, so the
 analysis is for circuits of up to a few thousand unknowns, and of lumped
-elements: a transmission line or an S-parameter block has no finite set of
+elements: a transmission line, lossy or not, or an S-parameter block has no finite set of
 poles.
 
 ## S-parameters
@@ -352,7 +352,7 @@ defines them, and `YLIN` puts the stage with its noise into another circuit.
 
 `sp.write("filter.s2p")` writes the file, `es.SParameters.read(path)` reads
 one, and `sp.block(name, nodes, path)` writes it and returns the `YLIN` line
-that puts the network in another circuit ([netlists](netlists.md#transmission-lines-and-s-parameter-blocks)).
+that puts the network in another circuit ([netlists](netlists.md#s-parameter-blocks)).
 `es.SParameters(frequency, s, z0)` takes arrays from elsewhere, for example
 the S-parameters a field solver computed.
 

@@ -48,10 +48,10 @@ interface-trap charge, quasi-static gate C-V and inversion subbands ([device sim
 - **Sources by formula:** `B` sources (a voltage, a current or a nonlinear
   charge), `value = {...}`, `POLY` and `TABLE` on controlled sources, with
   exact derivatives.
-- **Lines and networks:** the ideal transmission line, and blocks given by
-  Touchstone files (`YLIN`): S-parameters from a field solver or an
+- **Lines and networks:** the ideal and the lossy transmission line, coupled
+  lines, and blocks given by Touchstone files (`YLIN`): S-parameters from a field solver or an
   instrument, used as they are in small-signal analyses and through a fitted
-  rational model in time.
+  passive model of delays and rational functions in time.
 - **Devices:** junction diode (series resistance, breakdown, charge storage),
   bipolar transistor (Gummel-Poon with Early effect, high-level injection,
   leakage, transit times and junction capacitances), MOSFET levels 1 to 3

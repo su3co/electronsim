@@ -1,5 +1,6 @@
 """Python API and examples."""
 
+import itertools
 import multiprocessing
 import os
 import shutil
@@ -310,15 +311,21 @@ def in_a_fork(work):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Python forks its worker processes on Linux")
 def test_a_forked_process_runs_the_analyses_that_use_threads():
-    """Sensitivities, shooting and harmonic balance divide their work among
-    threads, which a forked process has to start for itself."""
+    """Sensitivities, shooting, harmonic balance and the model of a lossy
+    line divide their work among threads, which a forked process has to start
+    for itself."""
     rectifier = es.Circuit("V1 a 0 sin(0 5 1meg)\nD1 a b dx\nR1 b 0 1k\nC1 b 0 1n\n.model dx d(is=1e-14 rs=1)\n")
     stage = "V1 a 0 0.7\nV2 c 0 3\nR1 c d 1k\nQ1 d a 0 qn\n.model qn npn(is=1e-16 bf=100)\n"
+
+    # (a process keeps the models of its lines: the forked one gets a line that its parent has not had)
+    ohms = itertools.count(20)
 
     def results():
         orbit = rectifier.pss(1e-6, steps=64)
         balance = rectifier.hb([1e6], [8])
-        return repr((es.Circuit(stage).sens("v(d)"), orbit["v(b)"].tobytes(), balance["v(b)"].tobytes()))
+        line = f"O1 a 0 b 0 m\nR2 b 0 50\n.model m ltra r={next(ohms)} l=250n c=100p len=1\n"
+        wave = es.Circuit("V1 s 0 pulse(0 1 0 1n)\nR1 s a 50\n" + line).tran(1e-10, 1e-8)
+        return repr((es.Circuit(stage).sens("v(d)"), orbit["v(b)"].tobytes(), balance["v(b)"].tobytes(), wave["v(b)"].tobytes()))
 
     assert in_a_fork(results) == results()
 

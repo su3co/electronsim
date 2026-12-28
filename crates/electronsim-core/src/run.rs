@@ -743,6 +743,94 @@ mod tests {
         r.unwrap()
     }
 
+    /// A channel of 10.5 ns with losses as a table: 0 to 10 GHz.
+    const CHANNEL: ([f64; 4], f64) = ([2.0, 30.0, 275e-9, 100e-12], 2.0);
+
+    fn channel_file() -> String {
+        let table = crate::delayed::exact::table(|f| crate::delayed::exact::line(CHANNEL.0, CHANNEL.1, 50.0, f), (0..=1000).map(|k| k as f64 * 10e6));
+        table.to_text("a line with losses")
+    }
+
+    #[test]
+    fn a_long_channel_from_a_table_in_every_analysis() {
+        // a pulse of 2 ns through the channel between 50 ohm resistors: the far end is S21 times half the source
+        let netlist = "channel
+V1 s 0 dc 1 ac 1
+B1 s2 0 v='time < 2n ? sin(pi*time/2n)**2 : 0'
+Rs s a 50
+YLIN1 a 0 b 0 file=\"file.s2p\"
+Rl b 0 50
+Rs2 s2 a2 50
+YLIN2 a2 0 b2 0 file=\"file.s2p\"
+Rl2 b2 0 50
+.op
+.ac lin 400 15meg 7.995g
+.noise v(b) v1 lin 400 15meg 7.995g
+.tran 10p 30n
+";
+        let (t, warnings) = with_block("channel", &channel_file(), netlist);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // 4 ohm in series with 100
+        assert!((t[0].signal("v(b)").unwrap()[0] - 50.0 / 104.0).abs() < 1e-5, "{}", t[0].signal("v(b)").unwrap()[0]);
+        // half way between the points of the table, where the phase turns by 38 degrees from one to the next
+        let i = t[1].names.iter().position(|n| n == "v(b)").unwrap();
+        for (k, f) in t[1].sweep.iter().enumerate() {
+            let want = 0.5 * crate::delayed::exact::line(CHANNEL.0, CHANNEL.1, 50.0, *f).1;
+            let got = num_complex::Complex64::new(t[1].data[i][k], t[1].imag.as_ref().unwrap()[i][k]);
+            assert!((got - want).norm() < 5e-4, "{f:e}: {got} {want}");
+            let gain2 = t[2].signal("gain2").unwrap()[k];
+            assert!((gain2 / got.norm_sqr() - 1.0).abs() < 1e-9, "{f:e}");
+        }
+        // the pulse at the far end, by the inverse Fourier integral over the spectrum of the source and the
+        // telegraph equations
+        let (width, df) = (2e-9, 5e6);
+        let pi = std::f64::consts::PI;
+        let lines: Vec<(f64, num_complex::Complex64)> = (0..1200).map(|k| k as f64 * df).map(|f| {
+            let source: num_complex::Complex64 = (0..200).map(|i| (i as f64 + 0.5) / 200.0).map(|x| num_complex::Complex64::from_polar((pi * x).sin().powi(2) * width / 200.0, -2.0 * pi * f * x * width)).sum();
+            (f, 0.5 * source * crate::delayed::exact::line(CHANNEL.0, CHANNEL.1, 50.0, f).1 * if f == 0.0 { 0.5 } else { 1.0 })
+        }).collect();
+        let v = t[3].signal("v(b2)").unwrap();
+        let mut peak = 0.0f64;
+        for (k, time) in t[3].sweep.iter().enumerate().step_by(7) {
+            let want: f64 = lines.iter().map(|(f, a)| 2.0 * df * (a * num_complex::Complex64::from_polar(1.0, 2.0 * pi * f * time)).re).sum();
+            peak = peak.max(want);
+            assert!((v[k] - want).abs() < 1.5e-3, "{time:e}: {} {want}", v[k]);
+        }
+        assert!(peak > 0.3, "{peak}");
+    }
+
+    #[test]
+    fn a_block_between_reflections_comes_to_rest() {
+        // 2 ns between a source of 1 ohm and an open end: a hundred round trips
+        let line = |f: f64| crate::delayed::exact::line([1.0, 5.0, 300e-9, 100e-12], 0.365, 50.0, f);
+        let table = crate::delayed::exact::table(line, (0..=600).map(|k| k as f64 * 20e6));
+        let netlist = "ringing\nV1 s 0 pulse(0 1 0 0.2n)\nRs s a 1\nYLIN1 a 0 b 0 file=\"file.s2p\"\nRl b 0 1g\n.tran 0.1n 400n 0 0.1n\n";
+        let (t, warnings) = with_block("ringing", &table.to_text(""), netlist);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let v = t[0].signal("v(b)").unwrap();
+        // the exact waveform: a ramp of 0.2 ns through the source of 1 ohm into the line with its far end open
+        let far_end = |s: num_complex::Complex64| {
+            let (r, t) = crate::delayed::exact::line_at([1.0, 5.0, 300e-9, 100e-12], 0.365, 50.0, s);
+            let source = (1.0 - 50.0) / (1.0 + 50.0);
+            // b1 = r a1 + t a2, b2 = t a1 + r a2, a2 = b2, a1 = v 50 / 51 + source b1; v(b) = a2 + b2
+            let inside = r + t * t / (1.0 - r);
+            let ramp = (1.0 - (-s * 0.2e-9).exp()) / (s * s * 0.2e-9);
+            2.0 * ramp * 50.0 / 51.0 * t / (1.0 - r) / (1.0 - source * inside)
+        };
+        let times: Vec<f64> = (1..800).map(|k| k as f64 * 0.5e-9 + 0.05e-9).collect();
+        let truth = crate::delayed::exact::inverse(far_end, &times, 800e-9, 100e9);
+        let at = |time: f64| {
+            let k = t[0].sweep.partition_point(|x| *x < time);
+            v[k - 1] + (v[k] - v[k - 1]) * (time - t[0].sweep[k - 1]) / (t[0].sweep[k] - t[0].sweep[k - 1])
+        };
+        let off = |from: f64, to: f64| times.iter().zip(&truth).filter(|(t, _)| **t > from && **t < to).map(|(t, v)| (at(*t) - v).abs()).fold(0.0, f64::max);
+        let swing = |from: f64, to: f64| times.iter().zip(&truth).filter(|(t, _)| **t > from && **t < to).map(|(_, v)| (v - 1.0).abs()).fold(0.0, f64::max);
+        // nothing arrives before 2 ns; a round trip keeps 95 % of the wave, so that what the fit misses (below
+        // 1e-3) adds up over some twenty of them, and dies away with the wave
+        assert!(off(0.0, 1.95e-9) < 1e-4 && off(0.0, 400e-9) < 2e-2, "{} {}", off(0.0, 1.95e-9), off(0.0, 400e-9));
+        assert!(swing(0.0, 20e-9) > 0.9 && swing(380e-9, 400e-9) < 0.01 && off(380e-9, 400e-9) < 1.5e-3, "{}", off(380e-9, 400e-9));
+    }
+
     #[test]
     fn a_block_has_the_noise_its_touchstone_file_gives() {
         // an amplifier: 1, 2, 3, 4 GHz, and noise parameters at 1 and 3 GHz

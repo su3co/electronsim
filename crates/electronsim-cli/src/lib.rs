@@ -317,8 +317,8 @@ fn command_status(args: &[String]) -> i32 {
         }
         Some("info") => {
             println!("electronsim {}", electronsim_core::VERSION);
-            println!("elements: R C L K V I E G F H B T Y D Q M S X; analyses: .op .dc .ac .tran .noise .tf .pz .sp");
-            println!("sources and blocks: formulas (B, value=, POLY, TABLE, .func), ideal transmission lines, S-parameter blocks from Touchstone files");
+            println!("elements: R C L K V I E G F H B T O P Y D Q M S X; analyses: .op .dc .ac .tran .noise .tf .pz .sp");
+            println!("sources and blocks: formulas (B, value=, POLY, TABLE, .func), ideal, lossy and coupled transmission lines, S-parameter blocks from Touchstone files");
             println!("device models: diode, bipolar (Gummel-Poon), MOSFET level 1, voltage-controlled switch; compact models from OSDI libraries (N elements)");
             println!("devices (--device, for frequency sweeps and Monte Carlo batches of them):");
             for d in device_list() {

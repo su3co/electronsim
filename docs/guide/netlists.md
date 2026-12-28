@@ -79,6 +79,8 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Polynomial source | `Ename n+ n- poly(n) nc1+ nc1- ... p0 p1 ...`, the same for `G`; `Fname n+ n- poly(n) V1 ... p0 p1 ...`, the same for `H` |
 | Tabulated source | `Ename n+ n- table {expr} = (x1, y1) (x2, y2) ...`, the same for `G` |
 | Transmission line | `Tname p1+ p1- p2+ p2- z0=.. td=..` (or `f=.. nl=..`: `nl` wavelengths at `f`) |
+| Lossy line | `Oname p1+ p1- p2+ p2- model` with `.model name ltra r=.. l=.. g=.. c=.. len=..`; also `Yname p1+ p1- p2+ p2- model [len=..]` with `.model name txl r=.. l=.. g=.. c=.. length=..` |
+| Coupled lines | `Pname in1 .. inN ref1 out1 .. outN ref2 model [len=..]` with `.model name cpl r=.. l=.. g=.. c=.. length=..`, each matrix by its upper triangle |
 | S-parameter block | `YLINname p1+ p1- p2+ p2- ... file="network.s2p"` (or a model: `.model name lin tstonefile="..."`) |
 | Subcircuit instance | `Xname n1 n2 ... subckt [param=value ...]` |
 | Compiled model | `Nname n1 n2 ... model [param=value ...]`: a device of a model whose type is a module of an OSDI library ([compact models](compact-models.md)) |
@@ -182,22 +184,112 @@ itself a formula of voltages or currents (`C1 a b c = '...v(a, b)...'`) is
 not read: give the charge. Time derivatives and integrals inside a formula
 (`ddt`, `idt`) are not supported.
 
-### Transmission lines and S-parameter blocks
+### Transmission lines
 
 `T` is an ideal (lossless) line: a delay and a characteristic impedance. A
 corner of a wave that enters one end gets a time point where it arrives at
 the other, so edges stay sharp over many reflections; a time step much
 longer than the delay turns the line into a wire.
 
+`O` is a line with losses, as in SPICE: resistance, inductance, conductance
+and capacitance per length, and the length (`.model name ltra`; what is left
+out is zero). It takes any losses with `l` and `c`, a line without inductance
+(`r` and `c`, with or without `g`: an on-chip wire) and one of `r` and `g`
+alone; one conductor with `r` and `l` only is refused, as in ngspice. Units
+are those of the card: with `len` in metres the others are per metre. `Y`
+with a `txl` model is the same line in the notation of ngspice's other model.
+
+The small-signal analyses and the operating point solve the telegraph
+equations of the line, `.noise` includes the thermal noise of its losses
+(`onoise(o1:thermal)`, at the temperature of the circuit; ngspice has none),
+and `.sens` gives the derivatives with respect to `o1_r`, `o1_l`, `o1_g`,
+`o1_c` and `o1_len`. In time the line answers with an impulse after its delay
+and a tail behind it, which a dozen or more decaying exponentials follow to
+1e-6 (a line without inductance to 1e-5); the cost of a time step does not
+grow with the time simulated. A wave does not arrive before the delay, the
+corners of a wave get time points where they arrive, and the resistance at
+the end of a transient is the one of the operating point. The time step is
+the only setting: the words of the card that steer the convolution of SPICE
+(`rel`, `abs`, `compactrel`, `compactabs`, `steplimit`, `mixedinterp`, ...)
+are read and have no effect. `ic=` on the line is not used: a transient
+starts from the operating point, or with `uic` from a line at rest.
+
+The resistance is the same at all frequencies. That of a cable or of a board
+trace with the skin effect grows with the root of the frequency: give such a line as a
+Touchstone file.
+
+`P` is a bundle of coupled lines, in ngspice's notation: the conductors at
+one end and their reference, the same at the other end, and a `cpl` model
+with the matrices per length. Each matrix is given by its upper triangle, row
+by row; for a pair with 60 nH/m between the conductors and 15 pF/m from one to
+the other:
+
+```spice
+P1 a1 a2 0 b1 b2 0 pair
+.model pair cpl r=5 0 5 l=300n 60n 300n g=0 0 0 c=120p -15p 120p length=0.3
+```
+
+`c` and `g` are Maxwell's matrices, as a field solver writes them: on the
+diagonal the sum of everything at a conductor, beside it *minus* what lies
+between two conductors. A positive value beside the diagonal gives a warning.
+`l` and `c` must be positive definite, and `r` and `g` must not give power;
+other matrices are refused. A resistance beside the diagonal of `r` is that
+of the common return. The references are used as they are written, and `r` may
+be zero (ngspice takes both references as ground and raises small
+resistances).
+
+Without losses the bundle is taken apart into its modes, ideal lines of
+their own delays. With losses the small-signal analyses and the operating
+point solve the matrix equations, and the transient analysis uses one model of
+delays and exponentials for all conductors: within a few 1e-5 of the
+scattering matrix for up to three conductors, about 1e-4 for twelve. The model
+is passive at every frequency. Finding it takes a second or two for eight
+conductors, and the cost of a time step grows with the cube of their number.
+Every reflection splits a corner between the modes, so in a bundle only those
+corners get a time point that the step control would notice at the `reltol`
+set. Noise is `onoise(p1:thermal)`; `.sens` has no derivatives with respect
+to the matrices.
+
+Poles and zeros, the periodic steady state by shooting and transient noise
+refuse a line by name, coupled or not; harmonic balance takes both.
+
+### S-parameter blocks
+
 `YLIN` puts a network given by a Touchstone file (`.s1p`, `.s2p`, ...) in a
 circuit: for example the S-parameters of a connector, a filter or a
 photonic or MEMS device from a field solver. The small-signal analyses (AC,
 noise, S-parameters) use the file itself, with linear interpolation between
-its frequencies. The operating point and the transient
-analysis use a rational function fitted to the file (vector fitting, stable
-poles); `tol=` (default 1e-3) is the deviation the fit aims for and
-`order=` (default 40) the largest number of states per port. A warning says
-when the fit is worse than `tol`, and when the file is not passive.
+its frequencies. The operating point and the transient analysis use a model
+fitted to the file: every S-parameter is a sum of delays, each with a
+rational function behind it (vector fitting, stable poles). A long channel
+needs few poles that way, whatever its length: a wave that enters one end
+arrives at the other after the delay, and its corners get time points there
+as on a `T` line. A network that is short against its shortest wavelength
+has no delays, only the rational function. For a file whose model has delays
+the small-signal analyses interpolate, between the frequencies, only what the
+model leaves of the file: a straight line between two points of a phase that
+turns fast would lose amplitude. Outside the range of the file they use the
+model.
+
+`tol=` (default 1e-3) is the largest deviation from any S-parameter at any
+frequency of the file that the fit aims for. The number of poles follows from
+it: the fit grows until it is within `tol`, or until more poles do not bring
+it closer, which is where the noise of a measured file begins. `order=`
+limits the states behind one delay of one S-parameter (without it, half the
+number of frequencies, and less for files of many hundred points, whose fit
+then takes seconds). When `tol` is not reached a warning gives the largest
+deviation, its S-parameter and frequency, and the root-mean-square one: that
+is the accuracy of the operating point and of the transient.
+
+The model of a passive file is passive at every frequency, also between and
+beyond those of the file, so that passive elements around it cannot make it
+oscillate. A file with a singular value above 1.001 is that of an active
+network; its model is left as fitted, and a warning says that it is not
+passive. The operating point uses the model at 0 Hz: give the file a row at
+0 Hz when it matters (it is met to 1e-6 or so); otherwise the value is what
+the model makes of the lowest frequencies. The periodic steady state
+by shooting (`Circuit.pss`) and poles and zeros refuse the block by name;
+harmonic balance takes it.
 
 A file of a two-port may give noise parameters after its S-parameters, as the
 measured files of transistors do: rows of the frequency, the minimum noise

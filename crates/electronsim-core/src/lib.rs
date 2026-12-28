@@ -6,6 +6,8 @@
 pub mod analysis;
 pub mod batch;
 pub mod behav;
+mod block;
+mod line;
 pub mod circuit;
 pub mod characterize;
 pub mod dual;
@@ -15,6 +17,7 @@ pub mod kept;
 pub mod models;
 pub mod osdi;
 pub mod parse;
+pub mod delayed;
 pub mod rational;
 pub mod run;
 pub mod sparse;
