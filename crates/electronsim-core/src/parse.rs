@@ -96,6 +96,9 @@ struct RawModel {
     card: Option<std::sync::Arc<Card>>,
     kind: String,
     params: Vec<(String, String)>,
+    /// what is wrong with the parameters of a card that no built-in model reads: said when a compiled model
+    /// would take the card, while an element without one is refused for the type or the level of the card
+    flaw: Option<String>,
     /// where the `.model` line is: (file, line number)
     at: (u32, u32),
 }
@@ -1322,22 +1325,52 @@ fn resolve_params(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String,
 }
 
 /// The parameters of a model card: `key = value`, or `key value` as SPICE2
-/// wrote them (`.model q1 npn bf 20 rb 100`), in any mixture.
-fn model_pairs(toks: &[String], line: &str) -> Result<Vec<(String, String)>> {
-    let mut params = vec![];
+/// wrote them (`.model q1 npn bf 20 rb 100`), in any mixture. The second
+/// value is the first thing on the card that is neither.
+fn model_pairs(toks: &[String]) -> (Vec<(String, String)>, Option<String>) {
+    let (mut params, mut flaw) = (vec![], None);
     let mut i = 0;
     while i < toks.len() {
         if toks[i] == "=" {
-            bail!("{line}: an '=' without a parameter name before it");
+            flaw.get_or_insert("an '=' without a parameter name before it".to_string());
+            i += 1;
+            continue;
         }
-        let at = if toks.get(i + 1).is_some_and(|t| t == "=") { i + 2 } else { i + 1 };
-        match toks.get(at).filter(|v| *v != "=") {
-            Some(v) => params.push((toks[i].clone(), v.clone())),
-            None => bail!("{line}: the model parameter {:?} has no value", toks[i]),
+        let given = toks.get(i + 1).is_some_and(|t| t == "=");
+        let at = if given { i + 2 } else { i + 1 };
+        // (a word before `key =` stands alone: that key is not its value)
+        match toks.get(at).filter(|v| *v != "=" && (given || toks.get(at + 1).is_none_or(|t| t != "="))) {
+            Some(v) => {
+                params.push((toks[i].clone(), v.clone()));
+                i = at + 1;
+            }
+            None => {
+                flaw.get_or_insert(format!("the model parameter {:?} has no value", toks[i]));
+                i = at;
+            }
         }
-        i = at + 1;
     }
-    Ok(params)
+    (params, flaw)
+}
+
+/// Whether the built-in models read a card of this type with these parameters: only then is a mistake on
+/// the card the first thing to say about it. (A level that is an expression counts as a built-in one.)
+fn read_by_a_built_in_model(kind: &str, params: &[(String, String)]) -> bool {
+    let level = params.iter().find(|(k, _)| k == "level").and_then(|(_, v)| crate::expr::parse_number(v)).unwrap_or(1.0);
+    match kind {
+        "nmos" | "pmos" => [1.0, 2.0, 3.0].contains(&level),
+        "d" | "npn" | "pnp" | "njf" | "pjf" | "nmf" | "pmf" => level == 1.0,
+        "r" | "c" | "l" | "sw" | "csw" | "vswitch" | "iswitch" | "ltra" | "txl" | "cpl" | "lin" | "sp" | "cryoekv" => true,
+        _ => false,
+    }
+}
+
+/// The refusal of a model of another type than the element takes; `wanted` says what it takes.
+fn other_type(line: &str, name: &str, kind: &str, wanted: &str) -> anyhow::Error {
+    if matches!(kind, "numd" | "numd2" | "nbjt" | "nbjt2" | "numos") {
+        return anyhow!("{line}: model {name:?} is of the type {kind}, a numerical device of CIDER (the device simulator inside ngspice), which is not built in");
+    }
+    anyhow!("{line}: model {name:?} is not {wanted}, it is of the type {kind}")
 }
 
 /// The parameters of a model card whose values may be lists: `key = value value ...`, each as one text.
@@ -1361,7 +1394,7 @@ fn model_lists(toks: &[String], line: &str) -> Result<Vec<(String, String)>> {
 }
 
 /// Words on a model card of a lossy line (`ltra`) that steer how SPICE computes the convolution and the time step.
-const LTRA_CONTROL: [&str; 9] = ["ltra", "nocontrol", "steplimit", "nosteplimit", "lininterp", "quadinterp", "mixedinterp", "truncnr", "truncdontcut"];
+const LTRA_CONTROL: [&str; 10] = ["ltra", "nocontrol", "noprint", "steplimit", "nosteplimit", "lininterp", "quadinterp", "mixedinterp", "truncnr", "truncdontcut"];
 
 /// The circuit temperature that the lines ask for (`.temp`, `.options temp=`; the last one counts).
 /// (One that cannot be evaluated is reported when the line itself is read.)
@@ -1396,7 +1429,11 @@ fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
         toks.retain(|t| !LTRA_CONTROL.contains(&t.as_str()));
     }
     // (the matrices of coupled lines have several values for a name)
-    let mut params = if pos[2] == "cpl" { model_lists(&toks, line)? } else { model_pairs(&toks, line)? };
+    let (mut params, flaw) = if pos[2] == "cpl" { (model_lists(&toks, line)?, None) } else { model_pairs(&toks) };
+    let flaw = flaw.map(|f| format!("{line}: {f}"));
+    if let Some(f) = flaw.as_ref().filter(|_| read_by_a_built_in_model(&pos[2], &params)) {
+        bail!("{f}");
+    }
     let card = if pos[2]=="cryoekv" {
         let mut card = Card::default();
         if let Some(i) = params.iter().position(|(k,_)| k=="file") {
@@ -1418,7 +1455,7 @@ fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
         ctx.warn(format!("the model {} is defined a second time; this card is not used, the first one is ({first}), as in ngspice", pos[1]));
         return Ok(());
     }
-    ctx.blocks[ctx.block].models.insert(pos[1].clone(), RawModel { kind: pos[2].clone(), params, card, at: ctx.here });
+    ctx.blocks[ctx.block].models.insert(pos[1].clone(), RawModel { kind: pos[2].clone(), params, flaw, card, at: ctx.here });
     Ok(())
 }
 
@@ -1615,6 +1652,9 @@ fn version_in_parts(raw: &str) -> Option<f64> {
 fn compiled_device(ctx: &mut Ctx, scope: &mut Scope, module: osdi::Module, model_name: &str, m: &RawModel, line: DeviceLine) -> Result<Kind> {
     if line.nodes.len() > module.terminals() {
         bail!("{}: {} has {} terminals, {} nodes are given", line.text, module.name(), module.terminals(), line.nodes.len());
+    }
+    if let Some(f) = &m.flaw {
+        bail!("{f}");
     }
     // a parameter value: a text for a text parameter, else an expression
     let read = |p: &osdi::Param, raw: &str, scope: &mut Scope| -> Result<osdi::Value> {
@@ -2729,7 +2769,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 let (a, k) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
                 let mut m = model(ctx, &pos[3], scope).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[3]))?;
                 if m.kind != "d" {
-                    bail!("{line}: model {:?} is not a diode model", pos[3]);
+                    return Err(other_type(line, &pos[3], &m.kind, "a diode model"));
                 }
                 let wavelength=pair("wavelength_nm").map(|s| value(&s,scope)).transpose()?;
                 let optical=pair("optical").map(|s| node(ctx,&s,prefix,map));
@@ -2758,7 +2798,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 let has_sub = model_at >= 5;
                 let m = model(ctx, &pos[model_at], scope).ok_or_else(|| anyhow!("{line}: model {:?} is not defined", pos[model_at]))?;
                 if m.kind != "npn" && m.kind != "pnp" {
-                    bail!("{line}: model {:?} is not a bipolar transistor model", pos[model_at]);
+                    return Err(other_type(line, &pos[model_at], &m.kind, "a bipolar transistor model"));
                 }
                 // the built-in transistor is the Gummel-Poon model: a model card of another level would be read as one
                 let level = match m.params.iter().find(|(k, _)| k == "level") {
@@ -2877,7 +2917,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     break 'element;
                 }
                 if m.kind != "nmos" && m.kind != "pmos" {
-                    bail!("{line}: model {card_name:?} is not a MOSFET model");
+                    return Err(other_type(line, &card_name, &m.kind, "a MOSFET model"));
                 }
                 // (the level decides which parameters the card may have)
                 let level = match m.params.iter().find(|(k, _)| k == "level") {
@@ -4445,6 +4485,33 @@ S10 d2 0 ctl 0 swx
         // a name without a value is an error that names it
         let e = parse("m\nvd d 0 5\nm1 d d 0 0 nm\n.model nm nmos(vto 1 kp)\n").unwrap_err();
         assert!(format!("{e:#}").contains("\"kp\" has no value"), "{e:#}");
+        // also where another parameter follows: that one's name is not the value
+        let e = parse("m\nvd d 0 5\nm1 d d 0 0 nm\n.model nm nmos(kp vto=1)\n").unwrap_err();
+        assert!(format!("{e:#}").contains("\"kp\" has no value"), "{e:#}");
+        let e = parse("m\nvd d 0 5\nm1 d d 0 0 nm\n.model nm nmos(kp 2e-5 = 1)\n").unwrap_err();
+        assert!(format!("{e:#}").contains("has no value"), "{e:#}");
+    }
+
+    /// Cards that no built-in model reads may hold words without a value (`vdmos nchan`, `noprint`): the
+    /// message names the model that is missing, not the way its card is written.
+    #[test]
+    fn a_card_of_a_missing_model_is_refused_for_the_model() {
+        let refusal = |text: &str| format!("{:#}", parse(&format!("t\nvd d 0 1\n{text}\n")).unwrap_err());
+        for (text, says) in [
+            ("m1 d d 0 irf\n.model irf vdmos nchan vto=3 kp=2.9", "model irf is a VDMOS model"),
+            ("q1 d d 0 qn l=1\n.model qn nbjt level=1\n+ options defa=1p\n+ x.mesh width=1 number=10", "a numerical device of CIDER"),
+            ("d1 d 0 dn\n.model dn numd level=1\n+ options defa=1p", "a numerical device of CIDER"),
+            ("m1 d d 0 0 nn\n.model nn numos level=2\n+ output stat", "a numerical device of CIDER"),
+            ("m1 d d 0 0 nn\n.model nn nmos(level=55 rth0 94 = .006)", "MOSFET level 55 (BSIM-SOI)"),
+            ("d1 d 0 dn\n.model dn npn", "is not a diode model, it is of the type npn"),
+            ("a1 d 0 g\n.model g gain(in_offset=0 x_array=[1 2 3] y_array=[0 1 4])", "element type 'a' is not supported"),
+        ] {
+            let e = refusal(text);
+            assert!(e.contains(says), "{text}: {e}");
+        }
+        // a card that nothing uses does not stop the netlist, and `noprint` on a lossy line says nothing about the line
+        parse("t\nvd d 0 1\nr1 d 0 1k\n.model irf vdmos nchan vto=3\n").unwrap();
+        parse("t\nvd d 0 1\no1 d 0 b 0 line\nrl b 0 50\n.model line ltra nocontrol noprint rel=10 r=0 g=0 l=9.13n c=3.65p len=2.54\n").unwrap();
     }
 
     /// Elements with a model of their own in the places where a model, a multiplier, the unit of length and
