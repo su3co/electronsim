@@ -235,6 +235,18 @@ mod tests {
     }
 
     #[test]
+    fn a_section_keeps_sparse_lu_at_any_size() {
+        // A mesh of regions above the size at which a volume goes to GMRES took 10 to 25 times as long as one below it.
+        POINTS.set(1);
+        let material=Material::silicon(300.,&Default::default()).unwrap();
+        for surfaces in [None,Some(Default::default())] {
+            let device=Mosfet::default().build(material.gap).unwrap();
+            let sim=Simulation::build(device,material.clone(),Controls::default(),false,surfaces).unwrap();
+            assert!(sim.coupled.groups.is_none() && sim.controls.device=="cpu");
+        }
+    }
+
+    #[test]
     fn a_micrometre_channel_beside_trenches_ends_with_sparse_lu() {
         // The long cells of the channel next to the oxide trenches defeat
         // the preconditioner. The run used to continue in ever smaller steps.

@@ -549,12 +549,15 @@ impl Simulation {
             [potential, fermi(0), fermi(1)]
         }).collect();
         let quantum_lines = if material.physics.quantum { crate::quantum::Line::build(&device, &geometry) } else { vec![] };
-        let volume=!device.z.is_empty() || surfaces.is_some();
+        // A section keeps sparse LU at any size: it has few enough updates there. A region mesh may be sent to
+        // a GPU by name, so its matrices have the layout for one.
+        let solid=!device.z.is_empty();
+        let volume=solid || surfaces.is_some();
         let automatic=controls.device=="auto";
         let mut device_reason=None;
         if automatic {
             controls.device="cpu".into();
-            if volume && nn>=48_000 && controls.linear_solver!=LinearSolver::Lu {
+            if solid && nn>=48_000 && controls.linear_solver!=LinearSolver::Lu {
                 #[cfg(feature="gpu")]
                 match VolumeDevice::automatic_candidate(n) {
                     Ok(id)=>controls.device=id,
@@ -608,7 +611,7 @@ impl Simulation {
             sim.attach_volume(&name,automatic,VolumeDevice::automatic_budget)?;
         }
         let iterative=sim.controls.linear_solver==LinearSolver::Gmres ||
-            sim.controls.linear_solver==LinearSolver::Auto && volume && nn>=krylov::volume_points();
+            sim.controls.linear_solver==LinearSolver::Auto && solid && nn>=krylov::volume_points();
         #[cfg(feature="gpu")]
         if !iterative && sim.coupled.adapter.is_some() && n>np && (128..=20000).contains(&n) {
             let (nx,ny)=(sim.device.nx(),sim.device.ny());
