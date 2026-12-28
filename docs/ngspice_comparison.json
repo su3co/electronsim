@@ -1,6 +1,6 @@
 {
  "ngspice": "** ngspice-45.2 : Circuit level simulation program",
- "electronsim": "0.1.0",
+ "electronsim": "0.1.3",
  "cases": [
   {
    "case": "diode dc sweep",
@@ -25,7 +25,7 @@
   {
    "case": "bjt amplifier frequency response",
    "signal": "v(c)",
-   "deviation": 3.612234677783774e-05
+   "deviation": 3.6122346722486894e-05
   },
   {
    "case": "nmos output characteristics",
@@ -45,42 +45,42 @@
   {
    "case": "rlc step response",
    "signal": "v(out)",
-   "deviation": 1.2140188935011176e-06
+   "deviation": 1.6697094708717285e-06
   },
   {
    "case": "diode rectifier with a filter",
    "signal": "v(out)",
-   "deviation": 0.00020396181533945918
+   "deviation": 0.00028462969360844146
   },
   {
    "case": "cmos inverter switching",
    "signal": "v(out)",
-   "deviation": 0.0006685137537881337
+   "deviation": 5.388503551075628e-05
   },
   {
    "case": "bjt switching",
    "signal": "v(c)",
-   "deviation": 0.0006137440062301911
+   "deviation": 0.00061634625144667
   },
   {
    "case": "transmission line: step into a mismatched line",
    "signal": "v(a)",
-   "deviation": 4.978559490532546e-06
+   "deviation": 4.980209314218928e-06
   },
   {
    "case": "transmission line: step into a mismatched line",
    "signal": "v(b)",
-   "deviation": 6.763216896925084e-07
+   "deviation": 4.732509383783742e-10
   },
   {
    "case": "transmission line: frequency response with a reactive load",
    "signal": "v(a)",
-   "deviation": 9.103776080231058e-10
+   "deviation": 9.103832681109149e-10
   },
   {
    "case": "transmission line: frequency response with a reactive load",
    "signal": "v(b)",
-   "deviation": 3.433787343126659e-09
+   "deviation": 3.433790663766959e-09
   },
   {
    "case": "formula sources: product, cubic and limiter",
@@ -105,7 +105,7 @@
   {
    "case": "S-parameters: LC network between a 50 and a 75 ohm port",
    "signal": "s11",
-   "deviation": 8.455957259323798e-09
+   "deviation": 8.455955784847958e-09
   },
   {
    "case": "S-parameters: LC network between a 50 and a 75 ohm port",
@@ -115,32 +115,32 @@
   {
    "case": "S-parameters: LC network between a 50 and a 75 ohm port",
    "signal": "s12",
-   "deviation": 8.823924691218497e-10
+   "deviation": 8.823923694725076e-10
   },
   {
    "case": "S-parameters: LC network between a 50 and a 75 ohm port",
    "signal": "s22",
-   "deviation": 6.50275225704272e-10
+   "deviation": 6.502750512459161e-10
   },
   {
    "case": "S-parameters: common-source amplifier",
    "signal": "s11",
-   "deviation": 0.0002887967905685147
+   "deviation": 0.00028879693971127073
   },
   {
    "case": "S-parameters: common-source amplifier",
    "signal": "s21",
-   "deviation": 3.212172819072351e-07
+   "deviation": 3.2121778061867817e-07
   },
   {
    "case": "S-parameters: common-source amplifier",
    "signal": "s12",
-   "deviation": 3.111512920489292e-07
+   "deviation": 3.1115172201703746e-07
   },
   {
    "case": "S-parameters: common-source amplifier",
    "signal": "s22",
-   "deviation": 8.063769990920677e-09
+   "deviation": 8.063707983250557e-09
   },
   {
    "case": "OSDI 0.3 diode: dc sweep",
@@ -155,22 +155,22 @@
   {
    "case": "OSDI 0.3 diode: frequency response",
    "signal": "v(a)",
-   "deviation": 2.2572335327072334e-09
+   "deviation": 2.2572320019639607e-09
   },
   {
    "case": "OSDI 0.4 diode: frequency response",
    "signal": "v(a)",
-   "deviation": 2.2572335327072334e-09
+   "deviation": 2.2572320019639607e-09
   },
   {
    "case": "OSDI 0.3 diode: turn-off with stored charge",
    "signal": "v(a)",
-   "deviation": 0.00039749048626731577
+   "deviation": 0.0003157226050412837
   },
   {
    "case": "OSDI 0.4 diode: turn-off with stored charge",
    "signal": "v(a)",
-   "deviation": 0.00039749048626731577
+   "deviation": 0.0003157226050412837
   },
   {
    "case": "OSDI 0.3 diode: noise",
@@ -205,12 +205,12 @@
   {
    "case": "OSDI 0.3 inverter: switching",
    "signal": "v(out)",
-   "deviation": 0.0005113463232521477
+   "deviation": 0.0007598913433471033
   },
   {
    "case": "OSDI 0.4 inverter: switching",
    "signal": "v(out)",
-   "deviation": 0.0005113463232521477
+   "deviation": 0.0007598913433471033
   },
   {
    "case": "power grid, 100 x 100: static voltages",
@@ -230,32 +230,32 @@
   {
    "case": "power grid, 100 x 100: impedance",
    "signal": "v(n30_70)",
-   "deviation": 1.8254279103897218e-09
+   "deviation": 1.825595246065721e-09
   },
   {
    "case": "power grid, 100 x 100: impedance",
    "signal": "v(n0_0)",
-   "deviation": 2.1528200731530658e-09
+   "deviation": 2.1524749127817545e-09
   },
   {
    "case": "power grid, 40 x 40: wake-up",
    "signal": "v(n12_28)",
-   "deviation": 9.741646173447839e-05
+   "deviation": 0.00010195770892157653
   },
   {
    "case": "power grid, 40 x 40: wake-up",
    "signal": "v(n0_0)",
-   "deviation": 4.108714167596481e-05
+   "deviation": 4.1763555270601126e-05
   },
   {
    "case": "formula source in a feedback loop (transient)",
    "signal": "v(x)",
-   "deviation": 1.1009993145234103e-05
+   "deviation": 6.754514110924512e-06
   },
   {
    "case": "formula source in a feedback loop (transient)",
    "signal": "v(z)",
-   "deviation": 1.3914280938852203e-05
+   "deviation": 1.5212787466057994e-05
   }
  ]
 }

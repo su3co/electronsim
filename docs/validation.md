@@ -8,7 +8,7 @@ section of its own, below). The deviation is the largest
 difference over the sweep, relative to the range of the signal. Transient
 signals are compared at ngspice's time points.
 
-Output of the script (the electronsim 0.1.3 against ngspice 45.2):
+Output of the script (electronsim 0.1.3 against ngspice 45.2):
 
 | Circuit | Signal | Deviation |
 |---|---|---|
