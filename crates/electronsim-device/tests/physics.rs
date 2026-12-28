@@ -420,7 +420,10 @@ fn the_capacitance_matrix_is_symmetric_at_equilibrium_and_conserves_charge_at_bi
             }
             println!("{t} K, both {both}, quantum {quantum}, {bias:?}: lost {:.1e}, skew {skew:.1e}", lost_charge(&c, largest));
             assert!(lost_charge(&c, largest) < 1e-7);
-            if bias[1] == 0.0 { assert!(skew < 1e-5, "{t} K, {bias:?}: {c:?}"); } else { assert!(skew > 0.05); }
+            // Subbands are filled by the quasi-Fermi level at each point. Where a contact changes it along the
+            // normal, beside the junctions, their response is not quite symmetric.
+            let limit = if quantum { 5e-5 } else { 1e-9 };
+            if bias[1] == 0.0 { assert!(skew < limit, "{t} K, {bias:?}: {c:?}"); } else { assert!(skew > 0.05); }
         }
     }
 }
@@ -486,17 +489,75 @@ fn inversion_threshold(temp: f64, quantum: bool) -> (f64, f64, f64) {
     (0.5 * (lo + hi), peak, field)
 }
 
+/// The six conduction valleys on (100) silicon, as the mass across the
+/// interface and the number of valleys times the mass along it: two valleys
+/// have the longitudinal mass across it and four the transverse one.
+fn valleys() -> [(f64, f64); 2] {
+    [(0.916, 2.0 * 0.19), (0.19, 4.0 * (0.916f64 * 0.19).sqrt())]
+}
+
+/// hbar^2/2m of the free electron (eV cm^2).
+const KINETIC: f64 = 1e4 * 1.054571817e-34 * 1.054571817e-34 / (2.0 * 9.1093837e-31 * Q);
+
 #[test]
 fn confinement_displaces_the_charge_and_raises_the_threshold_of_a_mos_capacitor() {
+    // The subbands of a triangular well are the zeros of the Airy function.
+    let zeros = [2.338107, 4.087949, 5.520560, 6.786708, 7.944134, 9.022651, 10.040174, 11.008524, 11.936016, 12.828777];
     for t in [300.0, 4.2] {
-        let (classical, _, _) = inversion_threshold(t, false);
+        let (classical, _, weak) = inversion_threshold(t, false);
         let (quantum, peak, field) = inversion_threshold(t, true);
-        let length = (1e4 * 1.054571817e-34_f64.powi(2) / (2.0 * 0.916 * 9.1093837e-31 * Q * field)).cbrt();
-        let energy = 2.338107 * field * length;
-        let depth = (2.338107 - 1.018793) * length;
-        println!("Quantum {t} K: classical Vt {classical:.6}, quantum Vt {quantum:.6}, shift {:.6} V, Airy {energy:.6} eV; peak {:.4} nm, Airy {:.4} nm", quantum-classical, peak*1e7, depth*1e7);
-        assert!(((quantum-classical) / energy - 1.0).abs() < 0.2);
+        let vt = 8.617333262e-5 * t;
+        // The Fermi level above the surface edge that holds 1e10 cm^-2, in subbands and in a classical gas.
+        let level = |sheet: &dyn Fn(f64) -> f64| {
+            let (mut lo, mut hi) = (-1.0, 1.0);
+            for _ in 0..60 { let mid = 0.5 * (lo + hi); if sheet(mid) < 1e10 { lo = mid } else { hi = mid } }
+            lo
+        };
+        let subbands = |mu: f64| -> f64 {
+            valleys().iter().map(|(across, along)| {
+                let scale = (KINETIC / across * field * field).cbrt();
+                along / (2.0 * std::f64::consts::PI * KINETIC) * vt * zeros.iter().map(|z| ((mu - z * scale) / vt).exp().ln_1p()).sum::<f64>()
+            }).sum()
+        };
+        let nc = 2.86e19 * (t / 300.0).powf(1.5);
+        let gas = |mu: f64| -> f64 {
+            let h = 0.005;
+            let sum: f64 = (0..12000).map(|k| h * (f64::from(k) + 0.5)).map(|x| h * x.powf(1.5) / ((x - mu / vt).exp() + 1.0)).sum();
+            nc * vt / weak * sum / (0.75 * std::f64::consts::PI.sqrt())
+        };
+        let bending = level(&subbands) - level(&gas);
+        // The oxide takes the rest of the gate voltage.
+        let shift = quantum - classical - (field - weak) * 2.5e-7 * 11.7 / 3.9;
+        let depth = (2.338107 - 1.018793) * (KINETIC / 0.916 / field).cbrt();
+        println!("Quantum {t} K: classical Vt {classical:.6}, quantum Vt {quantum:.6}, shift {:.6} V, of which silicon {shift:.6}, triangular well {bending:.6} V; peak {:.4} nm, Airy {:.4} nm",
+            quantum - classical, peak * 1e7, depth * 1e7);
+        assert!((shift / bending - 1.0).abs() < 0.05);
         assert!((peak / depth - 1.0).abs() < 0.2);
+    }
+}
+
+#[test]
+fn a_flat_film_holds_the_subbands_of_a_square_well_and_turns_classical_with_its_thickness() {
+    // Between two hard walls an almost empty film holds g m kT/(pi hbar^2) exp(-n^2 E1/kT) in each subband.
+    for (t, thickness) in [(300.0, 5e-7), (300.0, 1e-6), (300.0, 2e-6), (300.0, 1e-5), (77.0, 5e-7), (77.0, 2e-6)] {
+        let vt = 8.617333262e-5 * t;
+        let nc = 2.0 * (6.0 * 0.19 * 0.916f64.sqrt()) * (vt / (4.0 * std::f64::consts::PI * KINETIC)).powf(1.5);
+        let film = Layer { spacing: Some(thickness / 100.0), max_spacing: Some(5e-8f64.min(thickness / 40.0)), ..layer("silicon", thickness, 0.0, 1e10) };
+        let device = Stack { gate_barrier: 0.56, ..stack(vec![layer("oxide", 2e-7, 0.0, 0.0), film, layer("oxide", 2e-7, 0.0, 0.0)], "top", "back") };
+        let material = Material::silicon(t, &Physics { quantum: true, nc: Some(nc), ..textbook() }).unwrap();
+        let mut sim = Simulation::new(device.build().unwrap(), material, Controls { carriers: Some("none".into()), ..Default::default() }).unwrap();
+        sim.solve(&[0.0, 0.0]).unwrap();
+        let logs = sim.ln_densities();
+        // The film is flat within microvolts, and its edge at each point gives the classical density.
+        let sheet: f64 = (0..sim.device.nodes()).filter(|&i| sim.geometry.semi[i])
+            .map(|i| (logs[0][i] - sim.state.psi[i] / vt).exp() * sim.geometry.area[i]).sum();
+        let well: f64 = valleys().iter().map(|(across, along)| {
+            let ground = KINETIC / across * (std::f64::consts::PI / thickness).powi(2);
+            along * vt / (2.0 * std::f64::consts::PI * KINETIC) * (1..400).map(|n| (-f64::from(n * n) * ground / vt).exp()).sum::<f64>()
+        }).sum();
+        let shift = |sheet: f64| 1e3 * vt * (nc * thickness / sheet).ln();
+        println!("{t} K, {:.0} nm film: shift {:.3} mV, square well {:.3} mV", thickness * 1e7, shift(sheet), shift(well));
+        assert!((shift(sheet) - shift(well)).abs() < 0.2);
     }
 }
 

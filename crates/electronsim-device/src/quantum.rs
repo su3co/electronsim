@@ -1,5 +1,6 @@
 //! Normal effective-mass Schrödinger equation on the silicon box mesh.
 //! Bound inversion subbands have a two-dimensional density of states.
+//! Electrons fill the subbands of all six valleys, holes those of the heavy band.
 //! The unconfined background retains the three-dimensional bulk DOS above
 //! the escape edge. A mobile band tail follows each subband, integrated
 //! with the same Fermi occupation as the bulk tail.
@@ -9,14 +10,24 @@ use crate::mobility::{HBAR, M0};
 use crate::solve::State;
 use crate::stats::Statistics;
 use anyhow::Result;
-use faer::{Mat, Side};
+use faer::{Mat, Scale, Side};
 use electronsim_core::kept::on_own_threads;
 use rayon::prelude::*;
 
-/// States per eV per cm², including two spin states and the normal Si valleys.
-pub(crate) fn subband_dos(c:usize) -> f64 {
-    [2.0 * 0.19, 0.49][c] * M0 * Q * 1e-4 / (std::f64::consts::PI * HBAR.powi(2))
+/// The ladders of subbands on Si(100), lowest first: the mass across the
+/// interface, and the degeneracy times the density-of-states mass along it
+/// (electron masses). Two conduction valleys have the longitudinal mass
+/// across the interface and four the transverse one. The holes have the
+/// heavy band alone.
+fn ladders(c: usize) -> Vec<(f64, f64)> {
+    let (long, trans) = (0.916f64, 0.19f64);
+    if c == 0 { vec![(long, 2.0 * trans), (trans, 4.0 * (long * trans).sqrt())] } else { vec![(0.49, 0.49)] }
 }
+
+/// States per eV per cm² of the lowest ladder, with both spins.
+pub(crate) fn subband_dos(c:usize) -> f64 { sheet_states(ladders(c)[0].1) }
+
+fn sheet_states(mass: f64) -> f64 { mass * M0 * Q * 1e-4 / (std::f64::consts::PI * HBAR.powi(2)) }
 
 pub(crate) struct Line {
     nodes: Vec<usize>,
@@ -24,6 +35,7 @@ pub(crate) struct Line {
     width: Vec<f64>,
     held: Vec<bool>,
     double_wall: bool,
+    /// Of the lowest ladder. In the others it is larger by the ratio of the masses.
     kinetic: Mat<f64>,
 }
 
@@ -56,8 +68,7 @@ impl Line {
             faces.push(*z.last().unwrap());
             let width: Vec<_> = faces.windows(2).map(|f| f[1] - f[0]).collect();
             let centre: Vec<_> = faces.windows(2).map(|f| 0.5 * (f[0] + f[1])).collect();
-            // Longitudinal Delta valleys on Si(100), or the heavy-hole band.
-            let kappa = 1e4 * HBAR.powi(2) / (2.0 * [0.916, 0.49][c] * M0 * Q);
+            let kappa = 1e4 * HBAR.powi(2) / (2.0 * ladders(c)[0].0 * M0 * Q);
             let n = nodes.len();
             let mut kinetic = Mat::zeros(n, n);
             kinetic[(0, 0)] = kappa / (centre[0] * width[0]);
@@ -82,12 +93,6 @@ impl Line {
         let band: Vec<f64> = self.nodes.iter().map(|&i| offset - sign * state.psi[i]).collect();
         let escape = if self.double_wall { f64::INFINITY } else { band[n - 1] };
         if band[0] >= escape { return Ok(vec![0.0; n]); }
-        let mut h = self.kinetic.clone();
-        for j in 0..n { h[(j,j)] += band[j]; }
-        let ev = h.self_adjoint_eigen(Side::Lower).map_err(|e| anyhow::anyhow!("normal eigensolver: {e:?}"))?;
-        // Spin degeneracy is included in m/(pi hbar²). Two equivalent normal
-        // electron valleys, or one heavy-hole band.
-        let dos = subband_dos(c);
         let st = &m.mobile[c];
         let mobile_tail = m.physics.tail_mobile && m.physics.tail_width > 0.0;
         let log_sum = |a: f64, b: f64| {
@@ -107,24 +112,30 @@ impl Line {
             log_sum(free, tail)
         };
         let mut result = vec![0.0; n];
-        let energies = ev.S();
-        let mut amplitudes = vec![];
-        for k in 0..n {
-            let energy = energies[k];
-            if energy >= escape { break; }
-            let mut log_u: Vec<f64> = (0..n).map(|j| ev.U()[(j,k)].abs().ln()).collect();
-            // A dense eigensolver resolves tiny components only to absolute
-            // precision. Reconstruct the evanescent tail as log ratios by
-            // inward recurrence from the reflecting back boundary.
-            let turning = band.iter().rposition(|&v| v <= energy).unwrap_or(0);
-            let mut ratio = 0.0;
-            for j in (turning+1..n).rev() {
-                let next = if j+1 < n { h[(j+1,j)] * ratio } else { 0.0 };
-                ratio = -h[(j,j-1)] / (h[(j,j)] - energy + next);
-                log_u[j] = ratio.abs().ln();
+        // The energy, the states per eV and cm² and the logarithm of the wave function of every bound subband.
+        let mut subbands = vec![];
+        let ladders = ladders(c);
+        for &(across, along) in &ladders {
+            let mut h = &self.kinetic * Scale(ladders[0].0 / across);
+            for j in 0..n { h[(j,j)] += band[j]; }
+            let ev = h.self_adjoint_eigen(Side::Lower).map_err(|e| anyhow::anyhow!("normal eigensolver: {e:?}"))?;
+            for k in 0..n {
+                let energy = ev.S()[k];
+                if energy >= escape { break; }
+                let mut log_u: Vec<f64> = (0..n).map(|j| ev.U()[(j,k)].abs().ln()).collect();
+                // A dense eigensolver resolves tiny components only to absolute
+                // precision. Reconstruct the evanescent tail as log ratios by
+                // inward recurrence from the reflecting back boundary.
+                let turning = band.iter().rposition(|&v| v <= energy).unwrap_or(0);
+                let mut ratio = 0.0;
+                for j in (turning+1..n).rev() {
+                    let next = if j+1 < n { h[(j+1,j)] * ratio } else { 0.0 };
+                    ratio = -h[(j,j-1)] / (h[(j,j)] - energy + next);
+                    log_u[j] = ratio.abs().ln();
+                }
+                for j in turning+1..n { log_u[j] += log_u[j-1]; }
+                subbands.push((energy, sheet_states(along), log_u));
             }
-            for j in turning+1..n { log_u[j] += log_u[j-1]; }
-            amplitudes.push(log_u);
         }
         for (j, &i) in self.nodes.iter().enumerate().take(if self.double_wall { n } else { n - 1 }) {
             if self.held[j] { continue; }
@@ -132,8 +143,7 @@ impl Line {
             let eta = (fermi - band[j]) / m.vt;
             let above = (fermi - escape) / m.vt;
             let mut log_n = if self.double_wall { f64::NEG_INFINITY } else { m.ln_states[c] + st.eval(eta.min(above)).0 };
-            for (k, log_u) in amplitudes.iter().enumerate() {
-                let e = energies[k];
+            for (e, states, log_u) in &subbands {
                 let eta2 = (fermi - e) / m.vt;
                 // Integral of the 2-D Fermi DOS from e up to the escape
                 // edge. In the Boltzmann tail take the difference in logs.
@@ -149,7 +159,7 @@ impl Line {
                     let soft = |x: f64| x.max(0.0) + (-x.abs()).exp().ln_1p();
                     (if above > 32.0 { width } else { soft(eta2) - soft(above) }).ln()
                 };
-                let term = (dos * m.vt / self.width[j]).ln() + 2.0 * log_u[j] + ln_sheet;
+                let term = (states * m.vt / self.width[j]).ln() + 2.0 * log_u[j] + ln_sheet;
                 log_n = log_sum(log_n, term);
             }
             result[j] = m.vt * (eta - st.inverse(log_n - m.ln_states[c], eta));
