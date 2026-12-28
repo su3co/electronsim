@@ -218,6 +218,10 @@ mod tests {
     fn an_undoped_host_scatters_only_from_the_lattice() {
         let rate = Scattering::new(0, 300., EPS, 0.).rate([0.; 2], 0., [0.; 2]);
         assert_eq!(rate, 1. / 1414.);
+        for (c, mobility) in [(0, 6891.3), (1, 2233.4)] {
+            let cooled = 1. / Scattering::new(c, 150., EPS, 0.).rate([0.; 2], 0., [0.; 2]);
+            assert!((cooled / mobility - 1.).abs() < 1e-4, "{c}: {cooled}");
+        }
         // Carriers of one kind alone do not slow each other down.
         assert_eq!(Scattering::new(0, 300., EPS, 0.).rate([0.; 2], 0., [1e18, 0.]), rate);
     }
@@ -241,6 +245,30 @@ mod tests {
                     assert!((least.1..1.).contains(&g), "G = {g} at 1e{} and {e}", 0.1 * k as f64);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn room_temperature_mobilities_are_those_of_the_published_equations() {
+        // Klaassen's equations with F as in `moving`, evaluated apart from
+        // this code: carrier, donors and acceptors, electrons and holes,
+        // mobility. Without screening the fourth is 834.
+        for (c, ionized, free, mobility) in [
+            (0, [1e18, 0.], [1e18, 0.], 276.961), (0, [0., 1e18], [0., 1e18], 329.782),
+            (0, [0., 1e17], [1e19, 0.], 1344.240), (0, [0., 1e18], [1e19, 0.], 993.232),
+            (0, [1e17, 3e17], [0., 2e17], 442.088), (1, [0., 1e18], [0., 1e18], 152.879),
+            (1, [1e18, 0.], [1e18, 0.], 194.603), (1, [1e18, 0.], [0., 1e19], 386.409),
+        ] {
+            let found = 1. / Scattering::new(c, 300., EPS, 0.).rate(ionized, 0., free);
+            assert!((found / mobility - 1.).abs() < 1e-5, "{c} {ionized:?} {free:?}: {found} {mobility}");
+        }
+    }
+
+    #[test]
+    fn crowded_dopants_scatter_as_charged_clusters() {
+        // The charge of Klaassen's clusters: 1 + 1/(c + (N_ref/N)^2).
+        for (kind, n, charge) in [(0, 4e20, 1.8264), (1, 7.2e20, 1.6667), (0, 1e19, 1.0006), (1, 1e19, 1.0002)] {
+            assert!((clustered(kind, n) / n - charge).abs() < 1e-4, "{kind} {n}: {}", clustered(kind, n) / n);
         }
     }
 

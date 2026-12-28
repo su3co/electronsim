@@ -966,5 +966,6 @@ fn a_cold_light_step_includes_pairs_captured_by_frozen_dopants() {
     let current=trace.last().unwrap()["current"].as_array().unwrap();
     eprintln!("{} accepted and {} rejected steps, final currents {current:?}",trace.len()-1,output["run_profile"]["transient"]["rejected_steps"]);
     assert!(trace.len()<300 && current[0].as_f64().unwrap()>0.);
-    assert!((current[0].as_f64().unwrap()+current[1].as_f64().unwrap()).abs()<1e-9);
+    // What enters leaves, to a fifth of the integration tolerance.
+    assert!((current[0].as_f64().unwrap()+current[1].as_f64().unwrap()).abs()<1e-5*current[0].as_f64().unwrap());
 }
