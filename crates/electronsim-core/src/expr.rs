@@ -262,9 +262,28 @@ pub(crate) enum Tok {
     Op(&'static str),
 }
 
+/// `text` without the braces or the quotes around all of it: `{a*{b}}` is `a*{b}`, and `{a}*{b}` stays.
+pub(crate) fn unwrapped(text: &str) -> &str {
+    let t = text.trim();
+    if let Some(inner) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).filter(|s| !s.contains('\'')) {
+        return inner;
+    }
+    let Some(inner) = t.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else { return t };
+    let mut depth = 0i32;
+    for c in inner.chars() {
+        depth += i32::from(c == '{') - i32::from(c == '}');
+        if depth < 0 {
+            return t; // (the first brace closes before the end)
+        }
+    }
+    inner
+}
+
+/// The tokens of an expression. Braces and quotes inside it group as parentheses do: `v(1)*{k + 1}`.
 pub(crate) fn tokenize(s: &str, notes: &Notes) -> Result<Vec<Tok>> {
     let b: Vec<char> = s.chars().collect();
     let mut out = vec![];
+    let mut quoted = false;
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
@@ -322,8 +341,12 @@ pub(crate) fn tokenize(s: &str, notes: &Notes) -> Result<Vec<Tok>> {
                     '/' => "/",
                     '\\' => "\\",
                     '^' => "^",
-                    '(' => "(",
-                    ')' => ")",
+                    '(' | '{' => "(",
+                    ')' | '}' => ")",
+                    '\'' => {
+                        quoted = !quoted;
+                        if quoted { "(" } else { ")" }
+                    }
                     ',' => ",",
                     '<' => "<",
                     '>' => ">",
@@ -719,10 +742,8 @@ pub fn eval(expr: &str, scope: &mut Scope) -> Result<f64> {
 /// nothing uses may be the square root of a negative number).
 pub(crate) fn value_any(token: &str, scope: &mut Scope) -> Result<(f64, Option<String>)> {
     let t = token.trim();
-    if let Some(inner) = t.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-        return eval_any(inner, scope);
-    }
-    if let Some(inner) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+    let inner = unwrapped(t);
+    if inner.len() < t.len() {
         return eval_any(inner, scope);
     }
     if let Some(v) = number(t, &scope.notes) {
@@ -852,6 +873,10 @@ mod tests {
         assert_eq!(ev("nint(3.5)"), 4.0);
         assert_eq!(ev("nint(-2.7)"), -3.0);
         assert_eq!(ev("sqr(-3)"), 9.0);
+        // braces and quotes inside an expression group as parentheses do
+        assert_eq!(ev("2*{1+2}"), 6.0);
+        assert_eq!(ev("{1+2}*{3}"), 9.0);
+        assert_eq!(ev("2*'1+2' - '4'"), 2.0);
         assert_eq!(ev("pi!=3"), 1.0);
         assert_eq!(ev("int(-2.7)"), -2.0);
         assert_eq!(ev("pwr(-8, 3)"), 512.0);

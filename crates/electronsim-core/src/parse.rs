@@ -25,7 +25,7 @@
 
 use crate::behav::{self, BVar, Funcs, Program, VarText};
 use crate::circuit::*;
-use crate::expr::{Rng, Scope, UnknownName, value, value_any};
+use crate::expr::{Rng, Scope, UnknownName, unwrapped, value, value_any};
 use crate::osdi;
 use crate::models::cryo_ekv::Card;
 use crate::step::{Given, Known, Step, Target};
@@ -425,9 +425,7 @@ fn rest_after(line: &str, n: usize) -> &str {
 /// The formula `text` times `k` (a current or a charge of a block that
 /// stands `k` times in parallel).
 fn times_formula(k: f64, text: &str) -> String {
-    let t = text.trim();
-    let t = t.strip_prefix('{').and_then(|s| s.strip_suffix('}')).or_else(|| t.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))).unwrap_or(t);
-    format!("({k:e})*({t})")
+    format!("({k:e})*({})", unwrapped(text))
 }
 
 /// Compile a formula written inside the subcircuit instance `prefix`. What
@@ -514,8 +512,7 @@ fn read_func(line: &str) -> Result<Func> {
     let name = r[..open].trim().to_string();
     let args: Vec<String> = r[open + 1..close].split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
     let body = r[close + 1..].trim().trim_start_matches('=').trim();
-    let body = body.strip_prefix('{').and_then(|b| b.strip_suffix('}')).unwrap_or(body);
-    let body = body.strip_prefix('\'').and_then(|b| b.strip_suffix('\'')).unwrap_or(body);
+    let body = unwrapped(unwrapped(body));
     if name.is_empty() || body.is_empty() {
         bail!("{line}: .func takes name(arguments) = expression");
     }
@@ -1373,7 +1370,7 @@ fn read_by_a_built_in_model(kind: &str, params: &[(String, String)]) -> bool {
     match kind {
         "nmos" | "pmos" => [1.0, 2.0, 3.0].contains(&level),
         "d" | "npn" | "pnp" | "njf" | "pjf" | "nmf" | "pmf" => level == 1.0,
-        "r" | "c" | "l" | "sw" | "csw" | "vswitch" | "iswitch" | "ltra" | "txl" | "cpl" | "lin" | "sp" | "cryoekv" => true,
+        "r" | "res" | "c" | "cap" | "l" | "sw" | "csw" | "vswitch" | "iswitch" | "ltra" | "txl" | "cpl" | "lin" | "sp" | "cryoekv" => true,
         _ => false,
     }
 }
@@ -2242,8 +2239,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                         Some(x) => value(&x, scope).with_context(|| line.to_string())?,
                         None => 1.0,
                     };
-                    let q = q.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).or_else(|| q.strip_prefix('{').and_then(|t| t.strip_suffix('}'))).unwrap_or(&q);
-                    let prog = formula(&times_formula(m, q), scope, prefix, map, ctx, line)?;
+                    let prog = formula(&times_formula(m, &q), scope, prefix, map, ctx, line)?;
                     let d = ctx.circuit.add(&name, Kind::Behav { p: a, n: b, mode: BMode::Charge, prog });
                     if mult != 1.0 {
                         ctx.multiplied.push((d, mult));
@@ -2268,7 +2264,9 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 }
                 // a model of the material, before or after a value: a capacitor by its geometry and its dielectric
                 // (`C1 a b cmim l=7u w=7u`), the semiconductor resistor of SPICE (`R1 a b rpoly l=20u w=2u`)
-                let model_at = (3..pos.len().min(5)).find(|i| kind != 'l' && ctx.find_model(&pos[*i]).is_some_and(|(_, m)| m.kind == key));
+                // (PSpice writes the types in full)
+                let long = if kind == 'r' { "res" } else { "cap" };
+                let model_at = (3..pos.len().min(5)).find(|i| kind != 'l' && ctx.find_model(&pos[*i]).is_some_and(|(_, m)| m.kind == key || m.kind == long));
                 let value_at = (3..pos.len().min(5)).find(|i| Some(*i) != model_at);
                 ignored.extend(pos.iter().enumerate().skip(3).filter(|(i, _)| Some(*i) != model_at && Some(*i) != value_at).map(|(_, field)| field.clone()));
                 let card = model_at.and_then(|i| model(ctx, &pos[i], scope).map(|m| (i, m)));
@@ -2296,7 +2294,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 let (tc1, tc2) = (tc1.or(of("tc1")).unwrap_or(0.0), tc2.or(of("tc2")).unwrap_or(0.0));
                 let mut own = Passive { temp: num("temp", scope)?, dtemp: num("dtemp", scope)?.unwrap_or(0.0), tnom: of("tnom"), ..Default::default() };
                 // a value that is a formula of voltages or currents of the circuit
-                let inner = raw.as_ref().map(|raw| raw.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).or_else(|| raw.strip_prefix('{').and_then(|t| t.strip_suffix('}'))).unwrap_or(raw));
+                let inner = raw.as_ref().map(|raw| unwrapped(raw));
                 let inner = inner.filter(|t| of_the_circuit(t, scope));
                 // a capacitance or an inductance written as a formula
                 if let Some(inner) = inner.filter(|_| kind != 'r') {
@@ -4174,6 +4172,23 @@ S10 d2 0 ctl 0 swx
             let v = op_value(&format!("{head}B1 n 0 v = {formula}\n"), "v(n)");
             assert!((v - ngspice).abs() <= 5e-6 * ngspice.abs(), "{formula}: {v}, ngspice {ngspice}");
         }
+        // braces and quotes inside a formula group as parentheses do; ngspice 45 leaves them out, so the value is
+        // its own only where that changes nothing, and a warning says where it does
+        for (formula, value, warned) in [
+            ("v(in)*{2*k}", 12.0, false),
+            ("{v(in)*{k}+{k/2}}", 7.5, false),
+            ("'v(in)*{k}'", 6.0, false),
+            ("-v(in)*'k'+{-k}", -9.0, false),
+            ("{k}*v(in)**{k-1}", 12.0, true),
+            ("v(in)*{k+1}", 8.0, true),
+            ("10-'k+1'", 6.0, true),
+            ("{2.5e-1}*{1e+1*k}*v(in)", 15.0, false),
+        ] {
+            let c = parse(&format!("t\n.param k=3\nVin in 0 2\nB1 n 0 v = {formula}\n")).unwrap();
+            assert_eq!(c.warnings.iter().any(|w| w.contains("leaves out the braces")), warned, "{formula}: {:?}", c.warnings);
+            let v = op_value(&format!("t\n.param k=3\nVin in 0 2\nB1 n 0 v = {formula}\n"), "v(n)");
+            assert!((v - value).abs() < 1e-9, "{formula}: {v}");
+        }
         // `table` keeps its end values outside its points (the TABLE of PSpice and of an E source)
         assert_eq!(op_value(&format!("{head}B1 n 0 v = table(v(in), -1,-1, 0,0, 0.5,1, 1,3)\n"), "v(n)"), 3.0);
         // `hertz` is the frequency of an AC analysis, and zero here
@@ -4208,6 +4223,8 @@ S10 d2 0 ctl 0 swx
         assert!(parse("t\nV1 1 0 1\nR1 1 0 {1k tc1=0}\n").is_err());
         // a resistor model may give the resistance under its name on the element
         assert_eq!(resistance(&parse("t\nV1 1 0 1\nR1 1 0 rm\n.model rm r(resistance=2k)\n").unwrap(), "r1"), 2e3);
+        // PSpice's order of the model and the value, and its name of the type
+        assert_eq!(resistance(&parse("t\nV1 1 0 1\nR1 1 0 rexp 210k\n.model rexp res tce= 9\n").unwrap(), "r1"), 210e3);
     }
 
     #[test]

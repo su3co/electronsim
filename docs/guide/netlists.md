@@ -46,6 +46,12 @@ parameter of that name is defined. Where HSPICE gives a function another
 meaning than ngspice (`pow` with a fractional exponent, the square root and
 the logarithms of a negative number), the meaning of ngspice is used.
 
+Braces and quotes inside an expression group as parentheses do: with `k` = 3,
+`v(1)*{k+1}` is `v(1)*4`. ngspice 45 agrees in a value (`{k*{k+1}}` is 12) but
+leaves the braces out in the formula of a source, where it computes
+`v(1)*3+1`; the netlist gets a warning where that makes a difference.
+Parentheses are read the same way by both.
+
 A value that is not a number (`sqrt(-4)`, a division by zero) is an error
 that names the expression and the operation. A parameter may have such a
 value as long as nothing uses it.
@@ -59,7 +65,7 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 
 | Element | Form |
 |---|---|
-| Resistor | `Rname n1 n2 value [parameters]`; the value may be a formula of voltages and currents of the circuit (`r = '1k * (1 + 0.1 * v(a, b))'`); or from its geometry and a model: `Rname n1 n2 model l=.. w=..` with `.model name r (rsh=..)` ([parameters](#resistors-capacitors-and-inductors)) |
+| Resistor | `Rname n1 n2 value [parameters]`; the value may be a formula of voltages and currents of the circuit (`r = '1k * (1 + 0.1 * v(a, b))'`); or from its geometry and a model: `Rname n1 n2 model l=.. w=..` with `.model name r (rsh=..)` (`res` is PSpice's name of the type, as `cap` for `c`) ([parameters](#resistors-capacitors-and-inductors)) |
 | Capacitor | `Cname n1 n2 value [ic=..] [parameters]`, or from its geometry and a model: `Cname n1 n2 model l=.. w=..` with `.model name c (cj=.. cjsw=..)` (area times `cj`, perimeter times `cjsw`) |
 | Inductor | `Lname n1 n2 value [ic=..] [parameters]` |
 | Coupling | `Kname L1 L2 k` (two inductors, linear: a line that names a core model is refused) |

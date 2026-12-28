@@ -21,7 +21,7 @@
 //! iterate far from the solution cannot overflow.
 
 use crate::circuit::Node;
-use crate::expr::{Scope, Tok, tokenize};
+use crate::expr::{Scope, Tok, tokenize, unwrapped};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1128,9 +1128,39 @@ pub(crate) fn derivative_name(k: usize) -> BVar {
     BVar::I(format!("#ddt{k}"))
 }
 
+/// The first group in braces or quotes of a formula whose value would change if they were left out: it adds,
+/// compares or chooses, and an operator that binds more tightly (or a minus) stands beside it.
+fn lower_group(text: &str) -> Option<String> {
+    let b: Vec<char> = text.chars().collect();
+    let mut open: Vec<usize> = vec![];
+    for (i, &c) in b.iter().enumerate() {
+        let quoted = open.last().is_some_and(|k| b[*k] == '\'');
+        if c == '{' || c == '\'' && !quoted {
+            open.push(i);
+        } else if c == '}' || c == '\'' {
+            let start = open.pop()?;
+            let before = b[..start].iter().rev().find(|c| !c.is_whitespace());
+            let after = b[i + 1..].iter().find(|c| !c.is_whitespace());
+            let mut depth = 0i32;
+            let lower = b[start + 1..i].iter().enumerate().any(|(k, &c)| {
+                depth += i32::from(matches!(c, '(' | '{')) - i32::from(matches!(c, ')' | '}'));
+                // (not the sign at the start, nor that of an exponent as in 1e-3)
+                let sign = matches!(c, '+' | '-') && (k == 0 || k >= 2 && matches!(b[start + k], 'e' | 'E') && matches!(b[start + k - 1], '0'..='9' | '.'));
+                depth == 0 && !sign && matches!(c, '+' | '-' | '<' | '>' | '=' | '?' | '&' | '|')
+            });
+            if lower && (before.is_some_and(|c| matches!(c, '*' | '/' | '^' | '-' | '%')) || after.is_some_and(|c| matches!(c, '*' | '/' | '^' | '%'))) {
+                return Some(b[start..=i].iter().collect());
+            }
+        }
+    }
+    None
+}
+
 fn program(src: &str, mut c: Compiler) -> Result<(Program, Vec<Program>)> {
-    let text = src.trim();
-    let text = text.strip_prefix('{').and_then(|s| s.strip_suffix('}')).or_else(|| text.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))).unwrap_or(text);
+    let text = unwrapped(src);
+    if let Some(group) = lower_group(text) {
+        c.scope.notes.add("braces", || format!("{group} inside a formula is computed first, as in parentheses; ngspice 45 leaves out the braces there, so v(1)*{{k+1}} is v(1)*k+1 in it (parentheses are read the same way by both)"));
+    }
     let root = c.text(text, HashMap::new(), 0)?;
     // the value of a program is its last operation
     if root as usize != c.ops.len() - 1 {

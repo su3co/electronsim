@@ -98,7 +98,9 @@
 
 - Expressions are evaluated as ngspice evaluates them in three places where they were not. A chain of powers goes from the left: `2**3**2` is 64 in values, parameters and formulas (it was 512). `pwr(x, y)` is `|x| ** y` in a value or a parameter (it was `x ** y`). `x ** y` with a negative `x` and a `y` that is not a whole number is `|x| ** y` in a value (it had no value). `db(x)` now carries the sign of `x`, as HSPICE defines it; for a positive `x` nothing changes.
 
-- Read as in ngspice: a single `=` in the condition of an `.if` compares, `a!=b` without spaces compares too (the `!` was taken as part of the name), and a resistor model may give its value as `resistance=`.
+- Read as in ngspice: a single `=` in the condition of an `.if` compares, `a!=b` without spaces compares too (the `!` was taken as part of the name), a resistor model may give its value as `resistance=`, and `res` and `cap` are model types (as PSpice writes `r` and `c`).
+
+- Braces and quotes inside a formula were an error (`v = v(1)*{gain}`, a common way to write a parameter in ngspice decks). They now group as parentheses do. ngspice 45 leaves them out in the formula of a source, so that `v(1)*{k+1}` is `v(1)*k+1` in it; the netlist gets a warning where that changes the value.
 
 - New in expressions: the integer division `\`, `<>`, `nint`, `sqr` (in parameters), `eq0 ne0 gt0 lt0 ge0 le0` (in formulas of sources), `asinh`, `acosh`, `atanh`, `sign(x, y)`, `def(name)`, `ternary_fcn`, `limit(nominal, variation)`, an exponent written with `d` (`1d3`, `2.5D-1`), and the micro sign (`1µ`).
 

@@ -13,7 +13,7 @@
 //! it is reported as failed, with the reason, and never as a number.
 
 use crate::behav::{self, BVar, VarText};
-use crate::expr::{Scope, UnknownName, value};
+use crate::expr::{Scope, UnknownName, unwrapped, value};
 use crate::run::Table;
 use serde_json::{Value, json};
 use std::ops::Range;
@@ -567,12 +567,7 @@ fn four(w: &[String]) -> Result<(Text, Vec<(String, Signal)>), String> {
 /// Without the quotes or braces around it.
 fn bare(text: &str) -> &str {
     let t = text.trim();
-    for (a, b) in [('\'', '\''), ('{', '}'), ('"', '"')] {
-        if let Some(inner) = t.strip_prefix(a).and_then(|s| s.strip_suffix(b)) {
-            return inner.trim();
-        }
-    }
-    t
+    t.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or_else(|| unwrapped(t)).trim()
 }
 
 /// The names in an expression that are not functions.
