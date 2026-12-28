@@ -7,6 +7,31 @@ use faer::{Mat,MatRef,MatMut,Par,dyn_stack::{MemStack,StackReq},matrix_free::{Li
     sparse::{SymbolicSparseColMat,SparseColMatRef}};
 use rayon::prelude::*;
 
+const TOLERANCE:f64=2e-11;
+const RESTART:usize=32;
+const CYCLES:usize=24;
+const DIRECT_LIMIT:f64=8e9;
+
+/// GMRES used up its iterations.
+#[derive(Debug)]
+pub(super) struct Stalled {iterations:usize,residual:f64}
+
+impl std::fmt::Display for Stalled {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f,"GMRES stalled at a relative residual of {:.1e} after {} iterations ({TOLERANCE:e} is needed)",self.residual,self.iterations)
+    }
+}
+impl std::error::Error for Stalled {}
+
+/// The grid points from which a volume is solved by GMRES.
+#[cfg(not(test))]
+pub(super) fn volume_points() -> usize {super::KRYLOV_VOLUME_POINTS}
+/// The largest sparse LU factorization that replaces GMRES unasked (bytes).
+#[cfg(not(test))]
+pub(super) fn direct_limit() -> f64 {DIRECT_LIMIT}
+#[cfg(test)]
+pub(super) use tests::{direct_limit,volume_points};
+
 struct Block { rows:Vec<usize>, slots:Vec<usize>, lu:General<f64> }
 
 pub(super) struct Krylov {
@@ -88,12 +113,21 @@ impl Krylov {
     }
     pub fn solve(&self,rhs:&mut [f64]) -> Result<usize> {
         if rhs.iter().all(|&v| v==0.) {return Ok(0);}
+        #[cfg(test)]
+        if tests::STALL.get() {return Err(Stalled {iterations:0,residual:1.}.into());}
         let n=rhs.len();
         let a=SparseColMatRef::new(self.matrix.as_ref(),&self.values);
         let b=Mat::from_fn(n,1,|i,_| rhs[i]);
         let mut x=Mat::zeros(n,1);
-        let (_,iterations)=faer_gmres::restarted_gmres(a,b.as_ref(),x.as_mut(),32.min(n),24,2e-11,0.,Some(self),Par::Seq)
-            .map_err(|e| anyhow::anyhow!("device GMRES: {e}"))?;
+        let restart=RESTART.min(n);
+        let Ok((_,iterations))=faer_gmres::restarted_gmres(a,b.as_ref(),x.as_mut(),restart,CYCLES,TOLERANCE,0.,Some(self),Par::Seq) else {
+            let size=|v:&Mat<f64>| {
+                let mut out=Mat::zeros(n,1);
+                self.apply(out.as_mut(),v.as_ref(),Par::Seq,MemStack::new(&mut []));
+                out.norm_l2()
+            };
+            return Err(Stalled {iterations:restart*CYCLES,residual:size(&(&b-a*&x))/size(&b)}.into());
+        };
         for i in 0..n {rhs[i]=x[(i,0)];}
         Ok(iterations)
     }
@@ -130,4 +164,98 @@ impl Precond<f64> for Krylov {
         self.apply(rhs,input.as_ref(),p,s);
     }
     fn conj_apply_in_place(&self,rhs:MatMut<f64>,p:Par,s:&mut MemStack) {self.apply_in_place(rhs,p,s);}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use crate::{device::{ExtrudedMosfet,Mosfet,Wire},material::Physics};
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Every solve by GMRES stalls.
+        pub(super) static STALL:Cell<bool>=const {Cell::new(false)};
+        static POINTS:Cell<usize>=const {Cell::new(KRYLOV_VOLUME_POINTS)};
+        static LIMIT:Cell<f64>=const {Cell::new(super::DIRECT_LIMIT)};
+    }
+    pub(in crate::solve) fn direct_limit() -> f64 {LIMIT.get()}
+    pub(in crate::solve) fn volume_points() -> usize {POINTS.get()}
+
+    fn wire(solver:LinearSolver) -> Simulation {
+        let wire=Wire {spacing:4e-7,..Default::default()}.build().unwrap();
+        Simulation::new(wire,Material::silicon(300.,&Default::default()).unwrap(),
+            Controls {device:"cpu".into(),linear_solver:solver,tolerance:1e-9,..Default::default()}).unwrap()
+    }
+
+    #[test]
+    fn sparse_lu_takes_over_from_a_stalled_iterative_solver_and_says_so() {
+        POINTS.set(1);
+        let (bias,step)=([0.,0.01,0.4],[0.,0.02,0.4]);
+        let pulse=dynamics::TransientControls {duration:1e-14,tolerance:2e-5};
+        let mut lu=wire(LinearSolver::Lu);
+        lu.solve(&bias).unwrap();
+        let (current,capacitance)=(lu.terminals()[1].current,lu.capacitance().unwrap());
+        let trace=lu.transient(&[step.to_vec()],&pulse).unwrap();
+        let close=|a:f64,b:f64,scale:f64| assert!((a-b).abs()<1e-6*scale.abs(),"{a:e} for {b:e}");
+        for stage in ["none","bias","capacitance","transient"] {
+            let mut sim=wire(LinearSolver::Auto);
+            assert!(sim.coupled.groups.is_some());
+            sim.solve(&[0.;3]).unwrap();
+            STALL.set(stage=="bias");
+            sim.solve(&bias).unwrap();
+            close(sim.terminals()[1].current,current,current);
+            STALL.set(STALL.get() || stage=="capacitance");
+            for (row,expected) in sim.capacitance().unwrap().iter().zip(&capacitance) {
+                for (a,b) in row.iter().zip(expected) {close(*a,*b,capacitance[2][2]);}
+            }
+            STALL.set(STALL.get() || stage=="transient");
+            let (own,profile)=sim.profiled_transient(&[step.to_vec()],&pulse).unwrap();
+            assert_eq!(own.len(),trace.len());
+            close(own.last().unwrap().transferred[2],trace.last().unwrap().transferred[2],trace.last().unwrap().transferred[1]);
+            STALL.set(false);
+            assert_eq!(profile.solver_reason.is_some(),stage=="transient");
+            assert_eq!(sim.solver_reason.is_some_and(|r|r.contains("GMRES stalled")),stage!="none","{stage}");
+            assert_eq!(sim.coupled.groups.is_none(),stage!="none");
+        }
+        // The user's own choice is not replaced, nor is a factorization
+        // above the limit begun. The run stops with a hint.
+        LIMIT.set(1.);
+        for solver in [LinearSolver::Gmres,LinearSolver::Auto] {
+            let mut sim=wire(solver);
+            sim.solve(&[0.;3]).unwrap();
+            STALL.set(true);
+            for error in [sim.solve(&bias).unwrap_err(),sim.capacitance().unwrap_err()] {
+                let text=format!("{error:#}");
+                assert!(text.contains("controls.linear_solver \"lu\"") && text.contains("GMRES stalled"),"{text}");
+                assert_eq!(text.contains("GB"),solver==LinearSolver::Auto,"{text}");
+            }
+            STALL.set(false);
+            assert!(sim.linear_profile().stalled_solves<=STALLS && sim.bias==[0.;3] && sim.solver_reason.is_none());
+        }
+    }
+
+    #[test]
+    fn a_micrometre_channel_beside_trenches_ends_with_sparse_lu() {
+        // The long cells of the channel next to the oxide trenches defeat
+        // the preconditioner. The run used to continue in ever smaller steps.
+        let volume=ExtrudedMosfet {mosfet:Mosfet {gate_length:1e-4,width:0.25e-4,growth:1.5,..Default::default()},
+            planes:3,trench_width:50e-7,trench_depth:None};
+        let physics=Physics {statistics:"boltzmann".into(),incomplete_ionization:false,mobility_model:MobilityModel::Constant,
+            velocity_saturation:false,recombination:false,..Default::default()};
+        let material=Material::silicon(300.,&physics).unwrap();
+        let run=|solver| {
+            POINTS.set(1);
+            let device=volume.build(material.gap).unwrap();
+            let mut sim=Simulation::new(device,material.clone(),Controls {device:"cpu".into(),linear_solver:solver,..Default::default()}).unwrap();
+            POINTS.set(KRYLOV_VOLUME_POINTS);
+            sim.solve(&[0.;4]).unwrap();
+            let effort=sim.solve(&[0.,0.01,0.,0.]).unwrap();
+            println!("{:?} on {} points: {effort:?}, {:?}, {:?}",solver,sim.device.nodes(),sim.solver_reason,sim.linear_profile());
+            sim
+        };
+        let (lu,sim)=(run(LinearSolver::Lu),run(LinearSolver::Auto));
+        assert!(lu.solver_reason.is_none() && sim.solver_reason.as_ref().unwrap().contains("GMRES stalled"));
+        assert_eq!(sim.linear_profile().stalled_solves,1);
+        assert!((sim.terminals()[1].current/lu.terminals()[1].current-1.).abs()<1e-6);
+    }
 }

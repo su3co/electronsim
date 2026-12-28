@@ -56,6 +56,8 @@ pub mod thermal;
 const NONE: usize = usize::MAX;
 // The cost benchmark brackets the volume crossover between 11k and 99k nodes.
 pub(crate) const KRYLOV_VOLUME_POINTS:usize = 20_000;
+/// Iterative solves that may stall on the way to one bias point.
+const STALLS:usize = 4;
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Serialize,Deserialize)]
 #[serde(rename_all="lowercase")]
@@ -65,7 +67,22 @@ pub enum LinearSolver {#[default] Auto, Lu, Gmres}
 pub struct LinearProfile {
     pub assembly_seconds:f64, pub first_assembly_seconds:f64, pub symbolic_seconds:f64, pub factor_seconds:f64, pub solve_seconds:f64,
     pub linear_solves:usize, pub krylov_iterations:usize, pub newton_iterations:usize,
+    /// Iterative solves that ended without a solution.
+    pub stalled_solves:usize,
     pub device_submissions:usize, pub device_host_waits:usize,
+}
+
+impl LinearProfile {
+    fn add(&mut self, other: &LinearProfile) {
+        self.assembly_seconds += other.assembly_seconds;
+        self.first_assembly_seconds += other.first_assembly_seconds;
+        self.symbolic_seconds += other.symbolic_seconds;
+        self.factor_seconds += other.factor_seconds;
+        self.solve_seconds += other.solve_seconds;
+        self.linear_solves += other.linear_solves;
+        self.krylov_iterations += other.krylov_iterations;
+        self.stalled_solves += other.stalled_solves;
+    }
 }
 
 /// How a solution is sought.
@@ -177,6 +194,16 @@ impl Stamps {
             self.cursor += 1;
         }
     }
+    /// The memory of a sparse LU factorization (bytes) from the count of its
+    /// updates: the factors of a volume grow as its power 2/3. Wires and
+    /// extruded sections of up to 260,000 unknowns take 60 to 110% of this.
+    fn direct_bytes(&self) -> Result<f64> { Ok(160.*self.pattern.predicted_updates()?.powf(2./3.)) }
+
+    /// The same equations for sparse LU on the CPU, from the next assembly on.
+    fn solve_directly(&mut self) {
+        *self=Stamps { profile:self.profile, ..Stamps::new(self.pattern.n,true) };
+    }
+
     fn record_assembly(&mut self,start:std::time::Instant,matrix:bool) {
         let elapsed=start.elapsed().as_secs_f64();
         self.profile.assembly_seconds+=elapsed;
@@ -237,7 +264,9 @@ impl Stamps {
 
     fn backsolve(&mut self,rhs:&mut [f64]) -> Result<()> {
         let start=std::time::Instant::now();
-        if let Some(solver)=&self.gmres {self.profile.krylov_iterations+=solver.solve(rhs)?;}
+        if let Some(solver)=&self.gmres {
+            self.profile.krylov_iterations+=solver.solve(rhs).inspect_err(|_|self.profile.stalled_solves+=1)?;
+        }
         else if let Some(lu)=&self.lu {lu.solve(rhs,false);}
         else {
             #[cfg(feature="gpu")]
@@ -284,6 +313,18 @@ impl SmallSignal {
         if self.rhs.is_empty() {return;} // Transient Newton needs only the free columns.
         let (a, b) = (self.lift[r], self.lift[c]);
         if a != b { self.rhs[a][r] += value; self.rhs[b][r] -= value; }
+    }
+}
+
+/// The response of every unknown to the voltage of one contact, stored as
+/// the departure from the voltage of the contact each unknown is lifted to.
+#[derive(Clone, Copy)]
+struct Tangent<'a> { x: &'a [f64], lift: &'a [usize], drive: usize }
+
+impl Tangent<'_> {
+    fn drop(&self, a: usize, b: usize) -> f64 {
+        let base = (self.lift[a] == self.drive) as i8 - (self.lift[b] == self.drive) as i8;
+        f64::from(base) + (self.x.get(a).unwrap_or(&0.0) - self.x.get(b).unwrap_or(&0.0))
     }
 }
 
@@ -355,6 +396,9 @@ pub struct Simulation {
     interpolated:bool,
     selected_device:String,
     pub(crate) device_reason:Option<String>,
+    pub(crate) solver_reason:Option<String>,
+    // Stalled solves in the profile at which a bias point is given up.
+    stall_limit:usize,
     pub(crate) step_profiles:Vec<StepProfile>,
     pub device: Device,
     pub geometry: Geometry,
@@ -522,7 +566,7 @@ impl Simulation {
         }
         let mut sim = Simulation {
             seed_light:!log_pairs.is_empty(),log_pairs,log_light,
-            selected_device:controls.device.clone(),device_reason,interpolated:false,trace_steps:std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some(),
+            selected_device:controls.device.clone(),device_reason,solver_reason:None,stall_limit:STALLS,interpolated:false,trace_steps:std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some(),
             step_profiles:vec![],neutral_seconds:0.,mobility_table_seconds:0.,
             state: State { psi: vec![0.0; nn], phi: [vec![0.0; nn], vec![0.0; nn]] },
             bias: vec![0.0; device.contacts.len()],
@@ -564,7 +608,7 @@ impl Simulation {
             sim.attach_volume(&name,automatic,VolumeDevice::automatic_budget)?;
         }
         let iterative=sim.controls.linear_solver==LinearSolver::Gmres ||
-            sim.controls.linear_solver==LinearSolver::Auto && volume && nn>=KRYLOV_VOLUME_POINTS;
+            sim.controls.linear_solver==LinearSolver::Auto && volume && nn>=krylov::volume_points();
         #[cfg(feature="gpu")]
         if !iterative && sim.coupled.adapter.is_some() && n>np && (128..=20000).contains(&n) {
             let (nx,ny)=(sim.device.nx(),sim.device.ny());
@@ -1400,7 +1444,7 @@ impl Simulation {
             let before = size(&r);
             r.iter_mut().for_each(|x| *x = -*x);
             if let Err(error)=self.coupled.solve(&mut r) {
-                if self.controls.device!="cpu" {return Err(error);}
+                if self.controls.device!="cpu" || self.gives_up(&self.coupled,&error)? {return Err(error);}
                 break;
             }
             self.factorisations += 1;
@@ -1449,7 +1493,10 @@ impl Simulation {
             let before=norm(&step);
             self.coupled.profile.newton_iterations+=1;
             step.iter_mut().for_each(|v|*v= -*v);
-            if self.coupled.solve(&mut step).is_err() {return Ok(false);}
+            if let Err(error)=self.coupled.solve(&mut step) {
+                if self.gives_up(&self.coupled,&error)? {return Err(error);}
+                return Ok(false);
+            }
             self.factorisations+=1;
             let far=step.iter().map(|v|v.abs()).fold(0.,f64::max);
             let base=self.state.clone();
@@ -1718,6 +1765,7 @@ impl Simulation {
             p.solve_seconds+=m.profile.solve_seconds;
             p.linear_solves+=m.profile.linear_solves;
             p.krylov_iterations+=m.profile.krylov_iterations;
+            p.stalled_solves+=m.profile.stalled_solves;
             p.newton_iterations+=m.profile.newton_iterations;
             p.device_submissions+=m.profile.device_submissions;
             p.device_host_waits+=m.profile.device_host_waits;
@@ -1851,8 +1899,49 @@ impl Simulation {
             self.continue_on_cpu(format!("{}: {error:#}",self.selected_device));
             return true;
         }
-        let _=error;
-        false
+        if !self.takes_direct(&self.coupled,error).unwrap_or(false) {return false;}
+        self.continue_directly(format!("{error:#}"));
+        true
+    }
+
+    // Return to the last accepted bias with sparse LU in place of GMRES.
+    fn continue_directly(&mut self,reason:String) {
+        self.solver_reason=Some(reason);
+        self.controls.linear_solver=LinearSolver::Lu;
+        self.capacitance_stamps=None;
+        for m in [&mut self.poisson,&mut self.coupled].into_iter().chain(self.continuity.iter_mut()) {m.solve_directly();}
+    }
+
+    // Sparse LU takes over from GMRES on the CPU where the choice was left
+    // to the simulator, up to a memory that does not depend on the machine.
+    fn takes_direct(&self,matrix:&Stamps,error:&anyhow::Error) -> Result<bool> {
+        let stalled=error.chain().any(|e|e.is::<krylov::Stalled>());
+        Ok(stalled && self.controls.linear_solver==LinearSolver::Auto && self.direct_bytes(matrix)?<=krylov::direct_limit())
+    }
+
+    // The potential alone couples as many neighbors as every carrier does.
+    fn direct_bytes(&self,matrix:&Stamps) -> Result<f64> {
+        if !matrix.recording() {return matrix.direct_bytes();}
+        let fields=1.+self.solved.iter().filter(|&&s|s).count() as f64;
+        Ok(fields*fields*self.poisson.direct_bytes()?)
+    }
+
+    // A Newton step without a solution is left to Gummel's iteration,
+    // unless sparse LU can take it or it has happened too often.
+    fn gives_up(&self,matrix:&Stamps,error:&anyhow::Error) -> Result<bool> {
+        Ok(self.takes_direct(matrix,error)? || self.stalled_out())
+    }
+
+    fn stalled_out(&self) -> bool { self.linear_profile().stalled_solves>=self.stall_limit }
+
+    fn explain_stall(&self,error:anyhow::Error) -> anyhow::Error {
+        if !error.chain().any(|e|e.is::<krylov::Stalled>()) {return error;}
+        error.context(if self.controls.linear_solver==LinearSolver::Gmres {
+            "this device needs controls.linear_solver \"lu\" or \"auto\"".to_string()
+        } else {
+            format!("this device needs a coarser grid or controls.linear_solver \"lu\", which takes about {:.0} GB (it is not chosen above {:.0} GB)",
+                self.direct_bytes(&self.coupled).unwrap_or(f64::NAN)/1e9,krylov::direct_limit()/1e9)
+        })
     }
 
     fn check_selected_device(&self) -> Result<()> {
@@ -1884,6 +1973,7 @@ impl Simulation {
         let pieces = ((span / self.controls.max_step).ceil() as usize).max(1);
         let mut effort = Effort::default();
         let before = self.factorisations;
+        self.stall_limit = self.linear_profile().stalled_solves+STALLS;
         let mut at = 0.0;
         let mut piece = 1.0 / pieces as f64;
         while at < 1.0 {
@@ -1913,7 +2003,7 @@ impl Simulation {
                 Err(e)=>{
                     (self.state,self.bias)=saved;
                     if self.fallback(&e) {self.refresh_mobility();continue;}
-                    return Err(e);
+                    return Err(self.explain_stall(e));
                 }
             };
             if let Some((start,old))=timing {
@@ -1925,6 +2015,7 @@ impl Simulation {
                 linear.solve_seconds-=old.solve_seconds;
                 linear.linear_solves-=old.linear_solves;
                 linear.krylov_iterations-=old.krylov_iterations;
+                linear.stalled_solves-=old.stalled_solves;
                 linear.newton_iterations-=old.newton_iterations;
                 linear.device_submissions-=old.device_submissions;
                 linear.device_host_waits-=old.device_host_waits;
@@ -1947,6 +2038,7 @@ impl Simulation {
                     (self.state, self.bias) = saved;
                     if let Some(old) = old_shift { self.shift = old; }
                     if self.fallback(&e) { self.refresh_mobility(); continue; }
+                    if self.stalled_out() { self.refresh_mobility(); return Err(self.explain_stall(e)); }
                     piece *= 0.5;
                     if piece * span < 1e-6 {
                         self.refresh_mobility();
@@ -2055,12 +2147,8 @@ impl Simulation {
 
     // Gauss flux out of each metal box less the silicon and sheet charge
     // inside it. Compensated sums retain small faces beside large ones.
-    fn gauss_charges(&self, tangent: Option<(&[f64], &[usize], usize)>) -> Vec<f64> {
-        let difference = |a: usize, b: usize| {
-            let (x, lift, drive) = tangent.unwrap();
-            let base = (lift[a] == drive) as i8 - (lift[b] == drive) as i8;
-            f64::from(base) + (x.get(a).unwrap_or(&0.0) - x.get(b).unwrap_or(&0.0))
-        };
+    fn gauss_charges(&self, tangent: Option<Tangent>) -> Vec<f64> {
+        let difference = |a: usize, b: usize| tangent.unwrap().drop(a, b);
         self.integrate_gauss(|e| if tangent.is_some() { difference(self.columns[e.a][0], self.columns[e.b][0]) }
             else { self.state.psi[e.a]-self.state.psi[e.b] }, |i| {
             let charge=self.box_charge(i,self.state.psi[i]);
@@ -2092,15 +2180,21 @@ impl Simulation {
         sum.iter().zip(err).map(|(s, e)| (s + e) * self.device.width).collect()
     }
 
-    /// Charge in C (C/cm² for a stack), in contact order.
+    /// The charge on the metal of each contact by Gauss's law, in C (C/cm²
+    /// for a stack), in contact order. For a gate on an insulator that is
+    /// its terminal charge. The metal of an ohmic contact lies in neutral
+    /// silicon and holds next to none, whatever the contact has supplied to
+    /// the device as carriers. With one ohmic contact that charge is minus
+    /// the sum of all the others. Between several ohmic contacts only its
+    /// changes are defined: [`Simulation::capacitance`], or the charge
+    /// transferred in a transient.
     pub fn contact_charges(&self) -> Vec<f64> { self.gauss_charges(None) }
 
     // Chain the local derivatives of the charge and flux residuals to the
     // normal Schrödinger problem. Five colors separate a node and its four
     // neighbors, so each residual difference identifies one shift column.
-    fn stamp_subbands(&mut self, ac: &mut SmallSignal, tops: &[Vec<f64>; 2]) -> Result<()> {
-        if self.quantum_lines.is_empty() { return Ok(()); }
-        let gradients = crate::quantum::gradients(&self.quantum_lines, &self.material, &self.state, &self.columns)?;
+    fn stamp_subbands(&mut self, ac: &mut SmallSignal, tops: &[Vec<f64>; 2], gradients: &[crate::quantum::Gradient]) {
+        if gradients.is_empty() { return; }
         let nx = self.device.nx();
         let h = (0.002 * self.material.vt).min(2e-6);
         let saved = self.shift.clone();
@@ -2130,7 +2224,6 @@ impl Simulation {
                 }
             }
         }
-        Ok(())
     }
 
     fn small_signal(&self) -> SmallSignal {
@@ -2149,14 +2242,17 @@ impl Simulation {
         SmallSignal { lift, matrix, rhs: vec![vec![0.0; n]; count] }
     }
 
-    /// Quasi-static dQ_i/dV_j, including the signs of the mutual entries.
-    /// One coupled factorization and one back-substitution per contact.
+    /// Quasi-static dQ_i/dV_j, including the signs of the mutual entries:
+    /// the limit of Im(Y)/ω at low frequency, at any bias. The charge of a
+    /// contact is what it has given to the device, on its metal and as
+    /// carriers through an ohmic contact. Every column adds to zero, and at
+    /// equilibrium the matrix is symmetric.
     pub fn capacitance(&mut self) -> Result<Vec<Vec<f64>>> {
         self.check_selected_device()?;
         anyhow::ensure!(self.heat.is_none(),"capacitance requires an isothermal operating point");
         match self.contact_capacitance() {
             Err(e) if self.fallback(&e)=>self.contact_capacitance(),
-            result=>result,
+            result=>result.map_err(|e|self.explain_stall(e)),
         }
     }
 
@@ -2172,7 +2268,10 @@ impl Simulation {
         let n = ac.matrix.pattern.n;
         let count = self.bias.len();
         let (_, tops) = self.assemble(true, None, Some(&mut ac));
-        self.stamp_subbands(&mut ac, &tops)?;
+        let gradients = if self.quantum_lines.is_empty() { vec![] } else {
+            crate::quantum::gradients(&self.quantum_lines, &self.material, &self.state, &self.columns)?
+        };
+        self.stamp_subbands(&mut ac, &tops, &gradients);
         let mut matrix = vec![vec![0.0; count]; count];
         if n>0 {
             ac.matrix.groups=self.coupled.groups.clone();
@@ -2222,13 +2321,7 @@ impl Simulation {
                 }
             }
             anyhow::ensure!(ac.rhs.iter().flatten().all(|v|v.is_finite()),"nonfinite refined capacitance response");
-            self.coupled.profile.assembly_seconds+=ac.matrix.profile.assembly_seconds;
-            self.coupled.profile.first_assembly_seconds+=ac.matrix.profile.first_assembly_seconds;
-            self.coupled.profile.symbolic_seconds+=ac.matrix.profile.symbolic_seconds;
-            self.coupled.profile.factor_seconds+=ac.matrix.profile.factor_seconds;
-            self.coupled.profile.solve_seconds+=ac.matrix.profile.solve_seconds;
-            self.coupled.profile.krylov_iterations+=ac.matrix.profile.krylov_iterations;
-            self.coupled.profile.linear_solves+=ac.matrix.profile.linear_solves;
+            self.coupled.profile.add(&ac.matrix.profile);
             #[cfg(feature="gpu")]
             if let Some(matrix)=&ac.matrix.gpu {
                 let count=matrix.take_fenced_submissions();
@@ -2236,8 +2329,12 @@ impl Simulation {
                 self.coupled.profile.device_host_waits+=count;
             }
         }
+        // Gauss's law at an ohmic contact misses what it supplies as carriers.
+        let shares = self.supply_shares(&gradients)?;
         for (j, rhs) in ac.rhs.iter().enumerate() {
-            for (i, value) in self.gauss_charges(Some((rhs, &ac.lift, j))).into_iter().enumerate() { matrix[i][j] = value; }
+            let tangent = Tangent { x: rhs, lift: &ac.lift, drive: j };
+            let supplied = self.supplied_charges(&shares, &gradients, tangent);
+            for (i, (metal, carriers)) in self.gauss_charges(Some(tangent)).into_iter().zip(supplied).enumerate() { matrix[i][j] = metal + carriers; }
         }
         // Classical volume stamps have the same order at every bias. Keep
         // their symbolic factors and device allocations across a C–V sweep.

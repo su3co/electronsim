@@ -328,6 +328,140 @@ fn the_biased_transistor_capacitance_is_the_derivative_of_contact_charge() {
     }
 }
 
+/// Every column adds to zero, because the contacts together hold the charge
+/// of the device. Returns the largest sum as a fraction of `scale`.
+fn lost_charge(c: &[Vec<f64>], scale: f64) -> f64 {
+    (0..c.len()).map(|j| c.iter().map(|row| row[j]).sum::<f64>().abs()).fold(0.0, f64::max) / scale
+}
+
+#[test]
+fn a_reversed_junction_has_the_capacitance_of_its_depletion_layer_at_both_contacts() {
+    let m = Material::silicon(300.0, &textbook()).unwrap();
+    let (na, nd) = (1e17, 1e16);
+    let mut layers = vec![layer("silicon", 5e-4, 0.0, na), layer("silicon", 5e-4, nd, 0.0)];
+    for l in &mut layers { l.spacing = Some(1e-7); l.max_spacing = Some(1e-6); }
+    let mut sim = Simulation::new(stack(layers, "p", "n").build().unwrap(), m.clone(), Controls::default()).unwrap();
+    // Boltzmann statistics and complete ionisation: the barrier of the neutral ends
+    let built_in = m.vt * (na * nd).ln() + m.gap - m.vt * (m.ln_states[0] + m.ln_states[1]);
+    for v in [0.0, -2.0, -5.0] {
+        sim.solve(&[v, 0.0]).unwrap();
+        let c = sim.capacitance().unwrap();
+        // an abrupt junction with the majority tails of both edges (Sze, Physics of Semiconductor Devices, sec. 2.2)
+        let abrupt = (Q * m.eps * na * nd / (na + nd) / (2.0 * (built_in - v - 2.0 * m.vt))).sqrt();
+        println!("Junction at {v} V: {c:?} F/cm2, abrupt {abrupt:e}");
+        for (i, row) in c.iter().enumerate() {
+            for (j, value) in row.iter().enumerate() {
+                let expected = if i == j { abrupt } else { -abrupt };
+                assert!((value / expected - 1.0).abs() < if v == 0.0 { 5e-3 } else { 1e-3 }, "{v} V, C[{i}][{j}] = {value:e} for {expected:e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_default_grid_of_a_junction_follows_its_depletion_edge() {
+    let m = Material::silicon(300.0, &textbook()).unwrap();
+    for (na, nd, thickness) in [(1e17f64, 1e16f64, 5e-4), (1e17, 1e17, 2e-4)] {
+        let layers = vec![layer("silicon", thickness, 0.0, na), layer("silicon", thickness, nd, 0.0)];
+        let mut sim = Simulation::new(stack(layers, "p", "n").build().unwrap(), m.clone(), Controls::default()).unwrap();
+        let built_in = m.vt * (na * nd).ln() + m.gap - m.vt * (m.ln_states[0] + m.ln_states[1]);
+        let inverse_square = |v: f64| 2.0 * (built_in - v - 2.0 * m.vt) * (na + nd) / (Q * m.eps * na * nd);
+        let mut previous: Option<f64> = None;
+        let (mut worst, mut slope) = (0.0f64, 0.0f64);
+        for k in 4..=40 {
+            let v = -0.125 * f64::from(k);
+            sim.solve(&[v, 0.0]).unwrap();
+            let c = sim.capacitance().unwrap()[0][0];
+            worst = worst.max((c * inverse_square(v).sqrt() - 1.0).abs());
+            if let Some(last) = previous {
+                slope = slope.max(((c.powi(-2) - last) / (inverse_square(v) - inverse_square(v + 0.125)) - 1.0).abs());
+            }
+            previous = Some(c.powi(-2));
+        }
+        println!("{na:e}/{nd:e} on {} points: C within {worst:.1e}, the slope of 1/C^2 within {slope:.1e}", sim.device.ny());
+        assert!(worst < 3e-3 && slope < 0.05);
+    }
+    // Only a junction asks for it, and max_spacing has the last word.
+    let lines = |layers: &[electronsim_device::device::Layer], coarse: bool| {
+        let mut layers = layers.to_vec();
+        if coarse { for l in &mut layers { l.max_spacing = Some(l.thickness / 10.0); } }
+        stack(layers, "a", "b").build().unwrap().y
+    };
+    let n = layer("silicon", 5e-4, 1e16, 0.0);
+    for other in [layer("oxide", 1e-6, 0.0, 0.0), layer("silicon", 1e-4, 1e19, 0.0), layer("silicon", 1e-4, 0.0, 0.0)] {
+        assert_eq!(lines(&[other.clone(), n.clone()], false), lines(&[other, n.clone()], true));
+    }
+    let p = layer("silicon", 5e-4, 0.0, 1e17);
+    assert!(lines(&[p.clone(), n.clone()], false).len() > lines(&[p, n], true).len());
+}
+
+#[test]
+fn the_capacitance_matrix_is_symmetric_at_equilibrium_and_conserves_charge_at_bias() {
+    let small = Mosfet { gate_length: 5e-6, ..Default::default() };
+    for (t, both, quantum) in [(300.0, false, false), (300.0, true, false), (77.0, true, false), (4.2, false, false), (77.0, false, true)] {
+        let controls = Controls { carriers: both.then(|| "np".into()), ..Default::default() };
+        let spec = Spec { temperature: t, physics: Physics { quantum, ..Default::default() }, structure: Structure::Mosfet(small.clone()), controls, bias: vec![] };
+        let mut sim = simulation(&spec).unwrap();
+        for bias in [[0.0; 4], [0.0, 0.0, 0.8, 0.0], [0.0, 0.3, 0.7, -0.2]] {
+            sim.solve(&bias).unwrap();
+            let c = sim.capacitance().unwrap();
+            let largest = c[2][2];
+            if t < 10.0 && bias[1] != 0.0 {
+                // Dopants of the well edges that are frozen out follow over 1e27 s and gate the biased channel
+                // meanwhile: Im(Y)/w grows as 1/w down to there. The gate keeps its charge.
+                assert!(c[2].iter().all(|v| v.is_finite()) && [0, 1, 3].iter().all(|&k| c[k].iter().all(|v| v.is_nan())), "{c:?}");
+                continue;
+            }
+            let mut skew = 0.0f64;
+            for (i, row) in c.iter().enumerate() {
+                assert!(row[i] > 0.0, "{t} K, {bias:?}: {c:?}");
+                assert!(row.iter().sum::<f64>().abs() < 1e-7 * largest, "{t} K, {bias:?}: {c:?}");
+                for (j, v) in row.iter().enumerate() { skew = skew.max((v - c[j][i]).abs() / largest); }
+            }
+            println!("{t} K, both {both}, quantum {quantum}, {bias:?}: lost {:.1e}, skew {skew:.1e}", lost_charge(&c, largest));
+            assert!(lost_charge(&c, largest) < 1e-7);
+            // Subbands are filled by the quasi-Fermi level at each point. Where a contact changes it along the
+            // normal, beside the junctions, their response is not quite symmetric.
+            let limit = if quantum { 5e-5 } else { 1e-9 };
+            if bias[1] == 0.0 { assert!(skew < limit, "{t} K, {bias:?}: {c:?}"); } else { assert!(skew > 0.05); }
+        }
+    }
+}
+
+#[test]
+fn the_quasi_static_matrix_is_the_low_frequency_limit_of_the_admittance() {
+    for t in [300.0, 77.0] {
+        let spec = Spec { temperature: t, physics: Physics::default(), structure: Structure::Mosfet(Mosfet::default()), controls: Controls::default(), bias: vec![] };
+        let mut sim = simulation(&spec).unwrap();
+        sim.solve(&[0.0, 0.5, 0.9, 0.0]).unwrap();
+        let c = sim.capacitance().unwrap();
+        let ac = sim.admittance(&[1e3]).unwrap().remove(0);
+        for (i, row) in c.iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                let limit = ac.y[i][j].im / (std::f64::consts::TAU * 1e3);
+                assert!((v - limit).abs() < 1e-6 * c[2][2], "{t} K, C[{i}][{j}] = {v:e}, Im(Y)/w = {limit:e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_channel_in_saturation_takes_its_gate_charge_40_to_60_from_drain_and_source() {
+    // Gradual channel, constant mobility: C_sg = -6/15 and C_dg = -4/15 of the oxide (Ward & Dutton, 1978;
+    // Tsividis, Operation and Modeling of the MOS Transistor, sec. 8.3). The overlaps are those without a channel.
+    let m = Mosfet { gate_length: 1e-3, oxide_thickness: 5e-7, substrate_doping: 1e15, ..Default::default() };
+    let spec = Spec { temperature: 300.0, physics: textbook(), structure: Structure::Mosfet(m.clone()), controls: Controls::default(), bias: vec![] };
+    let mut sim = simulation(&spec).unwrap();
+    let cox = EPS0 * 3.9 / m.oxide_thickness * m.gate_length * m.width;
+    sim.solve(&[0.0, 0.0, -1.5, 0.0]).unwrap();
+    let off = sim.capacitance().unwrap();
+    sim.solve(&[0.0, 4.0, 3.0, 0.0]).unwrap();
+    let on = sim.capacitance().unwrap();
+    let share = [0, 1].map(|k| (off[k][2] - on[k][2]) / cox);
+    println!("Saturated 10 um channel: C_sg/Cox {:.4}, C_dg/Cox {:.4}", share[0], share[1]);
+    assert!((share[0] / 0.4 - 1.0).abs() < 0.04 && (share[1] / (4.0 / 15.0) - 1.0).abs() < 0.04);
+}
+
 // Gate voltage at a fixed inversion sheet density and the depth of its peak.
 // A lightly occupied first subband samples the near-triangular depletion well.
 fn inversion_threshold(temp: f64, quantum: bool) -> (f64, f64, f64) {
@@ -355,17 +489,75 @@ fn inversion_threshold(temp: f64, quantum: bool) -> (f64, f64, f64) {
     (0.5 * (lo + hi), peak, field)
 }
 
+/// The six conduction valleys on (100) silicon, as the mass across the
+/// interface and the number of valleys times the mass along it: two valleys
+/// have the longitudinal mass across it and four the transverse one.
+fn valleys() -> [(f64, f64); 2] {
+    [(0.916, 2.0 * 0.19), (0.19, 4.0 * (0.916f64 * 0.19).sqrt())]
+}
+
+/// hbar^2/2m of the free electron (eV cm^2).
+const KINETIC: f64 = 1e4 * 1.054571817e-34 * 1.054571817e-34 / (2.0 * 9.1093837e-31 * Q);
+
 #[test]
 fn confinement_displaces_the_charge_and_raises_the_threshold_of_a_mos_capacitor() {
+    // The subbands of a triangular well are the zeros of the Airy function.
+    let zeros = [2.338107, 4.087949, 5.520560, 6.786708, 7.944134, 9.022651, 10.040174, 11.008524, 11.936016, 12.828777];
     for t in [300.0, 4.2] {
-        let (classical, _, _) = inversion_threshold(t, false);
+        let (classical, _, weak) = inversion_threshold(t, false);
         let (quantum, peak, field) = inversion_threshold(t, true);
-        let length = (1e4 * 1.054571817e-34_f64.powi(2) / (2.0 * 0.916 * 9.1093837e-31 * Q * field)).cbrt();
-        let energy = 2.338107 * field * length;
-        let depth = (2.338107 - 1.018793) * length;
-        println!("Quantum {t} K: classical Vt {classical:.6}, quantum Vt {quantum:.6}, shift {:.6} V, Airy {energy:.6} eV; peak {:.4} nm, Airy {:.4} nm", quantum-classical, peak*1e7, depth*1e7);
-        assert!(((quantum-classical) / energy - 1.0).abs() < 0.2);
+        let vt = 8.617333262e-5 * t;
+        // The Fermi level above the surface edge that holds 1e10 cm^-2, in subbands and in a classical gas.
+        let level = |sheet: &dyn Fn(f64) -> f64| {
+            let (mut lo, mut hi) = (-1.0, 1.0);
+            for _ in 0..60 { let mid = 0.5 * (lo + hi); if sheet(mid) < 1e10 { lo = mid } else { hi = mid } }
+            lo
+        };
+        let subbands = |mu: f64| -> f64 {
+            valleys().iter().map(|(across, along)| {
+                let scale = (KINETIC / across * field * field).cbrt();
+                along / (2.0 * std::f64::consts::PI * KINETIC) * vt * zeros.iter().map(|z| ((mu - z * scale) / vt).exp().ln_1p()).sum::<f64>()
+            }).sum()
+        };
+        let nc = 2.86e19 * (t / 300.0).powf(1.5);
+        let gas = |mu: f64| -> f64 {
+            let h = 0.005;
+            let sum: f64 = (0..12000).map(|k| h * (f64::from(k) + 0.5)).map(|x| h * x.powf(1.5) / ((x - mu / vt).exp() + 1.0)).sum();
+            nc * vt / weak * sum / (0.75 * std::f64::consts::PI.sqrt())
+        };
+        let bending = level(&subbands) - level(&gas);
+        // The oxide takes the rest of the gate voltage.
+        let shift = quantum - classical - (field - weak) * 2.5e-7 * 11.7 / 3.9;
+        let depth = (2.338107 - 1.018793) * (KINETIC / 0.916 / field).cbrt();
+        println!("Quantum {t} K: classical Vt {classical:.6}, quantum Vt {quantum:.6}, shift {:.6} V, of which silicon {shift:.6}, triangular well {bending:.6} V; peak {:.4} nm, Airy {:.4} nm",
+            quantum - classical, peak * 1e7, depth * 1e7);
+        assert!((shift / bending - 1.0).abs() < 0.05);
         assert!((peak / depth - 1.0).abs() < 0.2);
+    }
+}
+
+#[test]
+fn a_flat_film_holds_the_subbands_of_a_square_well_and_turns_classical_with_its_thickness() {
+    // Between two hard walls an almost empty film holds g m kT/(pi hbar^2) exp(-n^2 E1/kT) in each subband.
+    for (t, thickness) in [(300.0, 5e-7), (300.0, 1e-6), (300.0, 2e-6), (300.0, 1e-5), (77.0, 5e-7), (77.0, 2e-6)] {
+        let vt = 8.617333262e-5 * t;
+        let nc = 2.0 * (6.0 * 0.19 * 0.916f64.sqrt()) * (vt / (4.0 * std::f64::consts::PI * KINETIC)).powf(1.5);
+        let film = Layer { spacing: Some(thickness / 100.0), max_spacing: Some(5e-8f64.min(thickness / 40.0)), ..layer("silicon", thickness, 0.0, 1e10) };
+        let device = Stack { gate_barrier: 0.56, ..stack(vec![layer("oxide", 2e-7, 0.0, 0.0), film, layer("oxide", 2e-7, 0.0, 0.0)], "top", "back") };
+        let material = Material::silicon(t, &Physics { quantum: true, nc: Some(nc), ..textbook() }).unwrap();
+        let mut sim = Simulation::new(device.build().unwrap(), material, Controls { carriers: Some("none".into()), ..Default::default() }).unwrap();
+        sim.solve(&[0.0, 0.0]).unwrap();
+        let logs = sim.ln_densities();
+        // The film is flat within microvolts, and its edge at each point gives the classical density.
+        let sheet: f64 = (0..sim.device.nodes()).filter(|&i| sim.geometry.semi[i])
+            .map(|i| (logs[0][i] - sim.state.psi[i] / vt).exp() * sim.geometry.area[i]).sum();
+        let well: f64 = valleys().iter().map(|(across, along)| {
+            let ground = KINETIC / across * (std::f64::consts::PI / thickness).powi(2);
+            along * vt / (2.0 * std::f64::consts::PI * KINETIC) * (1..400).map(|n| (-f64::from(n * n) * ground / vt).exp()).sum::<f64>()
+        }).sum();
+        let shift = |sheet: f64| 1e3 * vt * (nc * thickness / sheet).ln();
+        println!("{t} K, {:.0} nm film: shift {:.3} mV, square well {:.3} mV", thickness * 1e7, shift(sheet), shift(well));
+        assert!((shift(sheet) - shift(well)).abs() < 0.2);
     }
 }
 
@@ -710,11 +902,14 @@ fn capacitor_displacement_current_approaches_static_charge_and_traps_relax() {
         sim.controls.carriers = Some("none".into());
         let spectrum = sim.admittance(&[pole*1e-4,pole,pole*1e4]).unwrap();
         let caps:Vec<_> = spectrum.iter().map(|s| s.y[0][0].im/(std::f64::consts::TAU*s.frequency)).collect();
+        let s = &spectrum[0];
         for (i,row) in cv.iter().enumerate() {
             for (j,v) in row.iter().enumerate() {
-                assert!((spectrum[0].charge_response[i][j].re-v).abs()<0.01*cv[0][0]);
+                assert!((s.y[i][j].im/(std::f64::consts::TAU*s.frequency)-v).abs()<0.01*cv[0][0]);
             }
         }
+        // The metal of the gate holds its terminal charge.
+        assert!((s.charge_response[0][0].re/cv[0][0]-1.).abs()<0.01);
         for s in &spectrum {
             assert!((s.y[0][0]+s.y[1][0]).norm()<1e-6*s.y[0][0].norm());
         }
@@ -795,6 +990,33 @@ fn joule_heat_flows_through_the_lattice_and_the_contact_to_the_bath() {
 }
 
 #[test]
+fn a_resistor_keeps_the_bath_temperature_at_rest_and_its_heat_balance_under_bias() {
+    use electronsim_device::solve::thermal::ThermalControls;
+    // Between two ends at the bath temperature the middle is warmer by
+    // V^2 sigma/(8 kappa). Silicon conducts 1.48 W/(cm K) at 300 K.
+    let sigma = Q*400.*1e17;
+    for micrometres in [2.,15.,20.,30.] {
+        let length = micrometres*1e-4;
+        let bar = stack(vec![layer("silicon",length,1e17,0.)],"a","b").build().unwrap();
+        let contacts = [("a".into(),0.),("b".into(),0.)].into();
+        let controls = Controls {thermal:Some(ThermalControls {contacts,thin_film:false,interface_resistivity:0.}),..Default::default()};
+        let mut sim = Simulation::new(bar,Material::silicon(300.,&textbook()).unwrap(),controls).unwrap();
+        for v in [0.,1e-6,0.1,0.] {
+            sim.solve(&[v,0.]).unwrap_or_else(|e| panic!("{micrometres} um at {v} V: {e:#}"));
+            let heat = sim.heat.as_ref().unwrap();
+            let out:f64 = heat.heat_out.values().sum();
+            let warmest = heat.temperature.iter().flatten().fold(0.0f64,|a,&t|a.max(t))-300.;
+            println!("{micrometres} um at {v} V: {} iterations, {:.6e} W/cm2 in, {out:.6e} out, {warmest:.6e} K",heat.iterations,heat.joule_power);
+            if v==0. { assert!(warmest==0. && heat.joule_power<1e-20); } else {
+                assert!((heat.joule_power/(v*v*sigma/length)-1.).abs()<1e-3);
+                assert!((out/heat.joule_power-1.).abs()<=1e-4);
+            }
+            if v==0.1 { assert!((warmest/(v*v*sigma/(8.*1.48))-1.).abs()<0.02); }
+        }
+    }
+}
+
+#[test]
 fn the_heated_soi_channel_has_a_measured_scale_of_temperature_rise() {
     use electronsim_device::device::Soi;
     use electronsim_device::solve::thermal::ThermalControls;
@@ -860,6 +1082,54 @@ fn adjoint_diffusion_noise_obeys_nyquist_and_the_ideal_diode_shot_law() {
     let shot = 2.*Q*sim.terminals()[0].current;
     let ac = sim.admittance(&[1.]).unwrap().remove(0);
     assert!((ac.noise.unwrap().current[0][0].re/shot-1.).abs()<0.05);
+}
+
+#[test]
+fn the_conductance_of_a_blocking_device_is_not_lost_beside_its_susceptance() {
+    use electronsim_device::solve::dynamics::noise::NoiseControls;
+    // Without recombination the current of a junction is the diffusion of the
+    // minority carriers across both neutral sides: q ni^2 mu/(N W) each.
+    let m = Material::silicon(300.,&textbook()).unwrap();
+    let (doping,thickness) = (1e17,5e-4);
+    let mut layers = vec![layer("silicon",thickness,0.,doping),layer("silicon",thickness,doping,0.)];
+    for l in &mut layers { l.spacing=Some(1e-7); l.max_spacing=Some(1e-6); }
+    let pairs = (m.ln_states[0]+m.ln_states[1]-m.gap/m.vt).exp();
+    let depleted = (4.*m.eps*m.vt*(doping*doping/pairs).ln()/(Q*doping)).sqrt()/2.;
+    let mobility = [m.physics.electron_mobility,m.physics.hole_mobility];
+    let g = Q*pairs*(mobility[0]+mobility[1])/(doping*(thickness-depleted));
+    let resistance = (thickness-depleted)*(1./mobility[0]+1./mobility[1])/(Q*doping);
+    let mut sim = Simulation::new(stack(layers,"p","n").build().unwrap(),m,Controls {noise:Some(NoiseControls::default()),frequencies:vec![1.,1e3],..Default::default()}).unwrap();
+    sim.solve(&[0.,0.]).unwrap();
+    for s in sim.admittance(&[1.,1e3]).unwrap() {
+        let noise = &s.noise.as_ref().unwrap().current;
+        println!("Diode at {:e} Hz: Y {:?}, static conductance {g:e}, S/4kT {:e}",s.frequency,s.y[0][0],noise[0][0].re/(4.*Q*sim.material.vt));
+        assert!(s.y[0][0].im>1e4*g*s.frequency/1e3);
+        // The capacitance charges through the resistance of the neutral sides.
+        let g = g+s.y[0][0].im.powi(2)*resistance;
+        for (i,j,sign) in [(0,0,1.),(0,1,-1.),(1,0,-1.),(1,1,1.)] {
+            assert!((s.y[i][j].re/(sign*g)-1.).abs()<0.01);
+            assert!((noise[i][j].re/(4.*Q*sim.material.vt*s.y[i][j].re)-1.).abs()<1e-6);
+        }
+    }
+    // A transistor that is off at 77 K. The gate is only a susceptance.
+    let m = Material::silicon(77.,&Physics::default()).unwrap();
+    let device = Mosfet::default().build(m.gap).unwrap();
+    let controls = Controls {noise:Some(NoiseControls::default()),frequencies:vec![1.,1e6],..Default::default()};
+    let mut sim = Simulation::new(device,m,controls).unwrap();
+    sim.solve(&[0.;4]).unwrap();
+    for s in sim.admittance(&[1.,1e6]).unwrap() {
+        let noise = &s.noise.as_ref().unwrap().current;
+        println!("Transistor at {:e} Hz: drain {:?}, S/4kT {:e}",s.frequency,s.y[1][1],noise[1][1].re/(4.*Q*sim.material.vt));
+        assert!(s.y[1][1].im>1e5*s.y[1][1].re && s.y[1][1].re>0.);
+        for i in 0..4 {
+            let sum:f64 = (0..4).map(|j|s.y[j][i].re).sum();
+            assert!(sum.abs()<1e-6*s.y[i][i].re,"column {i}: {sum:e}");
+            for j in 0..4 {
+                let nyquist = (s.y[i][j]+s.y[j][i].conj())*(2.*Q*sim.material.vt);
+                assert!((noise[i][j]-nyquist).norm()<1e-6*(noise[i][i].re*noise[j][j].re).sqrt(),"{i},{j}: {:?} for {nyquist:?}",noise[i][j]);
+            }
+        }
+    }
 }
 
 fn volume_bar(length:f64,height:f64,width:f64) -> electronsim_device::device::Device {

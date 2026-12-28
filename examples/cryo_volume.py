@@ -30,8 +30,13 @@ def parity(polarity, width_um, planes, drains=(.05,), gates=(.3,.5,.7,.9,1.1), m
         np.testing.assert_allclose(volume,planar,rtol=1e-6,atol=0.,equal_nan=False)
         current=np.max(abs(volume/planar-1))
         a,b=np.array(xy.capacitance()),np.array(xyz.capacitance())/width_um
-        np.testing.assert_allclose(b,a,rtol=1e-6,atol=0.,equal_nan=False)
-        errors=np.divide(abs(b-a),abs(a),out=np.zeros_like(a),where=a!=0)
+        # Frozen-out dopants leave the ohmic rows of a cold, biased section
+        # without a limit at zero frequency (NaN).
+        np.testing.assert_allclose(b,a,rtol=1e-6,atol=0.,equal_nan=True)
+        gate=xy.contacts.index("gate")
+        if not np.isfinite(a[:,gate]).all():
+            raise ValueError("the gate row must be finite")
+        errors=np.divide(abs(b-a),abs(a),out=np.zeros_like(a),where=np.isfinite(a) & (a!=0))
         point,charge,drive=np.unravel_index(np.argmax(errors),errors.shape)
         print(polarity,t,"K",mobility,"mobility",xy.grid,xyz.grid,"width um",width_um,"max relative drain current",current,
               "capacitance matrix",errors.max(),"at drain V",bias[point]["drain"],"gate V",bias[point]["gate"],

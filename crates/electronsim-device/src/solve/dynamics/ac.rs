@@ -158,6 +158,62 @@ impl Network {
         Ok(fields)
     }
 
+    /// The largest logarithmic magnitude of the terms that sense a column.
+    pub fn largest(&self,column:impl Fn(usize)->bool) -> Option<f64> {
+        self.terms.iter().filter(|t|t.cols.into_iter().any(&column)).map(|t|t.log).reduce(f64::max)
+    }
+
+    /// The part of a static current that reaches each of `contacts` when it
+    /// is injected at an unknown: the real transpose of the network, with
+    /// one volt at the contact, solved for departures from `lift` in the
+    /// given empty matrix.
+    pub fn shares(&self,lift:&[usize],contacts:&[usize],matrix:&mut Stamps) -> Result<Vec<Vec<f64>>> {
+        let start=std::time::Instant::now();
+        let n=self.internal;
+        let mut top=vec![f64::NEG_INFINITY;n];
+        for t in &self.terms {
+            for c in t.cols {if c<n {top[c]=top[c].max(t.log);}}
+        }
+        let mut rows=vec![Vec::new();n];
+        matrix.begin();
+        for t in &self.terms {
+            for (c,sign) in t.cols.into_iter().zip([t.unit.re,-t.unit.re]) {
+                if c>=n {continue;}
+                let v=sign*(t.log-top[c]).exp();
+                rows[c].push((t.rows,v));
+                for (r,v) in t.rows.into_iter().zip([v,-v]) {if r<n {matrix.add(c,r,v);}}
+            }
+        }
+        // An equation without a term leaves its unknown at zero.
+        for (c,top) in top.iter().enumerate() {if *top==f64::NEG_INFINITY {matrix.add(c,c,1.);}}
+        matrix.record_assembly(start,true);
+        matrix.factor()?;
+        contacts.iter().map(|&k| {
+            let (mut x,mut low)=(vec![0.0f64;n],vec![0.0f64;n]);
+            // Correct with the uncombined branches, as for the fields above:
+            // a rounded diagonal can hide the leakage of a floating region.
+            for _ in 0..16 {
+                let mut rhs:Vec<_>=rows.iter().map(|row| {
+                    let (mut sum,mut err)=(0.,0.);
+                    for &([a,b],v) in row {
+                        let base=f64::from(i32::from(lift[a]==k)-i32::from(lift[b]==k));
+                        let at=|x:&[f64],i:usize|x.get(i).copied().unwrap_or(0.);
+                        let (d,e)=two_sum(at(&x,a),-at(&x,b));
+                        let (d,f)=two_sum(d,base);
+                        let (s,g)=two_sum(sum,v*d);
+                        err+=g+v.mul_add(d,-v*d)+v*(e+f+at(&low,a)-at(&low,b));
+                        sum=s;
+                    }
+                    -(sum+err)
+                }).collect();
+                matrix.backsolve(&mut rhs)?;
+                for ((v,tail),step) in x.iter_mut().zip(&mut low).zip(&rhs) {(*v,*tail)=two_sum(*v,*tail+step);}
+                if rhs.iter().all(|step|step.abs()<1e-9) {break;}
+            }
+            Ok(x.iter().zip(lift).map(|(x,&l)|x+f64::from(u8::from(l==k))).collect())
+        }).collect()
+    }
+
     pub fn admittance(&self,fields:&Fields) -> Vec<Vec<Complex>> {
         // Testing KCL against the receiving voltage field leaves only
         // boundary current. At equilibrium every resistive diagonal term
@@ -220,6 +276,47 @@ mod tests {
             assert!((fields.drop(1,0,2)-expected/denominator).norm()<1e-10);
             // The differential voltage is twelve orders below the drive.
             assert!((fields.drop(1,1,0)*stiffness-2./denominator).norm()<1e-10);
+        }
+    }
+
+    #[test]
+    fn the_shares_of_the_contacts_give_the_derivative_of_the_direct_current() {
+        // The adjoint of the static equations turns any change of the drive
+        // into a contact current, dI_i/dV_j among them. Finite differences
+        // of the solved currents test every derivative that enters a share.
+        for (quantum,carriers,bias) in [(false,"n",[0.,0.4,0.8,0.]),(true,"n",[0.,0.4,0.8,0.]),(false,"np",[0.,0.4,0.8,-0.4])] {
+            let spec:crate::spec::Spec=serde_json::from_value(serde_json::json!({"temperature":77.,"physics":{"quantum":quantum},
+                "structure":{"mosfet":{"gate_length":4e-6}},"controls":{"carriers":carriers,"tolerance":1e-8},"bias":[]})).unwrap();
+            let mut sim=crate::spec::simulation(&spec).unwrap();
+            sim.solve(&bias).unwrap();
+            let gradients=if quantum {crate::quantum::gradients(&sim.quantum_lines,&sim.material,&sim.state,&sim.columns).unwrap()} else {vec![]};
+            let shares=sim.supply_shares(&gradients).unwrap();
+            let net=sim.static_network(&gradients);
+            let n=sim.coupled.pattern.n;
+            let mut slope=[[0.;4];4];
+            for t in &net.terms {
+                for (i,share) in shares.iter().enumerate().filter(|(_,s)|!s.is_empty()) {
+                    let at=|r:usize|if r<n {share[r]} else {f64::from(u8::from(r==n+i))};
+                    let flow=t.unit.re*t.log.exp()*(at(t.rows[0])-if t.rows[1]==n+4 {0.} else {at(t.rows[1])});
+                    for (j,out) in slope[i].iter_mut().enumerate() {
+                        *out+=flow*f64::from(i32::from(t.cols[0]==n+j)-i32::from(t.cols[1]==n+j));
+                    }
+                }
+            }
+            for drive in [1,2] {
+                let h=1e-4;
+                let [plus,minus]=[h,-h].map(|h| {
+                    let mut v=bias;
+                    v[drive]+=h;
+                    sim.solve(&v).unwrap();
+                    sim.terminals().into_iter().map(|t|t.current).collect::<Vec<_>>()
+                });
+                for i in [0,1] {
+                    let expected=(plus[i]-minus[i])/(2.*h);
+                    println!("quantum {quantum}, {carriers}: dI{i}/dV{drive} {:e}, difference {expected:e}",slope[i][drive]);
+                    assert!((slope[i][drive]-expected).abs()<1e-6*slope[1][2]);
+                }
+            }
         }
     }
 }

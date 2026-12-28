@@ -96,6 +96,11 @@ impl Device {
     pub fn node(&self, ix: usize, iy: usize) -> usize {
         ix + self.x.len() * iy
     }
+    /// The names of the contacts that exchange carriers with the silicon.
+    /// The others are gates.
+    pub fn ohmic_contacts(&self) -> Vec<String> {
+        self.contacts.iter().filter(|c| c.barrier.is_none()).map(|c| c.name.clone()).collect()
+    }
     pub fn contact(&self, name: &str) -> Result<usize> {
         match self.contacts.iter().position(|c| c.name == name) {
             Some(k) => Ok(k),
@@ -250,11 +255,33 @@ pub struct Layer {
     pub acceptors: f64,
     /// The grid spacing at both faces of the layer and the largest inside
     /// (by default a fiftieth and a tenth of the thickness, the spacing at
-    /// the faces not above 1 nm).
+    /// the faces not above 1 nm). Beside a p-n junction the default is also
+    /// no longer than the Debye length at 300 K, as far as the depletion
+    /// layer can reach.
     #[serde(default)]
     pub spacing: Option<f64>,
     #[serde(default)]
     pub max_spacing: Option<f64>,
+}
+
+impl Layer {
+    fn junction_with(&self, next: &Layer) -> bool {
+        let silicon = |l: &Layer| matches!(l.material.as_str(), "silicon" | "si");
+        silicon(self) && silicon(next) && (self.donors - self.acceptors) * (next.donors - next.acceptors) < 0.0
+    }
+
+    /// Grid points at distances from a junction, with the spacing there. The
+    /// edge of a depletion layer is a few Debye lengths wide and moves with
+    /// the bias. Where a cell is longer, the capacitance ripples each time
+    /// the edge crosses one. The points follow it to breakdown (Sze and
+    /// Gibbons, Appl. Phys. Lett. 8, 111, 1966) or 100 V, whichever is nearer.
+    fn depletion_grid(&self) -> impl Iterator<Item = (f64, f64)> {
+        let doping = (self.donors - self.acceptors).abs();
+        let (eps, vt, q) = (11.7 * 8.854e-14, 0.02585, 1.602e-19);
+        let debye = (eps * vt / (q * doping)).sqrt();
+        let widest = (2.67e10 * doping.powf(-0.875)).min((2.0 * 100.0 / vt).sqrt() * debye);
+        (0..).map(move |k| (2.0 * f64::from(k) * debye, debye)).take_while(move |(x, _)| *x < widest)
+    }
 }
 
 /// A stack of layers between two contacts, uniform across: a capacitor, a
@@ -295,7 +322,7 @@ impl Stack {
         let mut cells_of_layer = vec![];
         let mut y = vec![0.0];
         let mut top = 0.0;
-        for l in &self.layers {
+        for (k, l) in self.layers.iter().enumerate() {
             if !(l.thickness > 0.0) {
                 bail!("a layer of thickness {} cm", l.thickness);
             }
@@ -307,7 +334,15 @@ impl Stack {
             };
             let h = l.spacing.unwrap_or((l.thickness / 50.0).min(1e-7));
             let hmax = l.max_spacing.unwrap_or(l.thickness / 10.0);
-            let lines = graded(&[top, top + l.thickness], &[(top, h), (top + l.thickness, h)], self.growth, hmax);
+            let mut fine = vec![(top, h), (top + l.thickness, h)];
+            if l.max_spacing.is_none() {
+                for (face, side, into) in [(top, k.checked_sub(1), 1.0), (top + l.thickness, Some(k + 1), -1.0)] {
+                    if side.and_then(|k| self.layers.get(k)).is_some_and(|next| l.junction_with(next)) {
+                        fine.extend(l.depletion_grid().take_while(|(x, _)| *x < l.thickness).map(|(x, h)| (face + into * x, h)));
+                    }
+                }
+            }
+            let lines = graded(&[top, top + l.thickness], &fine, self.growth, hmax);
             for line in &lines[1..] {
                 y.push(*line);
                 cells_of_layer.push((cell, l.donors, l.acceptors));

@@ -66,12 +66,41 @@ def test_quantized_gate_cv_and_charge_are_available_in_contact_order():
     assert r.capacitance().shape == (3, 2, 2)
     np.testing.assert_allclose(r.capacitance("top"), r.capacitance()[:, 0, 0])
     np.testing.assert_allclose(r.capacitance("top", "bottom"), -r.capacitance("top"), rtol=1e-8)
+    np.testing.assert_allclose(r.capacitance("bottom", "top"), -r.capacitance("top"), rtol=1e-6, atol=0.)
     assert r.capacitance("top")[1] == pytest.approx((r.charge("top")[2] - r.charge("top")[0]) / 0.02, rel=0.003)
     assert np.all(r.effective_mobility() > 0) and np.all(r.effective_field("hole") >= 0)
     with pytest.raises(KeyError):
         r.charge("missing")
     with pytest.raises(ValueError, match="carrier"):
         r.effective_mobility("proton")
+
+
+def test_the_capacitance_of_a_junction_is_that_of_its_depletion_layer():
+    # Sze and Ng, Physics of Semiconductor Devices, 3rd ed., section 2.2: an
+    # abrupt junction has 1/C^2 = 2 (Vbi - V - 2kT/q)/(q eps N) with
+    # 1/N = 1/Na + 1/Nd, a straight line in the voltage.
+    q, eps, doping, thickness = 1.602176634e-19, 11.7 * 8.8541878128e-14, 1e17, 1e-4
+    layers = [{"material": "silicon", "thickness": thickness, "max_spacing": 5e-7, "acceptors": doping},
+              {"material": "silicon", "thickness": thickness, "max_spacing": 5e-7, "donors": doping}]
+    r = device.stack(300., layers, [{"p": -v} for v in (0., 1., 2.)], top="p", bottom="n",
+                     physics={"statistics": "boltzmann", "incomplete_ionization": False, "recombination": False, "permittivity": 11.7},
+                     controls={"capacitance": True})
+    gate = device.stack(300., [{"material": "oxide", "thickness": 5e-7}, *layers[:1]], [{}])
+    assert r.ohmic_contacts == ["p", "n"] and gate.ohmic_contacts == ["bottom"]
+    c = r.capacitance("p")
+    np.testing.assert_allclose(np.diff(1 / c**2), 4 / (q * eps * doping), rtol=0.005, atol=0.)
+    np.testing.assert_allclose(r.capacitance().sum(axis=1), 0., rtol=0., atol=1e-6 * c.min())
+    np.testing.assert_allclose(r.capacitance("p", "n"), r.capacitance("n", "p"), rtol=1e-6, atol=0.)
+    with pytest.warns(RuntimeWarning, match="ohmic contact"):
+        r.charge("p")
+    gate.charge("top")
+
+
+def test_a_change_of_the_linear_solver_is_reported(monkeypatch):
+    out = {"grid": [2, 2], "points": [], "solver_fallback": "GMRES stalled"}
+    monkeypatch.setattr(device._core, "device_run", lambda spec: json.dumps(out))
+    with pytest.warns(RuntimeWarning, match="GMRES stalled. Sparse LU took over"):
+        assert device.run({}).solver_fallback == "GMRES stalled"
 
 
 def test_mobility_models_and_opt_in_capacitance():
@@ -148,7 +177,8 @@ def test_frequency_and_time_outputs_keep_contact_order():
                      controls={"capacitance": True, "frequencies": [1e3, 1e6],
                                "transient": {"duration": 2e-10, "tolerance": 2e-5}})
     assert r.admittance().shape == (2, 2, 2, 2)
-    np.testing.assert_allclose(r.charge_response()[:, 0], r.capacitance(), atol=1e-12, rtol=0.01)
+    np.testing.assert_allclose(r.charge_response()[:, 0, 0], r.capacitance()[:, 0], atol=0., rtol=0.01)
+    np.testing.assert_allclose(r.admittance()[:, 0].imag/(2*np.pi*1e3), r.capacitance(), atol=0., rtol=0.01)
     np.testing.assert_array_equal(r.charge_response("top"), r.charge_response()[:, :, 0, 0])
     np.testing.assert_allclose(r.gate_capacitance("top")[:, 0], r.capacitance("top"), rtol=0.01)
     np.testing.assert_array_equal(r.admittance("top", "bottom"), r.admittance()[:, :, 0, 1])

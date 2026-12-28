@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 
 import numpy as np
 
@@ -48,9 +49,14 @@ class Result:
         self.points = out["points"]
         self._profile = out.get("run_profile")
         self._transient = out.get("transient")
+        #: Why sparse LU finished a run that the iterative solver could not
+        #: (a `RuntimeWarning` says so), else None.
+        self.solver_fallback = out.get("solver_fallback")
         first = self.points[0]["terminals"] if self.points else []
         #: The names of the contacts.
         self.contacts = [t["contact"] for t in first]
+        #: Those that exchange carriers with the silicon. The others are gates.
+        self.ohmic_contacts = out.get("ohmic_contacts", [])
 
     def __len__(self) -> int:
         return len(self.points)
@@ -229,9 +235,19 @@ class Result:
         return np.array([math.nan if v is None else v / math.log(10) for v in ln])
 
     def charge(self, contact: str) -> np.ndarray:
-        """Gauss-law charge on a contact in C, or C/cm² for a stack."""
+        """Charge on the metal of a contact by Gauss's law in C, or C/cm² for
+        a stack: the terminal charge of a gate.
+
+        The metal of an ohmic contact lies in neutral silicon and holds next
+        to none, whatever the contact has supplied as carriers (a
+        `RuntimeWarning` says so). If it is the only ohmic contact, its
+        terminal charge is minus the sum of the others. Between several, only
+        changes are defined: see `capacitance` and `transient`."""
         if contact not in self.contacts:
             raise KeyError(f"no contact named {contact!r}")
+        if contact in self.ohmic_contacts:
+            warnings.warn(f"{contact!r} is an ohmic contact: its Gauss charge leaves out the carriers it supplies and is not "
+                          "a terminal charge. Use capacitance() for its changes", RuntimeWarning, stacklevel=2)
         k = self.contacts.index(contact)
         return np.array([point["charges"][k] for point in self.points])
 
@@ -239,19 +255,31 @@ class Result:
         """Signed quasi-static dQ/dV in F (F/cm² for stacks). Request with
         controls={"capacitance": True}. With no names, returns matrices in
         contact order, shape (bias, contact, drive). A single name selects
-        its diagonal C-V curve. Two names select a mutual entry."""
+        its diagonal C-V curve. Two names select a mutual entry.
+
+        It is the limit of Im(Y)/ω at low frequency. The charge of an ohmic
+        contact is what it supplies as carriers, and every column adds to
+        zero. The rows of ohmic contacts are NaN, with a `RuntimeWarning`,
+        where that limit has no digits: a charge inside the device that
+        almost nothing exchanges with the contacts, as on frozen-out dopants
+        at 4 K under bias. `controls.frequencies` gives the capacitance at a
+        frequency there."""
         if any("capacitance" not in point for point in self.points):
             raise ValueError("request capacitance with controls={'capacitance': True}")
         n = len(self.contacts)
-        matrix = np.asarray([point["capacitance"] for point in self.points]).reshape(len(self), n, n)
-        if contact is None and drive is None:
-            return matrix
-        if contact not in self.contacts:
-            raise KeyError(f"no contact named {contact!r}")
-        drive = contact if drive is None else drive
-        if drive not in self.contacts:
-            raise KeyError(f"no contact named {drive!r}")
-        return matrix[:, self.contacts.index(contact), self.contacts.index(drive)]
+        matrix = np.asarray([point["capacitance"] for point in self.points], dtype=float).reshape(len(self), n, n)
+        if contact is not None or drive is not None:
+            if contact not in self.contacts:
+                raise KeyError(f"no contact named {contact!r}")
+            drive = contact if drive is None else drive
+            if drive not in self.contacts:
+                raise KeyError(f"no contact named {drive!r}")
+            matrix = matrix[:, self.contacts.index(contact), self.contacts.index(drive)]
+        if np.isnan(matrix).any():
+            warnings.warn("the quasi-static capacitance of the ohmic contacts is NaN at some bias points: they exchange a part "
+                          "of the charge too slowly for a limit at zero frequency. Request controls.frequencies",
+                          RuntimeWarning, stacklevel=2)
+        return matrix
 
     def lattice_temperature(self) -> np.ndarray:
         """Node temperatures in kelvin, axes (bias, y, x), NaN in void cells."""
@@ -274,7 +302,9 @@ class Result:
         return self._frequency_matrix("y", contact, drive)
 
     def charge_response(self, contact=None, drive=None) -> np.ndarray:
-        """Complex electrode charge per applied volt in F (F/cm² for stacks), in contact order."""
+        """Complex charge on the metal of each contact per applied volt in F
+        (F/cm² for stacks), in contact order. As in `charge`, that of an ohmic
+        contact leaves out the carriers it supplies."""
         return self._frequency_matrix("charge_response", contact, drive)
 
     def _frequency_matrix(self, field, contact, drive):
@@ -489,7 +519,11 @@ def run(spec: dict | str) -> Result:
     where it was, 0 V at first), and optionally `physics` and `controls`.
     A name the simulator does not know is refused."""
     text = spec if isinstance(spec, str) else json.dumps(spec)
-    return Result(json.loads(_core.device_run(text)))
+    result = Result(json.loads(_core.device_run(text)))
+    if result.solver_fallback:
+        warnings.warn(f"{result.solver_fallback}. Sparse LU took over. controls={{'linear_solver': 'lu'}} starts with it",
+                      RuntimeWarning, stacklevel=3)
+    return result
 
 
 def _spec(temperature: float, structure: dict, bias, physics, controls) -> dict:
