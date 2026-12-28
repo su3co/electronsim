@@ -359,6 +359,43 @@ fn a_reversed_junction_has_the_capacitance_of_its_depletion_layer_at_both_contac
 }
 
 #[test]
+fn the_default_grid_of_a_junction_follows_its_depletion_edge() {
+    let m = Material::silicon(300.0, &textbook()).unwrap();
+    for (na, nd, thickness) in [(1e17f64, 1e16f64, 5e-4), (1e17, 1e17, 2e-4)] {
+        let layers = vec![layer("silicon", thickness, 0.0, na), layer("silicon", thickness, nd, 0.0)];
+        let mut sim = Simulation::new(stack(layers, "p", "n").build().unwrap(), m.clone(), Controls::default()).unwrap();
+        let built_in = m.vt * (na * nd).ln() + m.gap - m.vt * (m.ln_states[0] + m.ln_states[1]);
+        let inverse_square = |v: f64| 2.0 * (built_in - v - 2.0 * m.vt) * (na + nd) / (Q * m.eps * na * nd);
+        let mut previous: Option<f64> = None;
+        let (mut worst, mut slope) = (0.0f64, 0.0f64);
+        for k in 4..=40 {
+            let v = -0.125 * f64::from(k);
+            sim.solve(&[v, 0.0]).unwrap();
+            let c = sim.capacitance().unwrap()[0][0];
+            worst = worst.max((c * inverse_square(v).sqrt() - 1.0).abs());
+            if let Some(last) = previous {
+                slope = slope.max(((c.powi(-2) - last) / (inverse_square(v) - inverse_square(v + 0.125)) - 1.0).abs());
+            }
+            previous = Some(c.powi(-2));
+        }
+        println!("{na:e}/{nd:e} on {} points: C within {worst:.1e}, the slope of 1/C^2 within {slope:.1e}", sim.device.ny());
+        assert!(worst < 3e-3 && slope < 0.05);
+    }
+    // Only a junction asks for it, and max_spacing has the last word.
+    let lines = |layers: &[electronsim_device::device::Layer], coarse: bool| {
+        let mut layers = layers.to_vec();
+        if coarse { for l in &mut layers { l.max_spacing = Some(l.thickness / 10.0); } }
+        stack(layers, "a", "b").build().unwrap().y
+    };
+    let n = layer("silicon", 5e-4, 1e16, 0.0);
+    for other in [layer("oxide", 1e-6, 0.0, 0.0), layer("silicon", 1e-4, 1e19, 0.0), layer("silicon", 1e-4, 0.0, 0.0)] {
+        assert_eq!(lines(&[other.clone(), n.clone()], false), lines(&[other, n.clone()], true));
+    }
+    let p = layer("silicon", 5e-4, 0.0, 1e17);
+    assert!(lines(&[p.clone(), n.clone()], false).len() > lines(&[p, n], true).len());
+}
+
+#[test]
 fn the_capacitance_matrix_is_symmetric_at_equilibrium_and_conserves_charge_at_bias() {
     let small = Mosfet { gate_length: 5e-6, ..Default::default() };
     for (t, both, quantum) in [(300.0, false, false), (300.0, true, false), (77.0, true, false), (4.2, false, false), (77.0, false, true)] {
