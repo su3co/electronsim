@@ -4194,6 +4194,29 @@ mod tests {
         }
     }
 
+    /// A switch without hysteresis that closes onto a capacitor, its transition of 2 ns fifty times shorter
+    /// than the steps before it. The conductance of the test above is integrated by Simpson's rule:
+    /// `v = 1 - exp(-(integral of g) / C)`. The transition was crossed in one step whatever `reltol` was,
+    /// 7.7 mV off: the step was judged by its difference to the long ones before it.
+    #[test]
+    fn the_transition_of_a_smooth_switch_is_resolved() {
+        let (ron, roff, c, width, slope) = (100.0f64, 1e12f64, 1e-9, 1e-3, 1e6);
+        let g = |x: f64| ((1.0 / roff).ln() + (roff / ron).ln() * (0.5 + 0.75 * x - 0.25 * x.powi(3))).exp();
+        let n = 2000;
+        let sum: f64 = (0..=n).map(|k| g(2.0 * k as f64 / n as f64 - 1.0) * if k == 0 || k == n { 1.0 } else if k % 2 == 1 { 4.0 } else { 2.0 }).sum();
+        let (closed, passed) = (0.501e-6, sum * 2.0 / (3.0 * n as f64) * width / slope / c);
+        for (step, reltol, bound) in [(1e-7, 1e-3, 4e-3), (1e-7, 1e-4, 1.2e-3), (1e-7, 1e-6, 1.5e-4), (1e-8, 1e-6, 1.5e-4)] {
+            let mut e = engine(&format!(
+                "switch into rc\nV1 in 0 1\nVc c 0 pwl(0 0 1u 1 3u 1)\nS1 in out c 0 sw\nC1 out 0 1n ic=0\n\
+                 .model sw sw (ron=100 roff=1e12 vt=0.5 vh=-1m)\n.options reltol={reltol}\n"
+            ));
+            let r = e.tran(step, 2e-6, 0.0, None, true).unwrap();
+            let out = e.unknown("v(out)").unwrap();
+            let worst = r.time.iter().zip(&r.x).filter(|(t, _)| **t >= closed).map(|(t, x)| (x[out] - 1.0 + (-passed - (t - closed) / (ron * c)).exp()).abs()).fold(0.0, f64::max);
+            assert!(worst < bound, "steps of {step} s, reltol {reltol}: {worst} V off");
+        }
+    }
+
     /// What the reader refuses of a current-controlled switch: a model of the wrong kind, an element
     /// that is not a voltage source as its control.
     #[test]

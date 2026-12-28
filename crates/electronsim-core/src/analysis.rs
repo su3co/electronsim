@@ -444,6 +444,12 @@ const INSTANT: f64 = 1e-8;
 /// step is a jump, and does not count. (A charge can jump too, where the
 /// voltage of a coil sets the current of another.)
 ///
+/// The transition of a switch without hysteresis starts on a time point, and
+/// the points before it, often far apart, know nothing of what it does to the
+/// currents. The step behind that point can cross all of it, and is then
+/// judged as after a corner: by the change of the current times half the step,
+/// the most by which a current that rises in between can miss the charge.
+///
 /// An error is judged relative to the largest charge that the capacitances
 /// of the node have held before the step (a logic node that rests near 0 V
 /// between its swings would otherwise ask for steps that resolve
@@ -486,6 +492,9 @@ pub(crate) struct LocalError {
     /// In the step last judged some charge jumped: its current there is an
     /// impulse, which nothing continues.
     pub(crate) impulse: bool,
+    /// The last accepted point is one where a switch without hysteresis
+    /// enters its transition.
+    pub(crate) entered: bool,
 }
 
 /// A time point as the estimate of the local error sees it.
@@ -519,7 +528,7 @@ impl LocalError {
     pub(crate) fn new(peak: Vec<[f64; 2]>) -> LocalError {
         let n = peak.len();
         let point = || Point { held: vec![Held::default(); n], mean: vec![0.0; n], step: 0.0, x: vec![0.0; n], slope: vec![0.0; n] };
-        LocalError { peak, now: point(), past: [point(), point()], known: 0, known_closed: 0, known_free: 0, tried: None, jumped: Default::default(), currents: false, rings: false, rang: false, impulse: false }
+        LocalError { peak, now: point(), past: [point(), point()], known: 0, known_closed: 0, known_free: 0, tried: None, jumped: Default::default(), currents: false, rings: false, rang: false, impulse: false, entered: false }
     }
 
     /// From the point `x` that the engine has accepted last. `known`: its
@@ -595,6 +604,9 @@ impl LocalError {
             let by_charge = left * 6.0 * ((bend - bend_before) * per_three).abs();
             let error = if self.currents { by_current.max(by_charge).min(APART * by_current.min(by_charge)) } else { by_charge };
             second = second.max(if error > 0.0 { error / tolerance } else { 0.0 });
+            if self.entered {
+                first = first.max(0.5 * h * (new.current - old.current).abs() / tolerance);
+            }
             // The current went to and fro by more than its tolerance, and the charge knows nothing of it.
             let least = o.reltol * new.current.abs().max(old.current.abs()) + if e.is_voltage[i] { o.abstol } else { o.vntol };
             self.rang |= rule == Rule::Trap && slope * slope_before < 0.0 && slope.abs() * h > least && by_current > APART * by_charge;
@@ -677,6 +689,7 @@ impl LocalError {
             a.slope[i] = self.now.slope[i];
         }
         self.tried = None;
+        self.entered = false;
         self.rings = self.rang;
         std::mem::swap(a, b);
         std::mem::swap(&mut self.now, a);
@@ -1661,9 +1674,11 @@ impl Engine {
                     };
                     h = h.max(least);
                     // (before the transition nothing has happened that asks for shorter steps)
-                    if entry.take().is_some() || !at_bp && matches!(landing, Some((_, false))) {
+                    let enters = !at_bp && matches!(landing, Some((_, false)));
+                    if entry.take().is_some() || enters {
                         h = whole;
                     }
+                    error.entered = enters;
                     if corner {
                         // restart with a short backward-Euler step (no smooth history crosses the corner)
                         trap = false;
