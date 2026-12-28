@@ -1,6 +1,6 @@
 # Features and roadmap
 
-Where electronsim 0.1.0 stands against the circuit simulators used in
+Where electronsim 0.1.3 stands against the circuit simulators used in
 integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 **yes** (implemented and validated), **partly**, or **no**.
 
@@ -8,12 +8,12 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 
 | Capability | electronsim |
 |---|---|
-| SPICE elements `R C L K V I E G F H B T D Q M S X`, and `N` for compiled models | yes |
+| SPICE elements `R C L K V I E G F H B T O Y P D Q J Z M S W X`, and `N` for compiled models | yes |
 | `.model`, nested `.subckt` with parameters, `.param`, expressions | yes; the circuit temperature is `temper` or `temp` in an expression |
 | `.global_param` (Xyce) | yes, read as `.param`: every parameter may depend on the temperature |
 | `.include`, `.lib` sections, `.global`, `.temp`, `.options` | yes |
 | `.if`, `.elseif`, `.else`, `.endif` | yes |
-| Foundry model files for ngspice, read unmodified | partly: the IHP SG13G2 MOSFET library is read down to its devices; no compiled foundry model has been run yet |
+| Foundry model files for ngspice, read unmodified | partly: the IHP SG13G2 files with the kit's compiled models, and the transistors of sky130 and gf180mcu with BSIM4 compiled from Verilog-A ([compact models](guide/compact-models.md)) |
 | `.ic`, `.nodeset`, `uic` | yes |
 | Behavioural sources (`B`), `value = {...}` on `E` and `G`, `POLY`, `TABLE`, `.func` | yes, with exact derivatives; `ddt(x)`, `hertz` in the small-signal analyses; a resistance, capacitance or inductance given by a formula of voltages and currents; no `idt` |
 | Ideal transmission line (`T`) | yes |
@@ -34,7 +34,7 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | Diode with charge storage and breakdown | yes, with the level-1 equations of ngspice: the breakdown placed by its current (`bv`, `ibv`, `nbv`), high injection (`ik`, `ikr`), recombination (`isr`, `nr`), a side wall with its own current and capacitance (`jsw`, `ns`, `cjp`, `php`, `mjsw`, the perimeter `pj`) |
 | Bipolar transistor, VBIC, HICUM, MEXTRAM built in | no. A VBIC card (level 4 or 9) is simulated with VBIC compiled from Verilog-A when that library is loaded ([how](guide/compact-models.md#kits-written-for-built-in-models)); a card of another level is refused, not read as Gummel-Poon |
 | Resistor whose value is a formula of voltages; capacitor from its geometry and a model (`cj`, `cjsw`) | yes |
-| Bipolar transistor, Gummel-Poon | yes, without base-resistance modulation and excess phase |
+| Bipolar transistor, Gummel-Poon | yes, with the base resistance falling with the current and a substrate junction; the excess phase (`ptf`) acts in the analyses over frequency only |
 | JFET (`J`, level 1) and MESFET (`Z`, level 1 of Statz et al.) | yes, with the equations of ngspice; other levels are refused by their level |
 | MOSFET level 1 | Meyer capacitances by default, conserved terminal charges with `capmod=1` |
 | Cryogenic four-terminal MOSFET | `CRYOEKV` with JSON cards, charge-conserving transient, AC, and selectable grid or measurement-transferred channel and flicker noise for all committed library lengths and corners. Independent uniform and local meshes agree within 4.63% on the 4.2 K noise spectra at all 40 biases. [Cold circuits](guide/device-simulation.md#circuits-with-an-extracted-card) · [Mesh comparison](guide/device-simulation.md#42-k-spatial-convergence) |

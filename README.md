@@ -12,7 +12,7 @@ solver, analyses), a command-line program and a Python package.
 
 ## Status
 
-Version 0.1.0 is the first release. Its results agree with ngspice 45 to
+The current version is 0.1.3 ([changes](https://github.com/su3co/electronsim/blob/main/CHANGELOG.md)). Its results agree with ngspice 45 to
 within 0.1 % of the signal range on twenty-seven circuits that cover every
 device model, the formula sources, the transmission line, compiled models
 and every analysis ([validation](https://developer.su3labs.com/electronsim/docs/validation/)). The built-in MOSFET
@@ -37,7 +37,7 @@ interface-trap charge, quasi-static gate C-V and inversion subbands ([device sim
 
 ## Features
 
-- **Netlists:** elements `R C L K V I E G F H B T D Q M S X N`, `.model`,
+- **Netlists:** elements `R C L K V I E G F H B T O Y P D Q J Z M S W X N`, `.model`,
   nested `.subckt` with parameters, `.param` with expressions, `.func`,
   `.include`, `.lib`, `.if`/`.else`/`.endif`, `.ic`, `.nodeset`, `.options`,
   `.temp`.
@@ -55,7 +55,8 @@ interface-trap charge, quasi-static gate C-V and inversion subbands ([device sim
   passive model of delays and rational functions in time.
 - **Devices:** junction diode (series resistance, breakdown, charge storage),
   bipolar transistor (Gummel-Poon with Early effect, high-level injection,
-  leakage, transit times and junction capacitances), MOSFET levels 1 to 3
+  leakage, base-resistance modulation, transit times, junction capacitances
+  and a substrate junction), MOSFET levels 1 to 3
   (body effect, channel-length modulation, short channels, Meyer gate
   capacitances, junction capacitances), JFET and MESFET (level 1),
   voltage- and current-controlled switches, coupled inductors,
@@ -65,7 +66,10 @@ interface-trap charge, quasi-static gate C-V and inversion subbands ([device sim
   (per-device contributions), `.tf`, `.sens` (sensitivity to every element and
   model parameter), `.pz` (poles and zeros of a transfer function), and `.sp`:
   the S-parameters between the RF ports of a circuit, with the noise
-  parameters of a two-port, written as a Touchstone file.
+  parameters of a two-port, written as a Touchstone file. For circuits with a
+  periodic state: `.pss` (shooting) and `.hb` (harmonic balance), with the
+  transfer functions, noise, phase noise and jitter about it. `.step` and
+  `.measure` lines are executed.
 - **Device simulation:** `electronsim.device` (the crate
   `electronsim-device`): planar MOSFETs and layer stacks on a grid, every
   density kept as its logarithm so that 4 K and 0.1 K run without extended
