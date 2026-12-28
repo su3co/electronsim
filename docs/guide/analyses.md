@@ -750,6 +750,18 @@ still come from different technologies. The five-stage ring improves
 by 0.85 and 2.45 dB with the transfer and 14.49 and 14.32 dB on
 the grid. [Gong et al., Fig. 15 and Sec. V](https://doi.org/10.1109/TCSI.2022.3199997)
 
+Take the predicted improvement as an upper limit. No measurement of a
+comparable oscillator confirms it. At 10 MHz it is about 5 dB above that of
+Gong et al. with the measured description, and more than 15 dB with the grid. Thermal noise alone would give about 18 dB, or 22 dB with the
+higher tank Q. The earlier cold oscillators with short-channel pairs that
+they cite reached at most 12 dB, and they assign the difference to shot
+noise, with a Fano factor of 0.5 for their 40 nm pair. The card takes its
+factors from nMOS transistors of 180 and 120 nm, 0.25 to 0.49 at 4 K and
+0.2 to 0.8 V drain, and uses them for a 130 nm device of another technology.
+The channel noise of the grid is thermal. Budget a cold oscillator with no
+more than the measured 11 to 12 dB far from the carrier until there is a noise
+measurement of the transistor in use at its temperature. [Gong et al., Sec. III and V](https://doi.org/10.1109/TCSI.2022.3199997)
+
 The device-grid 101-stage ring (`ring --model grid --stages 101
 --steps 16384`) took 168 s on one thread and 0.97 GB with the iterated phase
 vector. Its normalization error was 8.5e-5 at 16,384 steps.
