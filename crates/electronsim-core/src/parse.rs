@@ -1948,6 +1948,8 @@ fn node_name(ctx: &Ctx, name: &str, prefix: &str, map: &HashMap<String, String>)
 
 /// Waveforms of SPICE that are not read.
 const UNREAD_WAVES: &[&str] = &["trnoise", "trrandom", "external"];
+/// The inputs of the distortion analysis (`distof1 [mag [phase]]`), which only `.disto` uses.
+const DISTORTION: &[&str] = &["distof1", "distof2"];
 
 /// The waveform that a word of a source line names. HSPICE shortens PULSE
 /// to PU and writes PL for a piecewise-linear source with the value before
@@ -1970,7 +1972,7 @@ fn waveform(word: &str, scope: &Scope) -> Option<&'static str> {
 fn read_source(toks: &[String], scope: &mut Scope, line: &str) -> Result<Source> {
     let mut s = Source::default();
     let mut i = 0;
-    let is_key = |t: &str, scope: &Scope| t == "dc" || t == "ac" || waveform(t, scope).is_some() || UNREAD_WAVES.contains(&t);
+    let is_key = |t: &str, scope: &Scope| t == "dc" || t == "ac" || waveform(t, scope).is_some() || UNREAD_WAVES.contains(&t) || DISTORTION.contains(&t);
     while i < toks.len() {
         let t = toks[i].as_str();
         if t == "dc" {
@@ -2066,6 +2068,14 @@ fn read_source(toks: &[String], scope: &mut Scope, line: &str) -> Result<Source>
                     }
                 }
             });
+        } else if DISTORTION.contains(&t) {
+            i += 1;
+            for _ in 0..2 {
+                if i < toks.len() && !is_key(&toks[i], scope) {
+                    value(&toks[i], scope).with_context(|| line.to_string())?;
+                    i += 1;
+                }
+            }
         } else if UNREAD_WAVES.contains(&t) {
             bail!("{line}: the waveform {t} is not supported (the waveforms are pulse, sin, exp, pwl, sffm and am){}", if t == "trnoise" { "; noise in the time domain is the analysis .trannoise" } else { "" });
         } else {
@@ -2841,7 +2851,8 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 let (c, b, e) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map), node(ctx, &pos[3], prefix, map));
                 let s = if has_sub { node(ctx, &pos[4], prefix, map) } else { 0 };
                 let p = model_params(&m, scope, BJT_KEYS, BJT_UNMODELLED, &pos[model_at], &mut ctx.circuit.warnings)?;
-                let area = match pos.get(model_at + 1).cloned().or_else(|| pair("area")) {
+                // (`off` only says where the search for the operating point starts)
+                let area = match pos.get(model_at + 1).filter(|x| x.as_str() != "off").cloned().or_else(|| pair("area")) {
                     Some(x) => value(&x, scope)?,
                     None => 1.0,
                 };
@@ -2849,7 +2860,9 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     Some(x) => value(&x, scope)?,
                     None => 1.0,
                 };
-                ctx.circuit.add(&name, Kind::Bjt { c, b, e, s, model: BjtModel::from_params(&p, m.kind == "npn"), area: area * mult });
+                let mut model = BjtModel::from_params(&p, m.kind == "npn");
+                model.off = pos.iter().skip(model_at + 1).any(|x| x == "off");
+                ctx.circuit.add(&name, Kind::Bjt { c, b, e, s, model, area: area * mult });
             }
             'j' | 'z' => {
                 need(5)?;
@@ -4490,6 +4503,23 @@ S10 d2 0 ctl 0 swx
         assert!(format!("{e:#}").contains("\"kp\" has no value"), "{e:#}");
         let e = parse("m\nvd d 0 5\nm1 d d 0 0 nm\n.model nm nmos(kp 2e-5 = 1)\n").unwrap_err();
         assert!(format!("{e:#}").contains("has no value"), "{e:#}");
+    }
+
+    /// `off` on the line of a bipolar transistor picks the state of a circuit that has two: the values of
+    /// ngspice 45.2. The words of the distortion analysis on a source say nothing to the others.
+    #[test]
+    fn off_on_a_transistor_picks_the_state_of_a_flip_flop() {
+        let v = |q1: &str, q2: &str, node: &str| {
+            op_value(&format!("ff\nvcc 5 0 5\nr1 5 1 1k\nr2 5 2 1k\nr3 1 4 10k\nr4 2 3 10k\nq1 1 3 0 qm {q1}\nq2 2 4 0 qm {q2}\n.model qm npn(bf=100 is=1e-16)\n"), node)
+        };
+        for (q1, q2, v1, v2) in [("off", "", 4.619879, 7.356493e-2), ("", "off", 7.356493e-2, 4.619879), ("1 off", "1", 4.619879, 7.356493e-2)] {
+            let (a, b) = (v(q1, q2, "v(1)"), v(q1, q2, "v(2)"));
+            assert!((a - v1).abs() < 2e-4 && (b - v2).abs() < 2e-4, "{q1:?} {q2:?}: {a} {b}");
+        }
+        let v = op_value("d\nv1 1 0 dc 2 ac 1 sin(2 1 1k) distof1 0 distof2 0.5 30\nr1 1 0 1k\n", "v(1)");
+        assert_eq!(v, 2.0);
+        let c = parse("d\nv1 1 0 sin 0 1 1k 0 0 distof1 0 distof2 0\nr1 1 0 1k\n").unwrap();
+        assert!((source(&c, "v1", (1e-6, 1e-3)).at(0.25e-3) - 1.0).abs() < 1e-12);
     }
 
     /// Cards that no built-in model reads may hold words without a value (`vdmos nchan`, `noprint`): the

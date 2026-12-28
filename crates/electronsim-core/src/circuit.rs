@@ -523,6 +523,10 @@ pub struct BjtModel {
     pub kf: f64,
     pub af: f64,
     pub tnom: f64,
+    /// The device's line says `off`: the search for the operating point
+    /// starts with no voltage across the junctions.
+    #[serde(default)]
+    pub off: bool,
 }
 
 pub const BJT_KEYS: &[&str] = &[
@@ -575,6 +579,7 @@ impl BjtModel {
             kf: get(p, "kf", 0.0),
             af: get(p, "af", 1.0),
             tnom: get(p, "tnom", f64::NAN),
+            off: false,
         }
     }
 }

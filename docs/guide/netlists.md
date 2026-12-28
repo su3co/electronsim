@@ -70,7 +70,7 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Current-controlled current source | `Fname n+ n- Vname gain` |
 | Current-controlled voltage source | `Hname n+ n- Vname r` |
 | Diode | `Dname anode cathode model [area] [pj=..] [m=..] [off]` (`pj`: the perimeter of the junction, for the side-wall terms; `off`: the search for the operating point starts with no voltage across it) |
-| Bipolar transistor | `Qname c b e [s] model [area]` |
+| Bipolar transistor | `Qname c b e [s] model [area] [off]` (`off` as for the diode, for both junctions: it picks the state of a flip-flop) |
 | MOSFET | `Mname d g s b model [w=..] [l=..] [ad= as= pd= ps=] [m=..]` |
 | JFET, MESFET | `Jname d g s model [area] [m=..]` with `.model name njf\|pjf (...)`, `Zname d g s model [area] [m=..]` with `.model name nmf\|pmf (...)`; [models](../reference/models.md#jfet-model-name-njfpjf-) |
 | Switch | `Sname n+ n- nc+ nc- model [on]` (controlled by a voltage), `Wname n+ n- Vname model [on]` (by the current through the voltage source `Vname`); [models](../reference/models.md#switch-model-name-sw-) |

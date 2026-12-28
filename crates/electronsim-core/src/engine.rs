@@ -1418,7 +1418,7 @@ impl Engine {
                     let (bi, ei, ci) = (br[1].p, br[1].n, br[2].n);
                     let (mut ve, mut vc) = (pol * (v(bi) - v(ei)), pol * (v(bi) - v(ci)));
                     if ld.init {
-                        ve = op.vcrit + op.lift[0] * op.vt;
+                        ve = if op.m.off { 0.0 } else { op.vcrit + op.lift[0] * op.vt };
                         vc = 0.0;
                     } else {
                         let (l1, f1) = pnjlim_from(op.lift[0] * op.m.nf * op.vt, ve, *vbe, op.m.nf * op.vt, op.vcrit);

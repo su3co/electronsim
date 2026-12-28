@@ -32,6 +32,8 @@
 
 - A transient converges at a fast edge on the gate of a MOSFET of levels 1 to 3 or of a MESFET. The gate capacitances follow all voltages of the transistor, and Newton's iteration now knows how; before, it left that part out, which no shorter time step makes small, and a source follower driven within 100 ps stopped with "the time step fell below" (ngspice 45.2 stops there too).
 
+- `off` on the line of a bipolar transistor is read: the search for the operating point starts with that transistor off, which picks the state of a flip-flop, as in ngspice. It was refused as an unknown parameter. The words `distof1` and `distof2` on a source, which belong to the distortion analysis, no longer stop a netlist.
+
 - `noprint` on the card of a lossy line (`ltra`) is read, as in ngspice. A card of a type or level that is not built in may hold words without a value (`vdmos nchan`, `numos ... output stat`): the refusal names the missing model. Before, it said "an '=' without a parameter name before it", also for a card that no element uses.
 
 - `.step` lines are executed, in the forms of LTspice, PSpice and Xyce: over a parameter, the temperature, the value of an element, a parameter of an element or of a model, linear, per decade or octave, or a list. `Circuit.run()` and the command line run the analyses for every combination of the values, and `Result.step` says which values a result belongs to. The line was skipped with a warning before. A `.temp` line with several temperatures does the same (HSPICE); only the first was used before, without a word. A method that asks for one analysis (`op()`, `tran(...)`) uses the values outside the steps, as it did.
