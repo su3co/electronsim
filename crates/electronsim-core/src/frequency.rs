@@ -230,8 +230,16 @@ V2 4 0 dc 0 ac 0 portnum 2 z0 75
             let (r, x) = (100.0 + f, 2.0 * std::f64::consts::PI * f * 1e-9);
             assert!((v - r / (1.0 + (r * x).powi(2))).abs() < 1e-6 * r, "{v} at {f}");
         }
-        // (the same circuit without it goes to the device)
-        assert!(simulate_on(&net("100+0*v(b)"), &[], &Default::default(), device()).unwrap().1.is_empty());
+        // (a circuit of formulas without it goes to the device, derivatives and all)
+        let other = net("100+0*v(b)").replace("C1 b 0 1n", "C1 b 0 c='1n*(1+0*i(v2))'\nV2 c 0 1\nB1 d 0 V=1u*ddt(v(b))");
+        let (tables, notes) = simulate_on(&other, &[], &Default::default(), device()).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        for (f, v) in tables[0].sweep.iter().zip(row(&tables[0], "v(d)")) {
+            // the real part of j w 1u R / (1 + j w R C)
+            let (w, rc) = (2.0 * std::f64::consts::PI * f, 100.0 * 1e-9);
+            let want = w * 1e-6 * 100.0 * w * rc / (1.0 + (w * rc).powi(2));
+            assert!((v - want).abs() < 1e-9 * want, "{v} at {f} instead of {want}");
+        }
     }
 
     #[test]
