@@ -24,7 +24,8 @@ pub struct NoiseTable {
     pub gate:Vec<f64>,
     pub white_ratio:Vec<f64>,
     pub gate_flicker:Vec<f64>,
-    /// PSP white PSD divided by the card thermal PSD on the warm bias plane.
+    /// PSP white PSD at the card's own drain current, divided by the card
+    /// thermal PSD, on the warm bias plane.
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub room_white_ratio:Vec<f64>,
     /// Warm gate-referred spectrum with the measured temperature transfer.
