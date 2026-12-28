@@ -702,6 +702,10 @@ pub struct Engine {
     bp_req: Vec<(f64, bool)>,
     /// Those of the second kind that the analysis has taken.
     crossings: Vec<f64>,
+    /// When the control of a switch without hysteresis is next at an end of
+    /// its transition, on a straight line through the last two time points,
+    /// and whether it leaves the transition there.
+    pub(crate) transition: Option<(f64, bool)>,
     /// How near the threshold, relative to it, the control of a switch with
     /// a state must come for the end of a step to count as the crossing:
     /// this part of `reltol`. A transient takes 1; shooting, which needs the
@@ -1092,7 +1096,7 @@ impl Engine {
             closed[*r as usize] |= is_voltage[*r as usize] && jumps[*c as usize];
         }
         let smooth=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:Some(_),..}).then_some(i)).collect();
-        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], storage, tangent, size: vec![[0.0; 2]; nstate], closed, diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], crossings: vec![], landing: 1.0, fault: None, batch: None })
+        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], storage, tangent, size: vec![[0.0; 2]; nstate], closed, diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], crossings: vec![], transition: None, landing: 1.0, fault: None, batch: None })
     }
 
     #[inline]
@@ -2258,6 +2262,40 @@ impl Engine {
                 *seen=Some((time,vc));
             }
         }
+        // A switch without hysteresis changes its conductance by all its decades between the two ends of its
+        // transition, and the solution with it. (A control within half of the half-width of an end is there.)
+        self.transition=None;
+        for &i in &self.smooth {
+            if let Elem::Switch {br,model,width:Some(w),seen,..}=&mut self.elems[i] {
+                let vc=v(br.ctrl[1].cp)-v(br.ctrl[1].cn);
+                if let Some((t0,v0))=*seen && time>t0 && vc!=v0 {
+                    let way=(vc-v0).signum();
+                    let ends=[(model.vt-way* *w,false),(model.vt+way* *w,true)];
+                    if let Some((end,leaves))=ends.into_iter().find(|(end,_)| way*(end-vc)>0.5* *w) {
+                        let at=time+(end-vc)*(time-t0)/(vc-v0);
+                        if self.transition.is_none_or(|(first,_)| at<first) {
+                            self.transition=Some((at,leaves));
+                        }
+                    }
+                }
+                *seen=Some((time,vc));
+            }
+        }
+    }
+
+    /// How far a step to `x` took the control of a switch without
+    /// hysteresis beyond the end of its transition that it met first, from
+    /// before it, and the part of the step after which it was there (on a
+    /// straight line). Of several such switches, the first.
+    pub(crate) fn into_transition(&self,x:&[f64]) -> Option<(f64,f64)> {
+        let v=|i:i32| if i<0 {0.} else {x[i as usize]};
+        self.smooth.iter().filter_map(|&i| {
+            let Elem::Switch {br,model,width:Some(w),seen:Some((_,v0)),..}=&self.elems[i] else {return None};
+            let vc=v(br.ctrl[1].cp)-v(br.ctrl[1].cn);
+            let way=(vc-v0).signum();
+            let end=model.vt-way*w;
+            (way*(end-v0)>0.5*w && way*(vc-end)>0.5*w).then(|| (way*(vc-end),(end-v0)/(vc-v0)))
+        }).min_by(|a,b| a.1.total_cmp(&b.1))
     }
 
     /// The state each switch with hysteresis remembers, in element order.

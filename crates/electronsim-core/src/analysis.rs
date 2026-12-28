@@ -375,6 +375,11 @@ const BUDGET: usize = 100;
 /// whether rounding explains it (the ones furthest above their tolerances).
 const RESTLESS: usize = 100;
 
+/// How far the two estimates of a local error are believed to differ. (Where
+/// the charge has just jumped, a ringing current makes the first estimate 4
+/// times the second.)
+const APART: f64 = 3.0;
+
 /// The time step that finds the solution at the start of a transient, in
 /// parts of `tstep`: so short that no current changes a charge by more than
 /// about this part of itself, so long that the rounding of the charges,
@@ -390,11 +395,13 @@ const INSTANT: f64 = 1e-8;
 /// Backward Euler leaves `h^2 q'' / 2` in a step, the trapezoidal rule
 /// `h^3 q''' / 12`. The derivatives come from differences, taken twice:
 /// from the currents (the derivative of a charge, which every time point
-/// has) and from the charges themselves, and the smaller result counts. The
-/// currents follow the solution also where the step before had a larger
-/// error than this one, as after a corner; but where a charge settles
+/// has) and from the charges themselves. For a smooth charge the two agree,
+/// and where a current jumps within the step the larger one is nearer to
+/// the error. But neither can be trusted alone: where a charge settles
 /// within a step the trapezoidal rule lets its current ring about the right
-/// value from step to step, and there the charges are the ones that tell.
+/// value from step to step, and where the step before had a larger error
+/// than this one, as after a corner, the charges show that one. So the
+/// larger counts up to [`APART`] times the smaller.
 ///
 /// An error is judged relative to the largest charge that the capacitances
 /// of the node have held (a logic node that rests near 0 V between its
@@ -475,7 +482,7 @@ impl LocalError {
             if known == 0 {
                 continue;
             }
-            // the second derivative of the charge, by its current and by itself (half of it)
+            // the second derivative of the charge by its current, and half of it by the charge itself
             let slope = (new.current - old.current) * per_step;
             let bend = (now.mean[i] - a.mean[i]) * per_two;
             let tolerance = o.trtol * (o.reltol * peak[i].max(new.amount) + new.least);
@@ -488,12 +495,11 @@ impl LocalError {
             let bend_before = (a.mean[i] - b.mean[i]) * per_two_before;
             let by_current = left * 2.0 * ((slope - slope_before) * per_two).abs();
             let by_charge = left * 6.0 * ((bend - bend_before) * per_three).abs();
-            let error = by_current.min(by_charge);
+            let error = by_current.max(by_charge).min(APART * by_current.min(by_charge));
             second = second.max(if error > 0.0 { error / tolerance } else { 0.0 });
-            // The current went to and fro by more than its tolerance, and the charge knows nothing of it. (Where
-            // the charge has just jumped, a ringing current makes the first estimate 4 times the second.)
+            // The current went to and fro by more than its tolerance, and the charge knows nothing of it.
             let least = o.reltol * new.current.abs().max(old.current.abs()) + if e.is_voltage[i] { o.abstol } else { o.vntol };
-            self.rings |= rule == Rule::Trap && slope * slope_before < 0.0 && slope.abs() * h > least && by_current > 3.0 * by_charge;
+            self.rings |= rule == Rule::Trap && slope * slope_before < 0.0 && slope.abs() * h > least && by_current > APART * by_charge;
         }
         let (one, two) = (0.9 / first.sqrt(), 0.9 / second.cbrt());
         (self.known > 0).then_some(if one < two { (one, rule == Rule::Euler) } else { (two, true) })
@@ -1263,6 +1269,9 @@ impl Engine {
         let delayed = self.has_delays();
         // a switch changed at the last point: the voltages jump within the step that follows it
         let mut jump = false;
+        // the step is taken again to end where a switch without hysteresis enters its transition: how far the
+        // control went beyond that, and the step before it was cut
+        let mut entry: Option<(f64, f64)> = None;
         // the point before the current one, with the step that led away from it
         let mut xprev: Option<(Vec<f64>, f64)> = None;
         let mut error = LocalError::from(self, !self.jumps.0 && !self.jumps.1);
@@ -1275,6 +1284,13 @@ impl Engine {
             }
             let bp = bps.get(next_bp).copied().unwrap_or(tstop);
             h = h.min(hmax);
+            // A step ends where the control of a switch without hysteresis enters its transition, and one where it
+            // leaves it: the instant of the change is not left to where the steps happen to fall.
+            let whole = entry.map_or(h, |(_, whole)| whole);
+            let landing = self.transition.filter(|(at, _)| t + h > *at);
+            if let Some((at, _)) = landing {
+                h = (at - t).max(hmin * 10.0);
+            }
             let mut at_bp = false;
             if t + h >= bp * (1.0 - 1e-12) || bp - (t + h) < 0.1 * h {
                 h = bp - t;
@@ -1291,6 +1307,7 @@ impl Engine {
             match self.newton(&mut xn, ld, iterations) {
                 Err(e) => {
                     iterations = iterations.max(ITERATIONS);
+                    entry = None;
                     res.rejected += 1;
                     h /= 8.0;
                     trap = false;
@@ -1302,6 +1319,16 @@ impl Engine {
                 Ok(it) => {
                     iterations = o.itl4.max(10);
                     res.iterations += it;
+                    if let Some((beyond, part)) = self.into_transition(&xn) {
+                        if entry.is_none_or(|(before, _)| beyond < 0.5 * before) && h > 16.0 * hmin {
+                            entry = Some((beyond, whole));
+                            res.rejected += 1;
+                            h *= part;
+                            continue;
+                        }
+                        // (it jumps, in a step of any length)
+                        entry = None;
+                    }
                     // the step that would have met the tolerance of the local error, as a factor of this one
                     let (mut fit, mut own) = error.fit(self, &ld, h, rule).unwrap_or((2.0, true));
                     // A transmission line reads its past on straight lines between time points, an error of
@@ -1327,6 +1354,7 @@ impl Engine {
                     // (a step is taken again when it should have been markedly shorter: with the third
                     // derivative known, 0.6 of it, which is three times the error asked for)
                     if fit < if own && rule != Rule::Euler { 0.6 } else { 0.45 } && h > 16.0 * hmin && !at_bp_forced(h, hmin) {
+                        entry = None;
                         res.rejected += 1;
                         h *= if keep { if fit < 0.1125 { 0.25 } else { 0.5 } } else { fit.clamp(0.2, 0.7) };
                         continue;
@@ -1369,6 +1397,10 @@ impl Engine {
                     } else {
                         0.5
                     };
+                    // (before the transition nothing has happened that asks for shorter steps)
+                    if entry.take().is_some() || !at_bp && matches!(landing, Some((_, false))) {
+                        h = whole;
+                    }
                     if corner {
                         // restart with a short backward-Euler step (no smooth history crosses the corner)
                         trap = false;
@@ -3169,6 +3201,20 @@ Q1 c b e qn
             assert!((out / 0.3453078 - 1.0).abs() < 1e-5, "roff={roff} {options}: {out} V");
             assert!(r.accepted < 1500, "roff={roff} {options}: {} points", r.accepted);
         }
+    }
+
+    #[test]
+    fn a_switch_without_hysteresis_changes_on_time() {
+        // A sine of 100 kHz holds the switch closed while it is above 0.3 V: C1 charges for
+        // (pi - 2 asin 0.3) / (2 pi 100 kHz) = 4.03008 us through 1001 ohm. The steps are up to 0.1 us long;
+        // the transition of 2 mV takes 3.4 ns.
+        let mut e = engine("switch\nVc c 0 sin(0 1 100k)\nV1 1 0 10\nS1 1 2 c 0 sw\nR1 2 3 1k\nC1 3 0 1u\n.ic v(3)=0\n.model sw sw (ron=1 roff=1e12 vt=0.3 vh=0)\n");
+        let r = e.tran(1e-7, 1e-5, 0.0, None, false).unwrap();
+        let on = (std::f64::consts::PI - 2.0 * 0.3f64.asin()) / (2.0 * std::f64::consts::PI * 1e5);
+        let exact = 10.0 * (1.0 - (-on / (1001.0 * 1e-6)).exp());
+        let got = r.x.last().unwrap()[e.unknown("v(3)").unwrap()];
+        assert!((got / exact - 1.0).abs() < 1e-3, "{got} V, {exact} V expected");
+        assert!(r.accepted < 130, "{} points", r.accepted);
     }
 
     #[test]

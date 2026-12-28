@@ -8,6 +8,8 @@
 
 - The first step of a transient, and the first after every corner of a source, are checked. Before, they were always accepted: a tank could lose 9 % of its energy in the first step at any `reltol`, and a ramp that ended within the first step was integrated in one.
 
+- A switch without hysteresis (`vh` zero or negative) asks for a time point where its control enters the transition and one where it leaves it, so that it changes on time.
+
 - Where the trapezoidal rule lets a current ring from step to step about its right value, one step with Gear's rule ends it. ngspice 45.2 goes on ringing.
 
 - The stored charges of a time point are those of its solution, and add up at each node to the last digit. A gate driven through a capacitor alone keeps its charge at any tolerance; before, it drifted by up to 0.4 V in 1000 cycles at the default `reltol`.

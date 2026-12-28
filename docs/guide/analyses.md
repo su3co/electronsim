@@ -104,6 +104,8 @@ largest charge the capacitances of the node have held (plus the charge of
 the others at every time point and is not tested. Steps land on every corner of
 a source waveform; after one, and at the start, the integration restarts with a
 short backward-Euler step, which is checked by its own error, `h^2 q'' / 2`.
+A switch without hysteresis gets a time point where its control enters the
+transition and one where it leaves it, and one with hysteresis at its threshold.
 `tmax` bounds the step (by default the smaller of `tstep` and a fiftieth of the
 run). The result holds the time points the integrator chose.
 
