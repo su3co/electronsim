@@ -1434,7 +1434,10 @@ impl Engine {
         let first = bps.iter().copied().find(|b| *b > 0.0).unwrap_or(tstop);
         let mut h = (hmax / 10.0).min(tstep / 10.0).min(0.05 * first).max(hmin * 10.0);
         let mut trap = false;
+        // the iterations a step may take, and the end of the last one that took them all: until the time has passed it the
+        // steps get more (what is hard there need not become easier in a shorter step, which only stops before it)
         let mut iterations = o.itl4.max(10);
+        let mut hard = 0.0;
         let use_trap = o.method != "gear" && o.method != "euler";
         let delayed = self.has_delays();
         // a switch changed at the last point: the voltages jump within the step that follows it
@@ -1477,6 +1480,7 @@ impl Engine {
             match self.newton(&mut xn, ld, iterations) {
                 Err(e) => {
                     iterations = iterations.max(ITERATIONS);
+                    hard = t + h;
                     entry = None;
                     res.rejected += 1;
                     h /= 8.0;
@@ -1487,7 +1491,6 @@ impl Engine {
                     continue;
                 }
                 Ok(it) => {
-                    iterations = o.itl4.max(10);
                     res.iterations += it;
                     if let Some((beyond, part)) = self.overshoot(&xn) {
                         if entry.is_none_or(|(before, _)| beyond < 0.5 * before) && h > 16.0 * hmin {
@@ -1533,6 +1536,9 @@ impl Engine {
                     error.accept();
                     res.accepted += 1;
                     t += h;
+                    if t >= hard && it <= o.itl4.max(10) {
+                        iterations = o.itl4.max(10);
+                    }
                     for i in 0..self.n {
                         if self.judged[i] && xn[i].abs() > vmax[i] {
                             vmax[i] = xn[i].abs();
@@ -3461,6 +3467,26 @@ Q1 c b e qn
         for p in r.x.iter().filter(|p| (p[x] - 0.9).abs() > 1e-6) {
             let exact = if p[x] < 0.9 { 1.8 - drop(p[x]) } else { drop(1.8 - p[x]) };
             assert!((p[out] - exact).abs() < 1e-5, "{} V at {} V, exact {exact} V", p[out], p[x]);
+        }
+
+        // The same inverter behind a node that a transistor charges in 0.1 ns: its output jumps where the node passes
+        // 0.9 V, and Newton's method takes some 20 iterations there, in a step of any length (the current at the edge
+        // of saturation has a double root). Some of these stopped just before that instant, which ones is chance.
+        for c in 10..=40 {
+            for reltol in [1e-3, 1e-4, 1e-5, 1e-6, 1e-7] {
+                let mut e = engine(&format!(
+                    "precharge\nVdd vdd 0 1.8\nVclk clk 0 pwl(0 1.8 1n 1.8 1.1n 0)\nMp x clk vdd vdd pm w=2u l=1u\nMf x clk 0 0 nm w=2u l=1u\nCx x 0 {c}f\n\
+                     Mip out x vdd vdd pm w=2u l=1u\nMin out x 0 0 nm w=1u l=1u\n\
+                     .model nm nmos level=1 vto=0.5 kp=200u gamma=0.4 phi=0.7\n.model pm pmos level=1 vto=-0.5 kp=100u gamma=0.4 phi=0.7\n.options reltol={reltol:e}\n"
+                ));
+                let r = e.tran(0.01e-9, 4e-9, 0.0, None, false).unwrap_or_else(|why| panic!("{c} fF, reltol={reltol:e}: {why}"));
+                let (x, out) = (e.unknown("v(x)").unwrap(), e.unknown("v(out)").unwrap());
+                assert!(r.time.len() < 900, "{c} fF, reltol={reltol:e}: {} points", r.time.len());
+                for p in r.x.iter().filter(|p| (p[x] - 0.9).abs() > 1e-3) {
+                    let exact = if p[x] < 0.9 { 1.8 - drop(p[x]) } else { drop(1.8 - p[x]) };
+                    assert!((p[out] - exact).abs() < 1.8 * reltol + 1e-5, "{c} fF, reltol={reltol:e}: {} V at {} V, exact {exact} V", p[out], p[x]);
+                }
+            }
         }
 
         // A diode of diffusion charge alone, switched from 4.65 mA to -10 V behind 2 kohm. When the charge is

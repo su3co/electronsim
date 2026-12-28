@@ -404,7 +404,8 @@ currents into a node may sum to ([operating point](#operating-point)).
 `itl1` (100) and `itl2` (50) are the iterations of an operating point and of
 one step of its search or one point of a DC sweep, `itl4` (10) those of a
 time step. When they are not enough, the step is taken again with an eighth of
-its length and up to 100 iterations. A time step also ends when rounding, and
+its length, and up to 100 iterations are allowed until the time has passed the
+end of the step that failed. A time step also ends when rounding, and
 not the iteration, moves the solution by more than its tolerance: a current is
 then known to the smallest charge that counts, over the length of the step.
 

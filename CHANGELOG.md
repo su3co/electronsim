@@ -20,7 +20,7 @@
 
 - The stored charges of a time point are those of its solution, and add up at each node to the last digit. A gate driven through a capacitor alone keeps its charge at any tolerance; before, it drifted by up to 0.4 V in 1000 cycles at the default `reltol`.
 
-- A time step that did not converge gets 100 iterations when it is taken again, as in SPICE, and a time step ends, like an operating point, when only rounding moves the solution. Transients with tight tolerances that stopped with "no convergence in 10 iterations" run: an inverter without a load, a diode without a junction capacitance, gates that switch behind a supply inductance. So do steps far below a picosecond beside a microfarad, where the current of a source is the difference of charges over the step.
+- After a time step that did not converge, the steps up to the end of that one get 100 iterations, as in SPICE, and a time step ends, like an operating point, when only rounding moves the solution. Transients with tight tolerances that stopped with "no convergence in 10 iterations" run: an inverter without a load, a diode without a junction capacitance, gates that switch behind a supply inductance. So do steps far below a picosecond beside a microfarad, where the current of a source is the difference of charges over the step.
 
 - With `uic`, the first time point is a solution of the circuit: sources have their values at t = 0 (0 V and 0 A before), and `ic=` charges its own capacitor only, which shares the charge with the others at the node, as in ngspice. Before, it set the voltage of the node and charged every capacitance there. The currents at the start are those of the charges, also of the nodes that `.ic` lets go without `uic`.
 
