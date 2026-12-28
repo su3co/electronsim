@@ -405,7 +405,8 @@ currents into a node may sum to ([operating point](#operating-point)).
 one step of its search or one point of a DC sweep, `itl4` (10) those of a
 time step. When they are not enough, the step is taken again with an eighth of
 its length and up to 100 iterations. A time step also ends when rounding, and
-not the iteration, moves the solution by more than its tolerance.
+not the iteration, moves the solution by more than its tolerance: a current is
+then known to the smallest charge that counts, over the length of the step.
 
 ## Periodic steady state
 

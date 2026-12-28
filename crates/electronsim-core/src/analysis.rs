@@ -651,13 +651,15 @@ impl Engine {
     /// test with the equations no nearer to holding. It is accepted then,
     /// and [`Engine::rested`] says with what left. The same goes for the
     /// first test where the unknowns that fail it go on changing, twice in a
-    /// row no less than before, by what the rounding of the equations moves
-    /// them ([`Engine::rounding_of`]): a current that is the difference of two
+    /// row no less than before (in a time step, by more than half as much), by
+    /// no more than the rounding of the equations moves them
+    /// ([`Engine::rounding_of`]): a current that is the difference of two
     /// large ones, the node between two transistors that are off. A time step
     /// ends with this test or the first one alone.
     ///
     /// Each solution of the linearised equations of a DC solve is refined
-    /// (see [`Engine::refine`]).
+    /// (see [`Engine::refine`]), and in a time step each one from where the
+    /// iteration does not settle.
     pub(crate) fn newton_with_current(&mut self, x:&mut Vec<f64>, ld:Load, maxit:usize, current:&[f64]) -> Result<usize> {
         let o = self.ckt.options.clone();
         let mut ld = ld;
@@ -669,8 +671,11 @@ impl Engine {
         let mut candidate = false;
         // (how far the equations were from holding there, for the next solution to be compared with)
         let mut rest: Option<f64> = None;
-        // (the largest change of the solution before, relative to its tolerance, and how many times in a row it has not become less)
+        // (the largest change of the solution before, relative to its tolerance, and how many times in a row it was at least
+        // this part of the one before; in a time step the solutions are refined from the first of those on)
         let mut flicker: Option<(f64, usize)> = None;
+        let part = if ld.dc { 1.0 } else { 0.5 };
+        let mut restless = false;
         let mut stall = Stall::Start;
         self.rested = None;
         self.solver.strict = ld.dc;
@@ -721,7 +726,10 @@ impl Engine {
             if xn.iter().any(|v| !v.is_finite()) {
                 bail!("the iteration diverged (non-finite solution)");
             }
-            if ld.dc {
+            // (beside the conductance C/h of a very short step the factorisation loses the digits that the current of a
+            // source is made of)
+            restless |= matches!(flicker, Some((_, times)) if times > 0);
+            if ld.dc || restless {
                 self.refine(&mut xn, current);
             }
             it += 1;
@@ -749,7 +757,7 @@ impl Engine {
                     moved.sort_by(|a, b| (b.1 / b.2).total_cmp(&(a.1 / a.2)));
                     let (i, d, tol) = moved[0];
                     stall = Stall::Change(i, d, tol);
-                    let times = before.map_or(0, |(before, times)| if d / tol >= before { times + 1 } else { 0 });
+                    let times = before.map_or(0, |(before, times)| if d / tol >= part * before { times + 1 } else { 0 });
                     // (each takes a solution with the matrix: in a large circuit the ones that moved the most stand for all)
                     if times >= 2 && !balance {
                         self.residuals(&xn, current);
@@ -1430,13 +1438,13 @@ impl Engine {
         let use_trap = o.method != "gear" && o.method != "euler";
         let delayed = self.has_delays();
         // a switch changed at the last point: the voltages jump within the step that follows it
-        let mut jump = false;
+        let mut jump = self.jumps.0 || self.jumps.1;
         // the step is taken again to end where a switch without hysteresis enters its transition: how far the
         // control went beyond that, and the step before it was cut
         let mut entry: Option<(f64, f64)> = None;
         // the point before the current one, with the step that led away from it
         let mut xprev: Option<(Vec<f64>, f64)> = None;
-        let mut error = LocalError::from(self, &x, !self.jumps.0 && !self.jumps.1);
+        let mut error = LocalError::from(self, &x, !jump);
         // the largest magnitude each voltage has had, and the largest of all (of a circuit with lines)
         let mut vmax: Vec<f64> = (0..self.n).map(|i| if self.judged[i] { x[i].abs() } else { 0.0 }).collect();
         let mut vglob = vmax.iter().copied().fold(0.0f64, f64::max);
@@ -3486,6 +3494,17 @@ Q1 c b e qn
             let (peak, low) = r.x.iter().fold((0.0f64, 9.0f64), |(p, l), x| (p.max(x[g]), l.min(x[d])));
             assert!((peak - 0.63864).abs() < 1e-4 && (low - least).abs() < 0.015, "ground {peak} V, supply {low} V");
         }
+
+        // Steps of up to 0.2 ps, and first of femtoseconds, with 0.1 uF at 1.8 V through 7 mohm: the charge there is
+        // known to 3e-23 C or so, and the current of Vd to that charge over the step. Nothing happens: the source
+        // puts 3e-19 C on the junction.
+        let mut e = engine(
+            "short\nV1 s 0 1.8\nR0 s n0 7m\nVd g 0 0\nCg g n0 124n\nD1 n3 g d\nI1 n3 0 sin(0 1m 1meg)\n\
+             .model d d(is=1e-14 rs=0.19 cjo=0.3n)\n.options reltol=1e-5\n",
+        );
+        let r = e.tran(1e-13, 1e-11, 0.0, None, false).unwrap();
+        assert!(r.time.len() < 120, "{} points", r.time.len());
+        assert!(deviation(&e, &r, "v(n0)", |_| 1.8) < 1e-9);
     }
 
     #[test]
@@ -3507,6 +3526,24 @@ Q1 c b e qn
         // and they go on from there: v(n) falls with 1 Mohm and 2 pF
         let exact = |t: f64| 0.8 * (-t / 2e-6).exp();
         assert!(deviation(&e, &r, "v(n)", exact) < 1e-5);
+
+        // A source follower with resistances at its drain and source, 10 fF and 1 kohm: its gate capacitances jump
+        // with the voltages of the first instant, and the first step is as long as the others all the same. (ngspice
+        // 45.2, `.options reltol=1e-6`, `tran 1p 300p 0 0.02p uic`: 0.4410647 V at 20 ps. At rest the square law
+        // 1m/2 (1.4 - 1.001 v)^2 = v / 1k holds.)
+        let mut e = engine(
+            "follower\nV1 dd 0 1.8\nM1 dd dd o 0 m w=1u l=0.1u\nR1 o 0 1k\nC1 o 0 10f\n\
+             .model m nmos(level=1 vto=0.4 kp=100u tox=2n rd=1 rs=1)\n.options reltol=1e-5\n",
+        );
+        let r = e.tran(1e-12, 300e-12, 0.0, Some(0.02e-12), true).unwrap();
+        let o = e.unknown("v(o)").unwrap();
+        let at = r.time.iter().position(|t| *t > 20e-12).unwrap();
+        let (t, v) = ([r.time[at - 1], r.time[at]], [r.x[at - 1][o], r.x[at][o]]);
+        let got = v[0] + (v[1] - v[0]) * (20e-12 - t[0]) / (t[1] - t[0]);
+        assert!((got - 0.4410647).abs() < 2e-6, "{got} V at 20 ps");
+        let b: f64 = 1.4 * 1.001 + 1.0;
+        let rest = (b - (b * b - 1.4f64.powi(2) * 1.001f64.powi(2)).sqrt()) / 1.001f64.powi(2);
+        assert!((r.x.last().unwrap()[o] - rest).abs() < 1e-7, "{} V at rest, exact {rest} V", r.x.last().unwrap()[o]);
     }
 
     #[test]

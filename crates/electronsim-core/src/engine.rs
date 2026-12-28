@@ -2070,12 +2070,18 @@ impl Engine {
 
     /// How far rounding alone can move the unknown `i` of the solution just
     /// refined: the bound of [`Engine::rounding_reach`] for one unknown,
-    /// which takes one solution with the transposed matrix.
+    /// which takes one solution with the transposed matrix. In a time step,
+    /// what the smallest charges that count (`least` in [`Held`]) can move it
+    /// comes on top. That is much where the step is short: the current of a
+    /// source beside a capacitance is known to that charge over the step, and
+    /// the arithmetic of a transistor's charges need not resolve more.
     pub(crate) fn rounding_of(&self, i: usize) -> f64 {
         let mut y = vec![0.0; self.n];
         y[i] = 1.0;
         self.solver.solve_transposed(&mut y);
-        y.iter().zip(self.rounding_of_terms()).map(|(y, w)| y.abs() * w).sum()
+        let mut held = vec![Held::default(); self.n];
+        self.held(true, &mut held);
+        y.iter().zip(self.rounding_of_terms()).zip(&held).map(|((y, w), held)| y.abs() * (w + self.a0 * held.least)).sum()
     }
 
     /// Say so when rounding leaves a node voltage of the accepted solution
@@ -2384,6 +2390,8 @@ impl Engine {
         if self.newton(&mut solution, Load::euler(instant, 0.0, self.ckt.options.gmin), ITERATIONS).is_err() {
             self.charge_to(&x, 0.0);
             self.i1.iter_mut().for_each(|v| *v = 0.0);
+            // (the sources come on within the first step, however short it is)
+            self.jumps.0 = true;
             return x;
         }
         self.accept(&solution);
