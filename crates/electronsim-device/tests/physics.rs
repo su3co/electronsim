@@ -959,6 +959,54 @@ fn adjoint_diffusion_noise_obeys_nyquist_and_the_ideal_diode_shot_law() {
     assert!((ac.noise.unwrap().current[0][0].re/shot-1.).abs()<0.05);
 }
 
+#[test]
+fn the_conductance_of_a_blocking_device_is_not_lost_beside_its_susceptance() {
+    use electronsim_device::solve::dynamics::noise::NoiseControls;
+    // Without recombination the current of a junction is the diffusion of the
+    // minority carriers across both neutral sides: q ni^2 mu/(N W) each.
+    let m = Material::silicon(300.,&textbook()).unwrap();
+    let (doping,thickness) = (1e17,5e-4);
+    let mut layers = vec![layer("silicon",thickness,0.,doping),layer("silicon",thickness,doping,0.)];
+    for l in &mut layers { l.spacing=Some(1e-7); l.max_spacing=Some(1e-6); }
+    let pairs = (m.ln_states[0]+m.ln_states[1]-m.gap/m.vt).exp();
+    let depleted = (4.*m.eps*m.vt*(doping*doping/pairs).ln()/(Q*doping)).sqrt()/2.;
+    let mobility = [m.physics.electron_mobility,m.physics.hole_mobility];
+    let g = Q*pairs*(mobility[0]+mobility[1])/(doping*(thickness-depleted));
+    let resistance = (thickness-depleted)*(1./mobility[0]+1./mobility[1])/(Q*doping);
+    let mut sim = Simulation::new(stack(layers,"p","n").build().unwrap(),m,Controls {noise:Some(NoiseControls::default()),frequencies:vec![1.,1e3],..Default::default()}).unwrap();
+    sim.solve(&[0.,0.]).unwrap();
+    for s in sim.admittance(&[1.,1e3]).unwrap() {
+        let noise = &s.noise.as_ref().unwrap().current;
+        println!("Diode at {:e} Hz: Y {:?}, static conductance {g:e}, S/4kT {:e}",s.frequency,s.y[0][0],noise[0][0].re/(4.*Q*sim.material.vt));
+        assert!(s.y[0][0].im>1e4*g*s.frequency/1e3);
+        // The capacitance charges through the resistance of the neutral sides.
+        let g = g+s.y[0][0].im.powi(2)*resistance;
+        for (i,j,sign) in [(0,0,1.),(0,1,-1.),(1,0,-1.),(1,1,1.)] {
+            assert!((s.y[i][j].re/(sign*g)-1.).abs()<0.01);
+            assert!((noise[i][j].re/(4.*Q*sim.material.vt*s.y[i][j].re)-1.).abs()<1e-6);
+        }
+    }
+    // A transistor that is off at 77 K. The gate is only a susceptance.
+    let m = Material::silicon(77.,&Physics::default()).unwrap();
+    let device = Mosfet::default().build(m.gap).unwrap();
+    let controls = Controls {noise:Some(NoiseControls::default()),frequencies:vec![1.,1e6],..Default::default()};
+    let mut sim = Simulation::new(device,m,controls).unwrap();
+    sim.solve(&[0.;4]).unwrap();
+    for s in sim.admittance(&[1.,1e6]).unwrap() {
+        let noise = &s.noise.as_ref().unwrap().current;
+        println!("Transistor at {:e} Hz: drain {:?}, S/4kT {:e}",s.frequency,s.y[1][1],noise[1][1].re/(4.*Q*sim.material.vt));
+        assert!(s.y[1][1].im>1e5*s.y[1][1].re && s.y[1][1].re>0.);
+        for i in 0..4 {
+            let sum:f64 = (0..4).map(|j|s.y[j][i].re).sum();
+            assert!(sum.abs()<1e-6*s.y[i][i].re,"column {i}: {sum:e}");
+            for j in 0..4 {
+                let nyquist = (s.y[i][j]+s.y[j][i].conj())*(2.*Q*sim.material.vt);
+                assert!((noise[i][j]-nyquist).norm()<1e-6*(noise[i][i].re*noise[j][j].re).sqrt(),"{i},{j}: {:?} for {nyquist:?}",noise[i][j]);
+            }
+        }
+    }
+}
+
 fn volume_bar(length:f64,height:f64,width:f64) -> electronsim_device::device::Device {
     use electronsim_device::device::{Cell,Contact,Device};
     let x:Vec<_>=(0..=8).map(|i|length*i as f64/8.).collect();
