@@ -170,20 +170,7 @@ def extract(out, cards, pol, pdk):
             table["gate_flicker"].extend(kf.tolist())
             print(pol,t,d,"S/(4kT gd0)",white/(4*K*t*gd0),"S/2qI",
                   white/(2*Q*np.abs(r["current"])) if d else "equilibrium")
-    # The short-circuit PSP drain PSD includes the kit's p-channel excess.
-    # Anchor equilibrium to this card's own conductance. Log interpolation
-    # joins unity to the first finite-bias correction at 50 mV.
-    room=[]
-    for d in DRAINS:
-        for g in GATES:
-            if d==0:
-                room.append(1.)
-            else:
-                thermal=device.evaluate_ekv(card,300,[[sign*d,sign*g,0.,0.]])[0]["noise_conductance"]*4*K*300
-                room.append(spectra(pdk,cards,pol,"psp",g,d)[1]/thermal)
-    table["room_white_ratio"]=room
-    warm_kf=np.asarray(table["gate_flicker"]).reshape(len(TEMPERATURES),len(DRAINS),len(GATES))[-1]
-    table["measured_gate_flicker"]=cold_flicker(card,pol,warm_kf)
+    room_calibration(pdk,card,table,pol)
     card["noise"]=table
     card["noisemod"]=1
     card["shot"]=shot_table()
@@ -192,6 +179,51 @@ def extract(out, cards, pol, pdk):
     family={p:{n:json.loads((cards/card_filename(p,n)).read_text()) for n in lengths}
             for p,lengths in CELL_LENGTHS.items()}
     (cards/"sg13_lv.spice").write_text(substitution(pdk,family))
+
+
+def kit_gates(pdk,pol,vd,currents,nm=130,process="tt"):
+    """|Vgs| at which the kit's 10 µm wide transistor carries these drain currents at 300 K."""
+    sign=1 if pol=="n" else -1
+    c=Circuit(f'''.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_{process}
+.temp 26.85
+Vd d 0 {sign*vd}
+Vg g 0 0
+X1 d g 0 0 sg13_lv_{pol}mos w=10u l={nm}n''',osdi=[pdk/"libs.tech/ngspice/osdi/psp103.osdi"])
+    gates=np.linspace(-.2,1.6,901)
+    ids=-sign*c.dc("vg",sign*gates[0],sign*gates[-1],sign*(gates[1]-gates[0]))["i(vd)"]
+    # Below its minimum the drain current is gate-induced and junction leakage.
+    low=int(np.argmin(ids))
+    gates,ids=gates[low:],ids[low:]
+    if not (np.diff(ids)>0).all() or min(currents)<=max(ids[0],0.) or max(currents)>=ids[-1]:
+        raise ValueError(f"the kit's {pol}MOS does not carry {min(currents):.3g} to {max(currents):.3g} A at |Vds|={vd:g} V")
+    use=ids>0
+    return np.interp(np.log(currents),np.log(ids[use]),gates[use])
+
+
+def room_calibration(pdk,card,table,pol,nm=130,process="tt"):
+    """Noise of the kit's PSP model at the drain current of each bias point of the card.
+
+    A current source sets the current of an analogue transistor, and white noise
+    and gate-referred flicker follow the inversion charge. The threshold of the
+    long cards is several hundred millivolts above the kit's. At one gate
+    voltage the kit can therefore carry a hundred times the current of the card.
+    """
+    sign=1 if pol=="n" else -1
+    room,warm=[],[]
+    for d in DRAINS:
+        # At zero drain bias gm vanishes. Take flicker from the nearest finite bias.
+        vd=max(d,DRAINS[1])
+        ops=device.evaluate_ekv(card,300.,[[sign*vd,sign*g,0.,0.] for g in GATES])
+        row=[]
+        for op,vg in zip(ops,kit_gates(pdk,pol,vd,[abs(op["id"]) for op in ops],nm,process)):
+            flicker,white=spectra(pdk,None,pol,"psp",vg,vd,nm,process)
+            # The PSP drain PSD includes the kit's p-channel excess. Anchor
+            # equilibrium to the card's own conductance.
+            room.append(white/(4*K*300*op["noise_conductance"]) if d else 1.)
+            row.append(float(flicker[0]))
+        warm.append(row)
+    table["room_white_ratio"]=room
+    table["measured_gate_flicker"]=cold_flicker(card,pol,np.asarray(warm))
 
 
 def cold_flicker(card,pol,warm_kf):
@@ -218,19 +250,7 @@ def transfer_noise(pdk, reference, card, pol, nm, process):
     table=deepcopy(reference["noise"])
     area=(reference["width_um"]*reference["length_um"])/(card["width_um"]*card["length_um"])
     table["gate_flicker"]=(np.asarray(table["gate_flicker"])*area).tolist()
-    sign=1 if pol=="n" else -1
-    warm=[]
-    ratios=[]
-    for d in DRAINS:
-        row=[]
-        for g in GATES:
-            flicker,white=spectra(pdk,None,pol,"psp",g,max(d,DRAINS[1]),nm,process)
-            op=device.evaluate_ekv(card,300.,[[sign*d,sign*g,0.,0.]])[0]
-            ratios.append(white/(4*K*300*op["noise_conductance"]) if d else 1.)
-            row.append(float(flicker[0]))
-        warm.append(row)
-    table["room_white_ratio"]=ratios
-    table["measured_gate_flicker"]=cold_flicker(card,pol,np.asarray(warm))
+    room_calibration(pdk,card,table,pol,nm,process)
     card.update(noise=table,noisemod=1,shot=shot_table())
     return card
 
@@ -270,23 +290,29 @@ Hout out 0 Vd 1''',osdi=[] if model=="card" else [pdk/"libs.tech/ngspice/osdi/ps
 
 
 def compare(pdk, cards, pol):
-    # The finished card against the kit's PSP model at 300 K, on the extraction
-    # grid and between its points: gate-referred flicker and white drain noise.
-    worst=np.zeros(2)
-    for label,gates,drains in (("grid",GATES,DRAINS[1:]),("between",[.5,.7,.9,1.1],[.1,.3,.9])):
-        rows=[]
-        for vd in drains:
-            for vg in gates:
-                a,b=spectra(pdk,cards,pol,"card",vg,vd),spectra(pdk,cards,pol,"psp",vg,vd)
-                rows.append((np.max(abs(10*np.log10(a[0]/b[0]))),a[1]/b[1],vg))
-        rows=np.array(rows)
-        strong=rows[rows[:,2]>=.6]
-        white=np.max(abs(10*np.log10(rows[:,1])))
-        worst=np.maximum(worst,[white,rows[:,0].max()])
-        print(pol,label,"worst white error dB",white)
-        print(pol,label,"worst flicker difference dB %.2f, white card/PSP %.3f to %.3f (%.3f to %.3f at |Vg| >= 0.6 V)"
-              %(rows[:,0].max(),rows[:,1].min(),rows[:,1].max(),strong[:,1].min(),strong[:,1].max()),flush=True)
+    """The finished cards against the kit's PSP model at 300 K and equal drain current.
 
+    Returns the largest error of white drain noise and of gate-referred flicker, in dB,
+    over all library lengths on the calibration biases and between them.
+    """
+    from cryo_recenter import CELL_LENGTHS, card_filename
+    sign=1 if pol=="n" else -1
+    worst=np.zeros(2)
+    for nm in CELL_LENGTHS[pol]:
+        card=json.loads((cards/card_filename(pol,nm)).read_text())
+        for label,gates,drains in (("grid",GATES,DRAINS[1:]),("between",[.5,.7,.9,1.1],[.1,.3,.9]),
+                                   ("below",[.3],[.05,.3,1.2])):
+            rows=[]
+            for vd in drains:
+                ids=[abs(op["id"]) for op in device.evaluate_ekv(card,300.,[[sign*vd,sign*vg,0.,0.] for vg in gates])]
+                for vg,kit in zip(gates,kit_gates(pdk,pol,vd,ids,nm)):
+                    a,b=spectra(pdk,cards,pol,"card",vg,vd,nm),spectra(pdk,cards,pol,"psp",kit,vd,nm)
+                    rows.append((10*np.log10(a[1]/b[1]),10*np.log10(a[0]/b[0])[0],kit-vg))
+            white,flicker,shift=np.array(rows).T
+            if label!="below":
+                worst=np.maximum(worst,[abs(white).max(),abs(flicker).max()])
+            print(pol,nm,"nm",label,"white card/PSP %.2f to %.2f dB, flicker %.2f to %.2f dB, PSP gate shift %.0f to %.0f mV"
+                  %(white.min(),white.max(),flicker.min(),flicker.max(),1e3*shift.min(),1e3*shift.max()),flush=True)
     return worst
 
 
@@ -349,7 +375,7 @@ if __name__=="__main__":
     p.add_argument("--pol",choices=("n","p"),required=True)
     p.add_argument("--temperature",type=float)
     p.add_argument("--apply-to",type=Path,help="assemble the completed grid runs into an existing card directory")
-    p.add_argument("--compare",action="store_true",help="compare the committed card with the kit's PSP model at 300 K")
+    p.add_argument("--compare",action="store_true",help="compare the committed cards with the kit's PSP model at 300 K and equal drain current")
     p.add_argument("--bias-report",action="store_true",help="print both noise descriptions at |Vgs|=0.8 V")
     a=p.parse_args()
     if a.gate is not None and (a.mesh_against or a.check_mesh):

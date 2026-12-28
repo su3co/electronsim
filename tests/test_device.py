@@ -600,6 +600,33 @@ def test_room_noise_calibration_keeps_equilibrium_and_the_device_grid():
             device.evaluate_ekv(dict(card,noisemod=2),300,bias)
 
 
+@pytest.mark.parametrize("polarity,sign",[("n",""),("p","-")])
+def test_a_current_biased_transistor_has_the_white_noise_of_the_kit_at_room_temperature(polarity,sign):
+    # A diode-connected transistor fed by a current source, 300 K. S_id/(2 q I) of the kit's own model
+    # (IHP-Open-PDK, cornerMOSlv.lib mos_tt, PSP 103.6 compiled by OpenVAF) in ngspice 45.2:
+    #   .temp 26.85
+    #   iref 0 b dc 1.25u ac 1
+    #   x1 b b 0 0 sg13_lv_nmos w=2u l=1u ng=1
+    #   ac lin 1 F F / noise v(b) iref lin 1 F F       S_id = onoise_spectrum^2 / |v(b)|^2
+    # at F = 100 kHz and 100 MHz, less the 1/f part that the two frequencies give.
+    kit={("n",.5,2):(.8193,.4798,.1879),("n",.5,10):(.9207,.7336,.3768),("n",1.,2):(.7431,.3784,.1362),
+         ("n",1.,10):(.9018,.6356,.2886),("n",.13,2):(.8140,.6151,.2972),
+         ("p",.5,2):(1.1786,.5306,.1743),("p",.5,10):(1.5907,.9478,.3806),("p",1.,2):(1.0001,.3979,.1166),
+         ("p",1.,10):(1.5214,.7652,.2758),("p",.13,2):(1.3559,.8426,.3596)}
+    from electronsim import Circuit
+    data=Path(__file__).resolve().parents[1]/"examples/data/sg13-cryo"
+    for (pol,length,width),factors in kit.items():
+        if pol!=polarity:
+            continue
+        for current,factor in zip((1.25e-6,1.25e-5,1.25e-4),factors):
+            c=Circuit(f'.include "sg13_lv.spice"\n.temp 26.85\nIref 0 b dc {sign}{current} ac 1\n'
+                      f"X1 b b 0 0 sg13_lv_{pol}mos w={width}u l={length}u\n",base_dir=data)
+            gain=abs(complex(c.ac("lin",1,1e8,1e8)["v(b)"][0]))**2
+            r=c.noise("b","iref","lin",1,1e8,1e8)
+            white=sum(r[k][0] for k in r.names if k.startswith("onoise(") and ":flicker)" not in k)/gain
+            assert white/(2*1.602176634e-19*current)==pytest.approx(factor,rel=.12,abs=0.),(length,width,current)
+
+
 def test_cold_white_noise_uses_the_measured_suppression_and_chord_resistance():
     data=Path(__file__).resolve().parents[1]/"examples/data/sg13-cryo"
     for pol,sign in [("n",1),("p",-1)]:
@@ -620,8 +647,8 @@ def test_measured_flicker_transfers_the_input_referred_ratio_at_matched_inversio
         bias=sign*np.array([[1.2,.8,0,0]])
         def coefficient(op):
             return op["flicker_drain_noise_1hz"]/op["did_dv"][1]**2
-        rt=device.evaluate_ekv(dict(card,noisemod=0),300,bias)[0]
-        for t in (4.2,77.,300.):
+        rt=device.evaluate_ekv(card,300,bias)[0]
+        for t in (4.2,77.):
             op=device.evaluate_ekv(card,t,bias)[0]
             x=abs(op["id"]/op["did_dv"][1])
             ratio=flat*((1+cold*x)/(1+warm*x))**2

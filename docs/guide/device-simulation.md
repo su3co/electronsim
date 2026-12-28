@@ -460,7 +460,16 @@ All six library lengths per polarity carry both noise descriptions in TT, SS,
 FF, SF and FS. For devices beyond the typical 130 nm extraction, the grid
 white ratio scales the local thermal floor, and gate-referred grid flicker
 scales inversely with active gate area. The measured selection uses the 300 K
-PSP spectrum of each length and corner. Cold devices share the short-channel
+PSP spectrum of each length and corner, 130 nm included, at the drain current
+that the card carries at each bias of the table. A current source or a mirror
+sets the current of an analogue transistor, and its noise follows that current.
+The gate voltage does not have to agree: the long cards overestimate the
+threshold by several hundred millivolts ([gate lengths](#transfer-of-the-process-description-across-gate-lengths)),
+so at one gate voltage the kit can carry a hundred times the current of the
+card. White drain noise is matched as a current spectrum and flicker as a gate
+voltage, so the flicker current follows the transconductance of the card. Below
+the lowest gate voltage of the table its ratio is held, which is a
+moderate-inversion value for the shortest devices. Cold devices share the short-channel
 Fano table and use their own current and transconductance for the flicker
 transfer. This assumes the same suppression at longer lengths. Reproduce
 each polarity with `cryo_noise_cards.py --transfer-family DIR --pdk KIT --pol P`.
@@ -493,8 +502,8 @@ for each polarity.
 card against the kit's PSP model at 300 K. Between the grid points (gate 0.5
 to 1.1 V, drain 0.1 to 0.9 V) the flicker spectra differ by up to 1.07 dB (n)
 and 2.27 dB (p). With the measured selection (`noisemod=1`), the
-warm white correction is PSP's white drain-current PSD divided by the EKV thermal
-PSD. The largest errors at the independent intermediate biases are 0.590 dB
+warm white correction is PSP's white drain-current PSD at the card's drain
+current, divided by the EKV thermal PSD. The largest errors at the independent intermediate biases are 0.590 dB
 (nMOS) and 0.503 dB (pMOS). The ratio is one at zero drain bias and interpolates
 in log space to the first calibrated point at 50 mV. This gives exactly
 4kT gd0 at equilibrium for either polarity, including pMOS for which the
@@ -517,8 +526,8 @@ cold pMOS or gate-length law remain open. [Ohmori and Amakawa, EDTM 2023,
 Sec. IV.E and Fig. 7](https://doi.org/10.1109/EDTM55494.2023.10103124) ·
 [Ohmori and Amakawa, TED 2021, Eqs. 2 and 4 and Fig. 6](https://doi.org/10.1109/TED.2021.3059720)
 
-The measured flicker table scales the 300 K gate-referred coefficient by
-the ratio of Kiene's 4.2 K and room-temperature fits at matched |Id/gm|.
+The measured flicker table scales the 300 K gate-referred coefficient of the
+kit, taken at the card's drain current, by the ratio of Kiene's 4.2 K and room-temperature fits at matched |Id/gm|.
 The reference devices are 1 µm wide, 40 nm long bulk nMOS and pMOS at
 gate voltage equal to drain voltage. Each fit uses the flat-band PSD times
 `(1 + Ω |Id/gm|)²`. The log ratio varies linearly with temperature between
