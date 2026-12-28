@@ -32,8 +32,9 @@ use crate::delayed::{Delayed, Output, Part, norm};
 use crate::kept::on_own_threads;
 use crate::rational::Pole;
 use anyhow::{Result, bail};
-use faer::linalg::solvers::{DenseSolveCore, Solve, SolveLstsq};
-use faer::{Mat, Side};
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::solvers::{DenseSolveCore, Solve};
+use faer::{Mat, Par, Side};
 use num_complex::Complex64;
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
@@ -390,7 +391,7 @@ impl Fit {
         // with small coefficients (a ridge).
         let a = Mat::<f64>::from_fn(2 * k + m, m, |i, j| if i < 2 * k { entry(i, j) / size[j] } else if i - 2 * k == j { RIDGE } else { 0.0 });
         let b = Mat::<f64>::from_fn(2 * k + m, f.len(), |i, e| if i < 2 * k { weight[used[i % k]] * part(f[e][used[i % k]], i) } else { 0.0 });
-        let mut x = a.qr().solve_lstsq(&b);
+        let mut x = tall_solution(a, b);
         (0..m).for_each(|j| (0..f.len()).for_each(|e| x[(j, e)] /= size[j]));
         let (mut max, mut sum) = (0.0f64, 0.0);
         for (e, f) in f.iter().enumerate() {
@@ -419,6 +420,22 @@ impl Fit {
             parts.push(Part { from, delay: delay * unit, poles: poles.iter().map(|p| Pole { re: p.re / unit, im: 0.0 }).collect(), outputs });
         }
     }
+}
+
+/// The least-squares solution of a tall system, on one thread. (The solver that faer has ready asks every thread of
+/// the machine at each of the thousands of small systems of a fit: 3 s instead of 3 ms for one line on a busy
+/// computer with 128.)
+fn tall_solution(mut a: Mat<f64>, mut b: Mat<f64>) -> Mat<f64> {
+    use faer::linalg::qr::no_pivoting::{factor, solve};
+    let (m, n) = (a.nrows(), a.ncols());
+    let block = factor::recommended_block_size::<f64>(m, n);
+    let mut coefficients = Mat::<f64>::zeros(block, n);
+    let work = factor::qr_in_place_scratch::<f64>(m, n, block, Par::Seq, Default::default()).or(solve::solve_lstsq_in_place_scratch::<f64>(m, n, block, b.ncols(), Par::Seq));
+    let mut work = MemBuffer::new(work);
+    factor::qr_in_place(a.as_mut(), coefficients.as_mut(), Par::Seq, MemStack::new(&mut work), Default::default());
+    solve::solve_lstsq_in_place(a.as_ref(), coefficients.as_ref(), a.as_ref().subrows(0, n), b.as_mut(), Par::Seq, MemStack::new(&mut work));
+    b.resize_with(n, b.ncols(), |_, _| 0.0);
+    b
 }
 
 #[cfg(test)]

@@ -26,6 +26,8 @@
 
 - Where a hundred of those shortest steps in a row do not lead across a jump, the least step becomes ten times longer, up to 1e-8 of the run. In a step of 1e-20 s the rounding of a stored charge is a current that moves the voltages, and the error never came down: a string of diodes with a transit time and no junction capacitance stopped the run at `reltol=1e-6`, four of the line examples of ngspice at 1e-5.
 
+- The models of lossy lines (`O`, `Y`, `P`) are fitted on one thread. Their thousands of small least-squares systems were given to every thread of the computer: on a busy one with 128, a line took 3.3 s instead of 3 ms.
+
 - Transmission lines (`T`, `O`, `Y`, `P` and blocks with delays) ask for a time point only where a corner arrives that bends a wave by more than a tenth of `reltol` of the largest one over a step. Before, any corner above the rounding of the numbers got one, each reflection brought more of them, and each restarted the integration. Five of six line examples of ngspice take 3 to 27 times fewer points (240,000 became 17,000 in one), the sixth as many as before, and their r.m.s. error at the default tolerance stays between 0.04 and 0.15 % of the largest voltage.
 
 - A switch without hysteresis (`vh` zero or negative) asks for a time point where its control enters the transition and one where it leaves it, so that it changes on time.
