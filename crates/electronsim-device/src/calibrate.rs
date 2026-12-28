@@ -142,7 +142,7 @@ pub fn spectra_with_fields(section:&CrossSection,t:f64,volts:&[[f64;4]],frequenc
         sim.controls.noise=noise.clone();
         sim.controls.frequencies=frequencies.to_vec();
         let (gate,drain)=(sim.device.contact("gate")?,sim.device.contact("drain")?);
-        let grid=vec![sim.device.nx(),sim.device.ny()];
+        let grid=(vec![sim.device.nx(),sim.device.ny()],sim.device.ohmic_contacts());
         let (effective_mobility,effective_field)=sim.effective_mobility();
         let bias=sim.device.contacts.iter().zip(&sim.bias).map(|(c,&v)|(c.name.clone(),v)).collect();
         let export_fields=selection.at(index);
@@ -159,7 +159,8 @@ pub fn spectra_with_fields(section:&CrossSection,t:f64,volts:&[[f64;4]],frequenc
         Ok((grid,point,axes))
     };
     let mut result=on_own_threads(|| volts.par_iter().enumerate().map(at_bias).collect::<Result<Vec<_>>>())?;
-    Ok(Output {axes:result[0].2.take(),temperature:t,grid:result[0].0.clone(),points:result.into_iter().map(|(_,p,_)|p).collect(),transient:None,run_profile:None})
+    let (grid,ohmic_contacts)=result[0].0.clone();
+    Ok(Output {axes:result[0].2.take(),temperature:t,grid,ohmic_contacts,points:result.into_iter().map(|(_,p,_)|p).collect(),transient:None,run_profile:None})
 }
 
 #[derive(Clone,Copy,Deserialize,Hash,PartialEq,Eq)]

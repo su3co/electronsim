@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Changed results of the device simulator: the rows of ohmic contacts in the quasi-static capacitance matrix (`controls.capacitance`, `Result.capacitance`). They held the charge on the metal of the contact, which is next to none, so that a junction read 10⁻²¹ F/cm² and the source and drain of a transistor zero. They now hold the charge that the contact supplies as carriers, and are the limit of Im(Y)/ω at low frequency at any bias. Every column of the matrix adds to zero, and at equilibrium it is symmetric. An abrupt junction agrees with its closed form within 0.1% in reverse, and a long channel in saturation takes its gate charge 40:60 from drain and source. The rows of gates are the same as before. Where a charge in the device is exchanged too slowly for a limit at zero frequency (dopants frozen out at 4 K, under bias), the rows of the ohmic contacts are NaN with a warning; `controls.frequencies` gives the capacitance at a frequency there.
+
+- `device.Result.charge` warns for an ohmic contact, whose metal holds next to no charge whatever it has supplied. `Result.ohmic_contacts` names these contacts.
+
 - `.save` restricts what a transient keeps to the signals it names, in Python and on the command line; before, every signal was kept at every time point (54265 of them for 20 in a power grid, 0.6 GB in memory and 1.7 GB in `tran.csv`).
 
 - The time step of a transient follows the error of what is integrated, the charge at every node and the flux of every inductor, as in SPICE. Before, it followed the node voltages. That stopped runs whose voltages move without a charge behind them (capacitors between open switches, "v(b) cannot be determined"), took femtosecond steps in a circuit at rest with 10 A at a node of 48 V, left out the currents of inductors, and gave a signal of 1 mV beside a 5 V supply five times the error of the same signal alone. A tank is 0.02 % slow at `reltol=1e-6` (0.04 % before) and a pulse on a ladder of 50 sections 0.4 % off (1 %). The voltage of a node without a capacitance is still tested for itself, now relative to its own size.

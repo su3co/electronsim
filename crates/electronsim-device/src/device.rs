@@ -96,6 +96,11 @@ impl Device {
     pub fn node(&self, ix: usize, iy: usize) -> usize {
         ix + self.x.len() * iy
     }
+    /// The names of the contacts that exchange carriers with the silicon.
+    /// The others are gates.
+    pub fn ohmic_contacts(&self) -> Vec<String> {
+        self.contacts.iter().filter(|c| c.barrier.is_none()).map(|c| c.name.clone()).collect()
+    }
     pub fn contact(&self, name: &str) -> Result<usize> {
         match self.contacts.iter().position(|c| c.name == name) {
             Some(k) => Ok(k),

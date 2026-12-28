@@ -328,6 +328,100 @@ fn the_biased_transistor_capacitance_is_the_derivative_of_contact_charge() {
     }
 }
 
+/// Every column adds to zero, because the contacts together hold the charge
+/// of the device. Returns the largest sum as a fraction of `scale`.
+fn lost_charge(c: &[Vec<f64>], scale: f64) -> f64 {
+    (0..c.len()).map(|j| c.iter().map(|row| row[j]).sum::<f64>().abs()).fold(0.0, f64::max) / scale
+}
+
+#[test]
+fn a_reversed_junction_has_the_capacitance_of_its_depletion_layer_at_both_contacts() {
+    let m = Material::silicon(300.0, &textbook()).unwrap();
+    let (na, nd) = (1e17, 1e16);
+    let mut layers = vec![layer("silicon", 5e-4, 0.0, na), layer("silicon", 5e-4, nd, 0.0)];
+    for l in &mut layers { l.spacing = Some(1e-7); l.max_spacing = Some(1e-6); }
+    let mut sim = Simulation::new(stack(layers, "p", "n").build().unwrap(), m.clone(), Controls::default()).unwrap();
+    // Boltzmann statistics and complete ionisation: the barrier of the neutral ends
+    let built_in = m.vt * (na * nd).ln() + m.gap - m.vt * (m.ln_states[0] + m.ln_states[1]);
+    for v in [0.0, -2.0, -5.0] {
+        sim.solve(&[v, 0.0]).unwrap();
+        let c = sim.capacitance().unwrap();
+        // an abrupt junction with the majority tails of both edges (Sze, Physics of Semiconductor Devices, sec. 2.2)
+        let abrupt = (Q * m.eps * na * nd / (na + nd) / (2.0 * (built_in - v - 2.0 * m.vt))).sqrt();
+        println!("Junction at {v} V: {c:?} F/cm2, abrupt {abrupt:e}");
+        for (i, row) in c.iter().enumerate() {
+            for (j, value) in row.iter().enumerate() {
+                let expected = if i == j { abrupt } else { -abrupt };
+                assert!((value / expected - 1.0).abs() < if v == 0.0 { 5e-3 } else { 1e-3 }, "{v} V, C[{i}][{j}] = {value:e} for {expected:e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_capacitance_matrix_is_symmetric_at_equilibrium_and_conserves_charge_at_bias() {
+    let small = Mosfet { gate_length: 5e-6, ..Default::default() };
+    for (t, both, quantum) in [(300.0, false, false), (300.0, true, false), (77.0, true, false), (4.2, false, false), (77.0, false, true)] {
+        let controls = Controls { carriers: both.then(|| "np".into()), ..Default::default() };
+        let spec = Spec { temperature: t, physics: Physics { quantum, ..Default::default() }, structure: Structure::Mosfet(small.clone()), controls, bias: vec![] };
+        let mut sim = simulation(&spec).unwrap();
+        for bias in [[0.0; 4], [0.0, 0.0, 0.8, 0.0], [0.0, 0.3, 0.7, -0.2]] {
+            sim.solve(&bias).unwrap();
+            let c = sim.capacitance().unwrap();
+            let largest = c[2][2];
+            if t < 10.0 && bias[1] != 0.0 {
+                // Dopants of the well edges that are frozen out follow over 1e27 s and gate the biased channel
+                // meanwhile: Im(Y)/w grows as 1/w down to there. The gate keeps its charge.
+                assert!(c[2].iter().all(|v| v.is_finite()) && [0, 1, 3].iter().all(|&k| c[k].iter().all(|v| v.is_nan())), "{c:?}");
+                continue;
+            }
+            let mut skew = 0.0f64;
+            for (i, row) in c.iter().enumerate() {
+                assert!(row[i] > 0.0, "{t} K, {bias:?}: {c:?}");
+                assert!(row.iter().sum::<f64>().abs() < 1e-7 * largest, "{t} K, {bias:?}: {c:?}");
+                for (j, v) in row.iter().enumerate() { skew = skew.max((v - c[j][i]).abs() / largest); }
+            }
+            println!("{t} K, both {both}, quantum {quantum}, {bias:?}: lost {:.1e}, skew {skew:.1e}", lost_charge(&c, largest));
+            assert!(lost_charge(&c, largest) < 1e-7);
+            if bias[1] == 0.0 { assert!(skew < 1e-5, "{t} K, {bias:?}: {c:?}"); } else { assert!(skew > 0.05); }
+        }
+    }
+}
+
+#[test]
+fn the_quasi_static_matrix_is_the_low_frequency_limit_of_the_admittance() {
+    for t in [300.0, 77.0] {
+        let spec = Spec { temperature: t, physics: Physics::default(), structure: Structure::Mosfet(Mosfet::default()), controls: Controls::default(), bias: vec![] };
+        let mut sim = simulation(&spec).unwrap();
+        sim.solve(&[0.0, 0.5, 0.9, 0.0]).unwrap();
+        let c = sim.capacitance().unwrap();
+        let ac = sim.admittance(&[1e3]).unwrap().remove(0);
+        for (i, row) in c.iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                let limit = ac.y[i][j].im / (std::f64::consts::TAU * 1e3);
+                assert!((v - limit).abs() < 1e-6 * c[2][2], "{t} K, C[{i}][{j}] = {v:e}, Im(Y)/w = {limit:e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_channel_in_saturation_takes_its_gate_charge_40_to_60_from_drain_and_source() {
+    // Gradual channel, constant mobility: C_sg = -6/15 and C_dg = -4/15 of the oxide (Ward & Dutton, 1978;
+    // Tsividis, Operation and Modeling of the MOS Transistor, sec. 8.3). The overlaps are those without a channel.
+    let m = Mosfet { gate_length: 1e-3, oxide_thickness: 5e-7, substrate_doping: 1e15, ..Default::default() };
+    let spec = Spec { temperature: 300.0, physics: textbook(), structure: Structure::Mosfet(m.clone()), controls: Controls::default(), bias: vec![] };
+    let mut sim = simulation(&spec).unwrap();
+    let cox = EPS0 * 3.9 / m.oxide_thickness * m.gate_length * m.width;
+    sim.solve(&[0.0, 0.0, -1.5, 0.0]).unwrap();
+    let off = sim.capacitance().unwrap();
+    sim.solve(&[0.0, 4.0, 3.0, 0.0]).unwrap();
+    let on = sim.capacitance().unwrap();
+    let share = [0, 1].map(|k| (off[k][2] - on[k][2]) / cox);
+    println!("Saturated 10 um channel: C_sg/Cox {:.4}, C_dg/Cox {:.4}", share[0], share[1]);
+    assert!((share[0] / 0.4 - 1.0).abs() < 0.04 && (share[1] / (4.0 / 15.0) - 1.0).abs() < 0.04);
+}
+
 // Gate voltage at a fixed inversion sheet density and the depth of its peak.
 // A lightly occupied first subband samples the near-triangular depletion well.
 fn inversion_threshold(temp: f64, quantum: bool) -> (f64, f64, f64) {
@@ -710,11 +804,14 @@ fn capacitor_displacement_current_approaches_static_charge_and_traps_relax() {
         sim.controls.carriers = Some("none".into());
         let spectrum = sim.admittance(&[pole*1e-4,pole,pole*1e4]).unwrap();
         let caps:Vec<_> = spectrum.iter().map(|s| s.y[0][0].im/(std::f64::consts::TAU*s.frequency)).collect();
+        let s = &spectrum[0];
         for (i,row) in cv.iter().enumerate() {
             for (j,v) in row.iter().enumerate() {
-                assert!((spectrum[0].charge_response[i][j].re-v).abs()<0.01*cv[0][0]);
+                assert!((s.y[i][j].im/(std::f64::consts::TAU*s.frequency)-v).abs()<0.01*cv[0][0]);
             }
         }
+        // The metal of the gate holds its terminal charge.
+        assert!((s.charge_response[0][0].re/cv[0][0]-1.).abs()<0.01);
         for s in &spectrum {
             assert!((s.y[0][0]+s.y[1][0]).norm()<1e-6*s.y[0][0].norm());
         }

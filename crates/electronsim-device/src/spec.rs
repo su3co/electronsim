@@ -95,6 +95,9 @@ pub struct Output {
     pub temperature:f64,
     /// The grid: points along and across.
     pub grid: Vec<usize>,
+    /// The contacts that exchange carriers with the silicon. The others are
+    /// gates.
+    pub ohmic_contacts: Vec<String>,
     pub points: Vec<Point>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transient: Option<Vec<TimePoint>>,
@@ -239,9 +242,10 @@ pub fn run(spec: &Spec) -> Result<Output> {
         p.device_buffers=sim.device_buffers();
     }
     let axes=(matches!(spec.structure,Structure::QuantumDot(_)) || points.iter().any(|p|p.fields.is_some())).then(||[sim.device.x.clone(),sim.device.y.clone(),sim.device.z.clone()]);
+    let ohmic_contacts=sim.device.ohmic_contacts();
     drop(sim);
     if let Some(p)=&mut profile {p.release_seconds=start.elapsed().as_secs_f64();}
-    Ok(Output { axes, run_profile:profile, temperature:spec.temperature, grid, points, transient:trace })
+    Ok(Output { axes, run_profile:profile, temperature:spec.temperature, grid, ohmic_contacts, points, transient:trace })
 }
 
 /// [`run`] from JSON to JSON. A current too small to be a number is 0 with

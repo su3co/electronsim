@@ -4,6 +4,7 @@
 use super::*;
 pub mod noise;
 mod ac;
+mod supply;
 pub mod probes;
 use std::collections::BTreeMap;
 
@@ -229,15 +230,20 @@ impl Simulation {
         Ok(dynamic.linear_spectrum(frequencies)?.0)
     }
 
-    fn linear_spectrum(mut self,frequencies:&[f64]) -> Result<(Vec<Spectrum>,f64)> {
-        // With all carrier reservoirs at one voltage the exact isothermal
-        // DC Fermi levels are constant, including under a biased oxide gate.
-        // Newton roundoff in those levels would stamp spurious drift sources.
+    // With all carrier reservoirs at one voltage the exact isothermal
+    // DC Fermi levels are constant, including under a biased oxide gate.
+    // Newton roundoff in those levels would stamp spurious drift sources.
+    fn hold_equilibrium(&mut self) -> Option<f64> {
         let mut reservoirs=self.device.contacts.iter().zip(&self.bias)
             .filter(|(c,_)|c.barrier.is_none()).map(|(_,v)|*v);
         let equilibrium=reservoirs.next().filter(|v|(self.log_pairs.is_empty() || !self.log_light.is_finite()) && reservoirs.all(|w|w==*v) &&
             (0..2).all(|c|self.solved[c] || self.bias[self.reference[c]]==*v));
         if let Some(v)=equilibrium {for phi in &mut self.state.phi {phi.fill(v);}}
+        equilibrium
+    }
+
+    fn linear_spectrum(mut self,frequencies:&[f64]) -> Result<(Vec<Spectrum>,f64)> {
+        let equilibrium=self.hold_equilibrium();
         self.refresh_mobility();
         let mut noise_seconds=0.;
         let pop = self.populations();
@@ -265,7 +271,7 @@ impl Simulation {
                 let (x,lift)=fields.voltage(drive);
                 let charges=|imag:bool| {
                     let v=x.iter().map(|a|if imag {a.im} else {a.re}).collect::<Vec<_>>();
-                    self.gauss_charges(Some((&v,lift,if imag {n+count} else {drive})))
+                    self.gauss_charges(Some(Tangent {x:&v,lift,drive:if imag {n+count} else {drive}}))
                 };
                 for (k,(r,i)) in charges(false).into_iter().zip(charges(true)).enumerate() {
                     result.charge_response[k][drive]=Complex::new(r,i);

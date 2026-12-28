@@ -68,6 +68,18 @@ pub struct LinearProfile {
     pub device_submissions:usize, pub device_host_waits:usize,
 }
 
+impl LinearProfile {
+    fn add(&mut self, other: &LinearProfile) {
+        self.assembly_seconds += other.assembly_seconds;
+        self.first_assembly_seconds += other.first_assembly_seconds;
+        self.symbolic_seconds += other.symbolic_seconds;
+        self.factor_seconds += other.factor_seconds;
+        self.solve_seconds += other.solve_seconds;
+        self.linear_solves += other.linear_solves;
+        self.krylov_iterations += other.krylov_iterations;
+    }
+}
+
 /// How a solution is sought.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -284,6 +296,18 @@ impl SmallSignal {
         if self.rhs.is_empty() {return;} // Transient Newton needs only the free columns.
         let (a, b) = (self.lift[r], self.lift[c]);
         if a != b { self.rhs[a][r] += value; self.rhs[b][r] -= value; }
+    }
+}
+
+/// The response of every unknown to the voltage of one contact, stored as
+/// the departure from the voltage of the contact each unknown is lifted to.
+#[derive(Clone, Copy)]
+struct Tangent<'a> { x: &'a [f64], lift: &'a [usize], drive: usize }
+
+impl Tangent<'_> {
+    fn drop(&self, a: usize, b: usize) -> f64 {
+        let base = (self.lift[a] == self.drive) as i8 - (self.lift[b] == self.drive) as i8;
+        f64::from(base) + (self.x.get(a).unwrap_or(&0.0) - self.x.get(b).unwrap_or(&0.0))
     }
 }
 
@@ -2055,12 +2079,8 @@ impl Simulation {
 
     // Gauss flux out of each metal box less the silicon and sheet charge
     // inside it. Compensated sums retain small faces beside large ones.
-    fn gauss_charges(&self, tangent: Option<(&[f64], &[usize], usize)>) -> Vec<f64> {
-        let difference = |a: usize, b: usize| {
-            let (x, lift, drive) = tangent.unwrap();
-            let base = (lift[a] == drive) as i8 - (lift[b] == drive) as i8;
-            f64::from(base) + (x.get(a).unwrap_or(&0.0) - x.get(b).unwrap_or(&0.0))
-        };
+    fn gauss_charges(&self, tangent: Option<Tangent>) -> Vec<f64> {
+        let difference = |a: usize, b: usize| tangent.unwrap().drop(a, b);
         self.integrate_gauss(|e| if tangent.is_some() { difference(self.columns[e.a][0], self.columns[e.b][0]) }
             else { self.state.psi[e.a]-self.state.psi[e.b] }, |i| {
             let charge=self.box_charge(i,self.state.psi[i]);
@@ -2092,15 +2112,21 @@ impl Simulation {
         sum.iter().zip(err).map(|(s, e)| (s + e) * self.device.width).collect()
     }
 
-    /// Charge in C (C/cm² for a stack), in contact order.
+    /// The charge on the metal of each contact by Gauss's law, in C (C/cm²
+    /// for a stack), in contact order. For a gate on an insulator that is
+    /// its terminal charge. The metal of an ohmic contact lies in neutral
+    /// silicon and holds next to none, whatever the contact has supplied to
+    /// the device as carriers. With one ohmic contact that charge is minus
+    /// the sum of all the others. Between several ohmic contacts only its
+    /// changes are defined: [`Simulation::capacitance`], or the charge
+    /// transferred in a transient.
     pub fn contact_charges(&self) -> Vec<f64> { self.gauss_charges(None) }
 
     // Chain the local derivatives of the charge and flux residuals to the
     // normal Schrödinger problem. Five colors separate a node and its four
     // neighbors, so each residual difference identifies one shift column.
-    fn stamp_subbands(&mut self, ac: &mut SmallSignal, tops: &[Vec<f64>; 2]) -> Result<()> {
-        if self.quantum_lines.is_empty() { return Ok(()); }
-        let gradients = crate::quantum::gradients(&self.quantum_lines, &self.material, &self.state, &self.columns)?;
+    fn stamp_subbands(&mut self, ac: &mut SmallSignal, tops: &[Vec<f64>; 2], gradients: &[crate::quantum::Gradient]) {
+        if gradients.is_empty() { return; }
         let nx = self.device.nx();
         let h = (0.002 * self.material.vt).min(2e-6);
         let saved = self.shift.clone();
@@ -2130,7 +2156,6 @@ impl Simulation {
                 }
             }
         }
-        Ok(())
     }
 
     fn small_signal(&self) -> SmallSignal {
@@ -2149,8 +2174,11 @@ impl Simulation {
         SmallSignal { lift, matrix, rhs: vec![vec![0.0; n]; count] }
     }
 
-    /// Quasi-static dQ_i/dV_j, including the signs of the mutual entries.
-    /// One coupled factorization and one back-substitution per contact.
+    /// Quasi-static dQ_i/dV_j, including the signs of the mutual entries:
+    /// the limit of Im(Y)/ω at low frequency, at any bias. The charge of a
+    /// contact is what it has given to the device, on its metal and as
+    /// carriers through an ohmic contact. Every column adds to zero, and at
+    /// equilibrium the matrix is symmetric.
     pub fn capacitance(&mut self) -> Result<Vec<Vec<f64>>> {
         self.check_selected_device()?;
         anyhow::ensure!(self.heat.is_none(),"capacitance requires an isothermal operating point");
@@ -2172,7 +2200,10 @@ impl Simulation {
         let n = ac.matrix.pattern.n;
         let count = self.bias.len();
         let (_, tops) = self.assemble(true, None, Some(&mut ac));
-        self.stamp_subbands(&mut ac, &tops)?;
+        let gradients = if self.quantum_lines.is_empty() { vec![] } else {
+            crate::quantum::gradients(&self.quantum_lines, &self.material, &self.state, &self.columns)?
+        };
+        self.stamp_subbands(&mut ac, &tops, &gradients);
         let mut matrix = vec![vec![0.0; count]; count];
         if n>0 {
             ac.matrix.groups=self.coupled.groups.clone();
@@ -2222,13 +2253,7 @@ impl Simulation {
                 }
             }
             anyhow::ensure!(ac.rhs.iter().flatten().all(|v|v.is_finite()),"nonfinite refined capacitance response");
-            self.coupled.profile.assembly_seconds+=ac.matrix.profile.assembly_seconds;
-            self.coupled.profile.first_assembly_seconds+=ac.matrix.profile.first_assembly_seconds;
-            self.coupled.profile.symbolic_seconds+=ac.matrix.profile.symbolic_seconds;
-            self.coupled.profile.factor_seconds+=ac.matrix.profile.factor_seconds;
-            self.coupled.profile.solve_seconds+=ac.matrix.profile.solve_seconds;
-            self.coupled.profile.krylov_iterations+=ac.matrix.profile.krylov_iterations;
-            self.coupled.profile.linear_solves+=ac.matrix.profile.linear_solves;
+            self.coupled.profile.add(&ac.matrix.profile);
             #[cfg(feature="gpu")]
             if let Some(matrix)=&ac.matrix.gpu {
                 let count=matrix.take_fenced_submissions();
@@ -2236,8 +2261,12 @@ impl Simulation {
                 self.coupled.profile.device_host_waits+=count;
             }
         }
+        // Gauss's law at an ohmic contact misses what it supplies as carriers.
+        let shares = self.supply_shares(&gradients)?;
         for (j, rhs) in ac.rhs.iter().enumerate() {
-            for (i, value) in self.gauss_charges(Some((rhs, &ac.lift, j))).into_iter().enumerate() { matrix[i][j] = value; }
+            let tangent = Tangent { x: rhs, lift: &ac.lift, drive: j };
+            let supplied = self.supplied_charges(&shares, &gradients, tangent);
+            for (i, (metal, carriers)) in self.gauss_charges(Some(tangent)).into_iter().zip(supplied).enumerate() { matrix[i][j] = metal + carriers; }
         }
         // Classical volume stamps have the same order at every bias. Keep
         // their symbolic factors and device allocations across a C–V sweep.
