@@ -205,8 +205,8 @@ flux), not the charge over the voltage.
   v(b)`) has a charge, the integral of the formula over the voltage, and the
   simulator integrates that charge in time. No charge is left over when the
   voltage has gone round and come back, whatever the time step. ngspice
-  integrates `C(v) dv/dt` itself, which leaves a small direct current that
-  shrinks with `reltol`; the two agree as the steps become short. The same
+  integrates `C(v) dv/dt` itself, which leaves a small direct current in
+  proportion to the time step; the two agree as the steps become short. The same
   goes for an inductance that depends on its own current alone (`i(l1)` in
   the line of `l1`) and its flux. The formula needs a finite value at zero
   volts, where the integral starts; otherwise the next item applies.
@@ -219,9 +219,9 @@ flux), not the charge over the voltage.
 
 `m`, `scale`, `tc1`, `tc2`, `temp` and `dtemp` act as on an element with a
 number for its value (as in Xyce; ngspice 45.2 divides the capacitance of a
-formula by its temperature factor, where it multiplies that of a number). Of `m`
-inductors in parallel each has its share of the current `i(l1)`. `ic = ` is
-not used, with a warning.
+formula by its temperature factor, where it multiplies that of a number).
+Of `m` inductors in parallel each has its share of the current `i(l1)`. `ic
+= ` is not used, with a warning.
 
 `ddt(x)` is the derivative of `x` in time: `B1 out 0 V = 1u*ddt(v(in))`. It is
 zero at the operating point, and `j omega` times the small signal of `x` in
