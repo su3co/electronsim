@@ -201,7 +201,9 @@ class Cell:
             raise ValueError("internal clock-gating state table requires a clock-gate fixture")
         wires = {p:p for p in [*self.inputs,*self.outputs]}
         wires.update(VSS="0", VDD="supply")
-        body = ["Liberty measurement of "+cell.label, include, f'.include "{cell_file}"', f".temp {celsius:.12g}", f"V_supply supply 0 {cfg.vdd:.16g}",
+        # (a table value is the difference of two crossings on steps that follow the charges: at the default
+        # tolerance of a transient it is good to several percent; a tolerance in the model include has the last word)
+        body = ["Liberty measurement of "+cell.label, ".options reltol=1e-5", include, f'.include "{cell_file}"', f".temp {celsius:.12g}", f"V_supply supply 0 {cfg.vdd:.16g}",
                 "Xcell "+" ".join(wires[p] for p in ports)+" "+cell.label]
         body += [f"V_{p} {p} 0 0" for p in self.inputs]
         body += [f"C_{p} {p} 0 1e-18" for p in self.outputs]

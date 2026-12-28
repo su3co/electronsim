@@ -34,8 +34,8 @@ has its values in the list `step` of its `meta`. `mc` does not run the steps.
 `--json` writes one JSON document for programs: every table with its signal
 names, sweep, values (`data`, and `imag` for complex signals) and scalars
 (`meta`, with the lists `measures` and `four`), the warnings, and the signals the netlist asks for with `.print`,
-`.plot`, `.save` or `.probe` (`outputs`; the tables hold every signal, these
-are the ones to show). `--param` replaces the value of a `.param`;
+`.plot`, `.save` or `.probe` (`outputs`, the ones to show: the tables hold
+every signal, except that of a transient after `.save`). `--param` replaces the value of a `.param`;
 `--seed` draws one sample of the statistical parameters. `--osdi` loads a
 library of compact models besides those the netlist names
 ([compact models](../guide/compact-models.md)).

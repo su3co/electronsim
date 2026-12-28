@@ -10,7 +10,7 @@
 
 use crate::analysis::Stall;
 use crate::behav::{BVar, Program};
-use crate::block::{Block, Law, corner};
+use crate::block::{Block, Law, corner, last_four};
 use crate::circuit::*;
 use crate::kept::Kept;
 use crate::line::Line;
@@ -52,6 +52,74 @@ struct Branch {
     charge: Option<usize>,
 }
 
+/// The charges and fluxes of the circuit, seen from its equations.
+#[derive(Debug, Default)]
+struct Storage {
+    /// The equation each state enters with a plus and the one it enters with
+    /// a minus: the nodes of a charge, the branch equation of a flux.
+    rows: Vec<[i32; 2]>,
+    /// The controlling node pairs of the states with a branch of their own,
+    /// one state after the other from `starts`.
+    controls: Vec<[i32; 2]>,
+    starts: Vec<usize>,
+    /// The equations that hold a state.
+    held: Vec<usize>,
+}
+
+/// What an equation holds at a time point: the charge at a node or the flux
+/// of a branch, and the current (voltage) that charges it. `amount`: how much
+/// the capacitances there (the inductances) hold, whatever its sign; `least`:
+/// the smallest amount that the tolerances tell from none, `vntol` times the
+/// capacitance, `abstol` times the inductance.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Held {
+    pub(crate) charge: f64,
+    pub(crate) current: f64,
+    pub(crate) amount: f64,
+    pub(crate) least: f64,
+}
+
+impl Storage {
+    fn of(elems: &[Elem], states: usize) -> Storage {
+        let mut rows = vec![[-1; 2]; states];
+        let mut by = vec![vec![]; states];
+        for e in elems {
+            let mut branch = |b: &Branch| {
+                if let Some(st) = b.charge {
+                    rows[st] = [b.p, b.n];
+                    by[st] = b.ctrl.iter().map(|c| [c.cp, c.cn]).collect();
+                }
+            };
+            match e {
+                Elem::Cap { a, b, st, .. } => (rows[*st], by[*st]) = ([*a, *b], vec![[*a, *b]]),
+                Elem::Ind { br, st, .. } => rows[*st] = [-1, *br as i32],
+                Elem::Diode { chg, .. } => branch(chg),
+                Elem::Bjt { br, cs, cx, .. } => br.iter().chain(cs).chain(cx).for_each(branch),
+                Elem::Cryo(m) => m.charges.iter().for_each(branch),
+                Elem::Mos { br, meyer, .. } | Elem::Fet { br, meyer, .. } => {
+                    br.iter().chain(meyer.iter().map(|m| &m.br)).for_each(branch);
+                }
+                Elem::Behav { br, .. } => branch(br),
+                Elem::Osdi(o) => o.charge.iter().for_each(|&(l, st)| rows[st] = [o.glob[l], -1]),
+                _ => {}
+            }
+        }
+        let mut starts = vec![0; states + 1];
+        for st in 0..states {
+            starts[st + 1] = starts[st] + by[st].len();
+        }
+        let mut held: Vec<usize> = rows.iter().flatten().filter(|r| **r >= 0).map(|r| *r as usize).collect();
+        held.sort_unstable();
+        held.dedup();
+        Storage { rows, controls: by.concat(), starts, held }
+    }
+
+    /// The entries of `controls` that belong to a state.
+    fn controls(&self, st: usize) -> std::ops::Range<usize> {
+        self.starts[st]..self.starts[st + 1]
+    }
+}
+
 #[derive(Debug)]
 struct Photocurrent {
     branch: Branch,
@@ -71,8 +139,8 @@ impl Photocurrent {
 /// the bias, integrated with the mean of two time points as in SPICE.
 #[derive(Clone, Debug)]
 struct Meyer {
-    p: i32,
-    n: i32,
+    /// The two nodes, with all voltages the capacitance depends on.
+    br: Branch,
     s: [usize; 4],
     st: usize,
     /// Half capacitance at the previous accepted time point, and now.
@@ -225,6 +293,10 @@ const ROUNDING: f64 = 1e-13;
 /// solution the iteration returns to.
 const SETTLE: usize = 20;
 
+/// The iterations Newton's method gets for a time point that a shorter step
+/// did not make easier (the least of SPICE, whatever `itl4` says).
+pub(crate) const ITERATIONS: usize = 100;
+
 /// The most corrections iterative refinement makes to one solution (LAPACK's
 /// `ITMAX`).
 const REFINEMENTS: usize = 5;
@@ -313,8 +385,8 @@ impl OsdiElem {
         let mut flags = CALC_RESIST_RESIDUAL | CALC_RESIST_JACOBIAN | CALC_RESIST_LIM_RHS | ENABLE_LIM;
         // The load that starts a transient from initial conditions (`uic`): no operating point is solved,
         // and the charges at the given voltages are the history of the first step.
-        let from_ic = ld.dc && ld.uic && ld.init;
-        if from_ic {
+        let from_ic = ld.dc && ld.uic;
+        if from_ic && ld.init {
             // the limiting functions start from their initial values, as before the first iteration of an
             // operating point; the model is then evaluated at the voltages themselves (ngspice does the
             // same in two loads: one that initialises the junctions, and the first of the transient, which
@@ -426,6 +498,16 @@ pub struct Load {
 }
 
 impl Load {
+    /// A time step of the length `h` that ends at `time`: backward Euler,
+    /// and the trapezoidal rule.
+    pub(crate) fn euler(h: f64, time: f64, gmin: f64) -> Load {
+        Load { dc: false, a0: 1.0 / h, time, ..Load::dc(gmin) }
+    }
+
+    pub(crate) fn trap(h: f64, time: f64, gmin: f64) -> Load {
+        Load { dc: false, a0: 2.0 / h, trap: true, time, ..Load::dc(gmin) }
+    }
+
     pub(crate) fn gear(h: f64, previous: f64, time: f64, gmin: f64) -> Load {
         let fraction = h / (h + previous);
         Load { dc: false, a0: (1.0 + fraction) / h, a2: fraction / previous, time, ..Load::dc(gmin) }
@@ -465,6 +547,14 @@ pub struct Engine {
     /// a formula). Volts per second and the like have no tolerance of their
     /// own: what the formula makes of them is judged.
     pub(crate) is_rate: Vec<bool>,
+    /// The voltages that say how long a time step may be, beside the charges
+    /// and fluxes: all but those of the nodes that a source sets to a formula
+    /// with `ddt()`. Such a voltage jumps where the slope of the
+    /// differentiated signal does, however short the step, and no charge
+    /// depends on it but through voltages that are judged themselves. (For
+    /// the same reason the equation of such a node, and that of a derivative
+    /// of a derivative, is none of [`Engine::holding`].)
+    pub(crate) judged: Vec<bool>,
     /// The frequency that `hertz` stands for in the formulas (zero without
     /// one), and whether a formula uses it.
     pub(crate) hertz: Option<f64>,
@@ -484,12 +574,23 @@ pub struct Engine {
     pub solver: Solver<f64>,
     pub rhs: Vec<f64>,
     /// Charge (or flux) of each storage branch: this iteration, previous step.
-    q0: Vec<f64>,
-    q1: Vec<f64>,
+    pub(crate) q0: Vec<f64>,
+    pub(crate) q1: Vec<f64>,
     q2: Vec<f64>,
     /// Current (or inductor voltage) of each storage branch.
-    i0: Vec<f64>,
-    i1: Vec<f64>,
+    pub(crate) i0: Vec<f64>,
+    pub(crate) i1: Vec<f64>,
+    /// Where the charges and fluxes stand in the equations and what controls
+    /// them, and for each of the controls the derivative of the charge and
+    /// the voltage it was taken at in the last load.
+    storage: Storage,
+    tangent: Vec<[f64; 2]>,
+    /// The magnitude of each charge or flux in the last load, and the
+    /// smallest one that counts.
+    size: Vec<[f64; 2]>,
+    /// The nodes whose equation holds the current of a source that sets a
+    /// voltage (or of a line): that current may jump.
+    pub(crate) closed: Vec<bool>,
     diag: Vec<usize>,
     /// A device limited its voltages in the last load.
     pub noncon: bool,
@@ -537,6 +638,10 @@ pub struct Engine {
     pub(crate) coarse: f64,
     /// Those of the second kind that the analysis has taken.
     crossings: Vec<f64>,
+    /// When the control of a switch without hysteresis is next at an end of
+    /// its transition, on a straight line through the last two time points,
+    /// and whether it leaves the transition there.
+    pub(crate) transition: Option<(f64, bool)>,
     /// How near the threshold, relative to it, the control of a switch with
     /// a state must come for the end of a step to count as the crossing:
     /// this part of `reltol`. A transient takes 1; shooting, which needs the
@@ -761,7 +866,8 @@ impl Engine {
                         br.push(mk(g, dp, &[(g, dp)], Some(state())));
                     } else if op.cgs != 0.0 || op.cgd != 0.0 {
                         for n in [sp, dp] {
-                            meyer.push(Meyer { p: g, n, s: quad(&mut pat, g, n, g, n), st: state(), half1: 0.0, half0: 0.0, v1: 0.0, overlap: 0.0 });
+                            let st = state();
+                            meyer.push(Meyer { br: mk(g, n, &[(g, sp), (g, dp)], Some(st)), s: mk(g, n, &[(g, n)], None).ctrl[0].s, st, half1: 0.0, half0: 0.0, v1: 0.0, overlap: 0.0 });
                         }
                     }
                     Elem::Fet { vgs: -1.0, vgd: -1.0, op, br, meyer, res }
@@ -807,9 +913,10 @@ impl Engine {
                         for p in [g,dint,b] {
                             br.push(mk(p,sint,&[(g,sint),(dint,sint),(b,sint)],Some(state())));
                         }
-                    } else {
+                    } else if op.cox != 0.0 || op.cgso != 0.0 || op.cgdo != 0.0 || op.cgbo != 0.0 {
                         for (p, n, overlap) in [(g, sint, op.cgso), (g, dint, op.cgdo), (g, b, op.cgbo)] {
-                            meyer.push(Meyer { p, n, s: quad(&mut pat, p, n, p, n), st: state(), half1: 0.0, half0: 0.0, v1: 0.0, overlap });
+                            let st = state();
+                            meyer.push(Meyer { br: mk(p, n, &[(g, sint), (dint, sint), (b, sint)], Some(st)), s: mk(p, n, &[(p, n)], None).ctrl[0].s, st, half1: 0.0, half0: 0.0, v1: 0.0, overlap });
                         }
                     }
                     Elem::Mos { vgs: op.vto * op.polarity, vds: 0.0, vbs: -1.0, ev: MosEval::default(), op, br, meyer, res }
@@ -929,11 +1036,21 @@ impl Engine {
         // diagonal of every voltage unknown (gmin stepping needs it in the pattern)
         let diag: Vec<usize> = (0..n).map(|i| if is_voltage[i] { pat.slot(i, i) } else { NONE }).collect();
         let mut is_rate = vec![false; n];
+        // (what jumps wherever the slope of a signal under `ddt()` does)
+        let mut jumping = vec![false; n];
         for (d, extra) in ckt.devices.iter().zip(&extra) {
-            if let Kind::Behav { mode: BMode::Derivative { .. }, .. } = &d.kind {
-                is_rate[extra[0] as usize] = true;
+            let Kind::Behav { p, n, mode, prog } = &d.kind else { continue };
+            let of_rate = prog.vars.iter().any(|v| matches!(v, BVar::I(name) if ckt.find_device(name).is_some_and(|d| matches!(ckt.devices[d].kind, Kind::Behav { mode: BMode::Derivative { backward: true }, .. }))));
+            match mode {
+                BMode::Derivative { .. } => {
+                    is_rate[extra[0] as usize] = true;
+                    jumping[extra[0] as usize] = of_rate;
+                }
+                BMode::Voltage if of_rate && (*p == 0) != (*n == 0) => jumping[p.max(n) - 1] = true,
+                _ => {}
             }
         }
+        let judged = is_voltage.iter().zip(&jumping).map(|(voltage, jumps)| *voltage && !jumps).collect();
         let solver = Solver::new(pat, names.clone());
         // the matrix of linear elements changes with the time step only: the solver may keep a factorisation
         let linear = elems.iter().all(|e| matches!(e, Elem::Res { .. } | Elem::Cap { .. } | Elem::Ind { .. } | Elem::Vsrc { .. } | Elem::Isrc { .. } | Elem::Vcvs { .. } | Elem::Vccs { .. } | Elem::Cccs { .. } | Elem::Ccvs { .. } | Elem::Tline { .. } | Elem::Block(_)));
@@ -941,9 +1058,19 @@ impl Engine {
         solver.reuse = linear;
         solver.method = ckt.options.solver;
         let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:None,..}).then_some(i)).collect();
+        let mut storage = Storage::of(&elems, nstate);
+        storage.held.retain(|i| !jumping[*i]);
+        let tangent = vec![[0.0; 2]; storage.controls.len()];
+        // the equations of nodes that the current of a source closes: it may jump, and the currents of the charges there with it
+        let mut jumps: Vec<bool> = is_voltage.iter().map(|v| !v).collect();
+        elems.iter().for_each(|e| if let Elem::Ind { br, .. } = e { jumps[*br] = false });
+        let mut closed = vec![false; n];
+        for (r, c) in &solver.pattern.entries {
+            closed[*r as usize] |= is_voltage[*r as usize] && jumps[*c as usize];
+        }
         let smooth=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:Some(_),..}).then_some(i)).collect();
         let uses_hertz = ckt.devices.iter().any(|d| matches!(&d.kind, Kind::Behav { prog, .. } if prog.uses_hertz()));
-        Ok(Engine { ckt, names, n, is_voltage, is_rate, hertz: None, uses_hertz, times: [0.0; 2], elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], coarse: f64::INFINITY, crossings: vec![], landing: 1.0, fault: None, batch: None, reread: None })
+        Ok(Engine { ckt, names, n, is_voltage, is_rate, judged, hertz: None, uses_hertz, times: [0.0; 2], elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], storage, tangent, size: vec![[0.0; 2]; nstate], closed, diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], coarse: f64::INFINITY, crossings: vec![], transition: None, landing: 1.0, fault: None, batch: None, reread: None })
     }
 
     #[inline]
@@ -985,24 +1112,6 @@ impl Engine {
         ld.a0 * (q - self.q1[st]) - ld.a2 * (self.q1[st] - self.q2[st]) - if ld.trap { self.i1[st] } else { 0.0 }
     }
 
-    /// The voltages whose change over a time step says how long it may be:
-    /// all but those of the nodes that a source sets to a formula with
-    /// `ddt()`. Such a voltage jumps where the slope of the differentiated
-    /// signal does, however short the step, and no charge depends on it but
-    /// through voltages that are judged themselves.
-    pub(crate) fn integrated_voltages(&self) -> Vec<bool> {
-        let mut judged = self.is_voltage.clone();
-        for d in &self.ckt.devices {
-            if let Kind::Behav { p, n, mode: BMode::Voltage, prog } = &d.kind
-                && (*p == 0) != (*n == 0)
-                && prog.vars.iter().any(|v| matches!(v, BVar::I(name) if self.ckt.find_device(name).is_some_and(|d| matches!(self.ckt.devices[d].kind, Kind::Behav { mode: BMode::Derivative { backward: true }, .. }))))
-            {
-                judged[p.max(n) - 1] = false;
-            }
-        }
-        judged
-    }
-
     /// The two-step backward difference over a step of the trapezoidal rule.
     /// That rule makes a derivative from the one before it, and what is wrong
     /// with the first alternates in sign ever after: in a derivative that is
@@ -1023,6 +1132,12 @@ impl Engine {
                     self.i0[st] = 0.0;
                     return;
                 }
+                let mut c = 0.0;
+                for (t, (d, v)) in self.tangent[self.storage.controls(st)].iter_mut().zip(der.iter().zip(vc)) {
+                    *t = [*d, *v];
+                    c += d.abs();
+                }
+                self.size[st] = [value.abs(), self.ckt.options.vntol * c];
                 let i = self.derivative(ld, st, value);
                 self.i0[st] = i;
                 (i, ld.a0)
@@ -1037,6 +1152,120 @@ impl Engine {
         }
         self.radd(b.p, -ieq);
         self.radd(b.n, ieq);
+    }
+
+    /// The same for a charge `q` between two nodes that their own voltage
+    /// `v` controls, with the capacitance `c`.
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_charge(&mut self, p: i32, n: i32, st: usize, s: &[usize; 4], c: f64, q: f64, v: f64, ld: &Load) {
+        self.q0[st] = q;
+        if ld.dc {
+            self.i0[st] = 0.0;
+            return;
+        }
+        self.tangent[self.storage.starts[st]] = [c, v];
+        self.size[st] = [q.abs(), self.ckt.options.vntol * c.abs()];
+        let i = self.derivative(ld, st, q);
+        self.i0[st] = i;
+        self.carry(p, n, i);
+        let g = ld.a0 * c;
+        self.quad_add(s, g);
+        self.radd(p, g * v - i);
+        self.radd(n, i - g * v);
+    }
+
+    /// Bring what is stored at a time point to the solution `x` of the
+    /// equations as the last load, at `at`, linearised them: the charges and
+    /// fluxes, their amounts and currents, and the waves of lines. These
+    /// are the charges of the solution up to the square of the last
+    /// correction, and they are the ones that satisfy Kirchhoff's current
+    /// law there to the last digit: a node without a path for a current
+    /// keeps its charge over any number of steps, however loose the
+    /// tolerances of the iteration. (With the charges of the iterate
+    /// before the solution, as SPICE keeps them, it gains or loses the
+    /// capacitance times the last correction in every step.)
+    pub(crate) fn settle(&mut self, at: &[f64], x: &[f64], ld: &Load) {
+        let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
+        let backward = if ld.trap { self.backward(ld) } else { *ld };
+        for st in 0..self.q0.len() {
+            let mut dq = 0.0;
+            for k in self.storage.controls(st) {
+                let ([p, n], [c, was]) = (self.storage.controls[k], self.tangent[k]);
+                dq += c * (v(p) - v(n) - was);
+            }
+            self.q0[st] += dq;
+            self.i0[st] += ld.a0 * dq;
+            self.size[st][0] = self.size[st][0].max(self.q0[st].abs());
+        }
+        for e in self.elems.iter_mut() {
+            match e {
+                Elem::Ind { a, b, br, l, st, coupled, .. } => {
+                    let fluxes = || std::iter::once(*l * x[*br]).chain(coupled.iter().map(|(ob, m, _)| m * x[*ob]));
+                    self.q0[*st] = fluxes().sum();
+                    self.i0[*st] = v(*a) - v(*b);
+                    self.size[*st][0] = fluxes().map(f64::abs).sum();
+                }
+                Elem::Osdi(o) if !o.charge.is_empty() => {
+                    let inst = &mut o.state.get_mut().inst;
+                    inst.load_capacitances();
+                    // (each local node: the change of its charge, and its capacitance)
+                    let mut change = vec![[0.0f64; 2]; inst.nlocal];
+                    for ((r, c), jac) in inst.entries.iter().zip(&inst.jac_react) {
+                        if o.glob[*c] >= 0 {
+                            let g = o.glob[*c] as usize;
+                            change[*r][0] += jac * (x[g] - at[g]);
+                        }
+                        if r == c {
+                            change[*r][1] += jac.abs();
+                        }
+                    }
+                    for (l, st) in &o.charge {
+                        let [dq, c] = change[*l];
+                        self.q0[*st] += dq;
+                        self.i0[*st] += ld.a0 * dq;
+                        self.size[*st] = [self.q0[*st].abs(), self.ckt.options.vntol * c];
+                    }
+                }
+                Elem::Behav { br: Branch { charge: Some(st), .. }, rate: Some((_, true)), .. } => {
+                    self.i0[*st] = backward.a0 * (self.q0[*st] - self.q1[*st]) - backward.a2 * (self.q1[*st] - self.q2[*st]);
+                }
+                Elem::Tline { ports, b1, b2, z0, w, .. } => *w = [v(ports[0]) - v(ports[1]) + *z0 * x[*b1], v(ports[2]) - v(ports[3]) + *z0 * x[*b2]],
+                _ => {}
+            }
+        }
+    }
+
+    /// What the last load leaves of its equations at `x`: the right-hand
+    /// side less the matrix times `x`.
+    pub(crate) fn remainder(&self, x: &[f64]) -> Vec<f64> {
+        let mut left = self.rhs.clone();
+        for (&(r, c), g) in self.solver.pattern.entries.iter().zip(&self.solver.values) {
+            left[r as usize] -= g * x[c as usize];
+        }
+        left
+    }
+
+    /// The equations that hold a charge or a flux.
+    pub(crate) fn holding(&self) -> &[usize] {
+        &self.storage.held
+    }
+
+    /// What each equation holds, at the end of the step in hand (`now`) or at
+    /// the last accepted point.
+    pub(crate) fn held(&self, now: bool, sum: &mut [Held]) {
+        sum.fill(Held::default());
+        let (charges, currents) = if now { (&self.q0, &self.i0) } else { (&self.q1, &self.i1) };
+        for (((q, i), [amount, least]), rows) in charges.iter().zip(currents).zip(&self.size).zip(&self.storage.rows) {
+            for (row, sign) in rows.iter().zip([1.0, -1.0]) {
+                if *row >= 0 {
+                    let to = &mut sum[*row as usize];
+                    to.charge += sign * q;
+                    to.current += sign * i;
+                    to.amount += amount;
+                    to.least += least;
+                }
+            }
+        }
     }
 
     /// Fill the matrix and the right-hand side for the iterate `x`.
@@ -1076,9 +1305,8 @@ impl Engine {
                     self.carry(*a, *b, *g * (v(*a) - v(*b)));
                 }
                 Elem::Cap { a, b, s, c, st, ic } => {
-                    let vab = if ld.uic && ld.init { ic.unwrap_or(v(*a) - v(*b)) } else { v(*a) - v(*b) };
-                    let br = Branch { p: *a, n: *b, ctrl: vec![Ctrl { cp: *a, cn: *b, s: *s }], charge: Some(*st) };
-                    self.stamp(&br, *c * vab, &[*c], &[vab], ld);
+                    let vab = if ld.uic { ic.unwrap_or(v(*a) - v(*b)) } else { v(*a) - v(*b) };
+                    self.stamp_charge(*a, *b, *st, s, *c, *c * vab, vab, ld);
                 }
                 Elem::Ind { a, b, br, s, sbb, l, st, coupled, .. } => {
                     // current a -> b through the branch
@@ -1087,9 +1315,12 @@ impl Engine {
                     self.add(s[2], 1.0);
                     self.add(s[3], -1.0);
                     let mut flux = *l * x[*br];
+                    let mut size = flux.abs();
                     for (ob, m, _) in coupled.iter() {
                         flux += m * x[*ob];
+                        size += (m * x[*ob]).abs();
                     }
+                    self.size[*st] = [size, self.ckt.options.abstol * *l];
                     self.q0[*st] = flux;
                     self.carry(*a, *b, x[*br]);
                     if ld.dc {
@@ -1255,9 +1486,11 @@ impl Engine {
                             continue;
                         }
                         let c = m.half0 + m.half1;
-                        let q = self.q1[m.st] + c * (volts[k] - m.v1);
-                        let br = Branch { p: m.p, n: m.n, ctrl: vec![Ctrl { cp: m.p, cn: m.n, s: m.s }], charge: Some(m.st) };
-                        self.stamp(&br, q, &[c], &[volts[k]], ld);
+                        let since = volts[k] - m.v1;
+                        let mut der = e.slopes[k].map(|d| 0.5 * pol * d * since);
+                        der[k] += c;
+                        self.stamp(&m.br, self.q1[m.st] + c * since, &der, &volts, ld);
+                        self.size[m.st][0] = (c * volts[k]).abs();
                     }
                 }
                 Elem::Cryo(m) => {
@@ -1343,24 +1576,29 @@ impl Engine {
                         continue;
                     }
                     // Meyer capacitances, in the frame of the conducting direction
-                    let (hgs, hgd, hgb) = if !e.reversed {
-                        op.meyer(vg - e.von, vd, e.vdsat)
-                    } else {
-                        let (a, b2, c) = op.meyer(vg - vd - e.von, -vd, e.vdsat);
-                        (b2, a, c)
-                    };
-                    let volts = [pol * vg, pol * (vg - vd), pol * (vg - vb)];
-                    for (k, (m, half)) in meyer.iter_mut().zip([hgs, hgd, hgb]).enumerate() {
-                        m.half0 = half;
+                    let by = [pol * vg, pol * vd, pol * vb];
+                    for (k, (m, half)) in meyer.iter_mut().zip(op.gate_capacitances(vg, vd, &e)).enumerate() {
+                        let volts = if k == 0 { by[0] } else { by[0] - by[k] };
+                        m.half0 = half.v;
                         if ld.dc {
-                            self.q0[m.st] = (2.0 * half + m.overlap) * volts[k];
+                            self.q0[m.st] = (2.0 * half.v + m.overlap) * volts;
                             self.i0[m.st] = 0.0;
                             continue;
                         }
-                        let c = half + m.half1 + m.overlap;
-                        let q = self.q1[m.st] + c * (volts[k] - m.v1);
-                        let br = Branch { p: m.p, n: m.n, ctrl: vec![Ctrl { cp: m.p, cn: m.n, s: m.s }], charge: Some(m.st) };
-                        self.stamp(&br, q, &[c], &[volts[k]], ld);
+                        let c = half.v + m.half1 + m.overlap;
+                        // The current of the capacitance follows its own voltage and, through the capacitance,
+                        // all the others. That part, `dC/dv dv/dt`, does not become small with the time step:
+                        // without it in the matrix the iterations do not converge at a fast edge, however
+                        // short the step.
+                        let since = volts - m.v1;
+                        let mut der = half.d.map(|d| pol * d * since);
+                        der[0] += c;
+                        if k > 0 {
+                            der[k] -= c;
+                        }
+                        self.stamp(&m.br, self.q1[m.st] + c * since, &der, &by, ld);
+                        // (the charge sums what has flowed: it says nothing of what the capacitance holds)
+                        self.size[m.st][0] = (c * volts).abs();
                     }
                 }
                 Elem::Switch { br, model, on, at, now, flips, during, width, vc, rise, answers, .. } => {
@@ -1468,6 +1706,11 @@ impl Engine {
                             match rate {
                                 Some((_, true)) if ld.trap => self.stamp(br, val, grad, xv, &self.backward(ld)),
                                 _ => self.stamp(br, val, grad, xv, ld),
+                            }
+                            // (a charge or flux that a current controls: the tolerance is that of a current)
+                            if let Some(st) = br.charge {
+                                let tolerance = |cp: i32| if cp < 0 || self.is_voltage[cp as usize] { self.ckt.options.vntol } else { self.ckt.options.abstol };
+                                self.size[st][1] = br.ctrl.iter().zip(grad.iter()).map(|(c, g)| tolerance(c.cp) * g.abs()).sum();
                             }
                             if let Some((unit, _)) = rate {
                                 self.add(*unit, 1.0);
@@ -1677,7 +1920,7 @@ impl Engine {
 
     /// The residual of every equation of the last load at `x`, and the sum
     /// of the sizes of its terms.
-    fn residuals(&mut self, x: &[f64], current: &[f64]) {
+    pub(crate) fn residuals(&mut self, x: &[f64], current: &[f64]) {
         for (i, r) in self.rhs.iter().enumerate() {
             let b = *r + current.get(i).copied().unwrap_or(0.0);
             self.residual[i] = -b;
@@ -1830,12 +2073,18 @@ impl Engine {
 
     /// How far rounding alone can move the unknown `i` of the solution just
     /// refined: the bound of [`Engine::rounding_reach`] for one unknown,
-    /// which takes one solution with the transposed matrix.
+    /// which takes one solution with the transposed matrix. In a time step,
+    /// what the smallest charges that count (`least` in [`Held`]) can move it
+    /// comes on top. That is much where the step is short: the current of a
+    /// source beside a capacitance is known to that charge over the step, and
+    /// the arithmetic of a transistor's charges need not resolve more.
     pub(crate) fn rounding_of(&self, i: usize) -> f64 {
         let mut y = vec![0.0; self.n];
         y[i] = 1.0;
         self.solver.solve_transposed(&mut y);
-        y.iter().zip(self.rounding_of_terms()).map(|(y, w)| y.abs() * w).sum()
+        let mut held = vec![Held::default(); self.n];
+        self.held(true, &mut held);
+        y.iter().zip(self.rounding_of_terms()).zip(&held).map(|((y, w), held)| y.abs() * (w + self.a0 * held.least)).sum()
     }
 
     /// Say so when rounding leaves a node voltage of the accepted solution
@@ -2009,6 +2258,40 @@ impl Engine {
                 *seen=Some((time,vc));
             }
         }
+        // A switch without hysteresis changes its conductance by all its decades between the two ends of its
+        // transition, and the solution with it. (A control within half of the half-width of an end is there.)
+        self.transition=None;
+        for &i in &self.smooth {
+            if let Elem::Switch {br,model,width:Some(w),seen,..}=&mut self.elems[i] {
+                let vc=v(br.ctrl[1].cp)-v(br.ctrl[1].cn);
+                if let Some((t0,v0))=*seen && time>t0 && vc!=v0 {
+                    let way=(vc-v0).signum();
+                    let ends=[(model.vt-way* *w,false),(model.vt+way* *w,true)];
+                    if let Some((end,leaves))=ends.into_iter().find(|(end,_)| way*(end-vc)>0.5* *w) {
+                        let at=time+(end-vc)*(time-t0)/(vc-v0);
+                        if self.transition.is_none_or(|(first,_)| at<first) {
+                            self.transition=Some((at,leaves));
+                        }
+                    }
+                }
+                *seen=Some((time,vc));
+            }
+        }
+    }
+
+    /// How far a step to `x` took the control of a switch without
+    /// hysteresis beyond the end of its transition that it met first, from
+    /// before it, and the part of the step after which it was there (on a
+    /// straight line). Of several such switches, the first.
+    pub(crate) fn overshoot(&self,x:&[f64]) -> Option<(f64,f64)> {
+        let v=|i:i32| if i<0 {0.} else {x[i as usize]};
+        self.smooth.iter().filter_map(|&i| {
+            let Elem::Switch {br,model,width:Some(w),seen:Some((_,v0)),..}=&self.elems[i] else {return None};
+            let vc=v(br.ctrl[1].cp)-v(br.ctrl[1].cn);
+            let way=(vc-v0).signum();
+            let end=model.vt-way*w;
+            (way*(end-v0)>0.5*w && way*(vc-end)>0.5*w).then(|| (way*(vc-end),(end-v0)/(vc-v0)))
+        }).min_by(|a,b| a.1.total_cmp(&b.1))
     }
 
     /// The state each switch with hysteresis remembers, in element order.
@@ -2038,7 +2321,7 @@ impl Engine {
                 Elem::Mos { meyer, .. } | Elem::Fet { meyer, .. } => {
                     for m in meyer.iter_mut() {
                         m.half1 = m.half0;
-                        m.v1 = v(m.p) - v(m.n);
+                        m.v1 = v(m.br.p) - v(m.br.n);
                     }
                 }
                 Elem::Tline { hist, w, td, .. } => {
@@ -2050,11 +2333,11 @@ impl Engine {
                     // A corner in a wave that left a port arrives at the
                     // other port a delay later: ask for a time point
                     // there, so that the edge is not smeared over a step.
-                    let n = hist.len();
-                    if n >= 4 {
+                    if hist.len() > 1 {
                         for k in [1, 2] {
-                            if corner([4, 3, 2, 1].map(|j| (hist[n - j][0], hist[n - j][k]))) {
-                                self.bp_req.push((hist[n - 2][0] + *td, false));
+                            let p = last_four(hist.len(), |j| (hist[j][0], hist[j][k]));
+                            if corner(p) {
+                                self.bp_req.push((p[2].0 + *td, false));
                             }
                         }
                     }
@@ -2083,37 +2366,56 @@ impl Engine {
         self.i1.iter_mut().for_each(|v| *v = 0.0);
     }
 
-    /// Start a transient from initial conditions (`uic`): node voltages
-    /// from `.ic`, element `ic=` values where given, zero elsewhere.
-    pub fn start_uic(&mut self) -> Vec<f64> {
+    /// Start a transient from initial conditions (`uic`), as SPICE does,
+    /// without an operating point: the capacitances of the circuit are
+    /// charged to the voltages of `.ic`, zero at the other nodes, a capacitor
+    /// with a voltage of its own (`ic=`) to that one, and an inductor carries
+    /// its `ic=` or nothing. Returns the solution of the circuit at time
+    /// zero with these charges: the sources have their values, and
+    /// capacitances in parallel have shared their charges, as they do in the
+    /// first step of SPICE. It is found with a time step that is too short
+    /// for a current to change a charge, `instant`. (Where that has no
+    /// solution, the voltages themselves are returned.)
+    pub fn start_uic(&mut self, instant: f64) -> Vec<f64> {
         let mut x = vec![0.0; self.n];
-        for (node, val) in self.ckt.ics.clone() {
-            if node > 0 {
-                x[node - 1] = val;
+        for (node, val) in &self.ckt.ics {
+            if *node > 0 {
+                x[*node - 1] = *val;
             }
         }
-        // inductor currents, and the voltage of a node held by a grounded
-        // capacitor with an initial condition (unless `.ic` already set it)
-        let set: Vec<bool> = (0..self.n).map(|i| self.ckt.ics.iter().any(|(node, _)| *node == i + 1)).collect();
         for e in self.elems.iter() {
-            match e {
-                Elem::Ind { br, ic: Some(i), .. } => x[*br] = *i,
-                Elem::Cap { a, b, ic: Some(v), .. } => {
-                    if *b < 0 && *a >= 0 && !set[*a as usize] {
-                        x[*a as usize] = *v;
-                    } else if *a < 0 && *b >= 0 && !set[*b as usize] {
-                        x[*b as usize] = -*v;
-                    }
-                }
-                _ => {}
+            if let Elem::Ind { br, ic: Some(i), .. } = e {
+                x[*br] = *i;
             }
         }
-        let ld = Load { init: true, uic: true, ..Load::dc(self.ckt.options.gmin) };
-        self.load(&x, &ld);
+        self.charge_to(&x, instant);
+        let mut solution = x.clone();
+        if self.newton(&mut solution, Load::euler(instant, 0.0, self.ckt.options.gmin), ITERATIONS).is_err() {
+            self.charge_to(&x, 0.0);
+            self.i1.iter_mut().for_each(|v| *v = 0.0);
+            // (the sources come on within the first step, however short it is)
+            self.jumps.0 = true;
+            return x;
+        }
+        self.accept(&solution);
+        self.currents_at(&mut solution, instant);
+        solution
+    }
+
+    /// The charges of the voltages `x` as the point before a transient.
+    fn charge_to(&mut self, x: &[f64], before: f64) {
+        let ld = Load { init: true, uic: true, time: -before, ..Load::dc(self.ckt.options.gmin) };
+        let states: Vec<bool> = self.hysteretic.iter().map(|&i| matches!(self.elems[i], Elem::Switch { on: true, .. })).collect();
+        self.load(x, &ld);
+        for _ in 0..SETTLE {
+            self.load(x, &Load { init: false, ..ld });
+            if !self.noncon {
+                break;
+            }
+        }
         self.bp_req.clear();
         self.crossings.clear();
-        let states: Vec<bool> = self.hysteretic.iter().map(|&i| matches!(self.elems[i], Elem::Switch { on: true, .. })).collect();
-        self.accept(&x);
+        self.accept(x);
         // these voltages are no solution (a source has not given its own yet): a switch keeps the state it
         // comes with, and in the first step it follows its control
         for (&i, state) in self.hysteretic.iter().zip(states) {
@@ -2121,8 +2423,20 @@ impl Engine {
                 (*on, *now, *at, *seen) = (state, state, f64::NAN, None);
             }
         }
-        self.i1.iter_mut().for_each(|v| *v = 0.0);
-        x
+    }
+
+    /// Give the charges of the last accepted point the currents that flow
+    /// into them there, from a time step too short to change anything:
+    /// where a transient does not start from a steady state these are not
+    /// zero. Brings `x` to the solution with them. Returns whether it has one.
+    pub(crate) fn currents_at(&mut self, x: &mut Vec<f64>, instant: f64) -> bool {
+        // (twice the step, so that it differs from the one before)
+        let found = self.newton(x, Load::euler(2.0 * instant, 0.0, self.ckt.options.gmin), ITERATIONS).is_ok();
+        self.i1.copy_from_slice(&self.i0);
+        if !found {
+            self.i1.iter_mut().for_each(|v| *v = 0.0);
+        }
+        found
     }
 
     /// Change the value of an independent source (DC sweeps, source stepping).
@@ -2411,8 +2725,7 @@ impl Engine {
                 Elem::Bjt { br,cs,cx,.. } => br.iter().chain(cs).chain(cx).for_each(branch),
                 Elem::Cryo(m) => m.charges.iter().for_each(branch),
                 Elem::Mos { br,meyer,.. } | Elem::Fet { br,meyer,.. } => {
-                    br.iter().for_each(branch);
-                    for m in meyer { add(m.p,m.n,m.st); }
+                    br.iter().chain(meyer.iter().map(|m| &m.br)).for_each(branch);
                 }
                 Elem::Behav { br,.. } => branch(br),
                 Elem::Osdi(o) => { for &(l,st) in &o.charge { add(o.glob[l],-1,st); } }
@@ -2634,14 +2947,8 @@ impl Engine {
                         for (br,q) in br[5..].iter().zip(op.terminal_charges(vg,vd,vb)) { branch(solver,br,&q.d); }
                         continue;
                     }
-                    let (hgs, hgd, hgb) = if !ev.reversed {
-                        op.meyer(vg - ev.von, vd, ev.vdsat)
-                    } else {
-                        let (a, b2, c) = op.meyer(vg - vd - ev.von, -vd, ev.vdsat);
-                        (b2, a, c)
-                    };
-                    for (m, half) in meyer.iter().zip([hgs, hgd, hgb]) {
-                        quadc(solver, &m.s, j * (2.0 * half + m.overlap));
+                    for (m, half) in meyer.iter().zip(op.gate_capacitances(vg, vd, &ev)) {
+                        quadc(solver, &m.s, j * (2.0 * half.v + m.overlap));
                     }
                 }
                 Elem::Switch { br, model, on, width, .. } => {
@@ -2904,10 +3211,7 @@ impl Engine {
                         let q=op.terminal_charges(vg,vd,vb)[0];
                         (q.d.iter().sum(),-q.d[1],-q.d[2])
                     } else {
-                        let (gs,gd,gb)=if !ev.reversed { op.meyer(vg-ev.von,vd,ev.vdsat) } else {
-                            let (gs,gd,gb)=op.meyer(vg-vd-ev.von,-vd,ev.vdsat);
-                            (gd,gs,gb)
-                        };
+                        let [gs,gd,gb]=op.gate_capacitances(vg,vd,&ev).map(|c| c.v);
                         (2.*gs+op.cgso,2.*gd+op.cgdo,2.*gb+op.cgbo)
                     };
                     out.push((

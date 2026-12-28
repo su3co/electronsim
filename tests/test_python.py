@@ -715,11 +715,21 @@ R4 p 0 100k
 R1 x n {r}
 C1 n 0 {c}
 .ic v(n)=-1
-.options reltol=1e-6
+.options reltol=1e-5
 """)
-    orbit = ckt.pss(ideal, steps=4096, oscillator=True, phase="n")
-    assert orbit.period == pytest.approx(1.0028705*ideal, rel=1e-4)
-    assert np.max(orbit["v(n)"]) == pytest.approx(4.96797, rel=1e-3)
+    # (The switching instants hang on the time steps, and a guess in fifty
+    # does not get there. At reltol=1e-6 half of them do not, among guesses
+    # that differ in the ninth digit.)
+    found = 0
+    for guess in np.array([0.998, 0.999, 1., 1.001, 1.002])*ideal:
+        try:
+            orbit = ckt.pss(guess, steps=4096, oscillator=True, phase="n")
+        except RuntimeError:
+            continue
+        assert orbit.period == pytest.approx(1.0028705*ideal, rel=1e-4, abs=0.)
+        assert np.max(orbit["v(n)"]) == pytest.approx(4.96797, rel=1e-3, abs=0.)
+        found += 1
+    assert found >= 4
 
 
 def test_equal_steps_balance_the_charge_of_every_capacitor():

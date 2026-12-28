@@ -1443,6 +1443,8 @@ L3 c 0 '10m*(1+0.5*i(L3)*i(L3)*1e6)'
         // coefficients, dtemp and temp, the multiplier of a block, and values that depend on the circuit in name only
         let net = |c: &str, l: &str, cf: &str, lf: &str| format!("t
 Vin in 0 dc 1 ac 1 pulse(0 1 1u 10n 10n 20u 50u)
+* (corners at the times compared below: both runs have a time point there; the steps, which differ, are short enough for 2e-6)
+Vt t 0 pwl(0 0 2u 1 5u 0 21.5u 1 30u 0)
 X1 in cell m=3
 R1 in b 1k
 R2 in d 1k
@@ -1456,8 +1458,8 @@ R2 in y 3k
 L1 y 0 {lf}
 .ends
 .temp 77
-.options reltol=1e-6
-.tran 0.1u 40u 0 50n
+.options reltol=1e-7
+.tran 0.1u 40u 0 5n
 .ac lin 1 50k 50k
 .end
 ");
@@ -1548,6 +1550,39 @@ R5 e 0 1k
         let net = |x: &str| format!("t\nVin in 0 sin(0 1 10k)\nR1 in a 10k\n{x}\n.subckt cell x\nB1 x 0 I='1n*(1+v(x)^2)*ddt(v(x))'\n.ends\n.options reltol=1e-6\n.tran 0.1u 130u 0 0.1u\n.end\n");
         let (one, two) = (run(&net("X1 a cell m=2")), run(&net("X1 a cell\nX2 a cell")));
         assert!((at(&one[0], "v(a)", 117e-6) - at(&two[0], "v(a)", 117e-6)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_time_step_follows_the_charge_and_flux_of_formula_elements() {
+        // 1 V behind an RC or RL time constant of 1 us, from a step of 1 ns: v(a) = 1 - exp(-t/tau), smoothed by the
+        // ramp, with the element as a number, as a charge or flux, and as C dv/dt or L di/dt. The longest step
+        // allowed, 1 us, is far too long: the error of the charge has to choose it.
+        let tau = 1e-6;
+        let exact = |t: f64| 1.0 - (tau / 1e-9) * ((-(t - 1e-9) / tau).exp() - (-t / tau).exp());
+        let error = |element: &str, reltol: f64| {
+            let t = &run(&format!("t\nVin in 0 pulse(0 1 0 1n 1n 1 2)\nVc c 0 1\n{element}\n.options reltol={reltol}\n.tran 1u 10u 0 1u\n.end\n"))[0];
+            let y = &t.data[t.names.iter().position(|n| n == "v(a)").unwrap()];
+            let worst = t.sweep.iter().zip(y).filter(|(t, _)| **t >= 1e-9).map(|(t, y)| (y - exact(*t)).abs()).fold(0.0, f64::max);
+            (worst, t.sweep.len())
+        };
+        for (plain, formulas) in [
+            ("R1 in a 1k\nC1 a 0 1n", ["R1 in a 1k\nC1 a 0 c='1n*(1+0*v(a))'", "R1 in a 1k\nC1 a 0 c='1n*v(c)'"]),
+            ("L1 in a 1m\nR1 a 0 1k", ["L1 in a l='1m*(1+0*i(l1))'\nR1 a 0 1k", "L1 in a l='1m*v(c)'\nR1 a 0 1k"]),
+        ] {
+            for reltol in [1e-3, 1e-5] {
+                let (worst, points) = error(plain, reltol);
+                assert!(worst < 1.6 * reltol.sqrt() * 0.1 && points < 80, "{plain}: {worst:e} with {points} points");
+                for formula in formulas {
+                    let (w, p) = error(formula, reltol);
+                    assert!(w < 1.05 * worst && p < points + 5, "{formula}: {w:e} with {p} points, {plain}: {worst:e} with {points}");
+                }
+            }
+        }
+        // What jumps where the slope of a signal does says nothing about the time step: the derivative of a
+        // derivative, and a capacitance across the source that is set to one.
+        let points = |more: &str| run(&format!("t\nVin in 0 sin(0 3 10k)\nR1 in a 1k\nD1 a 0 dm\nC1 a 0 1n\n{more}\n.model dm d is=1f\n.tran 1u 300u\n.end\n"))[0].sweep.len();
+        let (without, with) = (points(""), points("B1 b 0 V='1e-10*ddt(ddt(v(a))) + 1e-5*ddt(v(a))'\nC2 b 0 1n"));
+        assert!(with < without + without / 10, "{with} points for {without}");
     }
 
     #[test]

@@ -253,7 +253,7 @@ pub fn table(e: &Engine, o: &Outcome) -> Table {
             imag: Some((0..n).map(|s| r.x.iter().map(|row| row[s].im).collect()).collect()),
             meta: json!({}),
         },
-        Outcome::Tran(r) => Table { kind: "tran".into(), sweep_name: "time".into(), sweep: r.time.clone(), names, data: columns(&r.x, n), imag: None, meta: json!({"accepted": r.accepted, "rejected": r.rejected, "iterations": r.iterations}) },
+        Outcome::Tran(r) => Table { kind: "tran".into(), sweep_name: "time".into(), sweep: r.time.clone(), names: r.kept.as_ref().map_or(names, |kept| kept.iter().map(|i| e.names[*i].clone()).collect()), data: columns(&r.x, r.kept.as_ref().map_or(n, Vec::len)), imag: None, meta: json!({"accepted": r.accepted, "rejected": r.rejected, "iterations": r.iterations}) },
         Outcome::Noise(r) => {
             let mut names = vec!["onoise".to_string(), "inoise".to_string(), "gain2".to_string()];
             let mut data = vec![r.output.clone(), r.input.clone(), r.gain2.clone()];
@@ -372,6 +372,14 @@ fn analyses(netlist: &str, ckt: crate::circuit::Circuit, requests: &[Request], o
         warnings.extend(e.ckt.statements.without_analysis(&kinds));
     }
     e.ckt.statements.apply(&mut tables, &mut warnings);
+    // what a transient has kept for the statements alone is not part of its result
+    if let (Some(saved), _) = e.saved() {
+        for (t, o) in tables.iter_mut().zip(&outcomes) {
+            let Outcome::Tran(TranResult { kept: Some(kept), .. }) = o else { continue };
+            let is_own = |k: usize| saved.binary_search(&kept[k]).is_ok();
+            (t.names, t.data) = std::mem::take(&mut t.names).into_iter().zip(std::mem::take(&mut t.data)).enumerate().filter(|(k, _)| is_own(*k)).map(|(_, signal)| signal).unzip();
+        }
+    }
     Ok((tables, warnings))
 }
 
@@ -494,7 +502,7 @@ pub fn monte_carlo_on(netlist: &str, request: &Request, runs: usize, seed: u64, 
         let missing: Vec<String> = wanted.iter().zip(&idx).filter(|(_, i)| i.is_none()).map(|(w, _)| w.clone()).collect();
         let pick = |rows: &[Vec<f64>], n: usize| -> Vec<Vec<f64>> { idx.iter().map(|s| s.map_or_else(|| vec![f64::NAN; n], |s| rows[s].clone())).collect() };
         if let (Request::Tran { tstep, tstop, .. }, "tran") = (request, t.kind.as_str()) {
-            let r = TranResult { time: t.sweep.clone(), x: (0..t.sweep.len()).map(|p| idx.iter().map(|s| s.map_or(f64::NAN, |s| t.data[s][p])).collect()).collect(), accepted: 0, rejected: 0, iterations: 0 };
+            let r = TranResult { time: t.sweep.clone(), x: (0..t.sweep.len()).map(|p| idx.iter().map(|s| s.map_or(f64::NAN, |s| t.data[s][p])).collect()).collect(), kept: None, accepted: 0, rejected: 0, iterations: 0 };
             let (g, d) = resample(&r, *tstep, *tstop);
             (g, d, None, missing)
         } else {
@@ -668,6 +676,68 @@ mod tests {
         let (p, _) = simulate(line, std::slice::from_ref(&ac), &o).unwrap();
         let (q, _) = simulate_on(line, std::slice::from_ref(&ac), &o, Some(dev)).unwrap();
         assert_eq!(p[0].data, q[0].data);
+    }
+
+    #[test]
+    fn a_transient_keeps_the_saved_signals() {
+        let net = "saved\nV1 in 0 pulse(0 1 0 1n)\nR1 in out 1k\nC1 out 0 1n\nL1 out end 1u\nR2 end 0 1k\n";
+        let run = |save: &str| {
+            let (t, w) = simulate(&format!("{net}{save}.op\n.tran 0.1u 5u\n"), &[], &ParseOptions::default()).unwrap();
+            assert_eq!(t[0].names.len(), 5, "the operating point has every signal");
+            (t.into_iter().nth(1).unwrap(), w)
+        };
+        let (all, _) = run("");
+        assert_eq!(all.names, ["v(in)", "v(out)", "v(end)", "i(v1)", "i(l1)"]);
+        for (save, names) in [
+            (".save v(OUT)\n", vec!["v(out)"]),
+            (".save tran v(out, 0) i(L1)\n", vec!["v(out)", "i(l1)"]),
+            (".save v(end,in)\n.save v1#branch end\n", vec!["v(in)", "v(end)", "i(v1)"]),
+            (".save v(out)\n.save all\n", vec!["v(in)", "v(out)", "v(end)", "i(v1)", "i(l1)"]),
+            (".print tran v(out)\n", vec!["v(in)", "v(out)", "v(end)", "i(v1)", "i(l1)"]),
+        ] {
+            let (t, w) = run(save);
+            assert!(w.is_empty(), "{save}{w:?}");
+            assert_eq!(t.names, names, "{save}");
+            assert_eq!(t.sweep, all.sweep, "{save}");
+            for (name, column) in t.names.iter().zip(&t.data) {
+                assert_eq!(column, &all.data[all.names.iter().position(|n| n == name).unwrap()], "{save}{name}");
+            }
+        }
+        // what is no signal of a transient is said
+        let (t, w) = run(".save v(out) @r1[i] v(nowhere)\n");
+        assert!(t.names == ["v(out)"] && w.len() == 1 && w[0].contains("@r1[i], v(nowhere) is not among them"), "{w:?}");
+        let (t, w) = run(".save i(r1)\n");
+        assert!(t.names == all.names && w.len() == 1 && w[0].contains("i(r1)") && w[0].contains("every signal is kept"), "{w:?}");
+    }
+
+    /// `.measure` and `.four` look at signals that `.save` leaves out of the result (as in ngspice 45.2: `.save
+    /// v(out)` with `.meas tran a max v(in)` gives 1), in every step of `.step` too.
+    #[test]
+    fn statements_see_what_save_leaves_out() {
+        let net = "saved and measured\n.param c=1n\nV1 in 0 sin(0 1 100k)\nR1 in out 1k\nC1 out 0 {c}\nL1 out end 1u\nR2 end 0 1k\n.tran 0.05u 30u 0 0.05u\n.options reltol=1e-5\n";
+        let statements = ".meas tran top max v(in)\n.meas tran half when par('v(out)-0.5*v(in)')=0 cross=2\n.meas tran cur avg v1#branch from=10u to=20u\n.meas tran two param='2*top'\n.four 100k v(in) i(l1)\n";
+        let run = |text: &str| simulate(&format!("{net}{statements}{text}"), &[], &ParseOptions::default()).unwrap();
+        let ((all, w), (few, v)) = (run(""), run(".save v(out)\n"));
+        assert!(w.is_empty() && v.is_empty(), "{w:?} {v:?}");
+        assert_eq!(few[0].names, ["v(out)"]);
+        assert_eq!(few[0].data, [all[0].signal("v(out)").unwrap()]);
+        assert_eq!((&few[0].meta, few[0].meta["measures"].as_array().unwrap().len()), (&all[0].meta, 4));
+        // the amplitude of the source, and no harmonics of it
+        let top = few[0].meta["measures"][0]["value"].as_f64().unwrap();
+        let four = few[0].meta["four"][0]["magnitude"][1].as_f64().unwrap();
+        assert!((top - 1.0).abs() < 2e-4 && (four - 1.0).abs() < 2e-4, "{top} {four}");
+        // two values of the capacitance: the divider with it at 100 kHz, 1 k beside 1 k and C
+        let (steps, v) = run(".save v(out)\n.step param c list 1n 2n\n.meas tran low max v(out) from=20u to=30u\n.meas tran end max v(end) from=20u to=30u\n");
+        assert!(v.is_empty(), "{v:?}");
+        for t in &steps {
+            assert_eq!(t.names, ["v(out)"]);
+        }
+        let values: Vec<f64> = steps.iter().flat_map(|t| t.meta["measures"].as_array().unwrap()).filter(|m| m["name"] == "end").map(|m| m["value"].as_f64().unwrap()).collect();
+        assert_eq!(values.len(), 2, "{:?}", steps[0].meta);
+        for (value, c) in values.iter().zip([1e-9, 2e-9]) {
+            let exact = 0.5 / (1.0 + (std::f64::consts::TAU * 1e5 * 500.0 * c).powi(2)).sqrt();
+            assert!((value / exact - 1.0).abs() < 1e-3, "{value} {exact}");
+        }
     }
 
     #[test]

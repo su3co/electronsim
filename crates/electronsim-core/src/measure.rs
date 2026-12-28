@@ -211,6 +211,29 @@ impl Statements {
         out
     }
 
+    /// The signals of the analysis `kind` that the statements for it name, as
+    /// the results name them. (Among them may be names that turn out to be
+    /// parameters or measurements.)
+    pub(crate) fn signals(&self, kind: &str) -> Vec<String> {
+        let mut used: Vec<&Signal> = self.measures.iter().filter(|m| Self::for_kind(m, kind)).filter_map(|m| m.form.as_ref()).flat_map(Form::signals).collect();
+        if kind == "tran" {
+            used.extend(self.fours.iter().flat_map(|f| f.outputs.iter().map(|(_, signal)| signal)));
+        }
+        let mut out = vec![];
+        for signal in used {
+            for probe in &signal.probes {
+                match &probe.of {
+                    Of::V(a, b) => out.extend([Some(a), b.as_ref()].into_iter().flatten().map(|n| format!("v({n})"))),
+                    Of::Name(name) => out.push(name.clone()),
+                }
+            }
+            for name in names(&signal.code) {
+                out.push(name.strip_suffix("#branch").map_or_else(|| format!("v({name})"), |d| format!("i({d})")));
+            }
+        }
+        out
+    }
+
     /// Evaluate the statements on the results they belong to: `measures` and
     /// `four` are added to the `meta` of each table. A measurement may use
     /// the ones of the same analysis and of the analyses before it by name.
@@ -1005,6 +1028,23 @@ impl Point {
 }
 
 impl Form {
+    /// The signals it looks at.
+    fn signals(&self) -> Vec<&Signal> {
+        fn point(p: &Point) -> Vec<&Signal> {
+            match p {
+                Point::At(_) => vec![],
+                Point::Event(e) => vec![&e.signal, &e.target],
+            }
+        }
+        match self {
+            Form::Param(_) => vec![],
+            Form::Delay(a, b) => [point(a), point(b)].concat(),
+            Form::When(e) => vec![&e.signal, &e.target],
+            Form::Find(s, p) | Form::Derivative(s, p) => [vec![s], point(p)].concat(),
+            Form::Over(_, s, _) => vec![s],
+        }
+    }
+
     /// The names its expressions use.
     fn names(&self) -> Vec<String> {
         fn text(t: &Text, out: &mut Vec<String>) {

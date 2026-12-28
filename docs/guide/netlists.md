@@ -231,15 +231,18 @@ the small-signal analyses. In a transient it is the second-order backward
 difference over the last two steps (the first-order one after a corner of a
 source), with the implicit solution of the circuit, so its argument may
 depend on what the formula drives. ngspice 45.2 takes the difference one time
-point late and gives zero in AC. The derivative appears among the signals as
+point late and gives zero in AC. The error of `x` counts in the choice of the
+time step as that of a charge does; a node that a source sets to a formula
+with `ddt()`, and a derivative of a derivative, do not, since they jump
+wherever a slope does. The derivative appears among the signals as
 `i(b1#ddt)`. There is no integral over time in a formula (`idt`, `sdt`):
 feed a capacitor of 1 F with a current source, its voltage is the integral.
 
 ### Transmission lines
 
 `T` is an ideal (lossless) line: a delay and a characteristic impedance. A
-corner of a wave that enters one end gets a time point where it arrives at
-the other, so edges stay sharp over many reflections; a time step much
+corner of a wave that enters one end, also one at t = 0, gets a time point
+where it arrives at the other, so edges stay sharp over many reflections; a time step much
 longer than the delay turns the line into a wire.
 
 `O` is a line with losses, as in SPICE: resistance, inductance, conductance
@@ -430,11 +433,12 @@ a parameter `temp`: `R1 a b 1k tc1=1m temp={temp+10}`.
 | `.osdi file` | load a library of compact models compiled from Verilog-A ([compact models](compact-models.md)) |
 | `.global node ...` | nodes shared by all subcircuits |
 | `.temp celsius ...`, `.options key=value ...` (also `.option`, `.opt`, `.opts`) | the circuit temperature (several: [steps](#steps)); `gmin reltol abstol vntol trtol itl1 itl2 itl4 gminsteps srcsteps tnom`, `solver`, and `scale` |
-| `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient (held in its operating point, or with `uic` its starting voltages); nodes held in a first pass of the operating point, to choose among several |
+| `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient (held in its operating point, or with `uic` the voltages its capacitances start from); nodes held in a first pass of the operating point, to choose among several |
 | `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf`, `.sens`, `.pz`, `.sp` | [analyses](analyses.md) |
 | `.measure` (also `.meas`), `.four` | [numbers taken from the results](#measurements) |
 | `.step` | [the analyses once for every value](#steps) of a parameter, the temperature, an element or a model |
-| `.print`, `.plot`, `.save`, `.probe` | accepted; every signal is kept |
+| `.save v(node) i(source) ...` | what a transient (`.tran`, `ckt.tran`) keeps, instead of every signal at every time point: the memory of a large netlist and the size of its `tran.csv` follow from it. `v(a,b)` keeps both nodes, a name alone is a node, `v1#branch` is `i(v1)`; `.save all` keeps everything. A quantity that is no unknown of the circuit (`@m1[id]`, the current of a resistor) gives a warning. The other analyses keep every signal, and `.measure` and `.four` see every signal they name |
+| `.print`, `.plot`, `.probe` | accepted; every signal is kept |
 | `.end` | end of the netlist |
 
 The lines of a netlist stand in any order: a `.ic`, `.nodeset`, `.noise`,

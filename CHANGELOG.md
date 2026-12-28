@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- `.save` restricts what a transient keeps to the signals it names, in Python and on the command line; before, every signal was kept at every time point (54265 of them for 20 in a power grid, 0.6 GB in memory and 1.7 GB in `tran.csv`).
+
+- The time step of a transient follows the error of what is integrated, the charge at every node and the flux of every inductor, as in SPICE. Before, it followed the node voltages. That stopped runs whose voltages move without a charge behind them (capacitors between open switches, "v(b) cannot be determined"), took femtosecond steps in a circuit at rest with 10 A at a node of 48 V, left out the currents of inductors, and gave a signal of 1 mV beside a 5 V supply five times the error of the same signal alone. A tank is 0.02 % slow at `reltol=1e-6` (0.04 % before) and a pulse on a ladder of 50 sections 0.4 % off (1 %). The voltage of a node without a capacitance is still tested for itself, now relative to its own size.
+
+- The first step of a transient is as short as the one after any corner of a source, a twentieth of the time to the next corner at most, and both are checked. Before, they were always accepted: a tank could lose 9 % of its energy in the first step at any `reltol`, and a ramp that ended within the first step was integrated in one. A tank now keeps its energy to one part in 100,000.
+
+- No step of a transient is shorter than 1e-13 of the run, and those that follow an accepted one no shorter than 1e-12 of it. Where the local error stayed above its tolerance the steps shrank to nothing, with many points at the same time; after 1000 of the shortest ones the run now stops with an error. A flux that jumps with the slope of a source passes in one step.
+
+- A switch without hysteresis (`vh` zero or negative) asks for a time point where its control enters the transition and one where it leaves it, so that it changes on time.
+
+- Liberty characterisation runs its transients at `reltol=1e-5`, so that the steps resolve a fast output edge behind a slow input. At the default tolerance an output slew could be 13 % and a delay 5 % off where the input was the slowest and the load the lightest; the four SG13G2 cells compared (1078 slews and as many delays) are now within 0.5 % and 0.3 % of ngspice 45.2 with converged steps. An `.options reltol=` in the model include has the last word.
+
+- Periodic steady states by shooting take their steps by the same error as a transient. A converter whose flying capacitor hangs between open switches (`roff=1e12`, the default) has one; before, the period stopped with "v(b) cannot be determined". The first step behind a corner is checked there too.
+
+- An edge that begins at t = 0 gets a time point where it arrives at the other end of a transmission line, as later ones do.
+
+- Where the trapezoidal rule lets a current ring from step to step about its right value, one step with Gear's rule ends it. ngspice 45.2 goes on ringing.
+
+- The stored charges of a time point are those of its solution, and add up at each node to the last digit. A gate driven through a capacitor alone keeps its charge at any tolerance; before, it drifted by up to 0.4 V in 1000 cycles at the default `reltol`.
+
+- After a time step that did not converge, the steps up to the end of that one get 100 iterations, as in SPICE, and a time step ends, like an operating point, when only rounding moves the solution. Transients with tight tolerances that stopped with "no convergence in 10 iterations" run: an inverter without a load, a diode without a junction capacitance, gates that switch behind a supply inductance. So do steps far below a picosecond beside a microfarad, where the current of a source is the difference of charges over the step.
+
+- With `uic`, the first time point is a solution of the circuit: sources have their values at t = 0 (0 V and 0 A before), and `ic=` charges its own capacitor only, which shares the charge with the others at the node, as in ngspice. Before, it set the voltage of the node and charged every capacitance there. The currents at the start are those of the charges, also of the nodes that `.ic` lets go without `uic`.
+
+- A transient converges at a fast edge on the gate of a MOSFET of levels 1 to 3 or of a MESFET. The gate capacitances follow all voltages of the transistor, and Newton's iteration now knows how; before, it left that part out, which no shorter time step makes small, and a source follower driven within 100 ps stopped with "the time step fell below" (ngspice 45.2 stops there too).
+
 - `.step` lines are executed, in the forms of LTspice, PSpice and Xyce: over a parameter, the temperature, the value of an element, a parameter of an element or of a model, linear, per decade or octave, or a list. `Circuit.run()` and the command line run the analyses for every combination of the values, and `Result.step` says which values a result belongs to. The line was skipped with a warning before. A `.temp` line with several temperatures does the same (HSPICE); only the first was used before, without a word. A method that asks for one analysis (`op()`, `tran(...)`) uses the values outside the steps, as it did.
 
 - `.dc temp start stop step` and `ckt.dc("temp", ...)` sweep the temperature of the circuit, and `.dc r1 ...` the value of a resistor, alone or nested with each other or with a source, as in ngspice. Before, they were refused with "no source named". On the command line, S-parameters of several analyses no longer go to one Touchstone file, each in place of the one before.

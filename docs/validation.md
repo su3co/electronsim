@@ -8,7 +8,7 @@ section of its own, below). The deviation is the largest
 difference over the sweep, relative to the range of the signal. Transient
 signals are compared at ngspice's time points.
 
-Output of the script (electronsim 0.1.0 against ngspice 45.2):
+Output of the script (the development version after electronsim 0.1.2 against ngspice 45.2):
 
 | Circuit | Signal | Deviation |
 |---|---|---|
@@ -21,9 +21,9 @@ Output of the script (electronsim 0.1.0 against ngspice 45.2):
 | Cmos inverter transfer curve | `v(out)` | 0.0228 % |
 | Common-source amplifier frequency response | `v(out)` | 0.0000 % |
 | Rlc step response | `v(out)` | 0.0002 % |
-| Diode rectifier with a filter | `v(out)` | 0.0328 % |
-| Cmos inverter switching | `v(out)` | 0.0023 % |
-| Bjt switching | `v(c)` | 0.0382 % |
+| Diode rectifier with a filter | `v(out)` | 0.0285 % |
+| Cmos inverter switching | `v(out)` | 0.0054 % |
+| Bjt switching | `v(c)` | 0.0616 % |
 | Transmission line: step into a mismatched line | `v(a)` | 0.0005 % |
 | Transmission line: step into a mismatched line | `v(b)` | 0.0000 % |
 | Transmission line: frequency response with a reactive load | `v(a)` | 0.0000 % |
@@ -44,28 +44,30 @@ Output of the script (electronsim 0.1.0 against ngspice 45.2):
 | OSDI 0.4 diode: dc sweep | `v(a)` | 0.0000 % |
 | OSDI 0.3 diode: frequency response | `v(a)` | 0.0000 % |
 | OSDI 0.4 diode: frequency response | `v(a)` | 0.0000 % |
-| OSDI 0.3 diode: turn-off with stored charge | `v(a)` | 0.0310 % |
-| OSDI 0.4 diode: turn-off with stored charge | `v(a)` | 0.0310 % |
+| OSDI 0.3 diode: turn-off with stored charge | `v(a)` | 0.0316 % |
+| OSDI 0.4 diode: turn-off with stored charge | `v(a)` | 0.0316 % |
 | OSDI 0.3 diode: noise | `onoise` | 0.0000 % |
 | OSDI 0.4 diode: noise | `onoise` | 0.0000 % |
 | OSDI 0.3 inverter: transfer curve | `v(out)` | 0.0001 % |
 | OSDI 0.4 inverter: transfer curve | `v(out)` | 0.0001 % |
 | OSDI 0.3 inverter: frequency response | `v(out)` | 0.0000 % |
 | OSDI 0.4 inverter: frequency response | `v(out)` | 0.0000 % |
-| OSDI 0.3 inverter: switching | `v(out)` | 0.0923 % |
-| OSDI 0.4 inverter: switching | `v(out)` | 0.0923 % |
+| OSDI 0.3 inverter: switching | `v(out)` | 0.0760 % |
+| OSDI 0.4 inverter: switching | `v(out)` | 0.0760 % |
 | Power grid, 100 x 100: static voltages | `v(n30_70)` | 0.0000 % |
 | Power grid, 100 x 100: static voltages | `v(n0_0)` | 0.0000 % |
 | Power grid, 100 x 100: static voltages | `v(n50_50)` | 0.0000 % |
 | Power grid, 100 x 100: impedance | `v(n30_70)` | 0.0000 % |
 | Power grid, 100 x 100: impedance | `v(n0_0)` | 0.0000 % |
-| Power grid, 40 x 40: wake-up | `v(n12_28)` | 0.0097 % |
-| Power grid, 40 x 40: wake-up | `v(n0_0)` | 0.0041 % |
+| Power grid, 40 x 40: wake-up | `v(n12_28)` | 0.0102 % |
+| Power grid, 40 x 40: wake-up | `v(n0_0)` | 0.0042 % |
 | Formula source in a feedback loop (transient) | `v(x)` | 0.0007 % |
 | Formula source in a feedback loop (transient) | `v(z)` | 0.0015 % |
 
 The largest deviation is 0.09 %. On the switching transients the two
-programs choose different time steps; on the swept formula sources both stop
+programs choose different time steps (of the 0.06 % of the bipolar switch,
+ngspice is 0.06 % and electronsim 0.01 % from a run with steps of 0.3 ps and
+`reltol=1e-6`); on the swept formula sources both stop
 their Newton iterations at the same relative tolerance (0.1 %). The circuits
 use every device model with its charge storage: a diode with series
 resistance, breakdown, junction capacitance and transit time; a bipolar

@@ -197,6 +197,13 @@ pub(crate) struct Block {
     run: Option<Run>,
 }
 
+/// The last four of the `m` points of a wave, at least two, in their order:
+/// `at(k)` is the point `k`. Before the first one the wave stood still.
+pub(crate) fn last_four(m: usize, at: impl Fn(usize) -> (f64, f64)) -> [(f64, f64); 4] {
+    let ((first, value), now) = (at(0), at(m - 1).0);
+    [4, 3, 2, 1].map(|k| if k <= m { at(m - k) } else { (first - (k - m) as f64 * (now - first), value) })
+}
+
 /// Whether a curve through four points `(time, value)` has a corner at the
 /// third: its slope changes there, by much more than at the point before.
 pub(crate) fn corner(p: [(f64, f64); 4]) -> bool {
@@ -296,9 +303,9 @@ impl Block {
         run.times.push(time);
         run.waves.extend(a);
         let m = run.times.len();
-        if m >= 4 && run.longest > 0.0 {
+        if run.longest > 0.0 {
             for j in 0..n {
-                let p = [4, 3, 2, 1].map(|k| (run.times[m - k], run.waves[(m - k) * n + j]));
+                let p = last_four(m, |k| (run.times[k], run.waves[k * n + j]));
                 if corner(p) {
                     let bend = ((p[3].1 - p[2].1) / (p[3].0 - p[2].0) - (p[2].1 - p[1].1) / (p[2].0 - p[1].0)).abs();
                     if n <= 2 || bend * coarse > run.largest {

@@ -539,6 +539,11 @@ mod tests {
             let t = run(&format!("V1 s 0 pulse(0 1 0 {:e} 1 1 2)\nRs s a 30\nO1 a 0 b 0 m\nRl b 0 200\n.model m ltra r=60 l=300n g=0 c=120p len={len}\n.tran {:e} {:e}\n", 0.05 * td, td / 20.0, 400.0 * td));
             let v = t[0].signal("v(b)").unwrap();
             assert!(t[0].sweep.iter().zip(v).filter(|(t, _)| **t < td * (1.0 - 1e-9)).all(|(_, v)| v.abs() < 1e-12), "{len}");
+            // (there is a time point where each end of the ramp arrives, the one that begins at t = 0 too; of the
+            // corner that has crossed 2400 ohm nothing is left)
+            for corner in [td, 1.05 * td] {
+                assert!(len > 1.0 || t[0].sweep.iter().any(|t| (t - corner).abs() < 1e-6 * td), "{len}: {corner:e}");
+            }
             assert!((v[v.len() - 1] - 200.0 / (230.0 + 60.0 * len)).abs() < 1e-5, "{len}: {}", v[v.len() - 1]);
         }
     }
