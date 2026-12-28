@@ -861,7 +861,7 @@ The table gives the library's delay against a transient of the same transistors,
 
 With the settled charge no short path is off by more than 9.4%. With the ramp charge 55% of them are more than 10% fast with PSP, 24% with the card at 300 K, 3% at 77 K and none at 4.2 K. On the long paths the settled charge is on the slow side and the ramp charge on the fast side. The two errors are of one size at 300 K, and at 4.2 K the ramp charge is closer by a factor of more than two. The tables take the slowest state of the other inputs of each cell, which adds delay to a path that does not meet it.
 
-Keep the default for setup checks, for power and for comparisons with a kit's library. Choose `ramp` for the delay of a driver by itself, or for the best estimate of long paths in the cold, and leave a margin, since its error is on the fast side.
+Keep the default for setup checks, for power and for comparisons with a kit's library. Choose `ramp` for the delay of a driver by itself, or for the best estimate of long paths in the cold, and leave a margin, since its error is on the fast side. In a hold check the longer delays of the settled charge are the optimistic side: check hold with the `ramp` libraries as well. Neither charge was compared with transistors for hold.
 
 ### Timing with the cold cards
 
