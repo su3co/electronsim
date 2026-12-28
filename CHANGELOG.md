@@ -116,6 +116,8 @@
 
 - Read as in ngspice: a single `=` in the condition of an `.if` compares, `a!=b` without spaces compares too (the `!` was taken as part of the name), a resistor model may give its value as `resistance=`, and `res` and `cap` are model types (as PSpice writes `r` and `c`).
 
+- A Ctrl-Z at the end of a netlist file, as DOS editors wrote it, is skipped. It was refused as an element.
+
 - `l` and `w` on a MOSFET card (levels 1 to 3) are the size of a transistor whose line does not give them, as in ngspice. They were ignored with a warning, and the transistor was 100 µm by 100 µm.
 
 - Braces and quotes inside a formula were an error (`v = v(1)*{gain}`, a common way to write a parameter in ngspice decks). They now group as parentheses do. ngspice 45 leaves them out in the formula of a source, so that `v(1)*{k+1}` is `v(1)*k+1` in it; the netlist gets a warning where that changes the value.

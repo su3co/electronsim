@@ -431,7 +431,8 @@ parentheses around the list.
 In `.param`, `.subckt` and `.model` lines a value may be an expression
 without quotes or braces as long as it has no blank outside parentheses:
 `.param a=(b>0)*max(c,d) rz=rzspec/w-(postsim>0)*rqrc/w`. Files that are
-not UTF-8 are read as Latin-1.
+not UTF-8 are read as Latin-1. A Ctrl-Z at the end of a file (DOS) is
+skipped.
 
 `temper` in an expression is the circuit temperature in degrees C, and so is
 `temp`, the name Xyce, HSPICE and LTspice give it, unless the netlist defines

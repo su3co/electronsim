@@ -884,7 +884,8 @@ impl Deck {
         if depth > 20 {
             bail!(".include nesting is deeper than 20 files: a file includes itself");
         }
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        // (a byte-order mark in front; Ctrl-Z, the end of a text file in DOS, behind)
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text).trim_end_matches('\u{1a}');
         let mut inside = section.is_none();
         let mut sections: Vec<String> = vec![];
         for (i, raw) in text.lines().enumerate() {
@@ -3573,6 +3574,13 @@ fn with_given_parameters(mut toks: Vec<String>, name: &str, ctx: &mut Ctx) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dos_end_of_file_is_no_element() {
+        let c = parse("t\r\nV1 a 0 1\r\nR1 a 0 1k\r\n.end\r\n\u{1a}").unwrap();
+        assert_eq!(c.devices.len(), 2);
+        assert_eq!(parse("t\nV1 a 0 1\nR1 a 0 1k\n\u{1a}").unwrap().devices.len(), 2);
+    }
 
     /// The length and the width of a MOSFET card stand for those missing on the line, whatever `scale` is
     /// (currents of ngspice 45.2 for the same netlist).
