@@ -285,6 +285,4 @@ Other model families (BSIM-BULK, BSIM-CMG, HICUM, ...) go through the same
 interface and have not been run here: compare a few results against ngspice
 before relying on one.
 
-Not supported: array parameters, `.dc` sweeps of the temperature for these
-devices (the temperature is that of `.temp` or `.options temp`), and
-`$bound_step`.
+Not supported: array parameters and `$bound_step`.

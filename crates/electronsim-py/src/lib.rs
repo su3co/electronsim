@@ -14,7 +14,7 @@ fn err(e: anyhow::Error) -> PyErr {
 }
 
 fn options(params: HashMap<String, f64>, seed: Option<u64>, base_dir: Option<String>, osdi: Vec<String>, added_title: bool) -> ParseOptions {
-    ParseOptions { base_dir: base_dir.map(std::path::PathBuf::from), overrides: params.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect(), seed, osdi: osdi.into_iter().map(std::path::PathBuf::from).collect(), added_title }
+    ParseOptions { base_dir: base_dir.map(std::path::PathBuf::from), overrides: params.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect(), seed, osdi: osdi.into_iter().map(std::path::PathBuf::from).collect(), added_title, ..Default::default() }
 }
 
 /// The devices of this machine: the CPU, and the GPUs this build can use

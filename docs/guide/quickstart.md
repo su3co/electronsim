@@ -67,7 +67,7 @@ print(ac.frequency, abs(ac["v(out)"]).round(4))
 | Method | Returns signals over |
 |---|---|
 | `op()` | one point; `res.devices` holds the operating point of every transistor and diode |
-| `dc(source, start, stop, step)` | the swept source |
+| `dc(source, start, stop, step)` | the swept source, resistor or temperature (`"temp"`) |
 | `ac(sweep, points, fstart, fstop)` | frequency (complex signals) |
 | `tran(tstep, tstop)` | time, at the points the integrator chose |
 | `noise(output, source, sweep, points, fstart, fstop)` | frequency: `onoise`, `inoise`, and one signal per noise source |

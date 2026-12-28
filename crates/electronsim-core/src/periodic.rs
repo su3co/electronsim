@@ -897,6 +897,9 @@ impl Engine {
         self.check_periodic_devices("PSS")?;
         ensure!(opts.steps >= 8 && opts.tstab.is_finite() && opts.tstab >= 0.0, "PSS needs at least eight steps and a nonnegative tstab");
         ensure!(opts.oscillator || opts.phase.is_none(), "a phase node applies to free-running PSS");
+        if let Some(name) = self.ckt.devices.iter().find(|d| matches!(d.kind,Kind::Behav {mode:crate::circuit::BMode::Derivative {backward:true},..})).filter(|_| opts.method==PssMethod::Trap).map(|d| d.name.split('#').next().unwrap_or_default()) {
+            anyhow::bail!("PSS with method=trap does not support ddt() in the formula of {name}, which is taken by backward differences: use method=gear");
+        }
         let (mut period,delay) = self.drive_period(opts)?;
         let n = self.n;
         ensure!(n > 0, "PSS needs at least one circuit unknown");
@@ -1290,6 +1293,7 @@ impl Engine {
         let steps = orbit.x.len()-1;
         let changes = self.switching_along(orbit.resolved.as_ref().map_or(&orbit.x,|(_,x)| x));
         self.check_switching_instants("phase noise",&changes,None)?;
+        self.refuse_hertz("phase noise")?;
         let (sweep,period) = self.even_orbit(orbit)?;
         let wave = &sweep.wave;
         let n = self.n;

@@ -9,18 +9,21 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | Capability | electronsim |
 |---|---|
 | SPICE elements `R C L K V I E G F H B T D Q M S X`, and `N` for compiled models | yes |
-| `.model`, nested `.subckt` with parameters, `.param`, expressions | yes |
+| `.model`, nested `.subckt` with parameters, `.param`, expressions | yes; the circuit temperature is `temper` or `temp` in an expression |
+| `.global_param` (Xyce) | yes, read as `.param`: every parameter may depend on the temperature |
 | `.include`, `.lib` sections, `.global`, `.temp`, `.options` | yes |
 | `.if`, `.elseif`, `.else`, `.endif` | yes |
 | Foundry model files for ngspice, read unmodified | partly: the IHP SG13G2 MOSFET library is read down to its devices; no compiled foundry model has been run yet |
 | `.ic`, `.nodeset`, `uic` | yes |
-| Behavioural sources (`B`), `value = {...}` on `E` and `G`, `POLY`, `TABLE`, `.func` | yes, with exact derivatives; no `ddt`/`idt` inside a formula (a charge is written `Q = ...`) |
+| Behavioural sources (`B`), `value = {...}` on `E` and `G`, `POLY`, `TABLE`, `.func` | yes, with exact derivatives; `ddt(x)`, `hertz` in the small-signal analyses; a resistance, capacitance or inductance given by a formula of voltages and currents; no `idt` |
 | Ideal transmission line (`T`) | yes |
 | Lossy transmission line (`O` with an `ltra` model, `Y` with a `txl` model) | yes: r, l, g and c per length, constant over frequency; the telegraph equations in small-signal analyses, a fitted recursive convolution in time; its thermal noise |
 | S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted passive model of delays and rational functions in the operating point and transient analyses; the noise parameters of a two-port file in noise analyses, not in transient noise |
 | Coupled lines (`P` with a `cpl` model) | yes: any number of conductors with the matrices r, l, g and c per length; modes without losses, the matrix equations in small-signal analyses, one fitted passive model in time; their thermal noise |
 | Lines `U` and the W-element | no |
-| `.measure`, `.four`, `.step`, `.control` scripts | no (the Python API takes their place) |
+| `.measure` for transient, AC, DC, noise and S-parameter analyses; `.four` | yes, with the forms of the ngspice manual, `DERIV` included; `ERR` no |
+| `.step` over a parameter, the temperature, an element or a model, in the forms of LTspice, PSpice and Xyce; `.temp` with several temperatures | yes; not over the rows of a `.data` table, nor over the waveform of a source |
+| `.control` scripts | no (the Python API takes their place) |
 | HSPICE forms | partly: those the [netlist guide](guide/netlists.md) names (numbers such as `1.5x` and `1d3`, `$` comments, functions in `.param`, `.options scale`, `vcvs` and `vccs` with `min` and `max`, the waveforms `pu` and `pl`) |
 | Spectre netlist language | no: a line of it is refused with a message that names the language |
 
@@ -53,7 +56,7 @@ except its bipolar transistors, which are VBIC models.
 | Capability | electronsim |
 |---|---|
 | Operating point with gmin stepping (nodes, then devices), source stepping and a pseudo-transient, each with steps that follow the iterations | yes |
-| DC sweep, one or two sources | yes |
+| DC sweep of one or two sources, resistors or the temperature | yes |
 | AC | yes |
 | Transient, trapezoidal, adaptive | yes |
 | Transient noise | fixed-step white and band-limited flicker generators, seeded CPU ensembles, individual generator selection, and the correlated current of compiled noise probes |
@@ -332,8 +335,7 @@ In the order planned:
    there, so that operating points and transients of Monte Carlo batches run
    on it. The measurement below sets the bar: a GPU thread per system only
    matches some tens of CPU threads.
-3. `.measure`.
-4. Co-simulation with atomsim: a MEMS device as a circuit element with its
+3. Co-simulation with atomsim: a MEMS device as a circuit element with its
    mechanics solved alongside.
 
 The ngspice manual describes experimental time-domain shooting for autonomous

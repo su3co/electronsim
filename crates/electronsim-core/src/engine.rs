@@ -119,8 +119,9 @@ enum Elem {
     /// derivatives in the branch equation. `grad` keeps the derivatives of
     /// the last load (the small-signal analyses use them).
     /// `res`: a resistor written as a formula (the current `v / r`): what its current is divided by at the temperature
-    /// of the element, and 4 k T there (0 for a noiseless one).
-    Behav { br: Branch, vs: Option<(usize, [usize; 4], Vec<[usize; 2]>)>, prog: Program, work: Vec<f64>, grad: Vec<f64>, xv: Vec<f64>, res: Option<(f64, f64)> },
+    /// of the element, and 4 k T there (0 for a noiseless one). `rate`: of a derivative in time,
+    /// the entry 1 of its equation and whether it is taken from the values alone.
+    Behav { br: Branch, vs: Option<(usize, [usize; 4], Vec<[usize; 2]>)>, prog: Program, work: Vec<f64>, grad: Vec<f64>, xv: Vec<f64>, res: Option<(f64, f64)>, rate: Option<(usize, bool)> },
     /// An ideal transmission line: the currents into its two ports are
     /// unknowns. `hist` holds, at the accepted time points, the time and the
     /// waves `v + z0 i` that left each port; `w` the waves of the last load.
@@ -460,6 +461,16 @@ pub struct Engine {
     pub n: usize,
     /// Unknowns that are voltages (nodes and internal nodes).
     pub is_voltage: Vec<bool>,
+    /// Unknowns that are the derivative of something in time (of `ddt()` in
+    /// a formula). Volts per second and the like have no tolerance of their
+    /// own: what the formula makes of them is judged.
+    pub(crate) is_rate: Vec<bool>,
+    /// The frequency that `hertz` stands for in the formulas (zero without
+    /// one), and whether a formula uses it.
+    pub(crate) hertz: Option<f64>,
+    pub(crate) uses_hertz: bool,
+    /// The times of the last two accepted points.
+    times: [f64; 2],
     elems: Vec<Elem>,
     hysteretic: Vec<usize>,
     /// Whether a switch changed its state in the step to the last accepted point, and whether one changes at
@@ -537,7 +548,14 @@ pub struct Engine {
     /// when the caller named one; the sweep runs frequency by frequency
     /// here otherwise.
     pub batch: Option<std::sync::Arc<dyn crate::batch::Device>>,
+    /// How to read the netlist of the circuit at another temperature, for a
+    /// DC sweep of the temperature of a circuit whose values are
+    /// expressions of it ([`Circuit::uses_temper`]).
+    pub reread: Option<Reread>,
 }
+
+/// The circuit of a netlist at a temperature (degrees C).
+pub type Reread = std::sync::Arc<dyn Fn(f64) -> Result<Circuit> + Send + Sync>;
 
 fn idx(node: Node) -> i32 {
     node as i32 - 1
@@ -565,7 +583,7 @@ impl Engine {
                 names.len() as i32 - 1
             };
             match &d.kind {
-                Kind::Inductor { .. } | Kind::Vsource { .. } | Kind::Vcvs { .. } | Kind::Ccvs { .. } | Kind::Behav { mode: BMode::Voltage, .. } => extra[di].push(add(format!("i({})", d.name), false)),
+                Kind::Inductor { .. } | Kind::Vsource { .. } | Kind::Vcvs { .. } | Kind::Ccvs { .. } | Kind::Behav { mode: BMode::Voltage | BMode::Derivative { .. }, .. } => extra[di].push(add(format!("i({})", d.name), false)),
                 Kind::Tline { .. } => {
                     extra[di].push(add(format!("i({}#1)", d.name), false));
                     extra[di].push(add(format!("i({}#2)", d.name), false));
@@ -613,7 +631,7 @@ impl Engine {
         };
         let mut elems = vec![];
         let branch_of = |di: usize| -> Result<usize> {
-            let carries = matches!(ckt.devices[di].kind, Kind::Inductor { .. } | Kind::Vsource { .. } | Kind::Vcvs { .. } | Kind::Ccvs { .. } | Kind::Behav { mode: BMode::Voltage, .. } | Kind::Tline { .. });
+            let carries = matches!(ckt.devices[di].kind, Kind::Inductor { .. } | Kind::Vsource { .. } | Kind::Vcvs { .. } | Kind::Ccvs { .. } | Kind::Behav { mode: BMode::Voltage | BMode::Derivative { .. }, .. } | Kind::Tline { .. });
             match extra[di].first() {
                 Some(b) if *b >= 0 && carries => Ok(*b as usize),
                 _ => bail!("{} carries no branch current (a voltage source, an inductor or a source that sets a voltage does)", ckt.devices[di].name),
@@ -829,7 +847,12 @@ impl Engine {
                         let s = [slot(&mut pat, p, b), slot(&mut pat, n, b), slot(&mut pat, b, p), slot(&mut pat, b, n)];
                         let cs: Vec<[usize; 2]> = cols.iter().map(|(cp, cn)| [slot(&mut pat, b, *cp), slot(&mut pat, b, *cn)]).collect();
                         let br = Branch { p, n, ctrl: cols.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: [NONE; 4] }).collect(), charge: None };
-                        Elem::Behav { br, vs: Some((b as usize, s, cs)), prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res: None }
+                        Elem::Behav { br, vs: Some((b as usize, s, cs)), prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res: None, rate: None }
+                    } else if let BMode::Derivative { backward } = mode {
+                        // the unknown b of the equation 1 b - d(prog)/dt = 0: a charge that flows into the row of b
+                        let b = extra[di][0];
+                        let br = Branch { p: -1, n: b, ctrl: cols.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: quad(&mut pat, -1, b, *cp, *cn) }).collect(), charge: Some(state()) };
+                        Elem::Behav { br, vs: None, prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res: None, rate: Some((slot(&mut pat, b, b), *backward)) }
                     } else {
                         let charge = if *mode == BMode::Charge { Some(state()) } else { None };
                         let br = Branch { p, n, ctrl: cols.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: quad(&mut pat, p, n, *cp, *cn) }).collect(), charge };
@@ -842,7 +865,7 @@ impl Engine {
                             }
                             None => None,
                         };
-                        Elem::Behav { br, vs: None, prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res }
+                        Elem::Behav { br, vs: None, prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res, rate: None }
                     }
                 }
                 Kind::Tline { p1, n1, p2, n2, z0, td } => {
@@ -905,6 +928,12 @@ impl Engine {
         }
         // diagonal of every voltage unknown (gmin stepping needs it in the pattern)
         let diag: Vec<usize> = (0..n).map(|i| if is_voltage[i] { pat.slot(i, i) } else { NONE }).collect();
+        let mut is_rate = vec![false; n];
+        for (d, extra) in ckt.devices.iter().zip(&extra) {
+            if let Kind::Behav { mode: BMode::Derivative { .. }, .. } = &d.kind {
+                is_rate[extra[0] as usize] = true;
+            }
+        }
         let solver = Solver::new(pat, names.clone());
         // the matrix of linear elements changes with the time step only: the solver may keep a factorisation
         let linear = elems.iter().all(|e| matches!(e, Elem::Res { .. } | Elem::Cap { .. } | Elem::Ind { .. } | Elem::Vsrc { .. } | Elem::Isrc { .. } | Elem::Vcvs { .. } | Elem::Vccs { .. } | Elem::Cccs { .. } | Elem::Ccvs { .. } | Elem::Tline { .. } | Elem::Block(_)));
@@ -913,7 +942,8 @@ impl Engine {
         solver.method = ckt.options.solver;
         let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:None,..}).then_some(i)).collect();
         let smooth=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:Some(_),..}).then_some(i)).collect();
-        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], coarse: f64::INFINITY, crossings: vec![], landing: 1.0, fault: None, batch: None })
+        let uses_hertz = ckt.devices.iter().any(|d| matches!(&d.kind, Kind::Behav { prog, .. } if prog.uses_hertz()));
+        Ok(Engine { ckt, names, n, is_voltage, is_rate, hertz: None, uses_hertz, times: [0.0; 2], elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], coarse: f64::INFINITY, crossings: vec![], landing: 1.0, fault: None, batch: None, reread: None })
     }
 
     #[inline]
@@ -953,6 +983,35 @@ impl Engine {
     /// voltages `vc`, `der` the derivatives.
     fn derivative(&self, ld: &Load, st: usize, q: f64) -> f64 {
         ld.a0 * (q - self.q1[st]) - ld.a2 * (self.q1[st] - self.q2[st]) - if ld.trap { self.i1[st] } else { 0.0 }
+    }
+
+    /// The voltages whose change over a time step says how long it may be:
+    /// all but those of the nodes that a source sets to a formula with
+    /// `ddt()`. Such a voltage jumps where the slope of the differentiated
+    /// signal does, however short the step, and no charge depends on it but
+    /// through voltages that are judged themselves.
+    pub(crate) fn integrated_voltages(&self) -> Vec<bool> {
+        let mut judged = self.is_voltage.clone();
+        for d in &self.ckt.devices {
+            if let Kind::Behav { p, n, mode: BMode::Voltage, prog } = &d.kind
+                && (*p == 0) != (*n == 0)
+                && prog.vars.iter().any(|v| matches!(v, BVar::I(name) if self.ckt.find_device(name).is_some_and(|d| matches!(self.ckt.devices[d].kind, Kind::Behav { mode: BMode::Derivative { backward: true }, .. }))))
+            {
+                judged[p.max(n) - 1] = false;
+            }
+        }
+        judged
+    }
+
+    /// The two-step backward difference over a step of the trapezoidal rule.
+    /// That rule makes a derivative from the one before it, and what is wrong
+    /// with the first alternates in sign ever after: in a derivative that is
+    /// differentiated once more it would grow with every step. The first step
+    /// after a corner is one of backward Euler, so that the point behind the
+    /// last one is on this side of it.
+    fn backward(&self, ld: &Load) -> Load {
+        let (h, behind) = (2.0 / ld.a0, self.times[0] - self.times[1]);
+        if behind > 0.0 { Load::gear(h, behind, ld.time, ld.gmin) } else { Load { a0: 1.0 / h, trap: false, ..*ld } }
     }
 
     fn stamp(&mut self, b: &Branch, value: f64, der: &[f64], vc: &[f64], ld: &Load) {
@@ -1382,11 +1441,11 @@ impl Engine {
                     };
                     self.stamp(br, g * vsw, &partials, &[vsw, vctl], ld);
                 }
-                Elem::Behav { br, vs, prog, work, grad, xv, res } => {
+                Elem::Behav { br, vs, prog, work, grad, xv, res, rate } => {
                     for (k, c) in br.ctrl.iter().enumerate() {
                         xv[k] = v(c.cp) - v(c.cn);
                     }
-                    let mut val = prog.eval(xv, ld.time, self.temp, work, grad);
+                    let mut val = prog.eval_at(xv, ld.time, self.temp, self.hertz.unwrap_or(0.0), work, grad);
                     if let Some((factor, _)) = res {
                         val /= *factor;
                         grad.iter_mut().for_each(|g| *g /= *factor);
@@ -1405,7 +1464,15 @@ impl Engine {
                     }
                     match vs {
                         // a current or a charge from p to n
-                        None => self.stamp(br, val, grad, xv, ld),
+                        None => {
+                            match rate {
+                                Some((_, true)) if ld.trap => self.stamp(br, val, grad, xv, &self.backward(ld)),
+                                _ => self.stamp(br, val, grad, xv, ld),
+                            }
+                            if let Some((unit, _)) = rate {
+                                self.add(*unit, 1.0);
+                            }
+                        }
                         // a voltage: v(p) - v(n) = f, linearised about this iterate
                         Some((b, s, cs)) => {
                             self.carry(br.p, br.n, x[*b]);
@@ -1963,6 +2030,7 @@ impl Engine {
         std::mem::swap(&mut self.q2, &mut self.q1);
         self.q1.copy_from_slice(&self.q0);
         self.i1.copy_from_slice(&self.i0);
+        self.times = [self.time, self.times[0]];
         let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
         let time = self.time;
         for e in self.elems.iter_mut() {
@@ -2100,6 +2168,69 @@ impl Engine {
             *src = to.clone();
         }
         Ok(())
+    }
+
+    /// Give the resistor `name` the resistance `r` that its line would say.
+    pub fn set_resistance(&mut self, name: &str, r: f64) -> Result<()> {
+        let di = self.ckt.find_device(name).ok_or_else(|| anyhow::anyhow!("no resistor named {name:?}"))?;
+        if !(r != 0.0 && r.is_finite()) {
+            bail!("{name}: a resistor of {r} ohm");
+        }
+        let r = r * self.ckt.devices[di].passive.as_ref().and_then(|own| own.share).unwrap_or(1.0);
+        let Kind::Resistor { r: now, .. } = &mut self.ckt.devices[di].kind else { bail!("{name} is not a resistor with a value") };
+        let change = *now / r;
+        *now = r;
+        let pos = self.ckt.devices[..di].iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).count();
+        if let Elem::Res { g, gac, .. } = &mut self.elems[pos] {
+            // (the resistance of the small-signal analyses is another one when the line gives it)
+            if self.ckt.devices[di].passive.as_ref().is_none_or(|own| own.ac.is_none()) {
+                *gac *= change;
+            }
+            *g *= change;
+        }
+        Ok(())
+    }
+
+    /// The resistance of the resistor `name` in the circuit with the
+    /// conductances it has at its temperature, to put back with
+    /// [`Engine::put_resistance`] after a sweep.
+    pub(crate) fn resistance(&self, name: &str) -> Option<[f64; 3]> {
+        let di = self.ckt.find_device(name)?;
+        let Kind::Resistor { r, .. } = self.ckt.devices[di].kind else { return None };
+        let pos = self.ckt.devices[..di].iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).count();
+        let Elem::Res { g, gac, .. } = self.elems[pos] else { return None };
+        Some([r, g, gac])
+    }
+
+    pub(crate) fn put_resistance(&mut self, name: &str, to: [f64; 3]) {
+        let Some(di) = self.ckt.find_device(name) else { return };
+        let pos = self.ckt.devices[..di].iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).count();
+        if let (Kind::Resistor { r, .. }, Elem::Res { g, gac, .. }) = (&mut self.ckt.devices[di].kind, &mut self.elems[pos]) {
+            (*r, *g, *gac) = (to[0], to[1], to[2]);
+        }
+    }
+
+    /// The same circuit at another temperature, its switches as `last` left them.
+    pub(crate) fn at_temperature(&self, temp: f64, last: &Engine) -> Result<Engine> {
+        if temp.is_nan() || temp <= -273.15 {
+            bail!("the temperature {temp} C is not above absolute zero (-273.15 C)");
+        }
+        let mut ckt = match &self.reread {
+            Some(read) if self.ckt.uses_temper => read(temp)?,
+            None if self.ckt.uses_temper => bail!("values of this circuit are expressions of its temperature: for a sweep of the temperature the netlist is needed (run::simulate, or Engine::reread)"),
+            _ => self.ckt.clone(),
+        };
+        ckt.options.temp = temp;
+        for (d, before) in ckt.devices.iter_mut().zip(&last.circuit_as_it_stands().devices) {
+            if let (Kind::Switch { initially_on: on, .. } | Kind::CSwitch { initially_on: on, .. }, Kind::Switch { initially_on: held, .. } | Kind::CSwitch { initially_on: held, .. }) = (&mut d.kind, &before.kind) {
+                *on = *held;
+            }
+        }
+        let e = Engine::new(ckt)?;
+        if e.names != self.names {
+            bail!("at {temp} C the circuit has other nodes or elements than at {} C", self.temp);
+        }
+        Ok(e)
     }
 
     /// Whether the last point is one that a switch asked for, to meet its threshold there.
@@ -2518,8 +2649,13 @@ impl Engine {
                     let (g, dg) = switch_conductance(model, *width, v(br.ctrl[1].cp) - v(br.ctrl[1].cn), *on);
                     branch(solver, br, &[g, dg * vsw]);
                 }
-                Elem::Behav { br, vs, grad, .. } => match vs {
-                    None => branch(solver, br, grad),
+                Elem::Behav { br, vs, grad, rate, .. } => match vs {
+                    None => {
+                        branch(solver, br, grad);
+                        if let Some((unit, _)) = rate {
+                            add(solver, *unit, one);
+                        }
+                    }
                     Some((_, s, cs)) => {
                         add(solver, s[0], one);
                         add(solver, s[1], -one);
@@ -2606,7 +2742,7 @@ impl Engine {
                 Elem::Behav { br, prog, res: Some((factor, kt4)), .. } if *kt4 > 0.0 => {
                     let xv: Vec<f64> = br.ctrl.iter().map(|c| v(c.cp) - v(c.cn)).collect();
                     let (mut work, mut grad) = (vec![], vec![0.0; xv.len()]);
-                    let i = prog.eval(&xv, 0.0, self.temp, &mut work, &mut grad) / factor;
+                    let i = prog.eval_at(&xv, 0.0, self.temp, self.hertz.unwrap_or(0.0), &mut work, &mut grad) / factor;
                     let vd = v(br.p) - v(br.n);
                     let g = if vd.abs() > 1e-6 {
                         i / vd

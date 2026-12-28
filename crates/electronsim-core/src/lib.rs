@@ -13,7 +13,9 @@ pub mod characterize;
 pub mod dual;
 pub mod engine;
 pub mod expr;
+mod frequency;
 pub mod kept;
+pub mod measure;
 pub mod models;
 pub mod osdi;
 pub mod parse;
@@ -21,6 +23,7 @@ pub mod delayed;
 pub mod rational;
 pub mod run;
 pub mod sparse;
+pub mod step;
 pub mod touchstone;
 pub mod volume;
 

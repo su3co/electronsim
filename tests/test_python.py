@@ -1414,3 +1414,100 @@ def test_common_noise_draws_keep_a_quiet_generator_from_shifting_the_other_sourc
     assert np.allclose(inverse["v(b)"], -a["v(b)"], rtol=1e-12, atol=1e-18)
     a, b = [c.transient_noise(1e-10, 2e-8, **args) for c in (on, off)]
     assert not np.array_equal(a["v(b)"], b["v(b)"])
+
+
+def test_measurements_and_four_of_a_netlist(tmp_path):
+    net = """V1 in 0 pulse(0 1 0.1m 1n 1n 1.5m 4m)
+R1 in out 1k
+C1 out 0 100n
+V2 s 0 sin(0 2 1k)
+R2 s c 1k
+D1 c 0 dclip
+D2 0 c dclip
+.model dclip d (is=1e-14 n=1)
+.measure tran trise TRIG v(out) VAL=0.1 RISE=1 TARG v(out) VAL=0.9 RISE=1
+.meas tran vavg AVG v(out) FROM=0.1m TO=1.1m
+.MEASURE TRAN vclip MAX v(c) FROM=2m TO=3m
+.measure tran late WHEN v(out)=2
+.four 1k v(c)
+"""
+    tau = 1e-4
+    # started by a method, and by the netlist's own line
+    ckt = es.Circuit(net)
+    assert ckt.warnings == []
+    res = ckt.tran(1e-6, 3e-3, tmax=1e-6)
+    deck = es.Circuit(net + ".tran 1u 3m 0 1u\n").run()[0]
+    for r in (res, deck):
+        assert list(r.measures) == ["trise", "vavg", "vclip", "late"]
+        assert r.measures["trise"] == pytest.approx(tau * np.log(9), rel=2e-4, abs=0.0)
+        assert r.measures["vavg"] == pytest.approx(1 - 0.1 * (1 - np.exp(-10)), rel=1e-5, abs=0.0)
+        # ngspice 45.2 (`ngspice -b`): vclip = 6.626368e-01, .four of v(c)
+        assert r.measures["vclip"] == pytest.approx(0.6626368, rel=1e-5, abs=0.0)
+        assert np.isnan(r.measures["late"])
+        f = r.four["v(c)"]
+        assert np.allclose(f.magnitude[1::2], [0.814295, 0.21499, 0.0909853, 0.0374667, 0.0106146], rtol=0.0, atol=2e-5)
+        assert f.thd == pytest.approx(29.0652, abs=2e-3) and np.array_equal(f.frequency, 1e3 * np.arange(10))
+    assert len(ckt.warnings) == 1 and "late failed" in ckt.warnings[0] and ckt.warnings[0].startswith("line 12:")
+    # an analysis they are not for has none; the S-parameter object has its own
+    assert ckt.op().measures == {} and ckt.op().four == {}
+    pad = es.Circuit("R1 a m 16.6667\nR2 m 0 66.6667\nR3 m b 16.6667\n.meas sp loss max sdb(2,1)\n")
+    assert pad.sparameters(["a", "b"], "lin", 2, 1e6, 2e6).measures["loss"] == pytest.approx(-6.0206, abs=1e-3)
+
+
+def test_elements_and_sources_given_by_formulas():
+    # a capacitance of its own voltage has the charge 1n (v + v^3 / 6): what the source gives over a ramp from 0 to 1 V
+    ckt = es.Circuit("""V1 a 0 pulse(0 1 0 1u 1u 1u 10u)
+C1 a 0 c='1n*(1 + 0.5*v(a)*v(a))'
+V2 b 0 1
+L1 b c l='1m*(1 + 1k*i(l1))'
+R1 c 0 1k
+""")
+    t = ckt.tran(1e-8, 1e-6, tmax=1e-8)
+    charge = -np.sum(0.5 * (t["i(v1)"][1:] + t["i(v1)"][:-1]) * np.diff(t.time))
+    assert charge == pytest.approx(1e-9 * (1 + 1 / 6), rel=1e-3, abs=0.)
+    # at the operating point the inductance is 1m (1 + 1k 1m) = 2 mH
+    f = np.array([1e4, 1e5])
+    ac = es.Circuit("V1 b 0 1 ac 1\nL1 b c l='1m*(1 + 1k*i(l1))'\nR1 c 0 1k\nB1 d 0 V=1u*ddt(v(c))").ac("lin", 2, 1e4, 1e5)
+    vc = 1 / (1 + 2j * np.pi * f * 2e-3 / 1e3)
+    np.testing.assert_allclose(ac["v(c)"], vc, rtol=1e-9, atol=0.)
+    np.testing.assert_allclose(ac["v(d)"], 2j * np.pi * f * 1e-6 * vc, rtol=1e-9, atol=0.)
+    # the frequency in a formula: |v| of 1 A in 100 ohm + 1 ohm per hertz (at 1 kHz: 1100 V), 100 V at the operating point
+    ckt = es.Circuit("I1 0 b dc 1 ac 1\nR1 b 0 r='100+hertz'")
+    ac = ckt.ac("dec", 1, 1e3, 1e5)
+    np.testing.assert_allclose(ac["v(b)"], 100 + ac.frequency, rtol=1e-9, atol=0.)
+    assert ckt.op()["v(b)"] == pytest.approx(100, rel=1e-9, abs=0.)
+    with pytest.raises(Exception, match="idt.. is not supported in a formula"):
+        es.Circuit("V1 a 0 1\nB1 b 0 V=idt(v(a))").op()
+
+
+def test_steps_and_temperature_sweeps(tmp_path):
+    net = """.param r=1k
+V1 in 0 pulse(0 1 0 1n 1n 1 2)
+R1 in out {r}
+C1 out 0 100n
+I1 0 t 1m
+R2 t 0 1k tc1=0.01
+.tran 1u 2m 0 2u
+.measure tran t50 WHEN v(out)=0.5
+.step param r list 1k 2k
+.temp 27 127
+"""
+    ckt = es.Circuit(net)
+    all_ = ckt.run()
+    assert [r.step for r in all_] == [{"r": 1e3, "temp": 27.0}, {"r": 2e3, "temp": 27.0}, {"r": 1e3, "temp": 127.0}, {"r": 2e3, "temp": 127.0}]
+    for r in all_:
+        # the time constant times ln 2; 1 V at 27 C and 1 % more per kelvin
+        assert r.measures["t50"] == pytest.approx(r.step["r"] * 1e-7 * np.log(2), rel=1e-3, abs=0.0)
+        assert r["v(t)"][-1] == pytest.approx(1.0 + 0.01 * (r.step["temp"] - 27.0), rel=1e-9, abs=0.0)
+    # one analysis on its own: the values outside the steps
+    one = ckt.op()
+    assert one.step == {} and one["v(t)"] == pytest.approx(1.0, rel=1e-9, abs=0.0)
+    assert ckt.warnings == []
+    # a sweep of the temperature in one analysis, and of a resistor
+    sw = ckt.dc("temp", -40, 125, 5)
+    assert sw.sweep_name == "temp" and np.allclose(sw.sweep, np.arange(-40, 126, 5), rtol=0.0, atol=1e-12)
+    assert np.allclose(sw["v(t)"], 1.0 + 0.01 * (sw.sweep - 27.0), rtol=1e-9, atol=0.0)
+    sw = ckt.dc("R2", 1e3, 3e3, 1e3, source2=("temp", 27, 127, 100))
+    assert np.allclose(sw["v(t)"], [1.0, 2.0, 3.0, 2.0, 4.0, 6.0], rtol=1e-9, atol=0.0) and sw.meta["outer"]["name"] == "temp"
+    with pytest.raises(Exception, match="step r = 0"):
+        es.Circuit("V1 a 0 1\nR1 a 0 {r}\n.step param r 0 1 1\n.param r=5\n").run()

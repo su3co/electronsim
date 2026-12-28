@@ -3,11 +3,15 @@
 //! `cur = '...'`), and of polynomial (`POLY`) and tabulated sources.
 //!
 //! An expression of node voltages `v(a)`, `v(a, b)`, branch currents
-//! `i(vname)`, `time` and `temper` is compiled once into a short program of
-//! operations. Evaluating the program gives the value and, by one backward
-//! sweep over the same operations (reverse mode), its exact derivative with
-//! respect to every variable: what the Newton iteration and the small-signal
-//! analyses stamp.
+//! `i(vname)`, `time`, `temper` and `hertz` is compiled once into a short
+//! program of operations. Evaluating the program gives the value and, by one
+//! backward sweep over the same operations (reverse mode), its exact
+//! derivative with respect to every variable: what the Newton iteration and
+//! the small-signal analyses stamp.
+//!
+//! `ddt(x)` is one more variable of the program: the current of an element
+//! that solves `i = dx/dt` with the circuit
+//! ([`crate::circuit::BMode::Derivative`]), whose own program is `x`.
 //!
 //! Conventions, as in SPICE: `log` and `ln` are the natural logarithm,
 //! `log10` the decimal one; `sqrt`, `ln` and `log10` of a negative argument
@@ -112,6 +116,7 @@ enum Op {
     Var(u32),
     Time,
     Temp,
+    Hertz,
     Un(Un, u32),
     Bin(Bin, u32, u32),
     /// `c != 0 ? a : b`
@@ -122,6 +127,8 @@ enum Op {
     Table(u32, Vec<(f64, f64)>),
     /// Piecewise-linear function of `x`: its first and last segments go on outside its range.
     Pwl(u32, Vec<(f64, f64)>),
+    /// The integral of a function of one variable from zero to `x`.
+    Integral(u32, Box<Program>),
 }
 
 /// A compiled expression.
@@ -159,10 +166,20 @@ impl Program {
         self.ops.iter().any(|o| matches!(o, Op::Time))
     }
 
+    /// Whether the value depends on the frequency of a small-signal analysis.
+    pub fn uses_hertz(&self) -> bool {
+        self.ops.iter().any(|o| matches!(o, Op::Hertz))
+    }
+
     /// The value at the variable values `x` (one per entry of `vars`);
     /// `grad[k]` receives the derivative with respect to `x[k]`. `work` is
     /// scratch space kept by the caller between evaluations.
     pub fn eval(&self, x: &[f64], time: f64, temp: f64, work: &mut Vec<f64>, grad: &mut [f64]) -> f64 {
+        self.eval_at(x, time, temp, 0.0, work, grad)
+    }
+
+    /// [`Program::eval`] at the frequency `hertz` of a small-signal analysis.
+    pub fn eval_at(&self, x: &[f64], time: f64, temp: f64, hertz: f64, work: &mut Vec<f64>, grad: &mut [f64]) -> f64 {
         let n = self.ops.len();
         work.clear();
         work.resize(2 * n, 0.0);
@@ -173,6 +190,7 @@ impl Program {
                 Op::Var(k) => x[*k as usize],
                 Op::Time => time,
                 Op::Temp => temp,
+                Op::Hertz => hertz,
                 Op::Un(u, a) => un_value(*u, val[*a as usize]),
                 Op::Bin(b, l, r) => bin_value(*b, val[*l as usize], val[*r as usize]),
                 Op::Select(c, a, b) => {
@@ -188,6 +206,7 @@ impl Program {
                 }
                 Op::Table(a, pts) => table(pts, val[*a as usize]).0,
                 Op::Pwl(a, pts) => pwl(pts, val[*a as usize]).0,
+                Op::Integral(a, f) => integral(&|u| f.value(&[u], time, temp), val[*a as usize]),
             };
         }
         grad.iter_mut().for_each(|g| *g = 0.0);
@@ -198,7 +217,7 @@ impl Program {
                 continue;
             }
             match &self.ops[i] {
-                Op::Const(_) | Op::Time | Op::Temp => {}
+                Op::Const(_) | Op::Time | Op::Temp | Op::Hertz => {}
                 Op::Var(k) => grad[*k as usize] += a,
                 Op::Un(u, j) => adj[*j as usize] += a * un_slope(*u, val[*j as usize], val[i]),
                 Op::Bin(b, l, r) => {
@@ -225,6 +244,7 @@ impl Program {
                 }
                 Op::Table(v, pts) => adj[*v as usize] += a * table(pts, val[*v as usize]).1,
                 Op::Pwl(v, pts) => adj[*v as usize] += a * pwl(pts, val[*v as usize]).1,
+                Op::Integral(v, f) => adj[*v as usize] += a * f.value(&[val[*v as usize]], time, temp),
             }
         }
         val[n - 1]
@@ -236,6 +256,161 @@ impl Program {
         let mut grad = vec![0.0; self.vars.len()];
         self.eval(x, time, temp, &mut work, &mut grad)
     }
+
+    /// `k` times the integral of this function of one variable from zero to
+    /// the variable: the charge of a capacitance that is a function of its
+    /// own voltage, the flux of an inductance that is one of its own
+    /// current. It is a function of the variable, so that what a cycle puts
+    /// into the element comes out again.
+    pub(crate) fn integral(self, k: f64) -> Program {
+        let source = self.source.clone();
+        Program { vars: self.vars.clone(), ops: vec![Op::Var(0), Op::Integral(0, Box::new(self)), Op::Const(k), Op::Bin(Bin::Mul, 1, 2)], source }
+    }
+
+    /// The value times a variable.
+    pub(crate) fn times(mut self, var: BVar) -> Program {
+        self.vars.push(var);
+        self.ops.push(Op::Var(self.vars.len() as u32 - 1));
+        let n = self.ops.len() as u32;
+        self.ops.push(Op::Bin(Bin::Mul, n - 2, n - 1));
+        self
+    }
+
+    /// The same function with `k` times the variable wherever the variable stands.
+    pub(crate) fn scaled(mut self, var: &BVar, k: f64) -> Program {
+        let Some(at) = self.vars.iter().position(|v| v == var) else { return self };
+        if k == 1.0 {
+            return self;
+        }
+        // (the product comes first, the other operations after it)
+        let place: Vec<u32> = (0..self.ops.len() as u32).map(|i| i + 3).collect();
+        let mut ops = vec![Op::Var(at as u32), Op::Const(k), Op::Bin(Bin::Mul, 0, 1)];
+        for mut op in self.ops {
+            op.renumber(&place);
+            ops.push(if matches!(op, Op::Var(i) if i as usize == at) { Op::Bin(Bin::Mul, 0, 1) } else { op });
+        }
+        self.ops = ops;
+        self
+    }
+
+    /// The same function with `v(a) - v(b)` read as the one voltage `v(a, b)`.
+    pub(crate) fn differences(mut self) -> Program {
+        for i in 0..self.ops.len() {
+            let Op::Bin(Bin::Sub, p, n) = self.ops[i] else { continue };
+            let of = |j: u32| if let Op::Var(k) = self.ops[j as usize] { Some(&self.vars[k as usize]) } else { None };
+            if let (Some(BVar::V(a, 0)), Some(BVar::V(b, 0))) = (of(p), of(n)) {
+                self.vars.push(BVar::V(*a, *b));
+                self.ops[i] = Op::Var(self.vars.len() as u32 - 1);
+            }
+        }
+        self.part(self.ops.len() as u32 - 1)
+    }
+
+    /// Whether it is a function of the variable `var` alone, without a pole
+    /// where the variable is zero (its integral starts there).
+    pub(crate) fn only_of(&self, var: &BVar) -> bool {
+        let at = |x: f64| self.value(&[x], 0.0, 27.0).abs();
+        // (a division by zero gives a large number, not an infinite one)
+        matches!(self.vars.as_slice(), [v] if v == var) && !self.uses_time() && !self.uses_hertz() && at(0.0).is_finite() && at(0.0) <= 1e3 * at(1e-9).max(at(-1e-9))
+    }
+
+    /// `k` times the variable.
+    pub(crate) fn proportional(var: BVar, k: f64, source: &str) -> Program {
+        Program { ops: vec![Op::Var(0), Op::Const(k), Op::Bin(Bin::Mul, 0, 1)], vars: vec![var], source: source.into() }
+    }
+
+    /// The program of the operation `root` alone, with the variables it uses.
+    fn part(&self, root: u32) -> Program {
+        let mut used = vec![false; self.ops.len()];
+        used[root as usize] = true;
+        // (an operation stands after those it uses: one pass from the end finds them all)
+        for i in (0..=root as usize).rev() {
+            if used[i] {
+                self.ops[i].uses().for_each(|j| used[j as usize] = true);
+            }
+        }
+        let mut place = vec![0u32; self.ops.len()];
+        let (mut ops, mut vars): (Vec<Op>, Vec<BVar>) = (vec![], vec![]);
+        for i in (0..=root as usize).filter(|i| used[*i]) {
+            place[i] = ops.len() as u32;
+            let mut op = self.ops[i].clone();
+            if let Op::Var(k) = &mut op {
+                let var = &self.vars[*k as usize];
+                *k = vars.iter().position(|v| v == var).unwrap_or_else(|| {
+                    vars.push(var.clone());
+                    vars.len() - 1
+                }) as u32;
+            } else {
+                op.renumber(&place);
+            }
+            ops.push(op);
+        }
+        Program { ops, vars, source: self.source.clone() }
+    }
+}
+
+impl Op {
+    /// The operations whose values it uses.
+    fn uses(&self) -> impl Iterator<Item = u32> {
+        let (a, b, c) = match self {
+            Op::Const(_) | Op::Var(_) | Op::Time | Op::Temp | Op::Hertz => (None, None, None),
+            Op::Un(_, a) | Op::Table(a, _) | Op::Pwl(a, _) | Op::Integral(a, _) => (Some(*a), None, None),
+            Op::Bin(_, a, b) => (Some(*a), Some(*b), None),
+            Op::Select(a, b, c) | Op::Limit(a, b, c) => (Some(*a), Some(*b), Some(*c)),
+        };
+        a.into_iter().chain(b).chain(c)
+    }
+
+    /// The same operation on the values at their new places.
+    fn renumber(&mut self, place: &[u32]) {
+        let to = |j: &mut u32| *j = place[*j as usize];
+        match self {
+            Op::Const(_) | Op::Var(_) | Op::Time | Op::Temp | Op::Hertz => {}
+            Op::Un(_, a) | Op::Table(a, _) | Op::Pwl(a, _) | Op::Integral(a, _) => to(a),
+            Op::Bin(_, a, b) => [a, b].into_iter().for_each(to),
+            Op::Select(a, b, c) | Op::Limit(a, b, c) => [a, b, c].into_iter().for_each(to),
+        }
+    }
+}
+
+/// The integral of `f` from zero to `x`: the seven-point Kronrod extension
+/// of the four-point Lobatto rule on intervals that are halved until the two
+/// rules differ by a part in 1e10 of the whole (Gander and Gautschi, BIT 40
+/// (2000) 84). Both have the ends of the interval among their points, so a
+/// jump of `f` is seen wherever it lies, and the halving closes in on it: the
+/// integral stays a continuous function of `x`.
+fn integral(f: &dyn Fn(f64) -> f64, x: f64) -> f64 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    let (outer, inner) = ((2.0f64 / 3.0).sqrt(), 0.2f64.sqrt());
+    // the integral over an interval with the values at its ends, and how far the two rules differ
+    let rule = |a: f64, fa: f64, b: f64, fb: f64| {
+        let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+        let pair = |at: f64| f(mid - at * half) + f(mid + at * half);
+        let (ends, near) = (fa + fb, pair(inner));
+        let kronrod = 11.0 / 210.0 * ends + 72.0 / 245.0 * pair(outer) + 125.0 / 294.0 * near + 16.0 / 35.0 * f(mid);
+        (kronrod * half, ((kronrod - (ends + 5.0 * near) / 6.0) * half).abs())
+    };
+    let (f0, fx) = (f(0.0), f(x));
+    let (whole, error) = rule(0.0, f0, x, fx);
+    if !whole.is_finite() || error <= 1e-10 * whole.abs() {
+        return whole;
+    }
+    let (mut sum, mut scale) = (0.0f64, whole.abs());
+    let mut left = vec![(0.0, f0, x, fx, 0)];
+    while let Some((a, fa, b, fb, depth)) = left.pop() {
+        let (part, error) = rule(a, fa, b, fb);
+        if error <= 1e-10 * scale || depth == 50 || !part.is_finite() {
+            sum += part;
+            scale = scale.max(sum.abs());
+        } else {
+            let mid = 0.5 * (a + b);
+            let fm = f(mid);
+            left.extend([(mid, fm, b, fb, depth + 1), (a, fa, mid, fm, depth + 1)]);
+        }
+    }
+    sum
 }
 
 fn un_value(u: Un, x: f64) -> f64 {
@@ -517,6 +692,8 @@ fn take_refs(src: &str) -> Result<(String, Vec<VarText>)> {
 struct Compiler<'a> {
     ops: Vec<Op>,
     vars: Vec<BVar>,
+    /// What the formula differentiates with `ddt()`, when the caller takes that.
+    derivatives: Option<Vec<u32>>,
     scope: &'a Scope,
     funcs: &'a Funcs,
     resolve: &'a mut dyn FnMut(&VarText) -> Result<BVar>,
@@ -773,10 +950,7 @@ impl Compiler<'_> {
                 Ok(match name.as_str() {
                     "time" => self.push(Op::Time),
                     "temper" | "temp" => self.push(Op::Temp),
-                    "hertz" => {
-                        self.scope.notes.add("hertz", || "hertz is read as 0 in a formula: the frequency of an AC analysis is not given to formulas, which have their value of the operating point at every frequency".into());
-                        self.push(Op::Const(0.0))
-                    }
+                    "hertz" => self.push(Op::Hertz),
                     "pi" => self.push(Op::Const(std::f64::consts::PI)),
                     "e" => self.push(Op::Const(std::f64::consts::E)),
                     "boltz" => self.push(Op::Const(1.380649e-23)),
@@ -896,7 +1070,21 @@ impl Compiler<'_> {
                 // (`pwl` of ngspice is not limited outside its points; `table` is)
                 Ok(self.push(if name == "pwl" { Op::Pwl(a[0], pts) } else { Op::Table(a[0], pts) }))
             }
-            "ddt" | "idt" | "sdt" => bail!("{name}() is not supported in a formula: a charge is written `Q = ...` on a B source and integrated by the simulator ({src:?})"),
+            "ddt" if self.derivatives.is_some() => {
+                need(1)?;
+                if let Op::Const(_) = self.ops[a[0] as usize] {
+                    return Ok(self.push(Op::Const(0.0)));
+                }
+                let all = self.derivatives.as_mut().expect("asked above");
+                let k = all.iter().position(|op| *op == a[0]).unwrap_or_else(|| {
+                    all.push(a[0]);
+                    all.len() - 1
+                });
+                self.vars.push(derivative_name(k));
+                Ok(self.push(Op::Var(self.vars.len() as u32 - 1)))
+            }
+            "ddt" => bail!("ddt() has no value here: it is the derivative in time of the formula of a source or an element ({src:?})"),
+            "idt" | "sdt" => bail!("{name}() is not supported in a formula: the integral over time is the voltage of a capacitor of 1 F fed by a source with I = ... ({src:?})"),
             _ => bail!("unknown function {name}() in expression {src:?}"),
         }
     }
@@ -907,16 +1095,40 @@ impl Compiler<'_> {
 /// reference into a variable (it knows the node names of the place the
 /// expression is written in).
 pub fn compile(src: &str, scope: &Scope, funcs: &Funcs, resolve: &mut dyn FnMut(&VarText) -> Result<BVar>) -> Result<Program> {
+    let c = Compiler { ops: vec![], vars: vec![], derivatives: None, scope, funcs, resolve };
+    program(src, c).map(|(p, _)| p)
+}
+
+/// [`compile`] for a formula that may take derivatives in time, `ddt(x)`:
+/// each is a variable of the program, [`derivative_name`], and what it
+/// differentiates is a program of the second list (whose own variables may
+/// be derivatives that stand before it there).
+pub(crate) fn compile_with_derivatives(src: &str, scope: &Scope, funcs: &Funcs, resolve: &mut dyn FnMut(&VarText) -> Result<BVar>) -> Result<(Program, Vec<Program>)> {
+    let c = Compiler { ops: vec![], vars: vec![], derivatives: Some(vec![]), scope, funcs, resolve };
+    program(src, c)
+}
+
+/// The variable that stands for the derivative `k` of a formula.
+pub(crate) fn derivative_name(k: usize) -> BVar {
+    BVar::I(format!("#ddt{k}"))
+}
+
+fn program(src: &str, mut c: Compiler) -> Result<(Program, Vec<Program>)> {
     let text = src.trim();
     let text = text.strip_prefix('{').and_then(|s| s.strip_suffix('}')).or_else(|| text.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))).unwrap_or(text);
-    let mut c = Compiler { ops: vec![], vars: vec![], scope, funcs, resolve };
     let root = c.text(text, HashMap::new(), 0)?;
     // the value of a program is its last operation
     if root as usize != c.ops.len() - 1 {
         let zero = c.push(Op::Const(0.0));
         c.ops.push(Op::Bin(Bin::Add, root, zero));
     }
-    Ok(Program { ops: c.ops, vars: c.vars, source: text.to_string() })
+    let whole = Program { ops: c.ops, vars: c.vars, source: text.to_string() };
+    let derivatives = c.derivatives.unwrap_or_default();
+    if derivatives.is_empty() {
+        return Ok((whole, vec![]));
+    }
+    // (what is only differentiated is not part of the formula itself)
+    Ok((whole.part(whole.ops.len() as u32 - 1), derivatives.iter().map(|op| whole.part(*op)).collect()))
 }
 
 /// The polynomial of a `POLY(n)` source in SPICE's coefficient order: the
@@ -1078,6 +1290,316 @@ mod tests {
         let e = compile("2*out", &scope, &funcs, &mut names).unwrap_err().to_string();
         assert!(e.contains("v(out)"), "{e}");
         let e = compile("ddt(v(a))", &scope, &funcs, &mut names).unwrap_err().to_string();
-        assert!(e.contains("Q ="), "{e}");
+        assert!(e.contains("derivative in time"), "{e}");
+        for name in ["idt", "sdt"] {
+            let e = compile(&format!("{name}(v(a))"), &scope, &funcs, &mut names).unwrap_err().to_string();
+            assert!(e.contains("the voltage of a capacitor of 1 F"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_integral_of_a_function_of_one_variable() {
+        let at = |src: &str, x: f64| {
+            let p = prog(src).integral(2.0);
+            let (mut work, mut g) = (vec![], vec![0.0]);
+            let q = p.eval(&[x], 0.0, 27.0, &mut work, &mut g);
+            assert!((g[0] - 2.0 * prog(src).value(&[x], 0.0, 27.0)).abs() <= 1e-15 * g[0].abs(), "{src}: the slope is the function");
+            q / 2.0
+        };
+        let close = |src: &str, x: f64, want: f64| assert!((at(src, x) - want).abs() <= 1e-10 * want.abs(), "{src} from 0 to {x}: {} instead of {want}", at(src, x));
+        for x in [-3.0, -1e-9, 1e-6, 0.4, 0.9999, 17.0] {
+            close("1 + 0.5*v(a)*v(a)", x, x + x.powi(3) / 6.0);
+            close("1 + tanh(v(a))", x, x + (2.0 * (0.5 * x).sinh().powi(2)).ln_1p());
+            close("1 + abs(v(a) - 0.3)", x, if x < 0.3 { 1.3 * x - 0.5 * x * x } else { 0.7 * x + 0.5 * x * x + 0.09 });
+            // a step of the function: exact on both sides of it
+            close("v(a) > 0.25 ? 3 : 1", x, x + 2.0 * (x - 0.25f64).max(0.0));
+        }
+        assert_eq!(at("1 + v(a)", 0.0), 0.0);
+        // the depletion capacitance of a junction, up to its pole
+        for x in [-20.0f64, 0.5, 0.999999] {
+            close("1/sqrt(1 - v(a))", x, 2.0 * (1.0 - (1.0 - x).sqrt()));
+        }
+    }
+
+    #[test]
+    fn programs_are_rewritten() {
+        let ab = BVar::V(1, 2);
+        // the difference of two voltages is one voltage
+        let p = prog("1 + sq(v(a) - v(b))").differences();
+        assert!(p.only_of(&ab), "{:?}", p.vars);
+        assert_eq!(p.value(&[3.0], 0.0, 27.0), 10.0);
+        // (not where the voltages have another use beside it, and not without a value at zero, or with the time)
+        assert!(!prog("v(a)*sq(v(a) - v(b))").differences().only_of(&ab), "v(a)");
+        assert!(!prog("1/v(a,b)").only_of(&ab) && !prog("time*v(a,b)").only_of(&ab) && !prog("v(b)").only_of(&ab));
+        // half of a variable wherever it stands, and a factor behind
+        let i = BVar::I("l1".into());
+        let p = prog("k + i(l1)*i(l1) + v(a)").scaled(&i, 0.5).times(BVar::I("x".into()));
+        let k = |v: &BVar| p.vars.iter().position(|w| w == v).unwrap();
+        let mut x = [0.0; 3];
+        (x[k(&i)], x[k(&BVar::V(1, 0))], x[k(&BVar::I("x".into()))]) = (6.0, 1.0, 10.0);
+        assert_eq!(p.value(&x, 0.0, 27.0), (2.5 + 9.0 + 1.0) * 10.0);
+    }
+
+    /// The tables of a netlist, and the value of a signal of one of them.
+    fn run(netlist: &str) -> Vec<crate::run::Table> {
+        let (tables, warnings) = crate::run::simulate(netlist, &[], &Default::default()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        tables
+    }
+
+    /// The signal at `t`, on the straight line between two points.
+    fn at(table: &crate::run::Table, name: &str, t: f64) -> f64 {
+        let y = &table.data[table.names.iter().position(|n| n == name).unwrap_or_else(|| panic!("{name} in {:?}", table.names))];
+        let k = table.sweep.partition_point(|x| *x < t).clamp(1, table.sweep.len() - 1);
+        let (a, b) = (table.sweep[k - 1], table.sweep[k]);
+        y[k - 1] + (y[k] - y[k - 1]) * (t - a) / (b - a)
+    }
+
+    fn phasor(table: &crate::run::Table, name: &str) -> (f64, f64) {
+        let k = table.names.iter().position(|n| n == name).unwrap();
+        (table.data[k][0], table.imag.as_ref().unwrap()[k][0])
+    }
+
+    fn near(got: f64, want: f64, rel: f64) {
+        assert!((got - want).abs() <= rel * want.abs(), "{got} instead of {want}");
+    }
+
+    #[test]
+    fn capacitances_written_as_formulas() {
+        // ngspice 45.2 -b, `.options reltol=1e-5`, `meas tran ... find v(a) at=130u`: 1.488399, 0.6837498, 1.202764;
+        // `ac lin 1 10k 10k`: (0.66682282643, -0.4713492809), (0.33348952969, -0.4714597154), (0.71695680, -0.45047724)
+        let net = "t
+Vin in 0 dc 0.5 ac 1 sin(0.5 1.5 10k)
+R1 in a 10k
+C1 a 0 c='1n*(1+0.5*v(a)*v(a))'
+R2 in b 10k
+C2 b 0 c='1n*(1+0.5*v(in)*v(in))' m=2
+R3 in c 10k
+C3 c 0 c='1n*(1+time*1e4)'
+* the same as the first: the other way round, by the difference of the two voltages, and without c =
+R4 in d 10k
+C4 0 d '1n*(1+0.5*v(d)*v(d))'
+R5 in e 10k
+V5 f 0 3
+C5 e f c = {1n*(1+0.5*(v(e) - v(f) + 3)^2)}
+.options reltol=1e-5
+.tran 0.1u 200u 0 0.1u
+.ac lin 1 10k 10k
+.end
+";
+        let tables = run(net);
+        for (name, want) in [("v(a)", 1.488399), ("v(b)", 0.6837498), ("v(c)", 1.202764), ("v(d)", 1.488399), ("v(e)", 1.488399)] {
+            near(at(&tables[0], name, 130e-6), want, 5e-6);
+        }
+        for (name, re, im) in [("v(a)", 0.66682282643, -0.4713492809), ("v(b)", 0.33348952969, -0.4714597154), ("v(c)", 0.71695680, -0.45047724), ("v(d)", 0.66682282643, -0.4713492809), ("v(e)", 0.66682282643, -0.4713492809)] {
+            let (x, y) = phasor(&tables[1], name);
+            near(x, re, 1e-7);
+            near(y, im, 1e-7);
+        }
+        // A capacitance that is a function of its own voltage has a charge. In the periodic state no charge is left
+        // over a period, so no direct current flows through the resistor: the mean of v(a) is that of the source,
+        // 0.5 V. (The current C(v) dv/dt that SPICE integrates leaves some: 0.5002445 V in ngspice from 100u to 200u.)
+        let t = &run(&net.replace(".tran 0.1u 200u", ".tran 0.1u 300u"))[0];
+        let y = &t.data[t.names.iter().position(|n| n == "v(a)").unwrap()];
+        let from = t.sweep.iter().position(|x| *x >= 200e-6).unwrap();
+        let first = 0.5 * (y[from] + at(t, "v(a)", 200e-6)) * (t.sweep[from] - 200e-6);
+        let mean = (first + (from + 1..t.sweep.len()).map(|k| 0.5 * (y[k] + y[k - 1]) * (t.sweep[k] - t.sweep[k - 1])).sum::<f64>()) / 100e-6;
+        near(mean, 0.5, 2e-6);
+    }
+
+    #[test]
+    fn inductances_written_as_formulas() {
+        // ngspice 45.2 -b, as above: v(a) = 0.4381801, i(vs) = 1.488399e-3, v(b) = 0.2934775; `ac lin 1 10k 10k`:
+        // (0.33317717, 0.47134929), (0.11104172, 0.31418379)
+        let net = "t
+Vin in 0 dc 0.5 ac 1 sin(0.5 1.5 10k)
+R1 in a 1k
+Vs a a1 0
+L1 a1 0 L='10m*(1+0.5*i(Vs)*i(Vs)*1e6)'
+R2 in b 1k
+L2 b 0 L='10m*(1+0.5*v(in)*v(in))' m=2
+* the first by the inductor's own current
+R3 in c 1k
+L3 c 0 '10m*(1+0.5*i(L3)*i(L3)*1e6)'
+.options reltol=1e-5
+.tran 0.1u 200u 0 0.1u
+.ac lin 1 10k 10k
+.end
+";
+        let tables = run(net);
+        for (name, want) in [("v(a)", 0.4381801), ("i(vs)", 1.488399e-3), ("v(b)", 0.2934775), ("v(c)", 0.4381801), ("i(l3)", 1.488399e-3)] {
+            near(at(&tables[0], name, 130e-6), want, 1e-5);
+        }
+        for (name, re, im) in [("v(a)", 0.33317717, 0.47134929), ("v(b)", 0.11104172, 0.31418379), ("v(c)", 0.33317717, 0.47134929)] {
+            let (x, y) = phasor(&tables[1], name);
+            near(x, re, 5e-8);
+            near(y, im, 5e-8);
+        }
+    }
+
+    #[test]
+    fn formula_elements_take_the_words_of_plain_ones() {
+        // with a value that happens to be a formula, the element is the plain one: m, scale, the temperature
+        // coefficients, dtemp and temp, the multiplier of a block, and values that depend on the circuit in name only
+        let net = |c: &str, l: &str, cf: &str, lf: &str| format!("t
+Vin in 0 dc 1 ac 1 pulse(0 1 1u 10n 10n 20u 50u)
+X1 in cell m=3
+R1 in b 1k
+R2 in d 1k
+C1 b 0 {c} m=2 scale=1.5 tc1=1m tc2=2u dtemp=20
+C2 b in {c} temp=100 tc1=1m
+L1 d 0 {l} m=2 scale=1.5 tc1=1m tc2=2u dtemp=20
+.subckt cell in
+R1 in x 3k
+C1 x y {cf}
+R2 in y 3k
+L1 y 0 {lf}
+.ends
+.temp 77
+.options reltol=1e-6
+.tran 0.1u 40u 0 50n
+.ac lin 1 50k 50k
+.end
+");
+        let plain = run(&net("1n", "1m", "1n", "1m"));
+        let formula = run(&net("c='1n*(1+0*v(b))'", "l='1m*(1+0*v(in))'", "'1n*(1 + 0*v(in))'", "'1m*(1+0*i(l1)*v(x))'"));
+        for t in [2e-6, 5e-6, 21.5e-6, 30e-6] {
+            for name in ["v(b)", "v(d)", "i(l1)", "i(vin)", "v(x1.x)", "v(x1.y)", "i(x1.l1)"] {
+                assert!((at(&plain[0], name, t) - at(&formula[0], name, t)).abs() < 2e-6, "{name} at {t}: {} and {}", at(&plain[0], name, t), at(&formula[0], name, t));
+            }
+        }
+        for name in ["v(b)", "v(d)", "i(l1)", "v(x1.x)", "v(x1.y)", "i(x1.l1)"] {
+            let (p, f) = (phasor(&plain[1], name), phasor(&formula[1], name));
+            assert!((p.0 - f.0).abs().max((p.1 - f.1).abs()) < 1e-12, "{name}: {p:?} and {f:?}");
+        }
+        // three inductors in parallel, of an inductance that depends on the current of each: a third of the current
+        // in each of them, by m on the line, by m of the block, and by one inductor behind three times the resistance
+        let net = "t
+Vin in 0 sin(0 3 10k)
+R1 in a 1k
+L1 a 0 L='10m*(1+4e6*i(L1)^2)' m=3
+R2 in b 1k
+X2 b cell m=3
+R3 in c 3k
+X3 c cell
+* the same with the voltage of the source beside the current
+R4 in d 1k
+L4 d 0 L='10m*(1+4e6*i(L4)^2 + 0*v(in))' m=3
+.subckt cell x
+L1 x 0 L='10m*(1+4e6*i(L1)^2)'
+.ends
+.options reltol=1e-6
+.tran 0.1u 130u 0 0.1u
+.end
+";
+        let t = &run(net)[0];
+        for (x, y) in [("v(b)", "v(a)"), ("v(c)", "v(a)"), ("v(d)", "v(a)"), ("i(x2.l1)", "i(l1)")] {
+            assert!((at(t, x, 127e-6) - at(t, y, 127e-6)).abs() <= 1e-5 * at(t, y, 127e-6).abs(), "{x} {} and {y} {}", at(t, x, 127e-6), at(t, y, 127e-6));
+        }
+        near(at(t, "i(x3.l1)", 127e-6), at(t, "i(l1)", 127e-6) / 3.0, 1e-5);
+    }
+
+    #[test]
+    fn derivatives_in_time_in_formulas() {
+        // B1: the slope of 1.5 sin(2 pi 10k t); B2: its second derivative; B3 is a capacitor of 1 nF, C4 one with half
+        // of its current from a formula; B5: the derivative of a function of the time
+        let w = 2.0 * std::f64::consts::PI * 1e4;
+        let net = |b3: &str, b4: &str| format!("t
+Vin in 0 dc 0.5 ac 1 sin(0.5 1.5 10k)
+B1 a 0 V=ddt(v(in))*1e-5
+B2 b 0 V='ddt(ddt(v(in)))*1e-10 + 2*ddt(v(in))*1e-5'
+R3 in c 10k
+{b3}
+R4 in d 10k
+C4 d 0 0.5n
+{b4}
+B5 e 0 V=1e-5*ddt(sin(6.283185307179586*1e4*time))
+R5 e 0 1k
+.options reltol=1e-6
+.tran 0.1u 200u 0 0.1u
+.ac lin 1 10k 10k
+.end
+");
+        let tables = run(&net("B3 c 0 I=1n*ddt(v(c))", "G4 d 0 value={ddt(0.5n*v(d))}"));
+        let plain = run(&net("C3 c 0 1n", "C5 d 0 0.5n"));
+        for t in [30e-6, 81e-6, 130e-6] {
+            let phase = w * t;
+            assert!((at(&tables[0], "v(a)", t) - 1.5 * w * 1e-5 * phase.cos()).abs() < 1e-4);
+            assert!((at(&tables[0], "v(b)", t) - (3.0 * w * 1e-5 * phase.cos() - 1.5 * w * w * 1e-10 * phase.sin())).abs() < 1e-3);
+            assert!((at(&tables[0], "v(e)", t) - w * 1e-5 * phase.cos()).abs() < 1e-4);
+            for name in ["v(c)", "v(d)"] {
+                assert!((at(&tables[0], name, t) - at(&plain[0], name, t)).abs() < 5e-5, "{name} at {t}");
+            }
+        }
+        // before the first step the derivative is zero, and in a small-signal analysis it is j omega
+        assert_eq!(tables[0].data[tables[0].names.iter().position(|n| n == "v(a)").unwrap()][0], 0.0);
+        let (re, im) = phasor(&tables[1], "v(a)");
+        assert!(re.abs() < 1e-15);
+        near(im, w * 1e-5, 1e-12);
+        let (re, im) = phasor(&tables[1], "v(b)");
+        near(re, -w * w * 1e-10, 1e-12);
+        near(im, 2.0 * w * 1e-5, 1e-12);
+        for name in ["v(c)", "v(d)"] {
+            let (p, f) = (phasor(&plain[1], name), phasor(&tables[1], name));
+            assert!((p.0 - f.0).abs().max((p.1 - f.1).abs()) < 1e-12, "{name}: {p:?} and {f:?}");
+        }
+        assert_eq!(phasor(&tables[1], "v(e)"), (0.0, 0.0));
+        // a derivative inside a block that stands twice in parallel
+        let net = |x: &str| format!("t\nVin in 0 sin(0 1 10k)\nR1 in a 10k\n{x}\n.subckt cell x\nB1 x 0 I='1n*(1+v(x)^2)*ddt(v(x))'\n.ends\n.options reltol=1e-6\n.tran 0.1u 130u 0 0.1u\n.end\n");
+        let (one, two) = (run(&net("X1 a cell m=2")), run(&net("X1 a cell\nX2 a cell")));
+        assert!((at(&one[0], "v(a)", 117e-6) - at(&two[0], "v(a)", 117e-6)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn formulas_with_derivatives_in_the_periodic_analyses() {
+        // the periodic state of three elements given by formulas, from the shooting method, from harmonic balance and
+        // from a transient of ten periods; the derivative of the source is 1.5 w cos(w t) * 1e-5
+        let net = |an: &str| format!("t
+Vin in 0 dc 0.5 sin(0.5 1.5 10k)
+R1 in a 10k
+C1 a 0 c='1n*(1+0.5*v(a)*v(a))'
+R2 in b 10k
+C2 b 0 c='1n*(1+0.5*v(in)*v(in))' m=2
+B3 c 0 V=ddt(v(in))*1e-5
+RL in l 1k
+L1 l 0 L='10m*(1+0.5*i(L1)*i(L1)*1e6)'
+.options reltol=1e-6
+{an}
+.end
+");
+        let tran = &run(&net(".tran 0.1u 1m 0 0.1u"))[0];
+        let pss = &run(&net(".pss 100u steps=1000 tstab=200u"))[0];
+        let hb = &run(&net(".hb 10k 15 tstab=200u"))[0];
+        let e = format!("{:#}", crate::run::simulate(&net(".pss 100u method=trap"), &[], &Default::default()).unwrap_err());
+        assert!(e.contains("ddt() in the formula of b3"), "{e}");
+        for name in ["v(a)", "v(b)", "v(c)", "v(l)"] {
+            let want = at(tran, name, 930e-6);
+            assert!((at(pss, name, pss.sweep[0] + 30e-6) - want).abs() < 1e-4, "{name}: {} by shooting, {want} by the transient", at(pss, name, pss.sweep[0] + 30e-6));
+            let k = hb.names.iter().position(|n| n == name).unwrap();
+            let sum: f64 = hb.sweep.iter().enumerate().map(|(q, f)| {
+                let (s, c) = (2.0 * std::f64::consts::PI * f * 30e-6).sin_cos();
+                hb.data[k][q] * c - hb.imag.as_ref().unwrap()[k][q] * s
+            }).sum();
+            assert!((sum - want).abs() < 1e-4, "{name}: {sum} by harmonic balance, {want} by the transient");
+        }
+        let w = 2.0 * std::f64::consts::PI * 1e4;
+        assert!((at(tran, "v(c)", 930e-6) - 1.5 * w * 1e-5 * (w * 30e-6).cos()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn what_a_formula_element_cannot_do_is_said() {
+        let warnings = |net: &str| crate::parse::parse(net).unwrap().warnings;
+        let w = warnings("t\nV1 in 0 1\nR1 in a 1k\nC1 a 0 c='1n*(1+v(a))' ic=1\n.end\n");
+        assert!(w.len() == 1 && w[0].contains("ic = is not used"), "{w:?}");
+        let error = |net: &str| format!("{:#}", crate::parse::parse(net).unwrap_err());
+        let e = error("t\nV1 a 0 1\nL1 a 0 l='1m*(1+i(l1))'\nL2 b 0 1m\nK1 l1 l2 0.5\nR1 b 0 1\n.end\n");
+        assert!(e.contains("the inductance of l1 is a formula"), "{e}");
+        // the current of an element inside a block that stands twice is that of both
+        let e = error("t\nV1 in 0 1\nX1 in b m=2\n.subckt b x\nVs x y 0\nC1 y 0 c='1n*(1+i(vs))'\n.ends\n.end\n");
+        assert!(e.contains("i(x1.vs)") && e.contains("2 times in parallel"), "{e}");
+        let e = error("t\nV1 in 0 1\nX1 in b m=2\n.subckt b x\nVs x y 0\nB1 y 0 I=1n*ddt(i(vs))\n.ends\n.end\n");
+        assert!(e.contains("i(x1.vs)") && e.contains("2 times in parallel"), "{e}");
+        let e = error("t\nV1 in 0 1\n.param x='ddt(1)'\nR1 in 0 x\n.end\n");
+        assert!(e.contains("ddt"), "{e}");
     }
 }

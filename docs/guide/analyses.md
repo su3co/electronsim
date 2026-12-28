@@ -67,11 +67,16 @@ mesh, say, reshaped to a map), after any analysis.
 ## DC sweep
 
 `.dc source start stop step [source2 start stop step]`,
-`ckt.dc(source, start, stop, step, source2=(...))`. Each point starts from the
-solution of the previous one (`itl2` iterations). A point that does not
+`ckt.dc(source, start, stop, step, source2=(...))`. What is swept is an
+independent source, a resistor (its name; the value is the one on its line,
+before `m=` and `scale=`), or the temperature of the circuit, `temp`, in
+degrees C, as in ngspice: `ckt.dc("temp", -40, 125, 5)`. With the temperature
+the devices change and so do the values that are expressions of `temper`.
+Other quantities are stepped with
+[`.step`](netlists.md#steps). Each point starts from the solution of the previous one (`itl2` iterations). A point that does not
 converge from there gets the whole search of an operating point; when that
 fails too the sweep stops, and the message gives the value it stopped at and
-the number of points before it. The swept sources have their own values
+the number of points before it. What was swept has its own value
 again afterwards: an analysis that follows a `.dc` in the same netlist sees
 the circuit as it is written.
 
