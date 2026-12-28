@@ -3863,6 +3863,19 @@ D1 p2 0 dm
         assert!(r.time.len() < 2000, "{} time points", r.time.len());
         assert!((at(&r, kb, 49e-6) - 0.5).abs() < 1e-3, "{}", at(&r, kb, 49e-6));
         assert!(r.x.iter().all(|x| x[kb] > -0.01 && x[kb] < 0.51));
+
+        // an edge that begins with the transient: the far end of a matched line has half of the source a
+        // delay later, and a time point where each of the two corners arrives
+        let mut e = engine("edge at the start\nV1 in 0 pwl(0 0 10p 1)\nRs in a 50\nT1 a 0 b 0 z0=50 td=100p\nRl b 0 50\n");
+        let r = e.tran(10e-12, 0.3e-9, 0.0, None, false).unwrap();
+        let kb = e.unknown("v(b)").unwrap();
+        for corner in [100e-12, 110e-12] {
+            assert!(r.time.iter().any(|t| (t - corner).abs() < 1e-18), "no time point at {corner:e}");
+        }
+        for (t, x) in r.time.iter().zip(&r.x) {
+            let exact = 0.5 * ((t - 100e-12) / 10e-12).clamp(0.0, 1.0);
+            assert!((x[kb] - exact).abs() < 1e-9, "v(b) = {} at {t:e}, not {exact}", x[kb]);
+        }
     }
     #[test]
     fn an_operating_point_satisfies_the_equations_of_the_circuit() {

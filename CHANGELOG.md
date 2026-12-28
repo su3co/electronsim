@@ -14,6 +14,8 @@
 
 - Periodic steady states by shooting take their steps by the same error as a transient. A converter whose flying capacitor hangs between open switches (`roff=1e12`, the default) has one; before, the period stopped with "v(b) cannot be determined". The first step behind a corner is checked there too.
 
+- An edge that begins at t = 0 gets a time point where it arrives at the other end of a transmission line, as later ones do.
+
 - Where the trapezoidal rule lets a current ring from step to step about its right value, one step with Gear's rule ends it. ngspice 45.2 goes on ringing.
 
 - The stored charges of a time point are those of its solution, and add up at each node to the last digit. A gate driven through a capacitor alone keeps its charge at any tolerance; before, it drifted by up to 0.4 V in 1000 cycles at the default `reltol`.

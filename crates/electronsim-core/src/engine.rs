@@ -2347,18 +2347,17 @@ impl Engine {
                     // at one time point, by much more than at the point
                     // before) arrives at the other port a delay later: ask
                     // for a time point there, so that the edge is not
-                    // smeared over a step.
+                    // smeared over a step. Before the first point the wave
+                    // stood still.
                     let n = hist.len();
-                    if n >= 4 {
-                        let (p0, p1, p2, p3) = (hist[n - 4], hist[n - 3], hist[n - 2], hist[n - 1]);
+                    if n >= 2 {
+                        let (then, now) = (hist[n - 2], hist[n - 1]);
+                        let step = |back: usize| if n >= back + 2 { hist[n - 1 - back][0] - hist[n - 2 - back][0] } else { f64::INFINITY };
                         for k in [1, 2] {
-                            let s0 = (p1[k] - p0[k]) / (p1[0] - p0[0]);
-                            let s1 = (p2[k] - p1[k]) / (p2[0] - p1[0]);
-                            let s2 = (p3[k] - p2[k]) / (p3[0] - p2[0]);
-                            let (bend, before) = ((s2 - s1).abs(), (s1 - s0).abs());
-                            let step = (p3[0] - p2[0]).min(p2[0] - p1[0]);
-                            if bend > 4.0 * before && bend * step > 1e-6 * (p2[k].abs() + p3[k].abs()) + 1e-9 {
-                                self.bp_req.push((p2[0] + *td, false));
+                            let slope = |back: usize| if n >= back + 2 { (hist[n - 1 - back][k] - hist[n - 2 - back][k]) / step(back) } else { 0.0 };
+                            let (bend, before) = ((slope(0) - slope(1)).abs(), (slope(1) - slope(2)).abs());
+                            if bend > 4.0 * before && bend * step(0).min(step(1)) > 1e-6 * (then[k].abs() + now[k].abs()) + 1e-9 {
+                                self.bp_req.push((then[0] + *td, false));
                             }
                         }
                     }

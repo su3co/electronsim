@@ -185,8 +185,8 @@ not read: give the charge. Time derivatives and integrals inside a formula
 ### Transmission lines and S-parameter blocks
 
 `T` is an ideal (lossless) line: a delay and a characteristic impedance. A
-corner of a wave that enters one end gets a time point where it arrives at
-the other, so edges stay sharp over many reflections; a time step much
+corner of a wave that enters one end, also one at t = 0, gets a time point
+where it arrives at the other, so edges stay sharp over many reflections; a time step much
 longer than the delay turns the line into a wire.
 
 `YLIN` puts a network given by a Touchstone file (`.s1p`, `.s2p`, ...) in a
