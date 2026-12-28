@@ -2297,7 +2297,7 @@ impl Engine {
     /// hysteresis beyond the end of its transition that it met first, from
     /// before it, and the part of the step after which it was there (on a
     /// straight line). Of several such switches, the first.
-    pub(crate) fn into_transition(&self,x:&[f64]) -> Option<(f64,f64)> {
+    pub(crate) fn overshoot(&self,x:&[f64]) -> Option<(f64,f64)> {
         let v=|i:i32| if i<0 {0.} else {x[i as usize]};
         self.smooth.iter().filter_map(|&i| {
             let Elem::Switch {br,model,width:Some(w),seen:Some((_,v0)),..}=&self.elems[i] else {return None};

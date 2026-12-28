@@ -1349,7 +1349,7 @@ impl Engine {
                 Ok(it) => {
                     iterations = o.itl4.max(10);
                     res.iterations += it;
-                    if let Some((beyond, part)) = self.into_transition(&xn) {
+                    if let Some((beyond, part)) = self.overshoot(&xn) {
                         if entry.is_none_or(|(before, _)| beyond < 0.5 * before) && h > 16.0 * hmin {
                             entry = Some((beyond, whole));
                             res.rejected += 1;
@@ -3151,8 +3151,8 @@ Q1 c b e qn
         // 1 nF discharges through 10 uH and 20 ohm (Q = 5). The error of a second-order method with steps from
         // its local error falls with the tolerance to the power 2/3, whatever the size of the signal (well
         // above `vntol` and `abstol`), and whatever else the netlist holds.
-        let (l, c, r) = (10e-6, 1e-9, 20.0);
-        let (alpha, w0) = (r / (2.0 * l), 1.0 / (l * c as f64).sqrt());
+        let (l, c, r) = (10e-6, 1e-9, 20.0f64);
+        let (alpha, w0) = (r / (2.0 * l), 1.0 / (l * c).sqrt());
         let wd = (w0 * w0 - alpha * alpha).sqrt();
         let stop = 10.0 * std::f64::consts::TAU / w0;
         let run = |start: f64, reltol: f64, more: &str| {
