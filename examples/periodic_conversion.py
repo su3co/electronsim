@@ -41,7 +41,7 @@ Bmix out 0 v=v(rf)*v(lo)
 def mixer(temp,model,steps):
     if not os.environ.get("IHP_PDK"):
         print("Skipped: set IHP_PDK to the SG13G2 kit directory.")
-        return
+        raise SystemExit
     pdk = Path(os.environ["IHP_PDK"]).resolve()
     models = f'.include "{CARDS}/sg13_lv.spice"' if model=="card" else f'.lib "{pdk}/libs.tech/ngspice/models/cornerMOSlv.lib" mos_tt'
     osdi = [] if model=="card" else [pdk/"libs.tech/ngspice/osdi/psp103.osdi"]
