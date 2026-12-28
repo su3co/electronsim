@@ -651,11 +651,12 @@ impl Engine {
     /// test with the equations no nearer to holding. It is accepted then,
     /// and [`Engine::rested`] says with what left. The same goes for the
     /// first test where the unknowns that fail it go on changing, twice in a
-    /// row no less than before (in a time step, by more than half as much), by
-    /// no more than the rounding of the equations moves them
-    /// ([`Engine::rounding_of`]): a current that is the difference of two
-    /// large ones, the node between two transistors that are off. A time step
-    /// ends with this test or the first one alone.
+    /// row not a tenth less than they once did (at a double root of the
+    /// equations each change is half of the one before), by no more than the
+    /// rounding of the equations moves them ([`Engine::rounding_of`]): a
+    /// current that is the difference of two large ones, the node between two
+    /// transistors that are off. A time step ends with this test or the first
+    /// one alone.
     ///
     /// Each solution of the linearised equations of a DC solve is refined
     /// (see [`Engine::refine`]), and in a time step each one from where the
@@ -671,10 +672,9 @@ impl Engine {
         let mut candidate = false;
         // (how far the equations were from holding there, for the next solution to be compared with)
         let mut rest: Option<f64> = None;
-        // (the largest change of the solution before, relative to its tolerance, and how many times in a row it was at least
-        // this part of the one before; in a time step the solutions are refined from the first of those on)
+        // (the largest change of a solution relative to its tolerance, the least there has been, and how many times in a
+        // row it has not become a tenth less; in a time step the solutions are refined from the first of those on)
         let mut flicker: Option<(f64, usize)> = None;
-        let part = if ld.dc { 1.0 } else { 0.5 };
         let mut restless = false;
         let mut stall = Stall::Start;
         self.rested = None;
@@ -757,7 +757,7 @@ impl Engine {
                     moved.sort_by(|a, b| (b.1 / b.2).total_cmp(&(a.1 / a.2)));
                     let (i, d, tol) = moved[0];
                     stall = Stall::Change(i, d, tol);
-                    let times = before.map_or(0, |(before, times)| if d / tol >= part * before { times + 1 } else { 0 });
+                    let times = before.map_or(0, |(least, times)| if d / tol > 0.9 * least { times + 1 } else { 0 });
                     // (each takes a solution with the matrix: in a large circuit the ones that moved the most stand for all)
                     if times >= 2 && !balance {
                         self.residuals(&xn, current);
@@ -766,7 +766,7 @@ impl Engine {
                         self.rested = Some(Stall::Change(i, if self.is_voltage[i] { d.max(self.rounding_of(i)) } else { d }, tol));
                         conv = true;
                     }
-                    flicker = Some((d / tol, times));
+                    flicker = Some((before.map_or(d / tol, |(least, _)| least.min(d / tol)), times));
                 }
             }
             if conv && !balance {
