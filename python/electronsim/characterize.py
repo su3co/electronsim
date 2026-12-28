@@ -710,7 +710,7 @@ class Cell:
             raise ValueError("; ".join(reasons))
         return np.reshape(values, shape).tolist()
 
-    def finish(self,data,pin_charge_window="ramp"):
+    def finish(self,data,pin_charge_window="settled"):
         if self.power_events is not None:
             self.event_report=sequential_power.finish(self,data,self.power_events)
             # The reference groups have different event ownership. Preserve
@@ -873,8 +873,13 @@ def extend_timing_axes(measured, cell_file, model_include, *, osdi=(), threads=1
     raise ValueError("fastest measured transition still lies below the extended timing axis")
 
 
-def characterize(reference, cell_file, model_include, temperature, *, osdi=(), cells=None, threads=1, name=None, pin_charge_window="ramp", extend_slews=False):
-    """Return a Liberty group and measurement report. Temperature is in K."""
+def characterize(reference, cell_file, model_include, temperature, *, osdi=(), cells=None, threads=1, name=None, pin_charge_window="settled", extend_slews=False):
+    """Return a Liberty group and measurement report. Temperature is in K.
+
+    An input capacitance is the charge that enters the pin until the output
+    has settled, over the voltage swing. pin_charge_window="ramp" stops at the
+    end of the input ramp and leaves out most of the output's feedback charge.
+    """
     if not (1 <= threads <= 32 and math.isfinite(temperature) and temperature>0):
         raise ValueError("positive temperature and 1 to 32 threads required")
     if pin_charge_window not in ("ramp","settled"):

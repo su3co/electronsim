@@ -2,6 +2,7 @@
 from collections import defaultdict
 from itertools import product
 import json
+import random
 import re
 
 from electronsim import Circuit, liberty
@@ -42,7 +43,25 @@ def path_edges(text,rank=0):
     return {pin:int(edge=="^") for edge,pin in re.findall(r" ([\^v]) (\S+) \(",full)}
 
 
-def transient_path(out, libfile, pdk, top, *, model, osdi=(), rank=0):
+def quiet_inputs(cell, pin, rng):
+    """Levels for the other inputs of a cell on a net: a clock low, set and reset off, the rest at random."""
+    other=[p.label for p in cell.groups("pin") if p.attr("direction")=="input" and p.label!=pin]
+    stored=cell.groups("ff")+cell.groups("latch")
+    if not stored:
+        return {p:rng.getrandbits(1) for p in other}
+    for bits in product((0,1),repeat=len(other)):
+        state=dict(zip(other,bits))
+        if all(not logic(stored[0].attr(k,"0"),{pin:1,**state}) for k in ("clear","preset")):
+            return state
+    raise ValueError(f"No inactive asynchronous controls for {cell.label}")
+
+
+def transient_path(out, libfile, pdk, top, *, model, osdi=(), rank=0, fanout_cells=False):
+    """Clock-to-data delay of a reported path from its transistors.
+
+    The other inputs on the path's nets are capacitors of the library's value,
+    or with fanout_cells the cells themselves.
+    """
     lib=liberty.read(libfile)
     cfg=Conditions(lib)
     work=out/lib.label
@@ -170,6 +189,7 @@ def transient_path(out, libfile, pdk, top, *, model, osdi=(), rank=0):
     # The explicitly simulated next input already supplies its own charge.
     # Remaining fanout pins, including the capture register's D, load the net.
     loads=defaultdict(list)
+    rng=random.Random(1)
     for inst,device in cells.items():
         for pin,bits in device["connections"].items():
             if len(bits)!=1 or bits[0] not in path_nets or (inst,pin) in physical_inputs:
@@ -178,6 +198,13 @@ def transient_path(out, libfile, pdk, top, *, model, osdi=(), rank=0):
             if group.attr("direction")!="input":
                 continue
             node,up=path_nets[bits[0]]
+            if fanout_cells:
+                name=f"fanout{sum(map(len,loads.values()))}"
+                cell=types[device["type"]]
+                add_cell(name,cell,{pin:node,**{p:rail(v) for p,v in quiet_inputs(cell,pin,rng).items()}})
+                lines.extend(f"C{name}{p.label} unused{name}_{p.label} 0 5f" for p in cell.groups("pin") if p.attr("direction")=="output")
+                loads[node].append((inst+"/"+pin,0.))
+                continue
             edge="rise" if up else "fall"
             cap=float(group.attr(edge+"_capacitance",group.attr("capacitance","0")))*cfg.cap
             loads[node].append((inst+"/"+pin,cap))

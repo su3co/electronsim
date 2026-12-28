@@ -126,8 +126,8 @@ def main():
     ap.add_argument("--cold-avt-scale",type=float,default=1.22,help="cold threshold-mismatch coefficient multiplier")
     ap.add_argument("--cold-abeta-scale",type=float,default=1.75,help="cold current-factor mismatch coefficient multiplier")
     ap.add_argument("--seed",type=int,default=17,help="first Monte Carlo sample seed")
-    ap.add_argument("--pin-charge-window",choices=("ramp","settled"),default="ramp",
-                    help="integrate input charge over the ramp or through output settling")
+    ap.add_argument("--pin-charge-window",choices=("settled","ramp"),default="settled",
+                    help="integrate input charge until the output has settled or over the input ramp alone")
     ap.add_argument("--counter",action="store_true",help="compare counter STA and transistor timing")
     ap.add_argument("--extend-slews",action="store_true",help="measure timing down to the fastest output edge and lightest receiver")
     args=ap.parse_args()

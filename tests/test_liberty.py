@@ -99,8 +99,9 @@ def test_batched_slew_and_load_measurements_use_the_reference_units(tmp_path):
     ref.group("lu_table_template","t").set_rows([[2]],"index_1")
     # A feedback capacitor sees twice the rail swing after the inverter settles.
     spice.write_text(spice.read_text().replace("Cin A VSS 2f","Cin A VSS 2f\nCfeedback A Y 1f"))
-    ramp,_=characterize(ref,spice,"",77.)
-    settled,_=characterize(ref,spice,"",77.,pin_charge_window="settled")
+    # The driver of the pin supplies all of that charge, so it is the default.
+    ramp,_=characterize(ref,spice,"",77.,pin_charge_window="ramp")
+    settled,_=characterize(ref,spice,"",77.)
     a,b=(lib.group("cell","inv") for lib in (ramp,settled))
     assert float(b.group("pin","A").attr("capacitance"))==pytest.approx(4.,rel=.01)
     assert float(a.group("pin","A").attr("capacitance"))<3.5
@@ -162,13 +163,35 @@ def test_settled_charge_between_two_rest_states_does_not_depend_on_the_direction
     for template in ref.groups("lu_table_template") + ref.groups("power_lut_template"):
         first_corner(template)
     model = Path(__file__).resolve().parents[1]/"examples/data/sg13-cryo/sg13_lv.spice"
-    lib,_ = characterize(ref,netlist,f'.include "{model}"',4.2,cells=names,threads=2,pin_charge_window="settled")
+    lib,_ = characterize(ref,netlist,f'.include "{model}"',4.2,cells=names,threads=2)
     # One input has two rest states, and the charge that takes the cell from
     # one to the other returns on the way back.
     for name in names:
         pin = lib.group("cell",name).group("pin","A")
         rise,fall = (float(pin.attr(edge+"_capacitance")) for edge in ("rise","fall"))
         assert rise==pytest.approx(fall,rel=.005)
+
+
+def test_cold_switching_energy_of_a_gate_is_that_of_the_kit_at_every_load():
+    from electronsim.characterize import characterize
+    root = os.environ.get("IHP_PDK")
+    if not root:
+        pytest.skip("set IHP_PDK for the cells")
+    folder = Path(root)/"libs.ref/sg13g2_stdcell"
+    path = folder/"lib/sg13g2_stdcell_typ_1p20V_25C.lib"
+    netlist = folder/"spice/sg13g2_stdcell.spice"
+    if not path.is_file() or not netlist.is_file():
+        pytest.skip("standard-cell reference files absent")
+    ref = liberty.read(path)
+    first_row = lambda lib: (lib.group("cell","sg13g2_nor3_1").group("pin","Y").groups("internal_power")[0]
+                             .groups("rise_power")[0].rows()[0])
+    # The kit gives 7.3 to 7.5 fJ for the rising output at the fastest input,
+    # whatever the load. Cooling changes the capacitances by a few percent.
+    kit = first_row(ref)
+    assert len(kit)==7 and all(.0072<x<.0076 for x in kit)
+    model = Path(__file__).resolve().parents[1]/"examples/data/sg13-cryo/sg13_lv.spice"
+    lib,_ = characterize(ref,netlist,f'.include "{model}"',4.2,cells=["sg13g2_nor3_1"],threads=2)
+    assert first_row(lib)==pytest.approx(kit,rel=.15,abs=0.)
 
 
 def test_cold_flip_flop_has_clock_reset_and_data_constraints_at_the_first_table_corner():

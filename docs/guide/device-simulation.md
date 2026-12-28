@@ -763,7 +763,7 @@ The inverter and NAND drive 5 fF at 1.2 V with 20 ps input edges. Delay uses the
 | Quantity | Measurement |
 |---|---|
 | Delay and output slew | Drive a linear input ramp at each specified input slew and output load. Measure input-to-output propagation at the library thresholds and output slew between its two slew thresholds. Evaluate all sensitising side-input and stored states consistent with the arc condition. Write the largest delay and largest slew independently. |
-| Pin capacitance | Integrate the driven input-source current across its full voltage ramp, subtract the current at rest before and after it (the mean over one time step, which the alternation of the trapezoidal rule does not reach), divide by voltage swing and average across input states at the first slew/load corner. Store separate rising and falling values and their mean. With `--pin-charge-window settled`, include charge exchanged after the drive ramp while the output settles. |
+| Pin capacitance | Integrate the driven input-source current from the start of the edge until the output has settled, subtract the current at rest before and after it (the mean over one time step, which the alternation of the trapezoidal rule does not reach), divide by voltage swing and average across input states at the first slew/load corner. Store separate rising and falling values and their mean. With `--pin-charge-window ramp`, stop at the end of the drive ramp. |
 | Static power | For each reachable input and stored state, multiply the supply voltage by the total current delivered by VDD and the high input sources. For sequential cells, establish the stored state with a clock and solve DC again from that state. |
 | Internal switching energy | Integrate the VDD energy across the transition, remove initial and final static power over their respective intervals, then subtract Cload·VDD² for a charging output. A discharging output has no load-charge term. Average the signed energies of sensitising states. Input-pin power groups use the input transition direction. |
 | Setup, hold and recovery | Bisect the data or asynchronous-release offset about the active clock edge. An edge-triggered cell must switch in the correct direction within 110% of its unconstrained clock-to-Q delay. For a closing latch, check that the captured bit holds after the data changes. |
@@ -812,7 +812,7 @@ Delayed feedback charge accounts for much of the systematic deficit. Selecting s
 
 The kit includes schematic SPICE and CDL, LEF pin rectangles, routed GDS and layer capacitance estimates. We followed each input from its LEF port onto connected GDS metal polygons through vias and contacted gate poly. Summing merged metal area times `CPERSQDIST` and exposed perimeter times `EDGECAPACITANCE` gives a median 0.063 fF, compared with a 0.466 fF ramp deficit. The correlation between this metal estimate and the deficit is 0.39. The MUX4 select S0 deficit is 1.97 fF while its metal estimate is 0.059 fF. Adding the metal estimate to settled charge gives 8.56% median absolute error. These area and edge terms omit coupling to particular neighbouring signals. The remaining difference needs the reference measurement convention and an extracted cell netlist to apportion. [IHP GDS layer definitions](https://raw.githubusercontent.com/IHP-GmbH/IHP-Open-PDK/main/ihp-sg13g2/libs.tech/klayout/tech/sg13g2.lyp)
 
-Repeating the correction with the input-source currents from separate DC state solutions gives median absolute errors of 14.34% over the ramp and 10.25% through settling. The default uses ramp charge. The following control substitutes settled pin capacitances and their rise/fall ranges on the same two mapped designs. Each table entry gives the resulting period in ps. The last column counts maximum-load violations on PicoRV32. OpenSTA found zero maximum-slew violations in this control.
+Repeating the correction with the input-source currents from separate DC state solutions gives median absolute errors of 14.34% over the ramp and 10.25% through settling. The default is the settled charge, for the reasons [below](#which-charge-a-receiver-presents-to-its-driver). The libraries of the tables in this guide were made with the ramp charge, except in the following control. It substitutes settled pin capacitances and their rise/fall ranges on the same two mapped designs. Each table entry gives the resulting period in ps. The last column counts maximum-load violations on PicoRV32. OpenSTA found zero maximum-slew violations in this control.
 
 | Generated library | PicoRV32 | Accumulator | PicoRV32 max load violations |
 |---|---:|---:|---:|
@@ -828,6 +828,32 @@ Repeating the correction with the input-source currents from separate DC state s
 | psp_ss_398p15K | 9179.59 | 2964.28 | 0 |
 
 The typical PSP PicoRV32 period moves from 5,245.12 to 5,707.77 ps against the kit’s 5,480.45 ps. Mapping again against the settled-charge libraries gives 8,408 cells and clears all load and slew violations. With this netlist the five transistor paths at 4.2 K are shorter than STA by 12.17–12.93% at typical, 20.11–20.71% at slow and 5.67–6.09% at fast. The sign of the typical PSP period error changes with the integration window. In the regression fixture a 2 fF input to ground plus 1 fF of feedback on an inverting output gives 4 fF of settled input charge per volt. Re-running all 50,078 typical PSP delay and slew points reproduced every tabulated value. Against the kit, median rising / falling delay errors were 2.39% / 2.95% and median rising / falling slew errors were 1.10% / 1.68%. [Buffered design and transistor checks](#a-design-through-synthesis-and-timing)
+
+### Which charge a receiver presents to its driver
+
+A timing table takes one capacitance per input. The library states the charge that enters the pin until the output has settled, over the voltage swing. `--pin-charge-window ramp` stops at the end of the input ramp, before most of the charge that a switching output sends back. The numbers below come from `cryo_pin_charge.py`. [Comparison](../../examples/cryo_pin_charge.py)
+
+The settled charge is the default for these reasons:
+
+- It is the energy that the input costs its driver. A capacitor of the settled value in place of the cell takes 2.6% more energy per cycle in the median, at 300 K and at 4.2 K. One of the ramp value takes 10.7% and 8.5% less.
+- It belongs to the cell. Measured at the middle slew and load of the tables instead of the first, it changes by −0.4 to +1.2% (5th to 95th percentile of the pins at 300 K). The ramp charge changes by −0.3 to +32.7%, and is 2.1% larger on the rising than on the falling edge in the median.
+- The kit's typical library is on that level. The settled PSP values of its 199 inputs are 1.3% below the kit's in the median, the ramp values 13.4%.
+- The delay of a short path comes out closer to that of its transistors, as the table shows. On long paths in the cold it does not.
+
+It is not the better load for the delay of the driver itself. Much of the returned charge arrives after the driver has crossed half the supply. The ramp value gives that delay within 1% in the median and the settled one 3 to 5% too long. On a path this makes up for part of another error: the tables are measured with straight input ramps and are too fast for the curved edges of a real net. The smaller path error of the settled charge is in part this compensation.
+
+The table gives the library's delay against a transient of the same transistors, in percent. The driver column is the median over 420 loads of an inverter. The short paths have 5 to 12 cells drawn at random, with 0.5 to 30 fF of wire and up to four further gate inputs on each net, 640 edges per row (median, 5th to 95th percentile in brackets). The long ones are the five slowest register paths of PicoRV32, of 32 to 34 cells, with transistor cells on every net.
+
+| Model | Driver, settled / ramp | Short paths, settled | Short paths, ramp | PicoRV32, settled | PicoRV32, ramp |
+|---|---:|---:|---:|---:|---:|
+| PSP, 25 °C | +4.5 / +1.0 | −5.1 (−7.7 to −2.3) | −10.3 (−13.1 to −7.0) | not run | not run |
+| Card, 300 K | +3.8 / +0.7 | −4.6 (−7.4 to −1.6) | −8.7 (−11.7 to −5.6) | +4.3 to +4.7 | −4.4 to −4.0 |
+| Card, 77 K | +3.0 / +0.6 | −3.0 (−5.7 to +0.5) | −6.5 (−9.5 to −2.8) | +4.6 to +5.0 | −3.1 to −2.8 |
+| Card, 4.2 K | +2.7 / +0.6 | −1.6 (−4.5 to +3.0) | −4.4 (−7.8 to +0.4) | +5.0 to +5.4 | −2.2 to −1.8 |
+
+With the settled charge no short path is off by more than 9.4%. With the ramp charge 55% of them are more than 10% fast with PSP, 24% with the card at 300 K, 3% at 77 K and none at 4.2 K. On the long paths the settled charge is on the slow side and the ramp charge on the fast side. The two errors are of one size at 300 K, and at 4.2 K the ramp charge is closer by a factor of more than two. The tables take the slowest state of the other inputs of each cell, which adds delay to a path that does not meet it.
+
+Keep the default for setup checks, for power and for comparisons with a kit's library. Choose `ramp` for the delay of a driver by itself, or for the best estimate of long paths in the cold, and leave a margin, since its error is on the fast side.
 
 ### Timing with the cold cards
 

@@ -25,6 +25,18 @@ def test_side_inputs_sensitise_both_ends_of_a_nonunate_transition(monkeypatch):
     assert compatible_states([[{3:0}],[{3:1}]]) is None
 
 
+def test_a_flip_flop_on_a_net_keeps_its_clock_low_and_its_reset_off(monkeypatch):
+    import random
+    monkeypatch.syspath_prepend(str(EXAMPLES))
+    from cryo_design_path import quiet_inputs
+    lib=liberty.loads('''library (x) { cell (flop) {
+        ff (IQ, IQN) { clocked_on : "CLK"; next_state : "D"; clear : "!RESET_B"; }
+        pin (CLK) { direction : input; } pin (D) { direction : input; } pin (RESET_B) { direction : input; }
+        pin (Q) { direction : output; function : "IQ"; }
+    } }''')
+    assert quiet_inputs(lib.group("cell","flop"),"D",random.Random(1))=={"CLK":0,"RESET_B":1}
+
+
 def test_design_example_skips_before_opening_files_without_tools(tmp_path,monkeypatch,capsys):
     monkeypatch.syspath_prepend(str(EXAMPLES))
     from cryo_design_timing import main
