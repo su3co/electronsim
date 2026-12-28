@@ -100,9 +100,10 @@ Trapezoidal integration with a variable step. The step follows the local
 error, as in SPICE: what one step leaves in the charge at each node and in the
 flux of each inductor, `h^3 q''' / 12`, may be `trtol` times `reltol` of the
 largest charge the capacitances of the node have held (plus the charge of
-`vntol` on them, or the flux of `abstol`). A node without a capacitance follows
-the others at every time point and is not tested. Steps land on every corner of
-a source waveform; after one, and at the start, the integration restarts with a
+`vntol` on them, or the flux of `abstol`). The voltage of a node without a
+capacitance is tested in the same way for itself, relative to the largest it
+has had: the node between the switches of a converter changes on time. (ngspice
+does not test it.) Steps land on every corner of a source waveform; after one, and at the start, the integration restarts with a
 short backward-Euler step, which is checked by its own error, `h^2 q'' / 2`.
 A switch without hysteresis gets a time point where its control enters the
 transition and one where it leaves it, and one with hysteresis at its threshold.

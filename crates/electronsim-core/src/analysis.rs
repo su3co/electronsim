@@ -388,9 +388,13 @@ const INSTANT: f64 = 1e-8;
 
 /// The local error of a time step, on everything the step integrates: the
 /// charge at every node and the flux of every inductor branch, as SPICE
-/// tests them. The voltage of a node that stores no charge is not a state:
-/// it follows from the others at each time point, and carries no error of
-/// its own from one to the next.
+/// tests them. The voltage of a node that stores no charge is not a state,
+/// it follows from the others at each time point. But it is a signal, and
+/// where it moves faster than they do (the node between the switches of a
+/// converter, behind its inductor) the charges alone would let a step pass
+/// over the instant it changes. So such a voltage has to follow the
+/// polynomial through the points before it, to the tolerance of its size:
+/// the same third difference, taken of the voltage.
 ///
 /// Backward Euler leaves `h^2 q'' / 2` in a step, the trapezoidal rule
 /// `h^3 q''' / 12`. The derivatives come from differences, taken twice:
@@ -409,8 +413,9 @@ const INSTANT: f64 = 1e-8;
 /// charge of `vntol` there, or the flux of `abstol`.
 #[derive(Debug)]
 pub(crate) struct LocalError {
-    /// The largest amount of each charge or flux so far.
-    peak: Vec<f64>,
+    /// The largest amount of each charge or flux so far, and the largest
+    /// value of each unknown.
+    peak: Vec<[f64; 2]>,
     /// The end of the step in hand and the last two accepted points.
     now: Point,
     past: [Point; 2],
@@ -420,6 +425,9 @@ pub(crate) struct LocalError {
     /// source closes the equation; after a switch has changed none do.
     known: usize,
     known_closed: usize,
+    /// How many of the two have a slope behind them that a voltage without a
+    /// charge continues: none at a corner.
+    known_free: usize,
     /// In the step last judged some current rang about the right value.
     pub(crate) rings: bool,
 }
@@ -433,6 +441,9 @@ struct Point {
     mean: Vec<f64>,
     /// The length of that step (0 at a corner: the mean is the current).
     step: f64,
+    /// The solution, and its slope over the step.
+    x: Vec<f64>,
+    slope: Vec<f64>,
 }
 
 /// The integration rule of a step.
@@ -445,32 +456,34 @@ pub(crate) enum Rule {
 
 impl LocalError {
     /// With no point yet. `peak`: the largest amounts so far.
-    pub(crate) fn new(peak: Vec<f64>) -> LocalError {
+    pub(crate) fn new(peak: Vec<[f64; 2]>) -> LocalError {
         let n = peak.len();
-        let point = || Point { held: vec![Held::default(); n], mean: vec![0.0; n], step: 0.0 };
-        LocalError { peak, now: point(), past: [point(), point()], known: 0, known_closed: 0, rings: false }
+        let point = || Point { held: vec![Held::default(); n], mean: vec![0.0; n], step: 0.0, x: vec![0.0; n], slope: vec![0.0; n] };
+        LocalError { peak, now: point(), past: [point(), point()], known: 0, known_closed: 0, known_free: 0, rings: false }
     }
 
-    /// From the point the engine has accepted last. `known`: its currents
-    /// are those of the circuit there.
-    pub(crate) fn from(e: &Engine, known: bool) -> LocalError {
-        let mut error = LocalError::new(vec![0.0; e.n]);
+    /// From the point `x` that the engine has accepted last. `known`: its
+    /// currents are those of the circuit there.
+    pub(crate) fn from(e: &Engine, x: &[f64], known: bool) -> LocalError {
+        let mut error = LocalError::new(vec![[0.0; 2]; e.n]);
         e.held(false, &mut error.past[0].held);
+        error.past[0].x.copy_from_slice(x);
         if known {
             error.corner();
         }
         error
     }
 
-    /// The factor by which the step `h` just solved could have been longer
-    /// for its error to be `trtol` times the tolerance (0.9 of it, for a
+    /// The factor by which the step `h` to `x` just solved could have been
+    /// longer for its error to be `trtol` times the tolerance (0.9 of it, for a
     /// margin), and whether it was judged by the error of its own rule: with
     /// a single point behind it, a step of either rule is judged as one of
     /// backward Euler. `None`: nothing is known to judge it by.
-    pub(crate) fn fit(&mut self, e: &Engine, ld: &Load, h: f64, rule: Rule) -> Option<(f64, bool)> {
+    pub(crate) fn fit(&mut self, e: &Engine, x: &[f64], ld: &Load, h: f64, rule: Rule) -> Option<(f64, bool)> {
         let o = &e.ckt.options;
         let LocalError { peak, now, past: [a, b], .. } = self;
         e.held(true, &mut now.held);
+        now.x.copy_from_slice(x);
         now.step = h;
         // (what the rule leaves in a charge, per third derivative)
         let left = match rule {
@@ -491,7 +504,7 @@ impl LocalError {
             // the second derivative of the charge by its current, and half of it by the charge itself
             let slope = (new.current - old.current) * per_step;
             let bend = (now.mean[i] - a.mean[i]) * per_two;
-            let tolerance = o.trtol * (o.reltol * peak[i].max(new.amount) + new.least);
+            let tolerance = o.trtol * (o.reltol * peak[i][0].max(new.amount) + new.least);
             if rule == Rule::Euler || known == 1 {
                 let error = 0.5 * h * h * slope.abs().min(2.0 * bend.abs());
                 first = first.max(if error > 0.0 { error / tolerance } else { 0.0 });
@@ -507,6 +520,22 @@ impl LocalError {
             let least = o.reltol * new.current.abs().max(old.current.abs()) + if e.is_voltage[i] { o.abstol } else { o.vntol };
             self.rings |= rule == Rule::Trap && slope * slope_before < 0.0 && slope.abs() * h > least && by_current > APART * by_charge;
         }
+        for i in 0..x.len() {
+            now.slope[i] = (x[i] - a.x[i]) * per_step;
+            // (a node that has held no charge so far)
+            if self.known_free == 0 || !e.is_voltage[i] || peak[i][0] > 0.0 || now.held[i].least > 0.0 {
+                continue;
+            }
+            let tolerance = o.trtol * (o.reltol * peak[i][1].max(x[i].abs()) + o.vntol);
+            let bend = now.slope[i] - a.slope[i];
+            if self.known_free == 1 || rule == Rule::Euler {
+                // (the distance to the straight line through the two points before)
+                first = first.max(h * bend.abs() / tolerance);
+            } else {
+                let bend_before = (a.slope[i] - b.slope[i]) * per_two_before;
+                second = second.max(left * 6.0 * ((bend * per_two - bend_before) * per_three).abs() / tolerance);
+            }
+        }
         let (one, two) = (0.9 / first.sqrt(), 0.9 / second.cbrt());
         (self.known > 0).then_some(if one < two { (one, rule == Rule::Euler) } else { (two, true) })
     }
@@ -518,10 +547,14 @@ impl LocalError {
     pub(crate) fn join(&mut self, e: &Engine, x: &[f64], step: Option<f64>) {
         let left = e.remainder(x);
         e.held(true, &mut self.now.held);
+        self.now.x.copy_from_slice(x);
         for &i in e.holding() {
             let now = &mut self.now.held[i];
             now.current = left[i];
             self.now.mean[i] = step.map_or(0.0, |h| (now.charge - self.past[0].held[i].charge) / h);
+        }
+        for (slope, (x, before)) in self.now.slope.iter_mut().zip(x.iter().zip(&self.past[0].x)) {
+            *slope = step.map_or(0.0, |h| (x - before) / h);
         }
         self.now.step = step.unwrap_or(0.0);
         self.accept();
@@ -530,32 +563,36 @@ impl LocalError {
         }
     }
 
-    /// The largest amount of each charge and flux so far.
-    pub(crate) fn peak(&self) -> &[f64] {
+    /// The largest amount of each charge and flux so far, and the largest
+    /// value of each unknown.
+    pub(crate) fn peak(&self) -> &[[f64; 2]] {
         &self.peak
     }
 
     /// The step just judged is accepted.
     pub(crate) fn accept(&mut self) {
-        self.peak.iter_mut().zip(&self.now.held).for_each(|(p, held)| *p = p.max(held.amount));
+        for (p, (held, x)) in self.peak.iter_mut().zip(self.now.held.iter().zip(&self.now.x)) {
+            *p = [p[0].max(held.amount), p[1].max(x.abs())];
+        }
         let [a, b] = &mut self.past;
         std::mem::swap(a, b);
         std::mem::swap(&mut self.now, a);
         self.known = (self.known + 1).min(2);
         self.known_closed = (self.known_closed + 1).min(2);
+        self.known_free = (self.known_free + 1).min(2);
     }
 
     /// The last accepted point is a corner of a source.
     pub(crate) fn corner(&mut self) {
-        let Point { held, mean, step } = &mut self.past[0];
+        let Point { held, mean, step, .. } = &mut self.past[0];
         mean.iter_mut().zip(held).for_each(|(mean, held)| *mean = held.current);
         *step = 0.0;
-        (self.known, self.known_closed) = (1, 0);
+        (self.known, self.known_closed, self.known_free) = (1, 0, 0);
     }
 
     /// Nothing before the last point describes what follows it.
     pub(crate) fn forget(&mut self) {
-        (self.known, self.known_closed) = (0, 0);
+        (self.known, self.known_closed, self.known_free) = (0, 0, 0);
     }
 }
 
@@ -1292,7 +1329,9 @@ impl Engine {
             res.x.push(row(&x));
         }
         let mut t = 0.0;
-        let mut h = (hmax / 10.0).min(tstep / 10.0).max(hmin * 10.0);
+        // (the first step follows a corner like any other: the sources begin to move)
+        let first = bps.iter().copied().find(|b| *b > 0.0).unwrap_or(tstop);
+        let mut h = (hmax / 10.0).min(tstep / 10.0).min(0.05 * first).max(hmin * 10.0);
         let mut trap = false;
         let mut iterations = o.itl4.max(10);
         let use_trap = o.method != "gear" && o.method != "euler";
@@ -1304,7 +1343,7 @@ impl Engine {
         let mut entry: Option<(f64, f64)> = None;
         // the point before the current one, with the step that led away from it
         let mut xprev: Option<(Vec<f64>, f64)> = None;
-        let mut error = LocalError::from(self, !self.jumps.0 && !self.jumps.1);
+        let mut error = LocalError::from(self, &x, !self.jumps.0 && !self.jumps.1);
         // the largest magnitude each voltage has had, and the largest of all (of a circuit with lines)
         let mut vmax: Vec<f64> = (0..self.n).map(|i| if self.is_voltage[i] { x[i].abs() } else { 0.0 }).collect();
         let mut vglob = vmax.iter().copied().fold(0.0f64, f64::max);
@@ -1360,7 +1399,7 @@ impl Engine {
                         entry = None;
                     }
                     // the step that would have met the tolerance of the local error, as a factor of this one
-                    let (mut fit, mut own) = error.fit(self, &ld, h, rule).unwrap_or((2.0, true));
+                    let (mut fit, mut own) = error.fit(self, &xn, &ld, h, rule).unwrap_or((2.0, true));
                     // A transmission line reads its past on straight lines between time points, an error of
                     // h^2 x'' / 8: in a circuit with one, the distance to the linear predictor also counts.
                     if let (true, Some(xp)) = (delayed, &xp) {
@@ -3272,7 +3311,28 @@ Q1 c b e qn
             for (t, x) in r.time.iter().zip(&r.x).filter(|(t, _)| **t > 10.5e-6) {
                 assert!((x[sw] - 5.0).abs() < 1e-3 && x[i].abs() < 1e-7, "v(sw) = {} V, {} A at {t} s, reltol = {reltol:e}", x[sw], x[i]);
             }
-            assert!(r.accepted < 700, "{} points for 600 steps of the print interval", r.accepted);
+            // (some of them where the voltage of the node falls, more of them the tighter the tolerance)
+            assert!(r.accepted < 800, "{} points for 600 steps of the print interval", r.accepted);
+        }
+    }
+
+    #[test]
+    fn a_node_without_a_charge_changes_on_time() {
+        // Two conductances of the gate voltage take the coil to 12 V where the gate is above 0.3 V, and to
+        // ground below, within a tenth of its edges of 20 ns: for 3.313 us + 2 * 0.7 * 20 ns. No charge hangs
+        // on the node between them, and the flux of one step across an edge is within the tolerance of the
+        // coil's. The current after the pulse is 12 V times that time over 22 mH (the conductances of 100 S
+        // take 1e-6 of it).
+        let mut e = engine(
+            "legs\nVin in 0 12\nVg g 0 pulse(0 1 1u 20n 20n 3.313u 1)\nB1 in sw i=v(in,sw)*(1n+100/(1+exp((0.3-v(g))/5m)))\n\
+             B2 sw 0 i=v(sw)*(1n+100/(1+exp((v(g)-0.3)/5m)))\nL1 sw 0 22m\n",
+        );
+        let i = e.unknown("i(l1)").unwrap();
+        for (method, least) in [("trap", 1e-5), ("gear", 1e-4)] {
+            e.ckt.options.method = method.into();
+            let r = e.tran(0.2e-6, 6e-6, 0.0, None, false).unwrap();
+            let (got, exact) = (r.x.last().unwrap()[i], 12.0 * (3.313e-6 + 1.4 * 20e-9) / 22e-3);
+            assert!((got / exact - 1.0).abs() < least, "{method}: {got} A, {exact} A expected");
         }
     }
 

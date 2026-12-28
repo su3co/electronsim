@@ -248,7 +248,7 @@ struct Start {
     /// What the switches with hysteresis remember.
     memory: Vec<bool>,
     /// The largest amount each charge and flux has had (zero: not known).
-    held: Vec<f64>,
+    held: Vec<[f64; 2]>,
 }
 
 /// One accepted step of the period sweep, with what its linearisation
@@ -312,7 +312,7 @@ struct Period {
     // Largest magnitude of each unknown over the period.
     peak: Vec<f64>,
     // Largest amount of each charge and flux, over this period and those before it.
-    held: Vec<f64>,
+    held: Vec<[f64; 2]>,
     // What the switches with hysteresis remembered before the period and
     // what they remember after it.
     memory: [Vec<bool>;2],
@@ -671,7 +671,7 @@ impl Engine {
                 continue;
             }
             // The local error of the step, by the measure of the transient analysis.
-            let (fit,own) = error.fit(self,&ld,dt,rule).unwrap_or((2.0,true));
+            let (fit,own) = error.fit(self,&xn,&ld,dt,rule).unwrap_or((2.0,true));
             // (the steps of a plan were chosen on an orbit beside this one: they stand up to twice that error)
             let least = if own && rule != Rule::Euler { 0.6 } else { 0.45 }*if plan.is_some() { 0.8 } else { 1.0 };
             if fit < least && width > 32.0*hmin {
@@ -706,7 +706,7 @@ impl Engine {
                     if self.newton(&mut moved,shifted,o.itl4.max(30)).is_err() { break; }
                     (xn,ld,dt,tn,time,width) = (moved,shifted,to.0,to.1,base+to.1*period,width+shift/period);
                 }
-                error.fit(self,&ld,dt,rule);
+                error.fit(self,&xn,&ld,dt,rule);
             }
             let mut period_rhs = vec![];
             if setup.autonomous {
@@ -889,7 +889,7 @@ impl Engine {
                 state: interpolate(tr,time),
                 prior: two_step.then(|| interpolate(tr,time-seam*period)),
                 memory,
-                held: vec![0.0; n],
+                held: vec![[0.0; 2]; n],
             }
         };
         let mut at = if opts.oscillator {
@@ -912,7 +912,7 @@ impl Engine {
                 from_transient(&tr,setup.base,period,setup.seam(),self.switch_memory())
             } else {
                 let x = self.op_for(true)?.x;
-                Start { prior: two_step.then(|| x.clone()), state: x, memory: self.switch_memory(), held: vec![0.0; n] }
+                Start { prior: two_step.then(|| x.clone()), state: x, memory: self.switch_memory(), held: vec![[0.0; 2]; n] }
             }
         };
         // Switch transitions are located on a first orbit and resolved on a second.
@@ -1170,7 +1170,7 @@ mod tests {
             state[e.unknown("v(a)").unwrap()] = 10.0;
             state[k] = 5.0;
             state[e.unknown("i(v1)").unwrap()] = -5e-4;
-            let start = Start { state, prior: None, memory: vec![false], held: vec![0.0;n] };
+            let start = Start { state, prior: None, memory: vec![false], held: vec![[0.0; 2]; n] };
             let period = 8.5e-5;
             let run = e.sweep(&setup,&start,period,None).unwrap();
             assert_eq!(run.legs.iter().filter(|l| l.crossing.is_some()).count(),2);
