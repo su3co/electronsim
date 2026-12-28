@@ -104,6 +104,9 @@ pub struct Scope {
     /// the functions of `.func` lines
     pub funcs: Arc<Funcs>,
     pub notes: Notes,
+    /// The netlist defines a parameter `temp`: the name then never stands
+    /// for the circuit temperature `temper`, also before it has its value.
+    pub own_temp: bool,
 }
 
 impl Scope {
@@ -112,7 +115,7 @@ impl Scope {
     }
     /// A scope with the same parameters and functions (the random generator stays with `self`).
     pub fn inner(&self) -> Scope {
-        Scope { params: self.params.clone(), rng: None, funcs: self.funcs.clone(), notes: self.notes.clone() }
+        Scope { params: self.params.clone(), rng: None, funcs: self.funcs.clone(), notes: self.notes.clone(), own_temp: self.own_temp }
     }
 }
 
@@ -528,6 +531,10 @@ impl Parser<'_> {
                 }
                 if let Some(v) = self.locals.get(&name).copied().or_else(|| self.scope.get(&name)) {
                     return Ok(self.checked(v, || format!("the parameter {name} is {v}")));
+                }
+                // the circuit temperature is `temper` in ngspice and HSPICE, `temp` in Xyce and LTspice
+                if name == "temp" && !self.scope.own_temp && let Some(t) = self.scope.get("temper") {
+                    return Ok(t);
                 }
                 Ok(match name.as_str() {
                     "pi" => std::f64::consts::PI,

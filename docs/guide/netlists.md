@@ -272,11 +272,15 @@ without quotes or braces as long as it has no blank outside parentheses:
 `.param a=(b>0)*max(c,d) rz=rzspec/w-(postsim>0)*rqrc/w`. Files that are
 not UTF-8 are read as Latin-1.
 
+`temper` in an expression is the circuit temperature in degrees C, and so is
+`temp`, the name Xyce, HSPICE and LTspice give it, unless the netlist defines
+a parameter `temp`: `R1 a b 1k tc1=1m temp={temp+10}`.
+
 ## Directives
 
 | Directive | Meaning |
 |---|---|
-| `.param name=value ...` (also `.parameter`, `.parameters`) | parameters, in any order |
+| `.param name=value ...` (also `.parameter`, `.parameters`, and `.global_param` of Xyce) | parameters, in any order |
 | `.func name(a, b) = expression` | a function for every expression of the block it is written in (the netlist, or a subcircuit) and of the subcircuits defined there; it stands before a built-in function of the same name. HSPICE's form `.param name(a, b) = 'expression'` is read too |
 | `.include file` (also `.inc`, `.incl`), `.lib file section` | another file, or one section of a library; a file name with blanks goes in quotes |
 | `.if (expression)`, `.elseif (expression)`, `.else`, `.endif` | lines kept or left out by the value of parameters, also inside a subcircuit (where the parameters of the instance decide) |

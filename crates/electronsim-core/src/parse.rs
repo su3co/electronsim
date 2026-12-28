@@ -331,13 +331,15 @@ fn active_lines(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String, f
 /// The directives that have several spellings, in the one the reader
 /// knows: `.parameter` and `.parameters` (and any `.para...`) are `.param`,
 /// and `.opt`, `.opts`, `.optio` and `.option` are `.options`, as in ngspice.
+/// `.global_param` of Xyce, a parameter that may depend on the temperature
+/// and may be stepped, is a `.param`: every parameter may.
 fn full_directive(line: &mut String) {
-    if !line.starts_with(".para") && !line.starts_with(".opt") {
+    if !line.starts_with(".para") && !line.starts_with(".opt") && !line.starts_with(".global_param") {
         return;
     }
     let end = line.find(|c: char| c.is_whitespace()).unwrap_or(line.len());
     let head = &line[..end];
-    let full = if head != ".param" && (".parameters".starts_with(head) || head == ".params") {
+    let full = if head != ".param" && (".parameters".starts_with(head) || matches!(head, ".params" | ".global_param" | ".global_params")) {
         ".param"
     } else if head != ".options" && (".options".starts_with(head) || head == ".opts") {
         ".options"
@@ -1156,6 +1158,7 @@ fn resolve_params(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String,
     }
     // (`temper` is the circuit temperature: a parameter of that name does not replace it)
     todo.retain(|(k, ..)| !overrides.contains_key(k) && !(k == "temper" && scope.params.contains_key("temper")));
+    scope.own_temp |= todo.iter().any(|(k, ..)| k == "temp");
     while !todo.is_empty() {
         let before = todo.len();
         let mut rest = vec![];
@@ -2703,7 +2706,10 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     given.insert(k.clone(), value(v, &mut outer).with_context(|| line.to_string())?);
                     inner.rng = outer.rng.take();
                 }
+                let own_temp = inner.own_temp || given.contains_key("temp") || sub.params.iter().any(|(k, _)| k == "temp");
                 for (k, v) in &sub.params {
+                    // (the default of a parameter `temp` may be the circuit temperature, `temp={temp}`)
+                    inner.own_temp |= own_temp && k != "temp";
                     let x = match given.get(k) {
                         Some(x) => *x,
                         None => value(v, &mut inner).with_context(|| format!("subcircuit {sub_name}, parameter {k}"))?,
@@ -2713,6 +2719,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 for (k, x) in &given {
                     inner.params.insert(k.clone(), *x);
                 }
+                inner.own_temp = own_temp;
                 // the block of this instance: what the subcircuit defines is seen inside it only, and around
                 // it stands what the block of the subcircuit's definition sees
                 if ctx.blocks[ctx.block].params.is_none() && !ctx.blocks[ctx.block].models.is_empty() {
@@ -3659,6 +3666,37 @@ S10 d2 0 ctl 0 swx
         assert!(!e.contains("Spectre"), "{e}");
         // a source named like a statement of Spectre is a source
         assert!((op_value("t\nIc 0 c 1m\nR1 c 0 1k\n", "v(c)") - 1.0).abs() < 1e-9);
+    }
+
+    /// `temp` in an expression is the circuit temperature, as `temper` is (Xyce, HSPICE and LTspice call it so),
+    /// unless the netlist has a parameter of that name.
+    #[test]
+    fn temp_is_the_circuit_temperature_in_expressions() {
+        // 1k (1 + 0.01 (T - 27)) at the element's temperature, T + 10: 1100 and 1680 ohm
+        let i = |head: &str, r: &str| {
+            let (t, w) = crate::run::simulate(&format!("t\n{head}\nv1 a 0 1\n{r}\n"), &[crate::run::Request::Op], &ParseOptions::default()).unwrap();
+            assert!(w.is_empty(), "{w:?}");
+            -1.0 / t[0].signal("i(v1)").unwrap()[0]
+        };
+        for (t, ohm) in [(27.0, 1100.0), (85.0, 1680.0)] {
+            let head = format!(".param ptemp=10\n.func shift(x)={{x+ptemp}}\n.temp {t}");
+            let near = |x: f64| assert!((x / ohm - 1.0).abs() < 1e-9, "{x} {ohm}");
+            near(i(&head, "r1 a 0 1k tc1=0.01 dtemp=10"));
+            near(i(&head, "r1 a 0 1k tc1=0.01 temp={temp+ptemp}"));
+            near(i(&head, "r1 a 0 1k tc1=0.01 temp='shift(temp)'"));
+            // a global parameter of Xyce
+            near(i(&format!("{head}\n.global_param atemp={{temp+10}} dt=10"), "r1 a 0 1k tc1=0.01 temp=atemp"));
+            near(i(&format!("{head}\n.global_param atemp={{temp+10}} dt=10"), "r1 a 0 1k tc1=0.01 dtemp={dt}"));
+            // in a formula and in the default of a subcircuit's parameter
+            near(i(&head, "b1 a 0 i=v(a)/(1k*(1+0.01*(temp+10-27)))"));
+            near(i(&head, ".subckt s a b temp={temp} rise=10\nr1 a b 1k tc1=0.01 temp={temp+rise}\n.ends\nx1 a 0 s"));
+        }
+        // a parameter of the netlist wins, also where it is used before its line, and in a subcircuit
+        let near = |x: f64, ohm: f64| assert!((x / ohm - 1.0).abs() < 1e-9, "{x} {ohm}");
+        near(i(".temp 85\n.param r={10*temp}\n.param temp=5", "r1 a 0 {r}"), 50.0);
+        near(i(".temp 85\n.param temp=5", "b1 a 0 i=v(a)/temp"), 5.0);
+        near(i(".temp 85", ".subckt s a b\n.param r={10*temp}\n.param temp=5\nr1 a b {r}\n.ends\nx1 a 0 s"), 50.0);
+        near(i(".temp 85", ".subckt s a b temp=5 r={10*temp}\nr1 a b {r}\n.ends\nx1 a 0 s temp=6"), 60.0);
     }
 
     #[test]

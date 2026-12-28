@@ -9,7 +9,8 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | Capability | electronsim |
 |---|---|
 | SPICE elements `R C L K V I E G F H B T D Q M S X`, and `N` for compiled models | yes |
-| `.model`, nested `.subckt` with parameters, `.param`, expressions | yes |
+| `.model`, nested `.subckt` with parameters, `.param`, expressions | yes; the circuit temperature is `temper` or `temp` in an expression |
+| `.global_param` (Xyce) | yes, read as `.param`: every parameter may depend on the temperature |
 | `.include`, `.lib` sections, `.global`, `.temp`, `.options` | yes |
 | `.if`, `.elseif`, `.else`, `.endif` | yes |
 | Foundry model files for ngspice, read unmodified | partly: the IHP SG13G2 MOSFET library is read down to its devices; no compiled foundry model has been run yet |
