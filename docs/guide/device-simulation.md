@@ -140,6 +140,17 @@ diode = device.stack(
 print(diode.current("p"))   # A/cm^2
 ```
 
+A layer takes `spacing`, the grid spacing at both of its faces, and
+`max_spacing`, the largest inside, both in cm. The defaults are a fiftieth
+of the thickness, at most 1 nm, and a tenth of it. Beside a p-n junction the
+default cells are also no longer than the Debye length at 300 K, from the
+junction to its widest depletion layer (breakdown, or 100 V). The
+capacitance then follows the closed form of an abrupt junction within 0.1 to
+0.4%, and the slope of 1/C² within 2.5%. The Debye length falls with the
+square root of the temperature. For the capacitance of a cold junction, or
+of a cold MOS capacitor between inversion and accumulation, set
+`max_spacing` to a Debye length or less.
+
 ## Bias points
 
 `bias` is a list of bias points solved in order, each the voltage of some
@@ -186,11 +197,19 @@ the limiting flight length and its lowest box-mode momentum.
 The quantum option solves the one-dimensional effective-mass Schrödinger
 equation along each planar interface normal. Bound states in the
 substrate minority band populate a two-dimensional DOS. Unbound carriers
-use the bulk DOS above the escape edge. The model retains the two normal
-electron valleys on (100) silicon or a single heavy-hole band. It uses a
-hard wall at each oxide interface. A bulk substrate has a reflecting back boundary. A subnanometre
-surface mesh resolves the charge peak. Quantum sweeps take additional
-iterations while the subband energies and Poisson potential settle.
+use the bulk DOS above the escape edge. Electrons fill the subbands of all
+six valleys on (100) silicon: two valleys have the mass 0.916 across the
+interface and 2 × 0.19 along it, four have 0.19 across and 4 × 0.417 along.
+A thick film therefore tends to the classical result. Holes have a single
+heavy band of mass 0.49, which holds fewer states than the bulk valence
+band: a hole film too thick for confinement (100 nm) still shifts by 34 mV
+at 300 K, and the threshold of a p-channel device with it. The model uses a
+hard wall at each oxide interface. A bulk substrate has a reflecting back
+boundary. A subnanometre surface mesh resolves the charge peak. Cells deeper
+in the well should stay below about 1 nm at 300 K: a 20 nm film shifts by
+4.6 mV on the default grid of `device.soi`, 5.6 mV with `mesh_divisions=2`
+and 5.8 mV in closed form. Quantum sweeps take additional iterations while
+the subband energies and Poisson potential settle.
 
 ## Low-field mobility
 
@@ -218,17 +237,30 @@ In an inversion layer the surface terms of Lombardi's model are added. Takagi's 
 
 | Result method | Quantity at each bias |
 |---|---|
-| `charge(contact)` | Gauss-law electrode charge, C for the specified device width or C/cm² for a stack |
-| `capacitance()` | matrix `dQ[i]/dV[j]` in contact order, shape `(points, contacts, contacts)` |
+| `charge(contact)` | Gauss-law charge of the electrode, C for the specified device width or C/cm² for a stack. For an ohmic contact this is the charge on its metal, which leaves out the carriers it has supplied; a `RuntimeWarning` says so. `ohmic_contacts` lists them. |
+| `capacitance()` | matrix `dQ[i]/dV[j]` in contact order, shape `(points, contacts, contacts)`, with the carriers that each contact supplies |
 | `capacitance(contact)`, `capacitance(contact, drive)` | diagonal gate C-V curve or signed mutual entry, F or F/cm² |
 | `effective_mobility(carrier)` | mobile-charge weighted lateral low-field mobility on the central silicon column, cm²/(V s) |
 | `effective_field(carrier)` | mobile-charge weighted magnitude of the local normal field on that column, V/cm |
 
 The carrier argument accepts `"electron"` (default) or `"hole"`. In JSON
 the mobility and field arrays have that order. The `charges` vector and
-both axes of `capacitance` follow `terminals`. Each capacitance is a
-quasi-static response at the bias point. The solver factors the coupled
-Jacobian once and solves one right-hand side per contact.
+both axes of `capacitance` follow `terminals`.
+
+Each capacitance is a quasi-static response at the bias point, the limit of
+Im(Y)/ω at low frequency. The row of a gate is the derivative of its charge.
+The row of an ohmic contact is the charge that it supplies while the bias
+changes, divided among the contacts as in Ward and Dutton's partition: a
+long channel in saturation takes its gate charge 40:60 from drain and
+source. Each column adds to zero, and at equilibrium the matrix is
+symmetric. The solver factors the coupled Jacobian once and solves one
+right-hand side per contact, and one transposed system per ohmic contact.
+
+Where charge in the device is exchanged too slowly for a limit at zero
+frequency, the rows of the ohmic contacts are NaN, with a `RuntimeWarning`.
+That is so at 4.2 K under drain bias, where the dopants at the edge of the
+wells are frozen out. The row of the gate stays. `controls.frequencies`
+gives the capacitance at a frequency there, as `admittance().imag / (2πf)`.
 
 ```python
 cv = device.stack(
@@ -272,7 +304,7 @@ a second drain bias is supplied. Rust exposes the same extraction in
 |---|---|
 | `controls.frequencies` | Increasing positive frequencies in Hz. Each planar or volume DC bias gets a spectrum. |
 | `result.frequencies()` | Frequency grid in Hz shared by all bias points. |
-| `result.charge_response(contact, drive)` | Complex Gauss-law electrode charge per applied volt in F (F/cm² for stacks). With no arguments, returns the full matrix at each frequency and bias. |
+| `result.charge_response(contact, drive)` | Complex Gauss-law electrode charge per applied volt in F (F/cm² for stacks). With no arguments, returns the full matrix at each frequency and bias. For an ohmic contact this is the charge on its metal alone; `admittance().imag / (2πf)` is the capacitance with the carriers. |
 | `result.admittance(contact, drive)` | Complex short-circuit terminal current per applied volt, including displacement and carrier injection. JSON encodes complex numbers as real/imaginary pairs. |
 | `result.gate_capacitance(gate, drive)` | Imaginary gate current per angular frequency and applied volt. |
 | `result.cutoff_frequency()` | First downward crossing of unit short-circuit current gain, interpolated in log frequency and log gain. NaN if the grid misses the crossing. |
@@ -307,7 +339,8 @@ when correcting the current residual. Under bias the adjoint
 also scales each Poisson unknown by its local displacement admittance,
 which resolves the coupling between charge and current at low frequency.
 The `charge_response` matrix in each spectrum gives the complex electrode charge per volt.
-It approaches the static capacitance matrix at low frequency. At an insulating gate
+The rows of the gates approach the static capacitance matrix at low frequency; the whole matrix is
+the limit of Im(Y)/ω. At an insulating gate
 the current is entirely displacement current. An ohmic reservoir also supplies mobile
 charge, and its total current includes conduction. Time evolution uses variable-step
 BDF2 with backward Euler at each voltage jump and a step-doubling estimate of local error.
@@ -413,7 +446,8 @@ The steady heat equation shares the electrical grid. Dissipation comes from each
 flux times its quasi-Fermi voltage drop and from recombination. The outer iteration updates
 the local carrier statistics, band gap, dopant ionization, scattering and saturation velocities.
 Permittivity for Poisson's equation is fixed at the bath value. This classical DC calculation
-uses a prescribed bath and covers lattice temperatures of 1–573 K.
+uses a prescribed bath and covers lattice temperatures of 1–573 K. A device at rest stays at the
+bath temperature: a heating below the last digit of that temperature is not iterated.
 
 Bulk silicon uses log interpolation of the published high-purity conductivity table. Every insulating cell uses vitreous SiO₂ thermal conductivity, including a layer with custom electrical permittivity. The thin-film silicon fit was calibrated for a 6 nm film and
 extrapolated by its authors at low temperature. The 1 K point of the bulk silicon table is
@@ -507,12 +541,15 @@ for each polarity and temperature, then `--apply-to CARD_DIR --pdk KIT --out GRI
 for each polarity.
 
 `examples/cryo_noise_cards.py --pdk KIT --pol n --compare` sets the finished
-card against the kit's PSP model at 300 K. Between the grid points (gate 0.5
-to 1.1 V, drain 0.1 to 0.9 V) the flicker spectra differ by up to 1.07 dB (n)
-and 2.27 dB (p). With the measured selection (`noisemod=1`), the
-warm white correction is PSP's white drain-current PSD at the card's drain
-current, divided by the EKV thermal PSD. The largest errors at the independent intermediate biases are 0.590 dB
-(nMOS) and 0.503 dB (pMOS). The ratio is one at zero drain bias and interpolates
+cards of all six lengths against the kit's PSP model at 300 K and equal drain
+current. With the measured selection (`noisemod=1`), the warm white correction
+is PSP's white drain-current PSD at the card's drain current, divided by the
+EKV thermal PSD, and the flicker is the kit's gate-referred coefficient. Both
+agree at the biases of the table. Between them (gate 0.5 to 1.1 V, drain 0.1
+to 0.9 V) the white noise differs by up to 0.71 dB (nMOS) and 0.66 dB (pMOS),
+and the flicker noise by up to 1.43 and 1.32 dB. At 0.3 V gate, below the
+table, the white noise differs by up to 1.35 and 0.78 dB and the flicker noise
+by up to 1.89 and 1.06 dB, most at the shortest lengths. The white ratio is one at zero drain bias and interpolates
 in log space to the first calibrated point at 50 mV. This gives exactly
 4kT gd0 at equilibrium for either polarity, including pMOS for which the
 kit itself includes an excess. The stand-alone include accepts
@@ -748,19 +785,19 @@ Run `python examples/cryo_recenter.py --pdk DIR` to compare the extracted cards 
 
 | Cell and model | K | Falling / rising delay or clock-to-Q3 (ps) | Static supply current (pA, input low / high or counter reset) | Supply energy (fJ per transition or increment) |
 |---|---:|---:|---:|---:|
-| Inverter, PSP | 300 | 24.75 / 28.58 | 35.63 / 70.82 | 5.45 |
-| Inverter, card | 300 | 22.71 / 31.16 | 19.14 / 52.14 | 5.10 |
-| NAND2, PSP | 300 | 44.35 / 31.36 | 56.07 / 141.64 | 6.15 |
-| NAND2, card | 300 | 39.14 / 34.58 | 61.62 / 104.27 | 5.74 |
-| Counter, PSP / card | 300 | 193.62 / 159.97 | 2376 / 1815 | 174.78 / 139.78 |
-| Inverter, card | 77 | 20.36 / 24.59 | 18.20 / 44.36 | 5.03 |
-| NAND2, card | 77 | 33.61 / 27.09 | 60.68 / 88.72 | 5.68 |
-| Counter, card | 77 | 127.91 | 1649 | 133.53 |
-| Inverter, card | 4.2 | 18.99 / 21.45 | 18.20 / 44.36 | 4.99 |
-| NAND2, card | 4.2 | 30.41 / 23.58 | 60.68 / 88.72 | 5.64 |
-| Counter, card | 4.2 | 110.51 | 1649 | 131.71 |
+| Inverter, PSP | 300 | 24.76 / 28.57 | 35.62 / 70.82 | 5.44 |
+| Inverter, card | 300 | 22.71 / 31.13 | 19.14 / 52.14 | 5.09 |
+| NAND2, PSP | 300 | 44.35 / 31.35 | 56.07 / 141.64 | 6.15 |
+| NAND2, card | 300 | 39.13 / 34.57 | 61.62 / 104.27 | 5.74 |
+| Counter, PSP / card | 300 | 193.65 / 160.01 | 2376 / 1815 | 174.74 / 139.82 |
+| Inverter, card | 77 | 20.33 / 24.54 | 18.20 / 44.36 | 5.03 |
+| NAND2, card | 77 | 33.58 / 27.06 | 60.68 / 88.72 | 5.68 |
+| Counter, card | 77 | 127.93 | 1649 | 133.45 |
+| Inverter, card | 4.2 | 18.97 / 21.40 | 18.20 / 44.36 | 4.99 |
+| NAND2, card | 4.2 | 30.36 / 23.53 | 60.68 / 88.72 | 5.64 |
+| Counter, card | 4.2 | 110.56 | 1649 | 131.66 |
 
-The inverter and NAND drive 5 fF at 1.2 V with 20 ps input edges. Delay uses the half-supply crossings, and switching energy integrates VDD current over two full periods. The NAND’s other input is held high. Static high inputs are tied to VDD. The four-bit counter uses the original 1 GHz clock, reset, and 2 fF on each bit. Its energy averages 16 increments and its delay averages the clock edges on which Q3 changes. All three card temperatures count correctly through wraparound. At 4.2 K, typical PSP gives inverter and NAND output minima of 1.163 and 1.200 V. Neither produces a falling transition. The PSP counter operating point fails with a singular matrix.
+The inverter and NAND drive 5 fF at 1.2 V with 20 ps input edges. Delay uses the half-supply crossings, and switching energy integrates VDD current over two full periods. The NAND’s other input is held high. Static high inputs are tied to VDD. The four-bit counter uses the original 1 GHz clock, reset, and 2 fF on each bit. Its energy averages 16 increments and its delay averages the clock edges on which Q3 changes. All three card temperatures count correctly through wraparound. At 4.2 K, typical PSP gives inverter and NAND output minima of 1.163 and 1.200 V. Neither produces a falling transition. The PSP counter operating point does not converge.
 
 ## Characterising cells to Liberty
 
@@ -783,59 +820,59 @@ The native batch releases the Python interpreter lock, parses each circuit once,
 
 Pass `--extend-slews` to characterise the fast edges produced by the library itself. After measuring the reference grid, the generator adds a slew point at half the fastest measured positive output transition at minimum load when that transition falls below the first knot. It also adds the lightest measured positive receiver capacitance when needed. A second transistor sweep measures the new propagation and constraint coordinates, then checks coverage again. The CSV comparison retains the kit's original row and column indices. The extended points and their coordinates are in the Liberty tables.
 
-At 1.20 V and 25 °C, all 84 reference cells produced measurements. The original run using the kit’s sequential power groups made 117,734 initial-state and transient solves in 466.49 s on 24 threads (252/s), including constraint bisections. Planning and dispatch took 9.50 s, the native batch took 456.39 s and result reduction took 0.60 s. This timing ends before writing the output files. Relative errors below use absolute differences from the kit's nonzero reference values. The distribution pools points, so cells with more arcs contribute more observations. The JSON also reports each cell separately.
+At 1.20 V and 25 °C, all 84 reference cells produced measurements. The run made 125,754 initial-state and transient solves, including constraint bisections, in 1,953.61 s on 16 threads of a machine that had other work (64/s). Planning and dispatch took 48.87 s, the native batch took 1,903.87 s and result reduction took 0.87 s. This timing ends before writing the output files. The output of a flip-flop or a latch settles under its load before the measured edge. Relative errors below use absolute differences from the kit's nonzero reference values. The distribution pools points, so cells with more arcs contribute more observations. The JSON also reports each cell separately.
 
 | Quantity | Compared points | Median absolute error | 95th percentile |
 |---|---:|---:|---:|
-| Delay, both edges | 25,039 | 2.65% | 11.57% |
-| Output slew, both edges | 25,039 | 1.41% | 14.95% |
-| Pin capacitance, both edges | 400 | 14.90% | 28.58% |
+| Delay, both edges | 25,039 | 2.60% | 11.36% |
+| Output slew, both edges | 25,039 | 1.60% | 14.45% |
+| Pin capacitance, both edges | 400 | 10.10% | 29.89% |
 | State leakage | 626 | 5.81% | 8.95% |
-| Internal energy | 27,682 | 59.62% | 292.50% |
-| All sequential constraints | 2,364 | 6.42% | 64.54% |
-| Minimum pulse width (included above) | 156 | 0.99% | 26.71% |
+| Internal energy | 20,069 | 58.63% | 217.70% |
+| All sequential constraints | 2,364 | 5.43% | 62.14% |
+| Minimum pulse width (included above) | 156 | 0.99% | 26.80% |
 
-Both delay polarities meet the 5% median and 15% tail targets. For slew, the rising 95th percentile is 12.43% and the falling one is 16.51%. Capacitance depends on the integration window and output feedback. For the inverter's rising input, integrating until the output settles gives 3.80 fF, integrating the input ramp gives 2.99 fF and the kit gives 2.92 fF. The whole-library 5% capacitance target remains unmet.
+Both delay polarities meet the 5% median and 15% tail targets. For slew, the rising 95th percentile is 12.83% and the falling one is 15.51%. Capacitance depends on the integration window and output feedback. For the inverter's rising input, integrating until the output settles gives 3.75 fF, integrating the input ramp gives 2.99 fF and the kit gives 2.92 fF. The whole-library 5% capacitance target remains unmet.
 
-The inverter at 18.6 ps input slew and 1 fF load gives 4.337 and −1.248 fJ on rising and falling outputs. The corresponding kit values are 1.518 and 1.549 fJ. A complete cycle gives 3.089 versus 3.068 fJ. The agreement of the cycle total does not extend to the assignment of energy to each edge. The supplied SPICE view identifies itself as schematic. The snapshot supplies the typical Liberty file and process specification, but does not identify the reference characterisation simulator, extraction deck, per-pin charge window or energy allocation. The calculations here include the devices' declared junction geometry and omit extracted interconnect. Those differences can affect the comparison, and their individual contributions are unknown.
+The inverter at 18.6 ps input slew and 1 fF load gives 4.279 and −1.246 fJ on rising and falling outputs. The corresponding kit values are 1.518 and 1.549 fJ. A complete cycle gives 3.033 versus 3.068 fJ. The agreement of the cycle total does not extend to the assignment of energy to each edge. The supplied SPICE view identifies itself as schematic. The snapshot supplies the typical Liberty file and process specification, but does not identify the reference characterisation simulator, extraction deck, per-pin charge window or energy allocation. The calculations here include the devices' declared junction geometry and omit extracted interconnect. Those differences can affect the comparison, and their individual contributions are unknown.
 
-The two integrated clock gates use the transparent and held phases of the Liberty state table. Setup and hold challenge the enable at the closing clock edge. A short clock pulse must propagate when the gate is enabled, and a short transparent phase must capture a changed enable. On the dual-control scan flip-flop the conditioning waveform uses the specified priority for simultaneous set/reset. Non-sequential constraints sweep their release order with the clock held inactive. Its clock-to-output delays agree with the kit at 3.88% median / 7.37% P95. Its set/reset release-to-release hold and setup constraints have P95 errors of 104.25% and 48.99%. Clock-gate delays have P95 errors below 4.5%, while enable-hold P95 errors are 432% and 230%. Relative errors in short constraints are particularly sensitive to the pass criterion.
+The two integrated clock gates use the transparent and held phases of the Liberty state table. Setup and hold challenge the enable at the closing clock edge. A short clock pulse must propagate when the gate is enabled, and a short transparent phase must capture a changed enable. On the dual-control scan flip-flop the conditioning waveform uses the specified priority for simultaneous set/reset. Non-sequential constraints sweep their release order with the clock held inactive. Its clock-to-output delays agree with the kit at 3.68% median / 7.08% P95. Its set/reset release-to-release hold and setup constraints have P95 errors of 104.89% and 48.80%. Clock-gate delays have P95 errors below 4.5%, while enable-hold P95 errors are 455% and 225%. Relative errors in short constraints are particularly sensitive to the pass criterion.
 
-For a three-state enable, a 1 MΩ pull precharges the output to the opposite rail. The external capacitance is the tabulated load less the declared output pin capacitance. For disable, a midpoint voltage clamp measures the loss of drive current between the conducting and high-impedance states. Delay and slew use the library threshold fractions of that current swing. The kit gives no clamp or turn-off current criterion. For the three buffer drives, enable delay differs by 21.33% median / 41.04% P95 and disable delay by 67.62% / 800.43%. The three inverter drives have rise-only enable and disable tables, with delay errors of 4.19% / 32.48% and 39.96% / 50.01% respectively. The kit's disable slew and delay tables are identical and almost independent of load. The measured discharge-current slew is a separate quantity.
+For a three-state enable, a 1 MΩ pull precharges the output to the opposite rail. The external capacitance is the tabulated load less the declared output pin capacitance. For disable, a midpoint voltage clamp measures the loss of drive current between the conducting and high-impedance states. Delay and slew use the library threshold fractions of that current swing. The kit gives no clamp or turn-off current criterion. For the three buffer drives, enable delay differs by 21.42% median / 41.04% P95 and disable delay by 67.58% / 800.51%. The three inverter drives have rise-only enable and disable tables, with delay errors of 4.18% / 32.69% and 38.55% / 49.70% respectively. The kit's disable slew and delay tables are identical and almost independent of load. The measured discharge-current slew is a separate quantity.
 
-The typical PSP file retains every cell and timing arc. Eleven leakage conditions contradict the reachable outputs of the reset latch or scan flip-flops. They are listed in the report. Both antenna power edges now converge after enforcing current and stored-charge continuity at the diode breakdown crossover. Their seven slew points differ from the reference by roughly 483% in the median. The 77 and 4.2 K predictions rely on the extrapolated cards and room-temperature parasitic assumptions. The lowest supplied SG13G2 device measurement is 233 K.
+The typical PSP file retains every cell and timing arc. Eleven leakage conditions contradict the reachable outputs of the reset latch or scan flip-flops. They are listed in the report. Both antenna power edges now converge after enforcing current and stored-charge continuity at the diode breakdown crossover. Their seven slew points differ from the reference by roughly 482% in the median. The 77 and 4.2 K predictions rely on the extrapolated cards and room-temperature parasitic assumptions. The lowest supplied SG13G2 device measurement is 233 K.
 
 ### Pin charge, feedback and cell wiring
 
-Across the 199 **input** pins of the typical PSP library, 95.5% of ramp-integrated capacitances are below the kit. The signal keeper’s bidirectional terminal is excluded here. The table compares the mean of rise and fall with the kit’s pin capacitance, giving equal weight to every pin. For the switching-only control, an edge with no output-switching state uses all reachable states.
+Across the 199 **input** pins of the typical PSP library, 95.0% of ramp-integrated capacitances are below the kit. The signal keeper’s bidirectional terminal is excluded here. The table compares the mean of rise and fall with the kit’s pin capacitance, giving equal weight to every pin. For the switching-only control, an edge with no output-switching state uses all reachable states.
 
 | States included | Integration interval | Median signed error | Median absolute error | P95 absolute error |
 |---|---|---:|---:|---:|
-| All | Input ramp | −14.32% | 14.32% | 27.77% |
-| Switching | Input ramp | −11.49% | 11.61% | 27.78% |
-| All | Through settling | −0.68% | 9.12% | 36.57% |
-| Switching | Through settling | +18.66% | 18.80% | 39.37% |
+| All | Input ramp | −13.41% | 13.41% | 26.71% |
+| Switching | Input ramp | −10.61% | 10.83% | 26.45% |
+| All | Through settling | −1.30% | 10.04% | 33.65% |
+| Switching | Through settling | +17.27% | 18.03% | 34.95% |
 
-Delayed feedback charge accounts for much of the systematic deficit. Selecting switching states alone leaves most of it. Using the middle reference slew and load (329.4 ps, 64.8 fF) gives a 12.18% median absolute error during the ramp and 10.10% through settling. None meets the 5% median absolute target.
+Delayed feedback charge accounts for much of the systematic deficit. Selecting switching states alone leaves most of it. Using the middle reference slew and load (329.4 ps, 64.8 fF) gives a 12.18% median absolute error during the ramp and 10.48% through settling. None meets the 5% median absolute target.
 
-The kit includes schematic SPICE and CDL, LEF pin rectangles, routed GDS and layer capacitance estimates. We followed each input from its LEF port onto connected GDS metal polygons through vias and contacted gate poly. Summing merged metal area times `CPERSQDIST` and exposed perimeter times `EDGECAPACITANCE` gives a median 0.063 fF, compared with a 0.466 fF ramp deficit. The correlation between this metal estimate and the deficit is 0.39. The MUX4 select S0 deficit is 1.97 fF while its metal estimate is 0.059 fF. Adding the metal estimate to settled charge gives 8.56% median absolute error. These area and edge terms omit coupling to particular neighbouring signals. The remaining difference needs the reference measurement convention and an extracted cell netlist to apportion. [IHP GDS layer definitions](https://raw.githubusercontent.com/IHP-GmbH/IHP-Open-PDK/main/ihp-sg13g2/libs.tech/klayout/tech/sg13g2.lyp)
+The kit includes schematic SPICE and CDL, LEF pin rectangles, routed GDS and layer capacitance estimates. We followed each input from its LEF port onto connected GDS metal polygons through vias and contacted gate poly. Summing merged metal area times `CPERSQDIST` and exposed perimeter times `EDGECAPACITANCE` gives a median 0.063 fF, compared with a 0.451 fF ramp deficit. The correlation between this metal estimate and the deficit is 0.38. The MUX4 select S0 deficit is 1.89 fF while its metal estimate is 0.059 fF. Adding the metal estimate to settled charge gives 9.46% median absolute error. These area and edge terms omit coupling to particular neighbouring signals. The remaining difference needs the reference measurement convention and an extracted cell netlist to apportion. [IHP GDS layer definitions](https://raw.githubusercontent.com/IHP-GmbH/IHP-Open-PDK/main/ihp-sg13g2/libs.tech/klayout/tech/sg13g2.lyp)
 
-Repeating the correction with the input-source currents from separate DC state solutions gives median absolute errors of 14.34% over the ramp and 10.25% through settling. The default is the settled charge, for the reasons [below](#which-charge-a-receiver-presents-to-its-driver). The libraries of the tables in this guide were made with the ramp charge, except in the following control. It substitutes settled pin capacitances and their rise/fall ranges on the same two mapped designs. Each table entry gives the resulting period in ps. The last column counts maximum-load violations on PicoRV32. OpenSTA found zero maximum-slew violations in this control.
+Repeating the correction with the input-source currents from separate DC state solutions gives median absolute errors of 13.41% over the ramp and 10.25% through settling. The default is the settled charge, for the reasons [below](#which-charge-a-receiver-presents-to-its-driver). The libraries of the tables in this guide have it. The following control substitutes the ramp charge and its rise/fall ranges in the same libraries, on the same two mapped designs. Entries are periods in ps. OpenSTA found no maximum-load or maximum-slew violations with either charge.
 
-| Generated library | PicoRV32 | Accumulator | PicoRV32 max load violations |
-|---|---:|---:|---:|
-| card_300K | 4582.13 | 1561.80 | 0 |
-| card_4p2K | 3220.43 | 1020.07 | 5 |
-| card_77K | 3495.28 | 1213.66 | 1 |
-| card_ff_4p2K | 2056.41 | 689.42 | 0 |
-| card_ff_77K | 2338.32 | 799.43 | 0 |
-| card_ss_4p2K | 6897.33 | 1969.37 | 4 |
-| card_ss_77K | 6345.16 | 1996.38 | 1 |
-| psp_298p15K | 5707.77 | 1875.89 | 0 |
-| psp_ff_233p15K | 3808.51 | 1235.19 | 1 |
-| psp_ss_398p15K | 9179.59 | 2964.28 | 0 |
+| Generated library | PicoRV32, settled | PicoRV32, ramp | Accumulator, settled | Accumulator, ramp |
+|---|---:|---:|---:|---:|
+| card_300K | 4606.36 | 4238.01 | 1539.86 | 1433.39 |
+| card_4p2K | 3012.97 | 2811.61 | 960.48 | 901.67 |
+| card_77K | 3526.84 | 3275.48 | 1149.67 | 1075.38 |
+| card_ff_4p2K | 2020.84 | 1913.87 | 665.48 | 633.94 |
+| card_ff_77K | 2345.20 | 2206.81 | 786.98 | 745.47 |
+| card_ss_4p2K | 5603.73 | 5180.63 | 1733.41 | 1606.69 |
+| card_ss_77K | 5875.97 | 5430.29 | 1865.75 | 1727.61 |
+| psp_298p15K | 5733.44 | 5251.82 | 1868.46 | 1718.56 |
+| psp_ff_233p15K | 3808.42 | 3543.13 | 1233.77 | 1148.29 |
+| psp_ss_398p15K | 9188.48 | 8348.94 | 2960.66 | 2699.67 |
 
-The typical PSP PicoRV32 period moves from 5,245.12 to 5,707.77 ps against the kit’s 5,480.45 ps. Mapping again against the settled-charge libraries gives 8,408 cells and clears all load and slew violations. With this netlist the five transistor paths at 4.2 K are shorter than STA by 12.17–12.93% at typical, 20.11–20.71% at slow and 5.67–6.09% at fast. The sign of the typical PSP period error changes with the integration window. In the regression fixture a 2 fF input to ground plus 1 fF of feedback on an inverting output gives 4 fF of settled input charge per volt. Re-running all 50,078 typical PSP delay and slew points reproduced every tabulated value. Against the kit, median rising / falling delay errors were 2.39% / 2.95% and median rising / falling slew errors were 1.10% / 1.68%. [Buffered design and transistor checks](#a-design-through-synthesis-and-timing)
+The typical PSP PicoRV32 period moves from 5,251.82 ps with the ramp charge to 5,733.44 ps with the settled one, against the kit’s 5,480.45 ps. The sign of its error changes with the integration window. Mapping the processor against the ramp-charge libraries gives 8,353 cells, also without load and slew violations. In that netlist STA gives the five transistor paths at 4.2 K too short, by 1.66–1.95% at typical, 2.19–2.37% at slow and 1.46–1.78% at fast. In the regression fixture a 2 fF input to ground plus 1 fF of feedback on an inverting output gives 4 fF of settled input charge per volt. The input charge does not enter the measured delays and slews. Against the kit, the median rising / falling delay errors of the typical PSP library are 2.33% / 2.90% and its median rising / falling slew errors are 1.21% / 1.94%. [Buffered design and transistor checks](#a-design-through-synthesis-and-timing)
 
 ### Which charge a receiver presents to its driver
 
@@ -854,41 +891,41 @@ The table gives the library's delay against a transient of the same transistors,
 
 | Model | Driver, settled / ramp | Short paths, settled | Short paths, ramp | PicoRV32, settled | PicoRV32, ramp |
 |---|---:|---:|---:|---:|---:|
-| PSP, 25 °C | +4.5 / +1.0 | −5.1 (−7.7 to −2.3) | −10.3 (−13.1 to −7.0) | not run | not run |
-| Card, 300 K | +3.8 / +0.7 | −4.6 (−7.4 to −1.6) | −8.7 (−11.7 to −5.6) | +4.3 to +4.7 | −4.4 to −4.0 |
-| Card, 77 K | +3.0 / +0.6 | −3.0 (−5.7 to +0.5) | −6.5 (−9.5 to −2.8) | +4.6 to +5.0 | −3.1 to −2.8 |
-| Card, 4.2 K | +2.7 / +0.6 | −1.6 (−4.5 to +3.0) | −4.4 (−7.8 to +0.4) | +5.0 to +5.4 | −2.2 to −1.8 |
+| PSP, 25 °C | +4.5 / +0.9 | −5.1 (−7.7 to −2.3) | −10.3 (−13.1 to −7.0) | not run | not run |
+| Card, 300 K | +3.8 / +0.7 | −4.6 (−7.4 to −1.6) | −8.7 (−11.7 to −5.6) | +4.6 to +5.0 | −4.1 to −3.7 |
+| Card, 77 K | +3.0 / +0.6 | −3.0 (−5.7 to +0.5) | −6.5 (−9.5 to −2.8) | +4.9 to +5.3 | −2.7 to −2.4 |
+| Card, 4.2 K | +2.7 / +0.6 | −1.6 (−4.5 to +3.0) | −4.4 (−7.8 to +0.4) | +5.5 to +5.8 | −1.8 to −1.4 |
 
-With the settled charge no short path is off by more than 9.4%. With the ramp charge 55% of them are more than 10% fast with PSP, 24% with the card at 300 K, 3% at 77 K and none at 4.2 K. On the long paths the settled charge is on the slow side and the ramp charge on the fast side. The two errors are of one size at 300 K, and at 4.2 K the ramp charge is closer by a factor of more than two. The tables take the slowest state of the other inputs of each cell, which adds delay to a path that does not meet it.
+With the settled charge no short path is off by more than 9.4%. With the ramp charge 55% of them are more than 10% fast with PSP, 24% with the card at 300 K, 3% at 77 K and none at 4.2 K. On the long paths the settled charge is on the slow side and the ramp charge on the fast side. The two errors are of similar size at 300 K, and at 4.2 K the ramp charge is closer by a factor of more than three. The tables take the slowest state of the other inputs of each cell, which adds delay to a path that does not meet it.
 
 Keep the default for setup checks, for power and for comparisons with a kit's library. Choose `ramp` for the delay of a driver by itself, or for the best estimate of long paths in the cold, and leave a margin, since its error is on the fast side. In a hold check the longer delays of the settled charge are the optimistic side: check hold with the `ramp` libraries as well. Neither charge was compared with transistors for hold.
 
 ### Timing with the cold cards
 
-The typical card libraries now contain all 84 cells at 300, 77 and 4.2 K. The original measurements using the kit’s power groups took 117,734 solves each and omitted the same 11 unreachable leakage states as PSP. The original 130 nm-only card libraries included 75 cells. Six additional kit cells contain a transistor drawn at a length outside the 130 nm extraction. They are `decap_4`, `decap_8`, `dlygate4sd2_1`, `dlygate4sd3_1`, `o21ai_1` and `sighold`. The length-specific wrapper now selects a separate extracted card for each of these geometries. For the matched delay points, changing from 25 °C PSP to the 300 K cards costs 7.16% median / 20.03% P95 on rising delays and 7.88% / 21.22% on falling delays. Rising-slew differences are 12.61% / 20.71% and falling-slew differences 2.10% / 17.90%.
+The typical card libraries now contain all 84 cells at 300, 77 and 4.2 K. The 300 K library took 125,754 solves. Those at 77 and 4.2 K took 165,243 and 165,081 with the added slew points. All omit the same 11 unreachable leakage states as PSP. The original 130 nm-only card libraries included 75 cells. Six additional kit cells contain a transistor drawn at a length outside the 130 nm extraction. They are `decap_4`, `decap_8`, `dlygate4sd2_1`, `dlygate4sd3_1`, `o21ai_1` and `sighold`. The length-specific wrapper now selects a separate extracted card for each of these geometries. For the matched delay points, changing from 25 °C PSP to the 300 K cards costs 7.14% median / 19.93% P95 on rising delays and 7.80% / 21.02% on falling delays. Rising-slew differences are 12.88% / 21.75% and falling-slew differences 2.10% / 19.15%.
 
 With the length-specific cards, all six additional cells run at 300, 77 and 4.2 K. The 300 K delay comparison below uses PSP at exactly 300 K, identical schematics, input slews and loads. The two decaps and the signal keeper have no propagation arcs. The longer delay gate exceeds the typical-cell delay differences on both edges. So does the rising-delay tail of the O21AI.
 
 | Cell | Points per edge | Rising delay median / P95 error | Falling delay median / P95 error |
 |---|---:|---:|---:|
-| dlygate4sd2_1 | 49 | 8.14% / 17.32% | 2.77% / 10.91% |
-| dlygate4sd3_1 | 49 | 23.66% / 35.86% | 12.24% / 26.83% |
-| o21ai_1 | 196 | 10.98% / 24.13% | 7.20% / 10.14% |
+| dlygate4sd2_1 | 49 | 8.03% / 17.31% | 2.76% / 10.85% |
+| dlygate4sd3_1 | 49 | 23.69% / 35.89% | 12.30% / 26.97% |
+| o21ai_1 | 196 | 10.97% / 24.17% | 7.21% / 10.12% |
 
 Each entry below gives **rising delay (ps) / output slew (ps) / mean state leakage (pW)**. All five drive 1 fF at 1.2 V with 18.6 ps input slew. The XOR uses A with B low. The flip-flop uses CLK to Q. Leakage averages the published state-group values. The PSP column uses exactly 300 K.
 
 | Cell and arc | PSP 300 K | Card 300 K | Card 77 K | Card 4.2 K |
 |---|---:|---:|---:|---:|
-| `inv_1` A→Y | 19.41 / 11.02 / 63.87 | 19.08 / 11.47 / 42.77 | 16.60 / 8.70 / 37.54 | 15.14 / 7.81 / 37.54 |
-| `nand2_1` A→Y | 22.13 / 14.14 / 81.37 | 22.41 / 14.56 / 65.53 | 18.97 / 10.65 / 60.00 | 17.16 / 9.25 / 59.99 |
-| `nor2_1` A→Y | 43.85 / 28.95 / 83.14 | 40.67 / 27.30 / 73.34 | 30.01 / 18.35 / 67.97 | 25.36 / 14.82 / 67.94 |
-| `xor2_1` A→X | 69.50 / 31.56 / 184.31 | 59.13 / 29.07 / 148.01 | 48.59 / 19.58 / 135.57 | 42.95 / 15.92 / 135.47 |
-| `dfrbp_1` CLK→Q | 181.00 / 19.41 / 558.70 | 147.59 / 15.68 / 449.47 | 116.25 / 10.30 / 406.51 | 98.78 / 8.58 / 406.48 |
+| `inv_1` A→Y | 19.41 / 10.99 / 63.87 | 19.07 / 11.43 / 42.77 | 16.61 / 8.64 / 37.54 | 15.15 / 7.69 / 37.54 |
+| `nand2_1` A→Y | 22.15 / 14.10 / 81.37 | 22.41 / 14.56 / 65.53 | 18.99 / 10.56 / 60.00 | 17.17 / 9.21 / 59.99 |
+| `nor2_1` A→Y | 43.87 / 28.94 / 83.14 | 40.68 / 27.30 / 73.34 | 30.02 / 18.34 / 67.97 | 25.40 / 14.74 / 67.94 |
+| `xor2_1` A→X | 69.51 / 31.47 / 184.31 | 59.08 / 28.90 / 148.01 | 48.55 / 19.39 / 135.57 | 42.95 / 15.57 / 135.47 |
+| `dfrbp_1` CLK→Q | 181.13 / 18.60 / 558.70 | 147.60 / 15.14 / 449.47 | 116.35 / 9.97 / 406.51 | 99.07 / 8.15 / 406.48 |
 
 | `dfrbp_1`, rising D and CLK, 18.6 ps slew on each | PSP 300 K | Card 300 K | Card 77 K | Card 4.2 K |
 |---|---:|---:|---:|---:|
-| Setup (ps) | 121.02 | 86.57 | 67.56 | 57.05 |
-| Hold (ps) | −43.62 | −41.89 | −36.04 | −33.51 |
+| Setup (ps) | 120.75 | 86.18 | 66.76 | 56.12 |
+| Hold (ps) | −42.69 | −41.09 | −35.77 | −32.85 |
 
 ### Four-bit counter in OpenSTA
 
@@ -896,88 +933,88 @@ Add `--counter` to run OpenSTA and the matching transistor netlist. The example 
 
 | Model | Clock→Q3, STA / transient (ps) | Minimum period, STA (ps) | Transient failing / passing period (ps) | Absolute error, delay / period |
 |---|---:|---:|---:|---:|
-| PSP 300 K | 203.93 / 205.49 | 601.75 | 591.54 / 592.41 | 0.76% / 1.58% |
-| Card 300 K | 169.70 / 170.76 | 497.09 | 480.85 / 481.73 | 0.62% / 3.19% |
-| Card 77 K | 133.60 / 134.56 | 380.76 | 371.93 / 372.81 | 0.71% / 2.13% |
-| Card 4.2 K | 114.10 / 115.15 | 319.95 | 313.96 / 314.83 | 0.91% / 1.63% |
+| PSP 300 K | 205.96 / 205.50 | 618.75 | 591.54 / 592.41 | 0.22% / 4.45% |
+| Card 300 K | 171.33 / 170.80 | 507.44 | 481.73 / 482.61 | 0.31% / 5.15% |
+| Card 77 K | 134.85 / 134.54 | 387.59 | 371.93 / 372.81 | 0.23% / 3.97% |
+| Card 4.2 K | 115.25 / 115.25 | 325.80 | 313.96 / 314.83 | 0.01% / 3.48% |
 
 OpenSTA read all generated corners without library warnings. All eight comparisons meet the 10% target against the corresponding transistor model. Period errors use the passing edge of the transient bracket. Agreement here tests the Liberty representation of each circuit model; cold silicon timing remains unmeasured.
 
 ### Counter power from measured switching activity
 
-A sequential cell's characterisation report lists each reachable input edge, its initial pin and stored state, the outputs that switch, and the unloaded supply energy at the first slew. The supply integral removes leakage using DC solutions conditioned into the states on either side of the edge. In the opaque slow 4.2 K latch a rising data edge draws 0.929 fJ. Treating the last transient source current as leakage gives −12.92 fJ for the same edge. A hidden edge has its own input-pin energy. A visible edge has zero input-pin energy. Each switching output carries its share of the unloaded event plus the change in internal energy when its load is attached. Charging the external load is accounted for in switching power. The generated conditional groups cover clock, data, scan and asynchronous controls on both clock phases.
+A sequential cell's characterisation report lists each reachable input edge, its initial pin and stored state, the outputs that switch, and the unloaded supply energy at the first slew. The supply integral removes leakage using DC solutions conditioned into the states on either side of the edge. In the opaque slow 4.2 K latch a rising data edge draws 0.915 fJ. Taking the mean current at the end of the transient as leakage gives 0.913 fJ for the same edge. A hidden edge has its own input-pin energy. A visible edge has zero input-pin energy. Each switching output carries its share of the unloaded event plus the change in internal energy when its load is attached. Charging the external load is accounted for in switching power. The generated conditional groups cover clock, data, scan and asynchronous controls on both clock phases.
 
 OpenSTA reads measured pin activity over 16 counter increments at 1 GHz and 12 accumulator cycles at 125 MHz. Both fixtures drive 2 fF on each output. A seeded input sequence exercises the mapped 12-bit accumulator and its word is checked each cycle. Supply integration and VCD annotation use the same interval. Entries are OpenSTA / transistor energy in fJ per cycle.
 
 | Library | Counter | Difference | Accumulator | Difference |
 |---|---:|---:|---:|---:|
-| card_300K | 149.41 / 139.78 | +6.89% | 646.22 / 668.91 | -3.39% |
-| card_4p2K | 141.56 / 131.71 | +7.47% | 608.68 / 620.36 | -1.88% |
-| card_77K | 144.45 / 133.53 | +8.18% | 610.22 / 632.41 | -3.51% |
-| card_ff_4p2K | 181.53 / 168.37 | +7.81% | 778.98 / 802.46 | -2.93% |
-| card_ff_77K | 184.91 / 171.63 | +7.73% | 799.11 / 818.21 | -2.33% |
-| card_ss_4p2K | 108.50 / 102.65 | +5.70% | 457.70 / 475.68 | -3.78% |
-| card_ss_77K | 110.03 / 103.77 | +6.02% | 466.52 / 482.49 | -3.31% |
-| psp_298p15K | 186.02 / 174.75 | +6.45% | 799.42 / 830.48 | -3.74% |
-| psp_ff_233p15K | 233.24 / 218.27 | +6.86% | 1000.76 / 1034.94 | -3.30% |
-| psp_ss_398p15K | 146.05 / 138.88 | +5.17% | 629.04 / 662.35 | -5.03% |
+| card_300K | 151.83 / 139.82 | +8.59% | 678.87 / 668.97 | +1.48% |
+| card_4p2K | 142.52 / 131.66 | +8.24% | 629.83 / 620.05 | +1.58% |
+| card_77K | 144.58 / 133.45 | +8.34% | 642.78 / 631.25 | +1.83% |
+| card_ff_4p2K | 181.31 / 168.42 | +7.66% | 806.94 / 800.24 | +0.84% |
+| card_ff_77K | 185.19 / 171.63 | +7.90% | 827.39 / 815.55 | +1.45% |
+| card_ss_4p2K | 111.20 / 102.54 | +8.44% | 485.84 / 475.69 | +2.13% |
+| card_ss_77K | 112.45 / 103.69 | +8.44% | 491.46 / 482.22 | +1.92% |
+| psp_298p15K | 189.33 / 174.71 | +8.37% | 843.26 / 830.10 | +1.59% |
+| psp_ff_233p15K | 236.35 / 218.34 | +8.25% | 1047.20 / 1034.87 | +1.19% |
+| psp_ss_398p15K | 149.27 / 138.85 | +7.50% | 668.55 / 661.66 | +1.04% |
 
-All ten counters and all ten accumulators meet the 15% target. The largest differences are 8.18% on the 77 K counter and 5.03% on the slow PSP accumulator. The kit typical tables give 375.15 fJ when driven by the typical PSP counter trace, against 174.75 fJ from its transistor transient.
+All ten counters and all ten accumulators meet the 15% target. The largest differences are 8.59% on the typical 300 K counter and 2.13% on the slow 4.2 K accumulator. The kit typical tables give 375.15 fJ when driven by the typical PSP counter trace, against 174.71 fJ from its transistor transient.
 
 The individual-cell test uses 32 clock cycles at 125 MHz, seed 17, a 50 ps full input ramp and a 2 fF load on each output. A single randomly selected input can change in either clock phase. The expected stored and output states are checked against the transient. The event sum evaluates the groups for the actual sequence and adds external charging energy. OpenSTA uses the VCD-derived activity and duty at each pin. These marginal activities lose the correlation between a particular input edge and the stored bit.
 
 | 300 K card cell | OpenSTA (fJ) | Event sum (fJ) | Transistor (fJ) | OpenSTA difference |
 |---|---:|---:|---:|---:|
-| dfrbp_1 | 28.10 | 29.65 | 29.42 | -4.47% |
-| dfrbp_2 | 30.33 | 31.85 | 31.57 | -3.94% |
-| dfrbpq_1 | 26.25 | 27.78 | 27.56 | -4.78% |
-| dfrbpq_2 | 27.21 | 28.73 | 28.50 | -4.53% |
-| dlhq_1 | 33.30 | 32.49 | 32.48 | +2.54% |
-| dlhr_1 | 32.42 | 31.69 | 31.47 | +3.01% |
-| dlhrq_1 | 25.73 | 24.99 | 24.77 | +3.87% |
-| dllr_1 | 33.49 | 32.65 | 32.19 | +4.05% |
-| dllrq_1 | 27.33 | 25.78 | 25.49 | +7.22% |
-| lgcp_1 | 32.19 | 30.67 | 30.82 | +4.43% |
-| sdfbbp_1 | 29.38 | 28.58 | 27.68 | +6.13% |
-| sdfrbp_1 | 32.25 | 33.47 | 32.92 | -2.02% |
-| sdfrbp_2 | 34.82 | 36.04 | 35.41 | -1.67% |
-| sdfrbpq_1 | 29.05 | 30.31 | 29.77 | -2.41% |
-| sdfrbpq_2 | 30.37 | 31.63 | 31.05 | -2.19% |
-| slgcp_1 | 33.30 | 29.95 | 30.30 | +9.89% |
+| dfrbp_1 | 28.06 | 29.59 | 29.37 | -4.47% |
+| dfrbp_2 | 30.28 | 31.80 | 31.54 | -4.00% |
+| dfrbpq_1 | 26.22 | 27.74 | 27.56 | -4.87% |
+| dfrbpq_2 | 27.17 | 28.68 | 28.49 | -4.64% |
+| dlhq_1 | 33.29 | 32.48 | 32.50 | +2.45% |
+| dlhr_1 | 32.36 | 31.63 | 31.47 | +2.83% |
+| dlhrq_1 | 25.71 | 24.97 | 24.77 | +3.80% |
+| dllr_1 | 33.42 | 32.58 | 32.19 | +3.82% |
+| dllrq_1 | 27.29 | 25.73 | 25.51 | +6.98% |
+| lgcp_1 | 32.19 | 30.68 | 30.81 | +4.46% |
+| sdfbbp_1 | 29.36 | 28.56 | 27.65 | +6.19% |
+| sdfrbp_1 | 32.20 | 33.43 | 32.89 | -2.08% |
+| sdfrbp_2 | 34.76 | 35.97 | 35.35 | -1.68% |
+| sdfrbpq_1 | 29.02 | 30.28 | 29.74 | -2.41% |
+| sdfrbpq_2 | 30.34 | 31.60 | 30.99 | -2.13% |
+| slgcp_1 | 33.31 | 29.95 | 30.30 | +9.92% |
 
-All 16 typical 300 K cells pass the 10% OpenSTA target. The largest difference is 9.89% on the scan clock gate. Evaluating the groups on each known event agrees with integrated supply energy within 3.26% on every cell. OpenSTA averages rise and fall energy against the pin’s transition density. Conditioning an output group on its previous logic level leaves just one physical direction. Both directional tables therefore contain the same measured conditional energy. In an integrated clock gate the external gated-clock pin exposes the stored enable during the opaque phase. These conditions use activity on observable nets. [Sequential power example](../../examples/cryo_design_power.py)
+All 16 typical 300 K cells pass the 10% OpenSTA target. The largest difference is 9.92% on the scan clock gate. Evaluating the groups on each known event agrees with integrated supply energy within 3.30% on every cell. OpenSTA averages rise and fall energy against the pin’s transition density. Conditioning an output group on its previous logic level leaves just one physical direction. Both directional tables therefore contain the same measured conditional energy. In an integrated clock gate the external gated-clock pin exposes the stored enable during the opaque phase. These conditions use activity on observable nets. [Sequential power example](../../examples/cryo_design_power.py)
 
-Across all ten libraries, 153 of the 160 individual-cell OpenSTA comparisons meet the 10% target. The seven misses all occur on the scan clock gate, `slgcp_1`. Its largest error is +11.45% at fast 4.2 K. The direct event sum follows every cell transient within 3.91%. Each library contains the full 1,764 reachable event records across its sequential cells.
+Across all ten libraries, 151 of the 160 individual-cell OpenSTA comparisons meet the 10% target. The nine misses all occur on the scan clock gate, `slgcp_1`. Its largest error is +11.32% at fast 77 K. The direct event sum follows every cell transient within 3.97%. Each library contains the full 1,764 reachable event records across its sequential cells.
 
 | Library | Cells within 10% | Largest OpenSTA error | Largest absolute event-sum error |
 |---|---:|---:|---:|
-| card_300K | 16/16 | +9.89% | 3.26% |
-| card_4p2K | 15/16 | +10.45% | 2.64% |
-| card_77K | 15/16 | +10.44% | 2.73% |
-| card_ff_4p2K | 15/16 | +11.45% | 1.75% |
-| card_ff_77K | 15/16 | +11.25% | 2.01% |
-| card_ss_4p2K | 16/16 | +9.94% | 2.27% |
-| card_ss_77K | 16/16 | +9.80% | 2.52% |
-| psp_298p15K | 15/16 | +10.81% | 3.24% |
-| psp_ff_233p15K | 15/16 | +11.31% | 2.77% |
-| psp_ss_398p15K | 15/16 | +10.43% | 3.91% |
+| card_300K | 16/16 | +9.92% | 3.30% |
+| card_4p2K | 15/16 | +10.60% | 2.70% |
+| card_77K | 15/16 | +10.53% | 2.97% |
+| card_ff_4p2K | 15/16 | +10.92% | 1.79% |
+| card_ff_77K | 15/16 | +11.32% | 2.18% |
+| card_ss_4p2K | 15/16 | +10.47% | 2.70% |
+| card_ss_77K | 15/16 | +10.33% | 2.83% |
+| psp_298p15K | 15/16 | +10.80% | 3.21% |
+| psp_ff_233p15K | 15/16 | +11.26% | 2.65% |
+| psp_ss_398p15K | 15/16 | +10.49% | 3.97% |
 
 ### Process corners
 
-The kit names its timing files slow (1.08 V, 125 °C) and fast (1.32 V, −40 °C). The Liberty headers give the operating conditions. The local kit supplies no characterisation deck identifying the exact model include. An inverter sweep tested TT, SS, FF, SF and FS at each reference voltage and temperature. At the slow point, SS gave the lowest median errors on both edges (3.19% rise, 5.10% fall, versus 22.83% and 23.09% for TT). At the fast point, FF also gave the lowest values (3.16% and 4.29%, versus 17.47% and 12.43% for TT). The full-library comparisons use these matching sections. Select them with `cryo_liberty.py --process ss` or `--process ff`. The mixed SF and FS processes use the nominal 1.20 V supply and the typical file's axes because the kit supplies no mixed Liberty reference.
+The kit names its timing files slow (1.08 V, 125 °C) and fast (1.32 V, −40 °C). The Liberty headers give the operating conditions. The local kit supplies no characterisation deck identifying the exact model include. An inverter sweep tested TT, SS, FF, SF and FS at each reference voltage and temperature. At the slow point, SS gave the lowest median errors on both edges (3.05% rise, 4.81% fall, versus 22.77% and 22.65% for TT). At the fast point, FF also gave the lowest values (3.04% and 4.00%, versus 17.58% and 12.40% for TT). The full-library comparisons use these matching sections. Select them with `cryo_liberty.py --process ss` or `--process ff`. The mixed SF and FS processes use the nominal 1.20 V supply and the typical file's axes because the kit supplies no mixed Liberty reference.
 
-All three full PSP libraries contain 84 cells. Each has 25,039 matched delay values, 25,039 slews, 400 pin capacitances, 2,364 constraints and 626 static-power values. The entries below are the median / 95th percentile absolute percentage differences from the matching kit Liberty. The original reference-group energy comparison included 27,706 matched points at SS, 27,682 at TT and 27,558 at FF. The slow and fast files omit the same 11 unreachable leakage states as typical.
+All three full PSP libraries contain 84 cells. Each has 25,039 matched delay values, 25,039 slews, 400 pin capacitances, 2,364 constraints and 626 static-power values. The entries below are the median / 95th percentile absolute percentage differences from the matching kit Liberty. The energy comparison has 20,069 matched points at each corner, all in cells without storage. The state-resolved groups of the sequential cells have no counterpart in the kit. The slow and fast files omit the same 11 unreachable leakage states as typical.
 
 | Quantity | SS, 1.08 V / 125 °C | TT, 1.20 V / 25 °C | FF, 1.32 V / −40 °C |
 |---|---:|---:|---:|
-| Delay | 2.58 / 11.67 | 2.65 / 11.57 | 2.64 / 11.25 |
-| Slew | 1.01 / 14.86 | 1.41 / 14.95 | 1.88 / 15.17 |
-| Pin capacitance | 16.70 / 30.27 | 14.90 / 28.58 | 13.36 / 28.81 |
-| Constraints | 6.51 / 69.43 | 6.42 / 64.54 | 7.42 / 83.76 |
-| Internal energy | 61.78 / 260.80 | 59.62 / 292.50 | 51.62 / 257.14 |
+| Delay | 2.52 / 11.45 | 2.60 / 11.36 | 2.63 / 11.00 |
+| Slew | 1.07 / 14.88 | 1.60 / 14.45 | 2.01 / 13.53 |
+| Pin capacitance | 9.61 / 32.20 | 10.10 / 29.89 | 10.23 / 26.61 |
+| Constraints | 5.92 / 68.04 | 5.43 / 62.14 | 6.35 / 82.62 |
+| Internal energy | 59.97 / 191.85 | 58.63 / 217.70 | 49.26 / 197.08 |
 | Static power | 1.04 / 3.62 | 5.81 / 8.95 | 3.31 / 6.39 |
 
-The delay distributions meet the 5% median and 15% P95 targets at all three operating points. The fast slew tail exceeds the P95 target by 0.17 percentage points. Its falling-edge P95 reaches 16.22%. Capacitance misses the 5% target at all three.
+The delay and slew distributions meet the 5% median and 15% P95 targets at all three operating points. Capacitance misses the 5% target at all three.
 
 `cryo_process.py --pdk DIR --sections TYPICAL --out OUTPUT` transfers the four PSP process shifts to the calibrated nMOS and pMOS sections. At 300 K, the 130 nm × 10 µm devices use |VDS| = 1.20 V. Threshold is measured at 100 nA/µm and on-current at |VGS| = 1.20 V. The calibration matches the **absolute corner-minus-typical** shift of each quantity, retaining the measured typical-process calibration and its residual errors.
 
@@ -1000,22 +1037,22 @@ All lengths and temperatures use the same physical changes. No cold SG13G2 proce
 
 A compact extraction can stop in a local minimum that loses most of the drive on cooling. The extractor therefore retries a corner fit from the nominal card of the same length when a supply endpoint misses by more than 10%, and keeps the lower weighted residual across the original observations. One of the 48 corner fits used the second start. Across the six cold libraries, all 84 cells have the same 1,199 propagation, transition and constraint tables as their kit references. Each library omits only the same 11 unreachable leakage states.
 
-Across the eight 130 nm corner devices, the largest compact-card error relative to its own grid is 5.41 mV in threshold and 3.64% in on-current at 300 K. At 77 K the corresponding maxima are 2.15 mV and 5.25%, and at 4.2 K they are 6.50 mV and 7.78%. Comparing the cells at exactly 300 K gives the following median / P95 absolute delay differences (%) between card and PSP at the same process and voltage. Each edge uses all reference slews and loads. The largest P95 is 39.56%, for the falling delay of the FS inverter.
+Across the eight 130 nm corner devices, the largest compact-card error relative to its own grid is 5.41 mV in threshold and 3.64% in on-current at 300 K. At 77 K the corresponding maxima are 2.15 mV and 5.25%, and at 4.2 K they are 6.50 mV and 7.78%. Comparing the cells at exactly 300 K gives the following median / P95 absolute delay differences (%) between card and PSP at the same process and voltage. Each edge uses all reference slews and loads. The largest P95 is 38.51%, for the falling delay of the FS inverter.
 
 | Process | Cell | Points per edge | Rise median / P95 | Fall median / P95 |
 |---|---|---:|---:|---:|
-| FF | inv_1 | 49 | 6.88 / 22.21 | 6.49 / 31.95 |
-| FF | nand2_1 | 98 | 6.68 / 21.81 | 8.23 / 25.91 |
-| FF | dfrbp_1 | 147 | 8.51 / 22.34 | 10.23 / 24.07 |
-| FS | inv_1 | 49 | 11.82 / 26.08 | 6.16 / 39.56 |
-| FS | nand2_1 | 98 | 10.69 / 25.95 | 9.18 / 32.52 |
-| FS | dfrbp_1 | 147 | 9.63 / 24.38 | 12.50 / 29.08 |
-| SF | inv_1 | 49 | 9.15 / 21.48 | 2.51 / 11.51 |
-| SF | nand2_1 | 98 | 8.86 / 19.26 | 1.97 / 13.65 |
-| SF | dfrbp_1 | 147 | 7.90 / 17.16 | 10.64 / 19.11 |
-| SS | inv_1 | 49 | 12.25 / 22.86 | 3.00 / 11.39 |
-| SS | nand2_1 | 98 | 11.58 / 22.72 | 4.06 / 16.04 |
-| SS | dfrbp_1 | 147 | 8.73 / 17.21 | 12.63 / 18.03 |
+| FF | inv_1 | 49 | 6.87 / 22.21 | 6.39 / 30.73 |
+| FF | nand2_1 | 98 | 6.64 / 21.84 | 8.22 / 25.97 |
+| FF | dfrbp_1 | 147 | 8.50 / 22.20 | 10.23 / 24.10 |
+| FS | inv_1 | 49 | 11.81 / 26.01 | 6.13 / 38.51 |
+| FS | nand2_1 | 98 | 10.66 / 25.94 | 9.20 / 32.49 |
+| FS | dfrbp_1 | 147 | 9.71 / 24.38 | 12.44 / 28.76 |
+| SF | inv_1 | 49 | 8.85 / 22.00 | 2.38 / 11.36 |
+| SF | nand2_1 | 98 | 8.84 / 19.11 | 2.05 / 13.67 |
+| SF | dfrbp_1 | 147 | 7.88 / 17.07 | 10.64 / 19.23 |
+| SS | inv_1 | 49 | 11.63 / 22.76 | 2.97 / 11.57 |
+| SS | nand2_1 | 98 | 11.59 / 22.70 | 4.08 / 15.83 |
+| SS | dfrbp_1 | 147 | 8.72 / 17.18 | 12.54 / 17.91 |
 
 ### Threshold and current-factor mismatch
 
@@ -1038,60 +1075,60 @@ The offline example is a 12-bit enabled sample accumulator with asynchronous res
 | Library | VDD (V) | T (K) | Minimum period (ps) | Hold slack (ps) | Switching (µW) | Leakage (nW) |
 |---|---:|---:|---:|---:|---:|---:|
 | Kit TT | 1.20 | 298.15 | 1787.44 | 258.57 | 180.24 | 15.854 |
-| PSP TT | 1.20 | 298.15 | 1717.51 | 234.72 | 171.58 | 14.949 |
-| Card TT | 1.20 | 300.00 | 1433.25 | 207.18 | 166.06 | 13.030 |
-| Card TT | 1.20 | 77.00 | 1075.37 | 155.99 | 212.53 | 11.919 |
-| Card TT | 1.20 | 4.20 | 901.25 | 131.82 | 252.20 | 11.916 |
+| PSP TT | 1.20 | 298.15 | 1868.46 | 237.60 | 198.97 | 14.949 |
+| Card TT | 1.20 | 300.00 | 1539.86 | 209.40 | 189.91 | 13.030 |
+| Card TT | 1.20 | 77.00 | 1149.67 | 158.06 | 239.68 | 11.919 |
+| Card TT | 1.20 | 4.20 | 960.48 | 133.59 | 281.66 | 11.916 |
 | Kit SS | 1.08 | 398.15 | 2811.48 | 405.19 | 86.89 | 70.895 |
-| Card SS | 1.08 | 4.20 | 1605.00 | 225.23 | 96.00 | 6.880 |
-| Card SS | 1.08 | 77.00 | 1726.03 | 238.30 | 91.19 | 6.880 |
-| PSP SS | 1.08 | 398.15 | 2694.94 | 366.29 | 79.83 | 70.158 |
+| Card SS | 1.08 | 4.20 | 1733.41 | 228.56 | 112.85 | 6.880 |
+| Card SS | 1.08 | 77.00 | 1865.75 | 241.23 | 107.07 | 6.880 |
+| PSP SS | 1.08 | 398.15 | 2960.66 | 372.13 | 96.15 | 70.158 |
 | Kit FF | 1.32 | 233.15 | 1183.04 | 175.92 | 354.35 | 35.374 |
-| Card FF | 1.32 | 4.20 | 634.41 | 94.54 | 507.20 | 19.616 |
-| Card FF | 1.32 | 77.00 | 745.94 | 110.13 | 430.12 | 19.626 |
-| PSP FF | 1.32 | 233.15 | 1148.13 | 157.41 | 346.05 | 34.275 |
+| Card FF | 1.32 | 4.20 | 665.48 | 95.33 | 543.55 | 19.616 |
+| Card FF | 1.32 | 77.00 | 786.98 | 111.09 | 466.90 | 19.626 |
+| PSP FF | 1.32 | 233.15 | 1233.77 | 158.93 | 386.05 | 34.275 |
 
 At each 4.2 K corner the critical path runs from the launch register through 13 combinational cells to the capture D pin. The transient drives the launch register with two clock pulses, holds each shared side net at a consistent sensitising value, and adds the capacitance of every off-path and capture input. The next on-path transistor input supplies its own load. The measured interval includes clock-to-Q. The setup period above also includes the capture setup constraint.
 
 | 4.2 K process | OpenSTA clock-to-D (ps) | Transistor clock-to-D (ps) | Transistor vs OpenSTA |
 |---|---:|---:|---:|
-| TT | 845.40 | 845.76 | +0.04% |
-| SS | 1486.00 | 1506.61 | +1.39% |
-| FF | 597.10 | 575.53 | -3.61% |
+| TT | 904.40 | 861.17 | -4.78% |
+| SS | 1613.00 | 1543.33 | -4.32% |
+| FF | 628.30 | 584.45 | -6.98% |
 
 All three paths meet the 10% cross-check against their transistor models. These results assume the room-temperature physical process shifts persist on cooling. SG13G2 has no cold silicon timing data for this comparison. [Synthesis and timing example](../../examples/cryo_design_timing.py)
 
-PicoRV32 maps to 8,353 cells on 155,697.71 µm², including 1,597 flip-flops and 196 added buffers. Pass a local copy of the ISC-licensed RTL with `--design picorv32.v --top picorv32`. After technology mapping, synthesis sizes overloaded drivers and divides larger loads among buffers using sink capacitance and driver slew tables from every selected library. A common netlist allows a direct comparison across supply and temperature. The accumulator requires no repairs.
+PicoRV32 maps to 8,398 cells on 155,995.27 µm², including 1,597 flip-flops and 241 added buffers. Pass a local copy of the ISC-licensed RTL with `--design picorv32.v --top picorv32`. After technology mapping, synthesis sizes overloaded drivers and divides larger loads among buffers using sink capacitance and driver slew tables from every selected library. A common netlist allows a direct comparison across supply and temperature. The accumulator requires no repairs.
 
 OpenSTA reports **zero maximum capacitance and maximum slew violations in all thirteen libraries**. With the cold timing tables extended, every propagation and capture-setup lookup on the period-setting path is inside its measured axes in both designs.
 
 | Library | Minimum period (ps) | Out-of-range lookups |
 |---|---:|---|
 | typ_1p20V_25C | 5480.45 | 0 |
-| psp_298p15K | 5245.12 | 0 |
-| card_300K | 4238.78 | 0 |
-| card_77K | 3270.31 | 0 |
-| card_4p2K | 2814.64 | 0 |
+| psp_298p15K | 5733.44 | 0 |
+| card_300K | 4606.36 | 0 |
+| card_77K | 3526.84 | 0 |
+| card_4p2K | 3012.97 | 0 |
 | slow_1p08V_125C | 8754.29 | 0 |
-| card_ss_4p2K | 5194.80 | 0 |
-| card_ss_77K | 5437.56 | 0 |
-| psp_ss_398p15K | 8339.98 | 0 |
+| card_ss_4p2K | 5603.73 | 0 |
+| card_ss_77K | 5875.97 | 0 |
+| psp_ss_398p15K | 9188.48 | 0 |
 | fast_1p32V_m40C | 3649.79 | 0 |
-| card_ff_4p2K | 1915.51 | 0 |
-| card_ff_77K | 2206.52 | 0 |
-| psp_ff_233p15K | 3541.75 | 0 |
+| card_ff_4p2K | 2020.84 | 0 |
+| card_ff_77K | 2345.20 | 0 |
+| psp_ff_233p15K | 3808.42 | 0 |
 
-At typical supply the PSP period is 4.29% shorter than the kit period, down from 24.1% before repair. Substituting the kit’s input capacitances and their rise/fall ranges into the PSP library raises its period from 5,245.12 to 5,420.11 ps on the same netlist. Pin load accounts for 175.00 ps of the 235.33 ps difference. The remaining 60.34 ps comes from the timing tables at matched loads.
+At typical supply the PSP period is 4.62% longer than the kit period. Substituting the kit’s input capacitances and their rise/fall ranges into the PSP library shortens its period from 5,733.44 to 5,416.61 ps on the same netlist, 1.16% below the kit’s. The input charge accounts for 316.83 ps, and the timing tables at matched loads for −63.84 ps.
 
-The five worst register paths end at the same five distinct pins in each 4.2 K process corner. Entries give OpenSTA and transistor clock-to-D in ps. The largest difference is 3.57% at slow process. Reconvergent side inputs connect to their upstream transistor net when the other side inputs keep the arc sensitised for either logic value.
+The five worst register paths end at the same five distinct pins in each 4.2 K process corner. Entries give OpenSTA and transistor clock-to-D in ps. The largest difference is 3.42% at slow process. Reconvergent side inputs connect to their upstream transistor net when the other side inputs keep the arc sensitised for either logic value.
 
 | Endpoint | Typical | Slow | Fast |
 |---|---:|---:|---:|
-| `_14244_/D` | 2753 / 2681.63 | 5066 / 4887.70 | 1880 / 1864.65 |
-| `_14243_/D` | 2732 / 2656.87 | 5018 / 4839.10 | 1867 / 1846.80 |
-| `_14242_/D` | 2693 / 2625.87 | 4951 / 4781.73 | 1840 / 1826.20 |
-| `_14241_/D` | 2643 / 2570.35 | 4854 / 4682.47 | 1806 / 1786.53 |
-| `_14240_/D` | 2602 / 2536.86 | 4785 / 4621.41 | 1778 / 1764.13 |
+| `_14244_/D` | 2950 / 2861.39 | 5472 / 5299.68 | 1985 / 1940.97 |
+| `_14243_/D` | 2931 / 2833.92 | 5431 / 5245.47 | 1973 / 1922.37 |
+| `_14242_/D` | 2888 / 2801.79 | 5354 / 5184.76 | 1944 / 1901.54 |
+| `_14241_/D` | 2835 / 2741.37 | 5254 / 5075.66 | 1909 / 1860.46 |
+| `_14240_/D` | 2791 / 2707.34 | 5176 / 5010.94 | 1879 / 1837.52 |
 
 ## Circuits with an extracted card
 
@@ -1129,10 +1166,10 @@ The 10 µA current mirror at 4.2 K gives 10.269 µA, incremental current gain 0.
 |---|---|
 | `device.extruded_mosfet(T, bias, planes=N, **structure)` | Planar MOSFET with N active-width planes, optional oxide on both sides using `trench_width` and `trench_depth` in cm. The default trench depth is the junction depth. |
 | `device.wire(T, bias, **structure)` | Rectangular silicon nMOS wire with an outer oxide and gate on four faces. Set `width`, `height`, `gate_length`, `extension`, `spacing` and `oxide_thickness` in cm. |
-| `controls.linear_solver` | `auto` uses sparse LU below 20,000 volume grid points and on planar sections. Volumes at or above that threshold use restarted GMRES. Set `lu` or `gmres` to select explicitly for the DC, quasi-static and transient Jacobians. |
+| `controls.linear_solver` | `auto` uses sparse LU below 20,000 volume grid points and on planar sections. Volumes at or above that threshold use restarted GMRES. Where GMRES stalls (768 iterations without reaching the tolerance), sparse LU takes over for the rest of the run on the CPU, provided its factors are estimated below 8 GB; `Result.solver_fallback` and a `RuntimeWarning` say so. Set `lu` or `gmres` to select explicitly for the DC, quasi-static and transient Jacobians. With `gmres`, and where LU would be too large, a run stops with an error after four stalled solves. |
 | `controls.patch_size` | Nodes per axis of a spatial GMRES patch (default 8). Smaller patches reduce the band-factor storage and increase the number of coarse unknowns. |
 | `controls.device` | The default `auto` selects CPU for planar grids, explicit LU and volumes below 48,000 grid points. At or above that size, iterative transport tries the first eligible GPU: a CUDA device of compute capability 8.0 or later, else a discrete double-precision Vulkan adapter. A machine with no eligible GPU, including one with only integrated or software Vulkan adapters and no CUDA device, runs on the CPU. A small card falls back to the CPU when any required binding, dispatch or combined buffer allocation exceeds its limits. A large card runs the solve when its buffers fit. If opening the adapter or using it fails, the solver retries on the CPU. An explicit `cuda:N` or `vulkan:N` propagates errors, and a string that names no device of this build is refused with the string and the forms the build takes. With `profile=True`, `result.run_profile()` records the final `device` and the `device_reason` for a fallback. |
-| `controls.profile`, `result.linear_profile()` | Per-bias assembly (including the first stamp pattern), symbolic analysis, numeric factorization and solve times in seconds, with Newton and Krylov counts. `device_submissions` and `device_host_waits` count actual submissions and synchronous fences, including diagnostic readbacks when enabled. `result.run_profile()` also times construction, equilibrium, each accepted or retried ramp step, observables and teardown. Step and linear times break down the enclosing stages. |
+| `controls.profile`, `result.linear_profile()` | Per-bias assembly (including the first stamp pattern), symbolic analysis, numeric factorization and solve times in seconds, with Newton and Krylov counts. `stalled_solves` counts the GMRES solves that did not reach the tolerance. `device_submissions` and `device_host_waits` count actual submissions and synchronous fences, including diagnostic readbacks when enabled. `result.run_profile()` also times construction, equilibrium, each accepted or retried ramp step, observables and teardown. Step and linear times break down the enclosing stages. |
 | `controls.frequencies`, `controls.noise` | The same Hz grid and noise specification as for a section. `admittance()`, `charge_response()` and `noise()` return full complex terminal matrices in S, F and A²/Hz. |
 | `result.run_profile()` | `ac_seconds` includes preparation of the small-signal state, branch stamps, forward solves and terminal responses. `noise_seconds` measures the adjoint and source projections. Both are subdivisions of `observables_seconds`. |
 | `controls.transient`, `result.transient()` | The same pulse train and contact-ordered arrays as for a planar section. The real transient Jacobian uses the selected backend and the live automatic device budget. |
@@ -1587,19 +1624,19 @@ noise selections for all 60 committed transistor cards. All 40 operating points 
 - The kit's five-stage ring and cross-coupled LC oscillator were checked against long transients with PSP at 300 K and the cards at 300, 77 and 4.2 K. On the 300 K cards, charge pulses at 16 phases on each of two nodes agreed with the oscillator phase vector within 0.058% for the ring and 0.0075% for the LC. [Periodic analyses](analyses.md#oscillator-phase-noise)
 
 - State-resolved internal energy passes the 10% OpenSTA check on all 16 typical 300 K sequential cells. The ten counters and ten whole accumulators pass their 15% target. [Power measurements](#counter-power-from-measured-switching-activity)
-- On the buffered PicoRV32, all thirteen libraries pass maximum load and slew checks. The five worst endpoints at each 4.2 K process corner agree with transistor delay within 3.57%.
-- Ten generated libraries match all 1,199 propagation, transition and constraint tables in each applicable 84-cell reference. One 87-cell netlist runs against those ten and the three kit references. Its 4.2 K critical path agrees with transistor timing within 3.61% at the three process corners. [Design results](#a-design-through-synthesis-and-timing)
+- On the buffered PicoRV32, all thirteen libraries pass maximum load and slew checks. The five worst endpoints at each 4.2 K process corner agree with transistor delay within 3.42%.
+- Ten generated libraries match all 1,199 propagation, transition and constraint tables in each applicable 84-cell reference. One 87-cell netlist runs against those ten and the three kit references. Its 4.2 K critical path agrees with transistor timing within 6.98% at the three process corners. [Design results](#a-design-through-synthesis-and-timing)
 - The 84-cell typical Liberty library round-trips, and a hand-written RC fixture recovers its input capacitance and output rise time at two loads using the reference units. Kit-conditional regressions cover gated clocks, asynchronous set/reset, three-state drivers and the corner reference operating points. [Library measurements](#characterising-cells-to-liberty)
 
 The Rust device and core tests, Python tests and extraction example cover the following cases.
 
-- At 300 K the SG13 inverter and NAND2 delays agree with typical PSP within 11.8%. The counter is 17.4% faster, outside the 15% target. Static currents agree within a factor of 1.87. The short-device physical calibration misses the full-transfer current targets. The 77 K and 4.2 K cell comparisons are extrapolations.
+- At 300 K the SG13 inverter and NAND2 delays agree with typical PSP within 11.8%. The counter is 17.4% faster, outside the 15% target. Static currents agree within a factor of 1.86. The short-device physical calibration misses the full-transfer current targets. The 77 K and 4.2 K cell comparisons are extrapolations.
 - Synthetic multi-temperature I–V and C–V recover all 20 compact parameters within 1%. The 250 nm cards were fitted for 10% RMS in strong inversion and 0.3 decade at every weak-current point down to 1e−15 A/µm. On the fitted curves the nMOS card meets both. At 4.2 K the pMOS card reaches 10.4% and the SOI card 0.345 decade. All three cards meet the interval gm/Id target at 300 K. Individual cold intervals exceed 10%. Although the inverter gains meet the 20% gate, output conductance close to the saturation knee can still be five times too high (SOI card, 1.2 V gate, 4.2 K).
 - Four-terminal circuit DC sweeps agree with the evaluator to 1e−9 relative for both polarities. AC tests exercise all 16 charge derivatives, source/drain reversal interchanges charge and its derivatives, and integrated terminal currents recover the four charge changes. Channel noise gives 4kT gds at zero drain bias. The example circuits converge at 4.2 K and 1 K with default solver tolerances.
 - With the example exponential edge band and a 100 µs relaxation time, the 10 Hz edge-plus-oxide gate-voltage spectrum is 3.85e−10 V²/Hz at 300 K and 2.25e−13 V²/Hz at 4.2 K, both at 0.1 V above the constant-current threshold. The cold/warm ratio is 0.000584. Most of the edge states are filled at the cold bias. The measured bulk NMOS shows comparable levels at matched overdrive. Trap kinetics and densities in the example are illustrative. [Kiene et al., Figs. 7–8](https://arxiv.org/abs/2405.17685)
 - The 24 example sweeps took zero retried steps. The 0.1 K SOI sweep with a 3.5 meV tail went from 1,222 factorisations to 420. Median elapsed time over three pinned runs went from 13.61 s to 2.29 s.
 
-- At 300 K the extracted 130 nm gate-referred 1/f spectra are within 2.63 dB of the kit PSP spectra at the calibration biases. The held-out warm white errors are at most 0.59 dB. Cold white and flicker transfers use published measurements in other technologies.
+- At 300 K the extracted 130 nm gate-referred 1/f spectra are within 2.63 dB of the kit PSP spectra at the calibration biases. Between the biases of the tables the measured selection has white noise within 0.71 dB of the kit at equal drain current, over all lengths. Cold white and flicker transfers use published measurements in other technologies.
 - The typical 130 nm nMOS and pMOS input-referred flicker spectra match the warm PSP calibration grid within 2.03 and 2.63 dB, respectively.
 - Noise checks cover 4kT/R at 300 and 4.2 K, zero-drain-bias transistor noise, the strong-inversion long-channel saturation factor of 2/3 and ideal forward diode shot noise. A discrete trap reproduces its Lorentzian charge plateau and corner. Uniform oxide traps in a 1 µm channel give a gate-referred PSD within 1% of the number-fluctuation expression from 1 Hz to 10 kHz at 300 K. With the same bias and oxide parameters, the predicted gate-referred flicker PSD falls by a factor of eleven at 4.2 K. Measurements of 40 nm bulk NMOS showed much less change at matched overdrive. [Kiene et al.](https://arxiv.org/abs/2405.17685)
 - A constant-mobility resistor obeys Ohm's law to 1e-9. A junction diode follows the ideal law within 5%.
@@ -1608,12 +1645,13 @@ The Rust device and core tests, Python tests and extraction example cover the fo
 - At 1 mV drain bias, the peak effective electron mobility in inversion rises from 471 to 2587 cm²/(V s) between 300 K and 4.2 K. The ratio of 5.50 lies between the measured ratios of about 4.5 and 6.9 for two conventional bulk devices. Inversion starts when the central surface electron density reaches the substrate doping. [Wong et al., Fig. 4, STD](https://in4.iue.tuwien.ac.at/pdfs/sispad2023/SISPAD2023_P-14.pdf) · [Thomas, Fig. 5.19, (100)](https://warwick.ac.uk/fac/sci/physics/research/condensedmatt/silicon/papers/theses/stephen_thomas_phd_thesis.pdf)
 - At 300 K, the hole mobility is within 6% of the measured (100) curve over the plotted 0.10–0.95 MV/cm range, using the hole sheet-charge coefficient 1/3. [Takagi et al., Fig. 2](https://doi.org/10.1109/16.337449)
 - A uniform trap band gives 85.46 mV/decade at 300 K against 83.63 from the depletion-plus-trap capacitance formula. At 4.2 K a 3.5 meV exponential edge band produces a local 9.13 mV/decade. A separate 1 µeV edge-band test with constant mobility gives 41.9, 41.3 and 40.5 mV/decade over 0.340–0.345 V at 4.2, 1 and 0.1 K. Deep-subthreshold slopes depend on the sampled gate interval.
-- A classical 30 nm oxide capacitor reaches 98.77% of oxide capacitance in accumulation and 98.92% in inversion at 300 K. The depletion value agrees with the series formula within 0.03%. A four-contact biased transistor passes the row-sum and independent charge-difference checks.
-- At a sheet density of 1e10 cm⁻², confinement shifts the gate voltage by 80.1 mV at 300 K and 106.3 mV at 4.2 K. Triangular-well estimates are 91.4 and 101.8 mV. Charge peaks at 1.27 nm at both temperatures, compared with 1.36 and 1.29 nm. Quantized transistor transport reaches inversion at 300, 77, 4.2, 1 and 0.1 K.
+- A classical 30 nm oxide capacitor reaches 98.77% of oxide capacitance in accumulation and 98.92% in inversion at 300 K. The depletion value agrees with the series formula within 0.03%. The rows of the gate of a biased transistor agree with independent charge differences, and the columns of the matrix add to zero. A junction of 10¹⁷ and 10¹⁶ cm⁻³ agrees with the capacitance of its depletion layer within 0.12% from 0 to 5 V in reverse. A 10 µm channel in saturation takes 38.6% and 26.7% of its oxide capacitance from source and drain, against 6/15 and 4/15 for a gradual channel.
+- At a sheet density of 1e10 cm⁻², confinement shifts the gate voltage by 69.6 mV at 300 K and 106.3 mV at 4.2 K. The silicon takes 60.2 and 93.6 mV of it, where the subbands of all six valleys in a triangular well give 62.8 and 95.9 mV. Charge peaks at 1.27 nm at both temperatures, compared with 1.36 and 1.29 nm. Quantized transistor transport reaches inversion at 300, 77, 4.2, 1 and 0.1 K.
+- Flat silicon films of 5, 10, 20 and 100 nm between two oxides shift by 36.32, 13.33, 5.68 and 0.94 mV at 300 K. The square well gives 36.36, 13.38, 5.83 and 1.07 mV. At 77 K films of 5 and 20 nm shift by 19.89 and 3.36 mV against 19.90 and 3.38 mV.
 - In a 7 nm depleted film on 25 nm of buried oxide, the computed back-gate factors are −0.09146 at 300 K and −0.09130 at 4.2 K. A 5 nm film gives a 16.30 meV ground-state shift against the square-well estimate of 16.42 meV.
 
 - Both channel polarities reproduce hand-interpolated constant-current and maximum-gm thresholds, gm/Id, swing and DIBL. The temperature-sweep test compares extracted values with independent runs at both drain biases.
-- Low-frequency electrode charge response reproduces the static capacitance matrix within 1%. A finite trap time of 100 µs produces dispersion around 1.59 kHz. A 10 mV gate step transfers 5.705 and 6.432 nC/cm² at 300 K and 4.2 K respectively, in agreement with the static gate-charge differences. The cold test includes minority densities below 10⁻³⁰⁰ cm⁻³.
+- The low-frequency electrode charge response of a gate reproduces the static capacitance within 1%, and Im(Y)/ω the whole matrix. A finite trap time of 100 µs produces dispersion around 1.59 kHz. A 10 mV gate step transfers 5.705 and 6.432 nC/cm² at 300 K and 4.2 K respectively, in agreement with the static gate-charge differences. The cold test includes minority densities below 10⁻³⁰⁰ cm⁻³.
 - A silicon/oxide stack carrying a prescribed heat flux reproduces the analytical interface temperature jump to relative error below 1e-9.
 - The lattice heat balance passes at bath temperatures of 1, 4.2 and 300 K. In an 11 nm SOI film on 145 nm of buried oxide with source, drain and back held at 4.2 K, the calculated mean channel rise is 38.7 K at 0.100 mW/µm and 83.6 K at 0.500 mW/µm. The corresponding experimental rises are about 44 and 169 K. For the 10 µm-wide device, assigning each 45 nm-long source/drain contact 35,556 K/W, the back 488 K/W, and each internal Si/oxide interface 2e-4 K cm²/W gives rises of 41.3, 116.7 and 215.6 K at 0.1, 0.5 and 1 mW/µm. The measurements are 44, 169 and 255 K. The middle point misses the 25% target. The source/drain value uses an independently published UTBB contact resistivity. Its extrapolation to 4.2 K and the contact footprint are process assumptions. [Costa et al.](https://doi.org/10.29292/jics.v15i2.194) · [Triantopoulos et al., Fig. 5(a)](https://doi.org/10.1109/TED.2019.2919924)
 
@@ -1640,7 +1678,7 @@ The measured-length joint pocket fit improves the 180 nm holdout, but its 130 nm
 
 The compact card represents a single drawn length. SG13 extraction includes two body biases, while the default 250 nm cards use zero body bias. Its depletion factor and surface-field mobility approximate the variation with inversion charge. A separate SOI back-interface channel, accumulation C–V, junction capacitances and distributed access resistances remain outside its equations. SG13G2 corners, narrow-device cold width dependence, cold mismatch coefficients, junction dynamics and process-specific flicker noise require additional measurements. The SG13 wrapper models integrated layout charge and gate leakage empirically. The Verilog-A source accompanies the cards. Its compiled OSDI parity check awaits an OpenVAF build.
 
-The scan clock gate exceeds the 10% individual-cell power target at seven of ten libraries, reaching +11.45% at fast 4.2 K. OpenSTA uses per-pin activity and duty, and the event-by-event transistor comparison gives the remaining difference after allowing for correlations. [Counter energy measurements](#counter-power-from-measured-switching-activity)
+The scan clock gate exceeds the 10% individual-cell power target at nine of ten libraries, reaching +11.32% at fast 77 K. OpenSTA uses per-pin activity and duty, and the event-by-event transistor comparison gives the remaining difference after allowing for correlations. [Counter energy measurements](#counter-power-from-measured-switching-activity)
 
 Design timing assumes ideal clocks and zero wire parasitics. The six cold libraries cover the critical-path loads and slews on the accumulator and PicoRV32. Other loads and drive patterns require a fresh check of the table bounds. [PicoRV32 measurements](#a-design-through-synthesis-and-timing)
 

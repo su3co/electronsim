@@ -542,7 +542,7 @@ GMRES, applying the boundary with backward sweeps over the stored real step
 factors. Request `method="dense"` or `method="gmres"` on `pnoise`,
 `sampled_noise` or `edge_jitter` to compare them. The result records
 `boundary` and `unknowns`. On the 64-stage 4.2 K FO4 chain, 1,024 steps and 24
-samples per decade give 636.9 fs for the last rising edge over 100 kHz
+samples per decade give 630.9 fs for the last rising edge over 100 kHz
 to 500 MHz (261 unknowns, 97 MiB peak RSS on one CPU).
 Run `examples/driven_clock_noise.py --stages 64 --temperature 4.2 --steps 1024`.
 A third-order charge-derivative
@@ -570,8 +570,8 @@ PSP induced gate noise remains unresolved through 63 sidebands because its
 internal conductance switches by many orders of magnitude. The example
 checks mesh convergence before reporting a noise figure. On the same
 8,192-step grid the calibrated card mixer’s worst contribution at 63 Fourier
-sidebands differs from the time solver by 2.07% at 300 K and 2.38% at 4.2 K.
-With 127 sidebands the differences fall to 0.032% and 0.543%, respectively.
+sidebands differs from the time solver by 2.23% at 300 K and 2.38% at 4.2 K.
+With 127 sidebands the differences fall to 0.025% and 0.543%, respectively.
 
 For a sampled output, `Circuit.sampled_noise(output, phase, sweep, points, fstart, fstop)`
 computes the voltage spectrum observed once per period. Phase is a fraction
@@ -595,7 +595,7 @@ observed voltage has power above 50 MHz. Integrating its spectrum to
 fan-out-of-four buffer, including receiver transistor loads at every stage.
 At 1 GHz its final rising edge has 263.2 fs of rms jitter with the kit's PSP
 model at 300 K. At 300, 77 and 4.2 K the measurement-transfer cards give
-251.8, 211.6 and 147.6 fs. The device-grid selection gives 206.7, 90.3 and 19.3 fs (100 kHz to 500 MHz, 4,096 steps).
+237.6, 209.7 and 146.3 fs. The device-grid selection gives 206.7, 90.3 and 19.3 fs (100 kHz to 500 MHz, 4,096 steps).
 
 ## Transient noise
 
@@ -653,17 +653,17 @@ of its level and a slope of −0.985 ± 0.009. The end-of-hold variance of the
 switched capacitor is 0.962 ± 0.045 of the sampled-noise result. For the
 clock buffer above, 32 seeded trajectories of 32 periods at 768 steps per period give 206.6 ± 5.3, 92.3 ± 1.8
 and 20.1 ± 0.4 fs with the device-grid selection at 300, 77 and 4.2 K. Edge jitter on the same
-mesh gives 203.8, 90.2 and 19.2 fs. Eight other seeds at 4.2 K average 19.1 ± 0.2 fs. With the measurement-transfer cards the clock gives 257.8 ± 3.8 fs against 250.6 fs at 300 K (80 runs, 2,048 steps), and 146.6 ± 2.1 fs against 147.9 fs at 4.2 K (48 runs, 1,024 steps).
+mesh gives 203.8, 90.2 and 19.2 fs. Eight other seeds at 4.2 K average 19.1 ± 0.2 fs. With the measurement-transfer cards the clock gives 242.9 ± 3.5 fs against 236.4 fs at 300 K (80 runs, 2,048 steps), and 145.3 ± 2.1 fs against 146.5 fs at 4.2 K (48 runs, 1,024 steps).
 
 The `ring` case measures timing error over one to sixteen periods. The
 prediction integrates the generator's finite-band spectrum through the
 window for that number of periods, shifted to each harmonic of the phase
 projection. With 112 independent runs of the measurement-transfer cards,
-the one-period measured/predicted variance ratios are 0.986 ± 0.015,
+the one-period measured/predicted variance ratios are 0.984 ± 0.013,
 1.008 ± 0.013 and 1.010 ± 0.013 at 300, 77 and 4.2 K. The corresponding
-sixteen-period ratios are 1.013 ± 0.072, 0.984 ± 0.044 and 0.998 ± 0.047.
+sixteen-period ratios are 1.017 ± 0.068, 0.979 ± 0.042 and 0.994 ± 0.045.
 With `--fmax 1e8` and the same 112 runs per temperature, the one-period
-ratios are 0.988 ± 0.012, 0.997 ± 0.011 and 0.995 ± 0.012. Each uncertainty
+ratios are 0.995 ± 0.011, 0.998 ± 0.012 and 0.997 ± 0.012. Each uncertainty
 is one standard error across trajectories.
 
 The ring and clock cases start from fixed seeds, so their runs at different
@@ -772,25 +772,25 @@ SG13G2 LC and five-stage ring oscillators, with 8,192 and 32,768 steps.
 | ring | grid | 77 | -49.66 / -79.56 / -108.73 | 4.14e+04 | 112.211 | 0.00 / 2.23 / 97.77 |
 | lc | grid | 4.2 | -123.11 / -147.15 / -167.87 | 206 | 0.115 | 42.01 / 40.83 / 17.15 |
 | ring | grid | 4.2 | -61.16 / -91.06 / -120.17 | 3.84e+04 | 24.647 | 0.00 / 2.43 / 97.57 |
-| lc | measured | 300 | -100.15 / -120.26 / -140.27 | 3.05 | 2.766 | 54.87 / 44.69 / 0.44 |
-| ring | measured | 300 | -46.83 / -76.64 / -105.05 | 1.94e+04 | 325.483 | 0.00 / 4.75 / 95.25 |
-| lc | measured | 77 | -103.96 / -128.05 / -148.78 | 210 | 1.030 | 24.18 / 58.19 / 17.63 |
-| ring | measured | 77 | -49.33 / -78.76 / -105.28 | 6.33e+03 | 296.094 | 0.00 / 13.52 / 86.48 |
-| lc | measured | 4.2 | -105.80 / -133.70 / -156.85 | 1.34e+03 | 0.387 | 1.90 / 40.40 / 57.70 |
-| ring | measured | 4.2 | -49.29 / -78.85 / -105.91 | 8.3e+03 | 207.060 | 0.00 / 10.65 / 89.35 |
+| lc | measured | 300 | -100.10 / -120.23 / -140.24 | 3.39 | 2.776 | 54.43 / 45.09 / 0.47 |
+| ring | measured | 300 | -48.81 / -78.53 / -106.39 | 1.31e+04 | 314.697 | 0.01 / 6.93 / 93.07 |
+| lc | measured | 77 | -103.86 / -128.02 / -148.78 | 217 | 1.030 | 24.04 / 57.85 / 18.11 |
+| ring | measured | 77 | -50.99 / -80.18 / -105.87 | 4.3e+03 | 295.696 | 0.00 / 18.75 / 81.24 |
+| lc | measured | 4.2 | -105.77 / -133.68 / -156.85 | 1.36e+03 | 0.387 | 1.89 / 40.19 / 57.92 |
+| ring | measured | 4.2 | -50.73 / -80.12 / -106.52 | 5.95e+03 | 206.780 | 0.00 / 14.30 / 85.70 |
 
 Use `--model card` for the measurement transfer and `--model grid` for the
 device calculation. The 300 K PSP reference gives −100.00 / −120.09 /
 −140.09 dBc/Hz (LC) and −47.66 / −77.48 / −106.00 dBc/Hz (ring).
 
 At 10 MHz and 100 kHz, cooling improves the measured-description LC by
-16.58 and 5.66 dB. The grid gives 27.66 and 23.02 dB. Gong et al. report about 11 and
+16.61 and 5.67 dB. The grid gives 27.66 and 23.02 dB. Gong et al. report about 11 and
 3.7 dB improvement in normalized phase noise for their calibrated 40 nm LC
 at the respective offsets.
 At 4.2 K the transferred flicker contribution carries 58% of the 1 MHz
 LC spectrum. The modeled winding loss and transistor shot suppression
 still come from different technologies. The five-stage ring improves
-by 0.85 and 2.45 dB with the transfer and 14.49 and 14.32 dB on
+by 0.13 and 1.91 dB with the transfer and 14.49 and 14.32 dB on
 the grid. [Gong et al., Fig. 15 and Sec. V](https://doi.org/10.1109/TCSI.2022.3199997)
 
 Take the predicted improvement as an upper limit. No measurement of a

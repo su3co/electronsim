@@ -141,6 +141,42 @@ def test_a_fast_edge_behind_a_slow_input_is_resolved(tmp_path):
         assert np.allclose(arc.group("cell_"+edge, "t").rows(), slew/6+tau, rtol=1e-3, atol=0.)
 
 
+def test_a_loaded_latch_settles_before_the_measured_edge(tmp_path):
+    from electronsim.characterize import characterize
+    ref = liberty.loads('''library(tiny) {
+      time_unit:"1ps"; voltage_unit:"1V"; capacitive_load_unit(1,ff); leakage_power_unit:"1nW";
+      nom_voltage:1; nom_temperature:25; default_operating_conditions:typ;
+      operating_conditions(typ){temperature:25;voltage:1;process:1;}
+      input_threshold_pct_rise:50;input_threshold_pct_fall:50;
+      output_threshold_pct_rise:50;output_threshold_pct_fall:50;
+      slew_lower_threshold_pct_rise:20;slew_upper_threshold_pct_rise:80;
+      slew_lower_threshold_pct_fall:20;slew_upper_threshold_pct_fall:80;
+      lu_table_template(t){variable_1:input_net_transition;variable_2:total_output_net_capacitance;
+        index_1("2");index_2("10, 30, 100");}
+      cell(latch){latch(IQ,IQN){enable:"G";data_in:"D";}
+        pin(D){direction:input;capacitance:1;} pin(G){direction:input;clock:true;capacitance:1;}
+        pin(Q){direction:output;function:"IQ";
+          timing(){related_pin:"D";timing_type:combinational;
+            cell_rise(t){values("7,21,70");} rise_transition(t){values("14,42,140");}
+            cell_fall(t){values("7,21,70");} fall_transition(t){values("14,42,140");}}
+          timing(){related_pin:"G";timing_type:rising_edge;
+            cell_rise(t){values("7,21,70");} rise_transition(t){values("14,42,140");}
+            cell_fall(t){values("7,21,70");} fall_transition(t){values("14,42,140");}}}}
+    }''')
+    spice = tmp_path/"cells.sp"
+    # A stored voltage behind a switch, and 1 kOhm to the load. The output is a relaxation with RC, 100 ps at the
+    # heaviest load, if it starts from the rail. It starts at 0 V, and a 1 is written just before a falling edge.
+    spice.write_text("* latch\n.subckt latch Q D G VDD VSS\nS1 D s G VSS gate\nCs s VSS 0.01f\nRs s VSS 1t\nEq n VSS s VSS 1\nRout n Q 1k\n"
+                     "Rleak VDD VSS 1g\n.model gate sw(vt=0.5 vh=-0.1 ron=10 roff=1e15)\n.ends\n")
+    lib, report = characterize(ref, spice, "", 300.)
+    assert not report["errors"]
+    tau = np.array([10., 30., 100.])
+    for arc in lib.group("cell", "latch").group("pin", "Q").groups("timing"):
+        for edge in ("rise", "fall"):
+            assert np.allclose(arc.group("cell_"+edge, "t").rows()[0], np.log(2)*tau, rtol=.02, atol=.1), (arc.attr("related_pin"), edge)
+            assert np.allclose(arc.group(edge+"_transition", "t").rows()[0], np.log(4)*tau, rtol=.02, atol=0.)
+
+
 def test_one_bad_batch_point_does_not_stop_its_siblings():
     import json
     from electronsim import _core

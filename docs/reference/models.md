@@ -473,3 +473,7 @@ threshold, `ln g = ln goff + (ln gon − ln goff) (1/2 + 3x/4 − x³/4)` with
 `x = (control − vt) / width` held within −1 and 1. A negative `vh` (or `ih`)
 selects the same step with the half-width |vh| (|ih|). ngspice switches
 abruptly at `vt` when `vh=0`; a small positive `vh` gives that.
+Two complementary switches that carry an inductor current, as in a half
+bridge, need a small positive `vh`: at `vh=0` both stand near
+`sqrt(ron roff)` in the middle of the transition, and the current drives the
+node between them far beyond the supplies for that moment.
