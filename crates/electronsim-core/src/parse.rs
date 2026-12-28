@@ -412,7 +412,9 @@ fn times_formula(k: f64, text: &str) -> String {
     format!("({k:e})*({t})")
 }
 
-/// Compile a formula written inside the subcircuit instance `prefix`.
+/// Compile a formula written inside the subcircuit instance `prefix`. What
+/// it takes the derivative of with `ddt()` becomes an element of its own (see
+/// [`derivative`]).
 fn formula(text: &str, scope: &Scope, prefix: &str, map: &HashMap<String, String>, ctx: &mut Ctx, line: &str) -> Result<Program> {
     let mut cur = vec![];
     let r = {
@@ -425,10 +427,61 @@ fn formula(text: &str, scope: &Scope, prefix: &str, map: &HashMap<String, String
                 }
             })
         };
-        behav::compile(text, scope, &scope.funcs, &mut resolve).with_context(|| line.to_string())
+        behav::compile_with_derivatives(text, scope, &scope.funcs, &mut resolve).with_context(|| line.to_string())
     };
     ctx.pending_cur.extend(cur);
-    r
+    let (mut prog, inner) = r?;
+    let own = format!("{prefix}{}", line.split_whitespace().next().unwrap_or_default());
+    let mut names: Vec<BVar> = vec![];
+    let settle = |prog: &mut Program, names: &[BVar]| {
+        for v in &mut prog.vars {
+            if let Some(k) = (0..names.len()).find(|k| *v == behav::derivative_name(*k)) {
+                *v = names[k].clone();
+            }
+        }
+    };
+    for mut part in inner {
+        settle(&mut part, &names);
+        names.push(derivative(&own, part, true, ctx));
+    }
+    settle(&mut prog, &names);
+    Ok(prog)
+}
+
+/// The derivative in time of `prog` for a formula of the element `own`: the
+/// current of an element of its own, `own#ddt`, whose equation the integrator
+/// solves with those of the circuit (see [`BMode::Derivative`] for `backward`).
+fn derivative(own: &str, prog: Program, backward: bool, ctx: &mut Ctx) -> BVar {
+    let mut name = format!("{own}#ddt");
+    for k in 2.. {
+        if ctx.circuit.find_device(&name).is_none() {
+            break;
+        }
+        name = format!("{own}#ddt{k}");
+    }
+    let d = ctx.circuit.add(&name, Kind::Behav { p: 0, n: 0, mode: BMode::Derivative { backward }, prog });
+    if ctx.mult != 1.0 {
+        ctx.multiplied.push((d, ctx.mult));
+    }
+    BVar::I(name)
+}
+
+/// Whether the value of an element is a formula that the circuit has to be
+/// solved for: with a voltage, a current, a derivative, or the time in it.
+fn of_the_circuit(text: &str, scope: &Scope) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.');
+    let mut rest = text;
+    while let Some(at) = rest.find(word) {
+        let end = rest[at..].find(|c| !word(c)).map_or(rest.len(), |k| at + k);
+        let called = rest[end..].trim_start().starts_with('(');
+        match &rest[at..end] {
+            "v" | "i" | "ddt" if called => return true,
+            name @ ("time" | "hertz") if !called && scope.get(name).is_none() => return true,
+            _ => {}
+        }
+        rest = &rest[end..];
+    }
+    false
 }
 
 /// A function of the netlist: its name, the names of its arguments and its body.
@@ -1101,7 +1154,12 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         if let Kind::Behav { prog, .. } = &ctx.circuit.devices[di].kind {
             for (k, v) in prog.vars.iter().enumerate() {
                 if let BVar::I(name) = v {
-                    if ctx.circuit.find_device(name).is_some()
+                    // (a derivative in the formula is one of the element itself; the formula of an inductance has its
+                    // own current as that of one of them)
+                    let own = ctx.circuit.devices[di].name.split('#').next().unwrap_or_default();
+                    let known = name.contains('#') || name == own && own.rsplit('.').next().is_some_and(|n| n.starts_with('l'));
+                    if !known
+                        && ctx.circuit.find_device(name).is_some()
                         && let Some((_, mult)) = ctx.multiplied.iter().find(|(d, _)| *d == di)
                     {
                         bail!("{}: the formula uses i({name}), a current inside a subcircuit instance that stands {mult} times in parallel (m = {mult}): that current is the sum of all of them, which a formula cannot be given yet; write the multiplier into the subcircuit", ctx.circuit.devices[di].name);
@@ -2089,16 +2147,48 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 let mut own = Passive { temp: num("temp", scope)?, dtemp: num("dtemp", scope)?.unwrap_or(0.0), tnom: of("tnom"), ..Default::default() };
                 // a value that is a formula of voltages or currents of the circuit
                 let inner = raw.as_ref().map(|raw| raw.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).or_else(|| raw.strip_prefix('{').and_then(|t| t.strip_suffix('}'))).unwrap_or(raw));
-                let probes = |t: &str| {
-                    let t = t.replace(' ', "");
-                    ["v(", "i("].iter().any(|f| t.match_indices(f).any(|(at, _)| at == 0 || !t.as_bytes()[at - 1].is_ascii_alphanumeric() && t.as_bytes()[at - 1] != b'_'))
-                };
-                let inner = inner.filter(|t| probes(t));
-                if inner.is_some() && kind == 'c' {
-                    bail!("{line}: a capacitance that is a formula of voltages or currents is not read; give the charge instead (the integral of the capacitance over the voltage): {head} {} {} q = '...', or a B source with Q = ...", pos[1], pos[2]);
-                }
-                if inner.is_some() && kind == 'l' {
-                    bail!("{line}: an inductance that is a formula of voltages or currents is not read (a formula can give a voltage, a current or a charge, not a flux)");
+                let inner = inner.filter(|t| of_the_circuit(t, scope));
+                // a capacitance or an inductance written as a formula
+                if let Some(inner) = inner.filter(|_| kind != 'r') {
+                    if num("ic", scope)?.is_some() {
+                        ctx.circuit.warnings.push(format!("{name}: ic = is not used by a capacitor or an inductor that is a formula (`.ic` gives a node its voltage)"));
+                    }
+                    let mut text = format!("({scale:e})*({inner})");
+                    if tc1 != 0.0 || tc2 != 0.0 {
+                        let t = own.temp.map_or(format!("(temper+({:e}))", own.dtemp), |t| format!("({t:e})"));
+                        let dt = format!("({t}-({:e}))", own.tnom.unwrap_or(ctx.circuit.options.tnom));
+                        text.push_str(&format!("*(1+({tc1:e})*{dt}+({tc2:e})*{dt}*{dt})"));
+                    }
+                    let prog = formula(&text, scope, prefix, map, ctx, line)?.differences();
+                    let (mode, prog) = if kind == 'c' {
+                        // I = m C dv/dt. A capacitance that is a function of its own voltage has a charge, its integral,
+                        // and the current is the derivative of that one: no charge is lost over a cycle
+                        if prog.only_of(&BVar::V(a, b)) {
+                            (BMode::Charge, prog.integral(m))
+                        } else if prog.only_of(&BVar::V(b, a)) {
+                            (BMode::Charge, prog.integral(-m))
+                        } else {
+                            let dv = derivative(&name, Program::proportional(BVar::V(a, b), m, &format!("v({},{})", pos[1], pos[2])), false, ctx);
+                            (BMode::Current, prog.times(dv))
+                        }
+                    } else {
+                        // V = L di/dt with the current of one of the m inductors, and in the same way the flux of an
+                        // inductance that is a function of its own current
+                        let i = BVar::I(name.clone());
+                        let prog = prog.scaled(&i, 1.0 / m);
+                        if prog.only_of(&i) {
+                            let dflux = derivative(&name, prog.integral(1.0 / m), false, ctx);
+                            (BMode::Voltage, Program::proportional(dflux, 1.0, inner))
+                        } else {
+                            let di = derivative(&name, Program::proportional(i, 1.0 / m, &format!("i({head})")), false, ctx);
+                            (BMode::Voltage, prog.times(di))
+                        }
+                    };
+                    let d = ctx.circuit.add(&name, Kind::Behav { p: a, n: b, mode, prog });
+                    if mult != 1.0 {
+                        ctx.multiplied.push((d, mult));
+                    }
+                    break 'element;
                 }
                 let made = match kind {
                     'r' => {
@@ -3882,11 +3972,6 @@ S10 d2 0 ctl 0 swx
         // two in parallel by `m`
         let v2 = tran_values(&net("C1 x 0 q='0.5u*v(x)' m=2"), "v(x)", &at);
         assert!(v.iter().zip(&v2).all(|(a, b)| (a - b).abs() < 1e-9), "{v:?} {v2:?}");
-        // a capacitance or an inductance that depends on the circuit is not read, and the message says what to write
-        let e = parse("t\nV1 in 0 1\nR1 in x 1k\nC1 x 0 C='1n*(1 + v(x)*v(x))'\n").unwrap_err().to_string();
-        assert!(e.starts_with("line 4: ") && e.contains("a capacitance that is a formula of voltages or currents is not read; give the charge instead") && e.contains("c1 x 0 q = '...'"), "{e}");
-        let e = parse("t\nVs in 0 1\nL1 in x L='1m*(1 + i(Vs)*i(Vs))'\nR1 x 0 1k\n").unwrap_err().to_string();
-        assert!(e.starts_with("line 3: ") && e.contains("an inductance that is a formula of voltages or currents is not read"), "{e}");
     }
 
     #[test]

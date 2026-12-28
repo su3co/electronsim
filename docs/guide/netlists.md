@@ -177,10 +177,51 @@ the frequency of an AC analysis is not given to formulas.
 
 `Q = ...` gives the charge of a nonlinear capacitor; the simulator takes its
 time derivative. A capacitor may be written the same way, `C1 a b q =
-'1p*v(a, b) + 0.2p*v(a, b)**3'`. A capacitance or an inductance that is
-itself a formula of voltages or currents (`C1 a b c = '...v(a, b)...'`) is
-not read: give the charge. Time derivatives and integrals inside a formula
-(`ddt`, `idt`) are not supported.
+'1p*v(a, b) + 0.2p*v(a, b)**3'`.
+
+A capacitance or an inductance may be a formula too:
+
+```text
+C1 a b c = '1p*(1 + 0.2*v(a, b)**2)'
+C2 a b c = '1p*(1 + tanh(v(ctl)))'
+L1 a b l = '1m/(1 + (i(l1)/10m)**2)'
+```
+
+The current of the capacitor is `C dv/dt` and the voltage of the inductor
+`L di/dt`, as in ngspice: the formula gives the slope of the charge (of the
+flux), not the charge over the voltage.
+
+- A capacitance that depends on its own voltage alone (`v(a, b)`, or `v(a) -
+  v(b)`) has a charge, the integral of the formula over the voltage, and the
+  simulator integrates that charge in time. No charge is left over when the
+  voltage has gone round and come back, whatever the time step. ngspice
+  integrates `C(v) dv/dt` itself, which leaves a small direct current that
+  shrinks with `reltol`; the two agree as the steps become short. The same
+  goes for an inductance that depends on its own current alone (`i(l1)` in
+  the line of `l1`) and its flux. The formula needs a finite value at zero
+  volts, where the integral starts; otherwise the next item applies.
+- A capacitance that depends on anything else (a control voltage, a current,
+  the time) has no charge that is a function of the voltages. The current
+  that enters one terminal leaves the other at every instant, but a cycle of
+  the two voltages can leave a charge behind: `C dv/dt` is not the derivative
+  of `C v`, which would add `v dC/dt`. Where the device you describe has a
+  charge, give that charge with `q = ` or `Q = `.
+
+`m`, `scale`, `tc1`, `tc2`, `temp` and `dtemp` act as on an element with a
+number for its value (as in Xyce; ngspice 45.2 divides the capacitance of a
+formula by its temperature factor, where it multiplies that of a number). Of `m`
+inductors in parallel each has its share of the current `i(l1)`. `ic = ` is
+not used, with a warning.
+
+`ddt(x)` is the derivative of `x` in time: `B1 out 0 V = 1u*ddt(v(in))`. It is
+zero at the operating point, and `j omega` times the small signal of `x` in
+the small-signal analyses. In a transient it is the second-order backward
+difference over the last two steps (the first-order one after a corner of a
+source), with the implicit solution of the circuit, so its argument may
+depend on what the formula drives. ngspice 45.2 takes the difference one time
+point late and gives zero in AC. The derivative appears among the signals as
+`i(b1#ddt)`. There is no integral over time in a formula (`idt`, `sdt`):
+feed a capacitor of 1 F with a current source, its voltage is the integral.
 
 ### Transmission lines and S-parameter blocks
 

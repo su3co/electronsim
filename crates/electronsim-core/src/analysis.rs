@@ -490,7 +490,7 @@ impl Engine {
             if conv && !exact {
                 // (the unknowns that changed by more than their tolerance)
                 let mut moved: Vec<(usize, f64, f64)> = Vec::new();
-                for i in 0..self.n {
+                for i in (0..self.n).filter(|i| !self.is_rate[*i]) {
                     let tol = o.reltol * xn[i].abs().max(x[i].abs()) + if self.is_voltage[i] { o.vntol } else { o.abstol };
                     let d = (xn[i] - x[i]).abs();
                     if d > tol {
@@ -1140,8 +1140,10 @@ impl Engine {
         // the two points before the current one, each with the step that led away from it
         let mut xprev: Option<(Vec<f64>, f64)> = None;
         let mut older: Option<(Vec<f64>, f64)> = None;
+        // the voltages that the length of a step is judged by
+        let judged = self.integrated_voltages();
         // the largest magnitude each voltage has had, and the largest of all
-        let mut vmax: Vec<f64> = (0..self.n).map(|i| if self.is_voltage[i] { x[i].abs() } else { 0.0 }).collect();
+        let mut vmax: Vec<f64> = (0..self.n).map(|i| if judged[i] { x[i].abs() } else { 0.0 }).collect();
         let mut vglob = vmax.iter().copied().fold(0.0f64, f64::max);
         while t < tstop * (1.0 - 1e-12) {
             while next_bp < bps.len() && bps[next_bp] <= t * (1.0 + 1e-12) + 1e-300 {
@@ -1195,7 +1197,7 @@ impl Engine {
                         // misses h(h+h1) times the third divided difference.
                         let scale = if gear { h * (h + h1) / ld.a0 } else { h * h * h / 2.0 } / (h + h1 + h2);
                         for i in 0..self.n {
-                            if self.is_voltage[i] {
+                            if judged[i] {
                                 let (d1a, d1b, d1c) = ((xn[i] - x[i]) / h, (x[i] - x1[i]) / h1, (x1[i] - x2[i]) / h2);
                                 let (d2a, d2b) = ((d1a - d1b) / (h + h1), (d1b - d1c) / (h1 + h2));
                                 let tol = o.reltol * xn[i].abs().max(vmax[i]).max(floor) + o.vntol;
@@ -1204,7 +1206,7 @@ impl Engine {
                         }
                     } else if let Some(xp) = &xp {
                         for i in 0..self.n {
-                            if self.is_voltage[i] {
+                            if judged[i] {
                                 let tol = o.reltol * xn[i].abs().max(xp[i].abs()).max(vmax[i]).max(floor) + o.vntol;
                                 err = err.max((xn[i] - xp[i]).abs() / tol);
                             }
@@ -1228,7 +1230,7 @@ impl Engine {
                     res.accepted += 1;
                     t += h;
                     for i in 0..self.n {
-                        if self.is_voltage[i] && xn[i].abs() > vmax[i] {
+                        if judged[i] && xn[i].abs() > vmax[i] {
                             vmax[i] = xn[i].abs();
                             vglob = vglob.max(vmax[i]);
                         }

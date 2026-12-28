@@ -117,8 +117,9 @@ enum Elem {
     /// derivatives in the branch equation. `grad` keeps the derivatives of
     /// the last load (the small-signal analyses use them).
     /// `res`: a resistor written as a formula (the current `v / r`): what its current is divided by at the temperature
-    /// of the element, and 4 k T there (0 for a noiseless one).
-    Behav { br: Branch, vs: Option<(usize, [usize; 4], Vec<[usize; 2]>)>, prog: Program, work: Vec<f64>, grad: Vec<f64>, xv: Vec<f64>, res: Option<(f64, f64)> },
+    /// of the element, and 4 k T there (0 for a noiseless one). `rate`: of a derivative in time,
+    /// the entry 1 of its equation and whether it is taken from the values alone.
+    Behav { br: Branch, vs: Option<(usize, [usize; 4], Vec<[usize; 2]>)>, prog: Program, work: Vec<f64>, grad: Vec<f64>, xv: Vec<f64>, res: Option<(f64, f64)>, rate: Option<(usize, bool)> },
     /// An ideal transmission line: the currents into its two ports are
     /// unknowns. `hist` holds, at the accepted time points, the time and the
     /// waves `v + z0 i` that left each port; `w` the waves of the last load.
@@ -552,6 +553,12 @@ pub struct Engine {
     pub n: usize,
     /// Unknowns that are voltages (nodes and internal nodes).
     pub is_voltage: Vec<bool>,
+    /// Unknowns that are the derivative of something in time (of `ddt()` in
+    /// a formula). Volts per second and the like have no tolerance of their
+    /// own: what the formula makes of them is judged.
+    pub(crate) is_rate: Vec<bool>,
+    /// The times of the last two accepted points.
+    times: [f64; 2],
     elems: Vec<Elem>,
     hysteretic: Vec<usize>,
     /// Whether a switch changed its state in the step to the last accepted point, and whether one changes at
@@ -661,7 +668,7 @@ impl Engine {
                 names.len() as i32 - 1
             };
             match &d.kind {
-                Kind::Inductor { .. } | Kind::Vsource { .. } | Kind::Vcvs { .. } | Kind::Ccvs { .. } | Kind::Behav { mode: BMode::Voltage, .. } => extra[di].push(add(format!("i({})", d.name), false)),
+                Kind::Inductor { .. } | Kind::Vsource { .. } | Kind::Vcvs { .. } | Kind::Ccvs { .. } | Kind::Behav { mode: BMode::Voltage | BMode::Derivative { .. }, .. } => extra[di].push(add(format!("i({})", d.name), false)),
                 Kind::Tline { .. } => {
                     extra[di].push(add(format!("i({}#1)", d.name), false));
                     extra[di].push(add(format!("i({}#2)", d.name), false));
@@ -714,7 +721,7 @@ impl Engine {
         };
         let mut elems = vec![];
         let branch_of = |di: usize| -> Result<usize> {
-            let carries = matches!(ckt.devices[di].kind, Kind::Inductor { .. } | Kind::Vsource { .. } | Kind::Vcvs { .. } | Kind::Ccvs { .. } | Kind::Behav { mode: BMode::Voltage, .. } | Kind::Tline { .. });
+            let carries = matches!(ckt.devices[di].kind, Kind::Inductor { .. } | Kind::Vsource { .. } | Kind::Vcvs { .. } | Kind::Ccvs { .. } | Kind::Behav { mode: BMode::Voltage | BMode::Derivative { .. }, .. } | Kind::Tline { .. });
             match extra[di].first() {
                 Some(b) if *b >= 0 && carries => Ok(*b as usize),
                 _ => bail!("{} carries no branch current (a voltage source, an inductor or a source that sets a voltage does)", ckt.devices[di].name),
@@ -930,7 +937,12 @@ impl Engine {
                         let s = [slot(&mut pat, p, b), slot(&mut pat, n, b), slot(&mut pat, b, p), slot(&mut pat, b, n)];
                         let cs: Vec<[usize; 2]> = cols.iter().map(|(cp, cn)| [slot(&mut pat, b, *cp), slot(&mut pat, b, *cn)]).collect();
                         let br = Branch { p, n, ctrl: cols.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: [NONE; 4] }).collect(), charge: None };
-                        Elem::Behav { br, vs: Some((b as usize, s, cs)), prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res: None }
+                        Elem::Behav { br, vs: Some((b as usize, s, cs)), prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res: None, rate: None }
+                    } else if let BMode::Derivative { backward } = mode {
+                        // the unknown b of the equation 1 b - d(prog)/dt = 0: a charge that flows into the row of b
+                        let b = extra[di][0];
+                        let br = Branch { p: -1, n: b, ctrl: cols.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: quad(&mut pat, -1, b, *cp, *cn) }).collect(), charge: Some(state()) };
+                        Elem::Behav { br, vs: None, prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res: None, rate: Some((slot(&mut pat, b, b), *backward)) }
                     } else {
                         let charge = if *mode == BMode::Charge { Some(state()) } else { None };
                         let br = Branch { p, n, ctrl: cols.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: quad(&mut pat, p, n, *cp, *cn) }).collect(), charge };
@@ -943,7 +955,7 @@ impl Engine {
                             }
                             None => None,
                         };
-                        Elem::Behav { br, vs: None, prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res }
+                        Elem::Behav { br, vs: None, prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res, rate: None }
                     }
                 }
                 Kind::Tline { p1, n1, p2, n2, z0, td } => {
@@ -993,6 +1005,12 @@ impl Engine {
         }
         // diagonal of every voltage unknown (gmin stepping needs it in the pattern)
         let diag: Vec<usize> = (0..n).map(|i| if is_voltage[i] { pat.slot(i, i) } else { NONE }).collect();
+        let mut is_rate = vec![false; n];
+        for (d, extra) in ckt.devices.iter().zip(&extra) {
+            if let Kind::Behav { mode: BMode::Derivative { .. }, .. } = &d.kind {
+                is_rate[extra[0] as usize] = true;
+            }
+        }
         let solver = Solver::new(pat, names.clone());
         // the matrix of linear elements changes with the time step only: the solver may keep a factorisation
         let linear = elems.iter().all(|e| matches!(e, Elem::Res { .. } | Elem::Cap { .. } | Elem::Ind { .. } | Elem::Vsrc { .. } | Elem::Isrc { .. } | Elem::Vcvs { .. } | Elem::Vccs { .. } | Elem::Cccs { .. } | Elem::Ccvs { .. } | Elem::Tline { .. } | Elem::Nport(_)));
@@ -1001,7 +1019,7 @@ impl Engine {
         solver.method = ckt.options.solver;
         let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:None,..}).then_some(i)).collect();
         let smooth=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:Some(_),..}).then_some(i)).collect();
-        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], crossings: vec![], landing: 1.0, fault: None, batch: None, reread: None })
+        Ok(Engine { ckt, names, n, is_voltage, is_rate, times: [0.0; 2], elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], crossings: vec![], landing: 1.0, fault: None, batch: None, reread: None })
     }
 
     #[inline]
@@ -1041,6 +1059,35 @@ impl Engine {
     /// voltages `vc`, `der` the derivatives.
     fn derivative(&self, ld: &Load, st: usize, q: f64) -> f64 {
         ld.a0 * (q - self.q1[st]) - ld.a2 * (self.q1[st] - self.q2[st]) - if ld.trap { self.i1[st] } else { 0.0 }
+    }
+
+    /// The voltages whose change over a time step says how long it may be:
+    /// all but those of the nodes that a source sets to a formula with
+    /// `ddt()`. Such a voltage jumps where the slope of the differentiated
+    /// signal does, however short the step, and no charge depends on it but
+    /// through voltages that are judged themselves.
+    pub(crate) fn integrated_voltages(&self) -> Vec<bool> {
+        let mut judged = self.is_voltage.clone();
+        for d in &self.ckt.devices {
+            if let Kind::Behav { p, n, mode: BMode::Voltage, prog } = &d.kind
+                && (*p == 0) != (*n == 0)
+                && prog.vars.iter().any(|v| matches!(v, BVar::I(name) if self.ckt.find_device(name).is_some_and(|d| matches!(self.ckt.devices[d].kind, Kind::Behav { mode: BMode::Derivative { backward: true }, .. }))))
+            {
+                judged[p.max(n) - 1] = false;
+            }
+        }
+        judged
+    }
+
+    /// The two-step backward difference over a step of the trapezoidal rule.
+    /// That rule makes a derivative from the one before it, and what is wrong
+    /// with the first alternates in sign ever after: in a derivative that is
+    /// differentiated once more it would grow with every step. The first step
+    /// after a corner is one of backward Euler, so that the point behind the
+    /// last one is on this side of it.
+    fn backward(&self, ld: &Load) -> Load {
+        let (h, behind) = (2.0 / ld.a0, self.times[0] - self.times[1]);
+        if behind > 0.0 { Load::gear(h, behind, ld.time, ld.gmin) } else { Load { a0: 1.0 / h, trap: false, ..*ld } }
     }
 
     fn stamp(&mut self, b: &Branch, value: f64, der: &[f64], vc: &[f64], ld: &Load) {
@@ -1470,7 +1517,7 @@ impl Engine {
                     };
                     self.stamp(br, g * vsw, &partials, &[vsw, vctl], ld);
                 }
-                Elem::Behav { br, vs, prog, work, grad, xv, res } => {
+                Elem::Behav { br, vs, prog, work, grad, xv, res, rate } => {
                     for (k, c) in br.ctrl.iter().enumerate() {
                         xv[k] = v(c.cp) - v(c.cn);
                     }
@@ -1493,7 +1540,15 @@ impl Engine {
                     }
                     match vs {
                         // a current or a charge from p to n
-                        None => self.stamp(br, val, grad, xv, ld),
+                        None => {
+                            match rate {
+                                Some((_, true)) if ld.trap => self.stamp(br, val, grad, xv, &self.backward(ld)),
+                                _ => self.stamp(br, val, grad, xv, ld),
+                            }
+                            if let Some((unit, _)) = rate {
+                                self.add(*unit, 1.0);
+                            }
+                        }
                         // a voltage: v(p) - v(n) = f, linearised about this iterate
                         Some((b, s, cs)) => {
                             self.carry(br.p, br.n, x[*b]);
@@ -2076,6 +2131,7 @@ impl Engine {
         std::mem::swap(&mut self.q2, &mut self.q1);
         self.q1.copy_from_slice(&self.q0);
         self.i1.copy_from_slice(&self.i0);
+        self.times = [self.time, self.times[0]];
         let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
         let time = self.time;
         for e in self.elems.iter_mut() {
@@ -2672,8 +2728,13 @@ impl Engine {
                     let (g, dg) = switch_conductance(model, *width, v(br.ctrl[1].cp) - v(br.ctrl[1].cn), *on);
                     branch(solver, br, &[g, dg * vsw]);
                 }
-                Elem::Behav { br, vs, grad, .. } => match vs {
-                    None => branch(solver, br, grad),
+                Elem::Behav { br, vs, grad, rate, .. } => match vs {
+                    None => {
+                        branch(solver, br, grad);
+                        if let Some((unit, _)) = rate {
+                            add(solver, *unit, one);
+                        }
+                    }
                     Some((_, s, cs)) => {
                         add(solver, s[0], one);
                         add(solver, s[1], -one);

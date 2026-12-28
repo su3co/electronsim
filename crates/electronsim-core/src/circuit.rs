@@ -996,6 +996,12 @@ pub enum BMode {
     /// `Q = ...`: the charge of a nonlinear capacitor between `p` and `n`
     /// (its current is the time derivative, taken by the integrator).
     Charge,
+    /// The derivative in time of the formula, for the other formulas of the
+    /// circuit: it is the current of this element (`i(name)`), which stands
+    /// between no nodes. With `backward` it is taken from the values of the
+    /// formula alone (`ddt()`), else by the rule of the integrator, as the
+    /// current of a capacitor is.
+    Derivative { backward: bool },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
