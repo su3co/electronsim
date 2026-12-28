@@ -926,7 +926,7 @@ pub const CAPACITOR_KEYS: &[&str] = &["cj", "cjsw", "defw", "defl", "narrow", "s
 /// A resistor model (the semiconductor resistor of SPICE): sheet resistance,
 /// default width and lost dimensions, or the resistance itself; temperature
 /// coefficients.
-pub const RESISTOR_KEYS: &[&str] = &["rsh", "defw", "narrow", "dw", "short", "dlr", "r", "res", "tc1", "tc2", "tce", "tnom"];
+pub const RESISTOR_KEYS: &[&str] = &["rsh", "defw", "narrow", "dw", "short", "dlr", "r", "res", "resistance", "tc1", "tc2", "tce", "tnom"];
 /// Read but not modelled: the flicker noise of a resistor model and its voltage limit.
 pub const RESISTOR_UNMODELLED: &[&str] = &["kf", "af", "lf", "wf", "ef", "bv_max"];
 

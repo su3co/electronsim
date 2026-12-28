@@ -294,7 +294,8 @@ pub(crate) fn tokenize(s: &str, notes: &Notes) -> Result<Vec<Tok>> {
             out.push(Tok::Num(number(&text, notes).ok_or_else(|| anyhow!("bad number {text:?}"))?));
         } else if c.is_ascii_alphabetic() || c == '_' {
             let start = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == '_' || b[i] == '.' || b[i] == '#' || b[i] == '!') {
+            // (`vdd!` is a name, and `k!=4` compares k)
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], '_' | '.' | '#') || b[i] == '!' && b.get(i + 1) != Some(&'=')) {
                 i += 1;
             }
             out.push(Tok::Ident(b[start..i].iter().collect::<String>().to_ascii_lowercase()));
@@ -588,6 +589,7 @@ impl Parser<'_> {
         let v = match name {
             "abs" => one(f64::abs)?,
             "sqrt" => one(f64::sqrt)?,
+            "sqr" => one(|x| x * x)?,
             "exp" => one(f64::exp)?,
             "ln" | "log" => one(f64::ln)?,
             "log10" => one(f64::log10)?,
@@ -849,6 +851,8 @@ mod tests {
         assert_eq!(ev("nint(2.5)"), 2.0);
         assert_eq!(ev("nint(3.5)"), 4.0);
         assert_eq!(ev("nint(-2.7)"), -3.0);
+        assert_eq!(ev("sqr(-3)"), 9.0);
+        assert_eq!(ev("pi!=3"), 1.0);
         assert_eq!(ev("int(-2.7)"), -2.0);
         assert_eq!(ev("pwr(-8, 3)"), 512.0);
         assert!((ev("pwr(-8, 1/3)") - 2.0).abs() < 1e-15);

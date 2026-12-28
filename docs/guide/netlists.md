@@ -22,7 +22,7 @@ warning, because Xyce reads 5 amperes.
 
 An expression goes in braces or quotes and may use parameters, the
 functions of `.func` lines, `+ - * / % \ ** ^`, the comparisons
-`== != <> < <= > >=`, `&& || !`, `? :`, and the functions `abs sqrt exp ln
+`== != <> < <= > >=`, `&& || !`, `? :`, and the functions `abs sqr sqrt exp ln
 log log10 sin cos tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh
 pow pwr pwrs min max floor ceil int nint sgn sign u uramp db limit if
 ternary_fcn def`, with the constants `pi` and `e`.
@@ -162,19 +162,19 @@ B3 n 0 Q = 1p*v(n) + 0.2p*v(n)**3
 Operators: `+ - * / %`, `\` (integer division), `**` or `^`, comparisons,
 `&&`, `||`, `!` and `c ? a : b`; a chain of powers goes from the left, as
 everywhere (`2**3**2` is 64). Functions: `abs sqrt exp ln log log10 sin cos
-tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh floor ceil int
-nint sgn sign u u2 stp uramp db pow pwr pwrs min max limit if table pwl
-def`. `ln` and `log` are the natural logarithm. `x ** y` with an integer `y`
-is the power of the signed `x`. The functions have the values ngspice gives
-them in a B source: `pwr(x, y)` is `|x| ** y` with the sign of `x` (as
-`pwrs`), `u(x)` is 1 above zero, 0 below and 0.5 at zero (`stp` is 0 there),
-`u2(x)` is `x` kept between 0 and 1, and `pwl(x, x1, y1, x2, y2, ...)`
-continues its first and its last segment outside its points, while `table`
-with the same arguments keeps the end values. `sign(x, y)` is `|x|` with the
-sign of `y`, and `db(x)` carries the sign of `x`. The derivatives Newton
-needs are exact (each formula is differentiated when it is read), and `exp`
-continues linearly above an argument of 100 so that a poor iterate cannot
-overflow.
+tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh floor ceil int nint
+sgn sign u u2 stp uramp eq0 ne0 gt0 lt0 ge0 le0 db pow pwr pwrs min max limit
+if table pwl def`. `ln` and `log` are the natural logarithm. `x ** y` with an
+integer `y` is the power of the signed `x`. The functions have the values
+ngspice gives them in a B source: `eq0(x)` to `le0(x)` compare `x` with zero
+(1 or 0), `pwr(x, y)` is `|x| ** y` with the sign of `x` (as `pwrs`), `u(x)`
+is 1 above zero, 0 below and 0.5 at zero (`stp` is 0 there), `u2(x)` is `x`
+kept between 0 and 1, and `pwl(x, x1, y1, x2, y2, ...)` continues its first
+and its last segment outside its points, while `table` with the same arguments
+keeps the end values. `sign(x, y)` is `|x|` with the sign of `y`, and `db(x)`
+carries the sign of `x`. The derivatives Newton needs are exact (each formula
+is differentiated when it is read), and `exp` continues linearly above an
+argument of 100 so that a poor iterate cannot overflow.
 
 `tc1 = ` and `tc2 = ` after the formula of a B source multiply its value by
 1 + tc1 (T - Tnom) + tc2 (T - Tnom)^2.
@@ -434,7 +434,7 @@ a parameter `temp`: `R1 a b 1k tc1=1m temp={temp+10}`.
 | `.param name=value ...` (also `.parameter`, `.parameters`, and `.global_param` of Xyce) | parameters, in any order |
 | `.func name(a, b) = expression` | a function for every expression of the block it is written in (the netlist, or a subcircuit) and of the subcircuits defined there; it stands before a built-in function of the same name. HSPICE's form `.param name(a, b) = 'expression'` is read too |
 | `.include file` (also `.inc`, `.incl`), `.lib file section` | another file, or one section of a library; a file name with blanks goes in quotes |
-| `.if (expression)`, `.elseif (expression)`, `.else`, `.endif` | lines kept or left out by the value of parameters, also inside a subcircuit (where the parameters of the instance decide) |
+| `.if (expression)`, `.elseif (expression)`, `.else`, `.endif` | lines kept or left out by the value of parameters, also inside a subcircuit (where the parameters of the instance decide); a single `=` compares too |
 | `.osdi file` | load a library of compact models compiled from Verilog-A ([compact models](compact-models.md)) |
 | `.global node ...` | nodes shared by all subcircuits |
 | `.temp celsius ...`, `.options key=value ...` (also `.option`, `.opt`, `.opts`) | the circuit temperature (several: [steps](#steps)); `gmin reltol abstol vntol trtol itl1 itl2 itl4 gminsteps srcsteps tnom`, `solver`, and `scale` |

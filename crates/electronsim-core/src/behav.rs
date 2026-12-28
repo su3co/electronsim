@@ -1025,6 +1025,21 @@ impl Compiler<'_> {
             need(1)?;
             return Ok(self.push(Op::Un(u, a[0])));
         }
+        // (of ngspice: the comparisons with zero as functions)
+        let zero = match name {
+            "eq0" => Some(Bin::Eq),
+            "ne0" => Some(Bin::Ne),
+            "gt0" => Some(Bin::Gt),
+            "lt0" => Some(Bin::Lt),
+            "ge0" => Some(Bin::Ge),
+            "le0" => Some(Bin::Le),
+            _ => None,
+        };
+        if let Some(b) = zero {
+            need(1)?;
+            let z = self.push(Op::Const(0.0));
+            return Ok(self.push(Op::Bin(b, a[0], z)));
+        }
         let two = match name {
             "pow" => Some(Bin::Pow),
             // (of ngspice in a formula: the power of the magnitude with the sign of the base)

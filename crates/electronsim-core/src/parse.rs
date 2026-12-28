@@ -281,6 +281,19 @@ impl Ctx {
     }
 }
 
+/// The text of a condition with every single `=` written as `==`: `.if (a = 2)` compares, as in ngspice.
+fn compared(text: &str) -> String {
+    let c: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 1);
+    for (i, &x) in c.iter().enumerate() {
+        out.push(x);
+        if x == '=' && c.get(i + 1) != Some(&'=') && (i == 0 || !matches!(c[i - 1], '=' | '!' | '<' | '>')) {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// The lines of a block that its conditions keep: `.if (expr)`,
 /// `.elseif (expr)`, `.else`, `.endif`, nested. The parameters defined
 /// outside the conditions are resolved first (`overrides` replace them),
@@ -328,7 +341,7 @@ fn active_lines(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String, f
         } else if sub == 0 && cond(l) {
             *here = (l.file, l.no);
             let test = |text: &str, scope: &mut Scope| -> Result<bool> {
-                let v = value(&format!("{{{}}}", text.trim()), scope).with_context(|| l.to_string());
+                let v = value(&format!("{{{}}}", compared(text.trim())), scope).with_context(|| l.to_string());
                 scope.notes.stamp(l.file, l.no);
                 Ok(v? != 0.0)
             };
@@ -2354,7 +2367,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                             (None, Some(i)) => {
                                 let (rsh, l, w) = (of("rsh").unwrap_or(0.0), num("l", scope)?.map(|l| l * unit).unwrap_or(0.0), num("w", scope)?.map(|w| w * unit).or(of("defw")).unwrap_or(10e-6));
                                 let (narrow, short) = (of("narrow").or(of("dw")).unwrap_or(0.0), of("short").or(of("dlr")).unwrap_or(0.0));
-                                let r = if rsh * l * w > 0.0 { Some(rsh * (l - 2.0 * short) / (w - 2.0 * narrow)) } else { of("r").or(of("res")) };
+                                let r = if rsh * l * w > 0.0 { Some(rsh * (l - 2.0 * short) / (w - 2.0 * narrow)) } else { of("r").or(of("res")).or(of("resistance")) };
                                 match r {
                                     Some(r) if r > 0.0 => r,
                                     Some(r) => bail!("{line}: the model {} gives this resistor {r} ohm", pos[i]),
@@ -4154,6 +4167,7 @@ S10 d2 0 ctl 0 swx
             ("u2(v(in)) + 10*u2(v(m)) + 100*u2(v(in)/4)", 50.375),
             ("asinh(v(in)) + atanh(v(in)/3) + acosh(2 + v(in)*v(in))", 4.683212),
             ("u(v(z)) + 10*u(v(in)) + 100*u(v(m))", 10.5),
+            ("eq0(v(z)) + 2*ne0(v(z)) + 4*gt0(v(in)) + 8*lt0(v(in)) + 16*ge0(v(z)) + 32*le0(v(m)) + 64*eq0(v(in)) + 128*lt0(v(m))", 181.0),
             ("v(in) tc1=0.01 tc2=1e-4", 5.925),
             ("v(in) tc2=1e-4", 3.95),
         ] {
@@ -4181,6 +4195,19 @@ S10 d2 0 ctl 0 swx
         // two in parallel by `m`
         let v2 = tran_values(&net("C1 x 0 q='0.5u*v(x)' m=2"), "v(x)", &at);
         assert!(v.iter().zip(&v2).all(|(a, b)| (a - b).abs() < 1e-9), "{v:?} {v2:?}");
+    }
+
+    #[test]
+    fn a_single_equals_sign_compares_in_a_condition() {
+        // as in ngspice (its tests/regression/misc/if-elseif.cir has `.elseif (select2 = 3)`)
+        for (k, ohm) in [(1, 100.0), (2, 200.0), (3, 300.0), (4, 400.0)] {
+            let c = parse(&format!("t\n.param k={k}\nV1 1 0 1\n.if (k == 1)\nR1 1 0 100\n.elseif (k = 2)\nR1 1 0 200\n.elseif ((k=3) && (k<=3) && (k!=4))\nR1 1 0 300\n.else\nR1 1 0 400\n.endif\n")).unwrap();
+            assert_eq!(resistance(&c, "r1"), ohm, "k = {k}");
+        }
+        // elsewhere it stays an error: a parameter of an element whose braces close too late
+        assert!(parse("t\nV1 1 0 1\nR1 1 0 {1k tc1=0}\n").is_err());
+        // a resistor model may give the resistance under its name on the element
+        assert_eq!(resistance(&parse("t\nV1 1 0 1\nR1 1 0 rm\n.model rm r(resistance=2k)\n").unwrap(), "r1"), 2e3);
     }
 
     #[test]

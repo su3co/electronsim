@@ -98,7 +98,9 @@
 
 - Expressions are evaluated as ngspice evaluates them in three places where they were not. A chain of powers goes from the left: `2**3**2` is 64 in values, parameters and formulas (it was 512). `pwr(x, y)` is `|x| ** y` in a value or a parameter (it was `x ** y`). `x ** y` with a negative `x` and a `y` that is not a whole number is `|x| ** y` in a value (it had no value). `db(x)` now carries the sign of `x`, as HSPICE defines it; for a positive `x` nothing changes.
 
-- New in expressions: the integer division `\`, `<>`, `nint`, `asinh`, `acosh`, `atanh`, `sign(x, y)`, `def(name)`, `ternary_fcn`, `limit(nominal, variation)`, an exponent written with `d` (`1d3`, `2.5D-1`), and the micro sign (`1µ`).
+- Read as in ngspice: a single `=` in the condition of an `.if` compares, `a!=b` without spaces compares too (the `!` was taken as part of the name), and a resistor model may give its value as `resistance=`.
+
+- New in expressions: the integer division `\`, `<>`, `nint`, `sqr` (in parameters), `eq0 ne0 gt0 lt0 ge0 le0` (in formulas of sources), `asinh`, `acosh`, `atanh`, `sign(x, y)`, `def(name)`, `ternary_fcn`, `limit(nominal, variation)`, an exponent written with `d` (`1d3`, `2.5D-1`), and the micro sign (`1µ`).
 
 - `1.5x` is 1.5e6 and `20amps` is 20, as the HSPICE manual defines the scale factor `X` and the unit `amps`, each with a warning that names the line: ngspice reads 1.5 and 20e-18. Before, they were read as 1.5 and 2e-17 without a message.
 
