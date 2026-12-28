@@ -64,6 +64,14 @@ impl Measure {
     fn value(&self, index:usize, r:&TranResult) -> Result<Option<f64>> {
         let k = r.time.partition_point(|t| *t < self.from);
         ensure!(k<r.time.len(),"measurement starts after the transient");
+        // The value at rest, at `from` or at the end, is the mean over the
+        // time step there. The trapezoidal rule does not damp a circuit that
+        // is faster than its steps: the current of a capacitance alternates
+        // about its true value from one sample to the next, and the mean of
+        // the two ends of a step is exactly the charge it moved over its time.
+        if let Some(j)=match self.kind.as_str() {"first"=>Some(k),"last"=>Some(r.time.len()-1),_=>None} {
+            return Ok(Some(0.5*(r.x[j.saturating_sub(1)][index]+r.x[j][index])));
+        }
         let mut prev = r.x[k][index];
         if k>0 && r.time[k]>self.from {
             let f = (self.from-r.time[k-1])/(r.time[k]-r.time[k-1]);
@@ -97,8 +105,6 @@ impl Measure {
                 "integral"=>sum+=(v+prev)*0.5*(t-t0),
                 "min"=>extreme=extreme.min(v),
                 "max"=>extreme=extreme.max(v),
-                "first"=>return Ok(Some(prev)),
-                "last"=>return Ok(Some(r.x.last().unwrap()[index])),
                 other=>bail!("unknown measurement {other:?}"),
             }
             prev=v; t0=t;
