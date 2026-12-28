@@ -404,6 +404,10 @@ const RESTLESS: usize = 100;
 /// times the second.)
 const APART: f64 = 3.0;
 
+/// How many of the least steps a transient takes, with none much longer
+/// between them, before it stops where the local error asks for shorter ones.
+const SHORTEST: usize = 1000;
+
 /// The time step that finds the solution at the start of a transient, in
 /// parts of `tstep`: so short that no current changes a charge by more than
 /// about this part of itself, so long that the rounding of the charges,
@@ -437,17 +441,18 @@ const INSTANT: f64 = 1e-8;
 /// and makes no error to speak of, but its estimate, half the change of the
 /// current times the step, never gets small beside the charge the step
 /// brings. A step taken again tells: a change that is the same in a shorter
-/// step is a jump, and does not count.
+/// step is a jump, and does not count. (A charge can jump too, where the
+/// voltage of a coil sets the current of another.)
 ///
 /// An error is judged relative to the largest charge that the capacitances
-/// of the node have held (a logic node that rests near 0 V between its
-/// swings would otherwise ask for steps that resolve microvolts), plus the
-/// charge of `vntol` there, or the flux of `abstol`. The error of a step of
-/// backward Euler stays in the circuit (it takes energy from a resonance),
-/// so that step is judged by what was held before it: by the two absolute
-/// tolerances alone at the start. Only a charge that no current changes at
-/// first cannot be: its error is half its change however short the step is,
-/// and it is judged by what it was at the end of a longer step.
+/// of the node have held before the step (a logic node that rests near 0 V
+/// between its swings would otherwise ask for steps that resolve
+/// microvolts), plus the charge of `vntol` there, or the flux of `abstol`.
+/// At the start these two judge alone: the error of a step of backward Euler
+/// stays in the circuit, it takes energy from a resonance. But the error of
+/// the first step of a charge that no current changes at first is half its
+/// change, however short the step is: it is judged by what it was at the end
+/// of a longer step.
 #[derive(Debug)]
 pub(crate) struct LocalError {
     /// The largest amount of each charge or flux so far, and the largest
@@ -478,6 +483,9 @@ pub(crate) struct LocalError {
     /// rang about the right value.
     pub(crate) rings: bool,
     rang: bool,
+    /// In the step last judged some charge jumped: its current there is an
+    /// impulse, which nothing continues.
+    pub(crate) impulse: bool,
 }
 
 /// A time point as the estimate of the local error sees it.
@@ -511,7 +519,7 @@ impl LocalError {
     pub(crate) fn new(peak: Vec<[f64; 2]>) -> LocalError {
         let n = peak.len();
         let point = || Point { held: vec![Held::default(); n], mean: vec![0.0; n], step: 0.0, x: vec![0.0; n], slope: vec![0.0; n] };
-        LocalError { peak, now: point(), past: [point(), point()], known: 0, known_closed: 0, known_free: 0, tried: None, jumped: Default::default(), currents: false, rings: false, rang: false }
+        LocalError { peak, now: point(), past: [point(), point()], known: 0, known_closed: 0, known_free: 0, tried: None, jumped: Default::default(), currents: false, rings: false, rang: false, impulse: false }
     }
 
     /// From the point `x` that the engine has accepted last. `known`: its
@@ -545,7 +553,7 @@ impl LocalError {
         let (per_step, per_two, per_three) = (1.0 / h, 1.0 / (h + a.step), 1.0 / (h + a.step + b.step));
         let (per_step_before, per_two_before) = (1.0 / a.step, 1.0 / (a.step + b.step));
         let (mut first, mut second) = (0.0f64, 0.0f64);
-        self.rang = false;
+        (self.rang, self.impulse) = (false, false);
         jumped.iter_mut().for_each(Vec::clear);
         for &i in e.holding() {
             let (new, old, older) = (&now.held[i], &a.held[i], &b.held[i]);
@@ -557,21 +565,28 @@ impl LocalError {
             // the second derivative of the charge by its current, and half of it by the charge itself
             let slope = (new.current - old.current) * per_step;
             let bend = (now.mean[i] - a.mean[i]) * per_two;
-            let tolerance = |amount: f64| o.trtol * (o.reltol * peak[i][0].max(amount) + new.least);
+            let tolerance = o.trtol * (o.reltol * peak[i][0] + new.least);
             if rule == Rule::Euler || known == 1 {
                 // A current that settles with the time constant tau changes by J h / (h + tau) in a step of backward
                 // Euler. From the changes in two such steps: it has jumped if tau is a tenth of the shorter or less.
                 let [tried_current, soon] = tried.as_ref().map_or([0.0; 2], |(_, tried)| tried[i]);
                 if let (true, Some((before, _))) = (a.step == 0.0, &*tried) {
-                    let (part, shorter) = ((new.current - old.current) / (tried_current - old.current), h / before);
-                    if 10.0 * (1.0 - part).abs() < part - shorter {
+                    let shorter = h / before;
+                    let settled = |part: f64| 10.0 * (1.0 - part).abs() < part - shorter;
+                    if settled((new.current - old.current) / (tried_current - old.current)) {
                         jumped[0].push(i);
+                        continue;
+                    }
+                    // (or its charge has, which is the current times the step)
+                    if settled(shorter * new.current / tried_current) {
+                        self.impulse = true;
                         continue;
                     }
                 }
                 let error = 0.5 * h * h * slope.abs().min(2.0 * bend.abs());
                 let from_nothing = error > 0.4 * (new.charge - old.charge).abs();
-                first = first.max(if error > 0.0 { error / tolerance(if from_nothing { soon } else { 0.0 }) } else { 0.0 });
+                let tolerance = if from_nothing { tolerance.max(o.trtol * o.reltol * soon) } else { tolerance };
+                first = first.max(if error > 0.0 { error / tolerance } else { 0.0 });
                 continue;
             }
             let slope_before = (old.current - older.current) * per_step_before;
@@ -579,7 +594,7 @@ impl LocalError {
             let by_current = left * 2.0 * ((slope - slope_before) * per_two).abs();
             let by_charge = left * 6.0 * ((bend - bend_before) * per_three).abs();
             let error = if self.currents { by_current.max(by_charge).min(APART * by_current.min(by_charge)) } else { by_charge };
-            second = second.max(if error > 0.0 { error / tolerance(new.amount) } else { 0.0 });
+            second = second.max(if error > 0.0 { error / tolerance } else { 0.0 });
             // The current went to and fro by more than its tolerance, and the charge knows nothing of it.
             let least = o.reltol * new.current.abs().max(old.current.abs()) + if e.is_voltage[i] { o.abstol } else { o.vntol };
             self.rang |= rule == Rule::Trap && slope * slope_before < 0.0 && slope.abs() * h > least && by_current > APART * by_charge;
@@ -1495,6 +1510,8 @@ impl Engine {
         // steps get more (what is hard there need not become easier in a shorter step, which only stops before it)
         let mut iterations = o.itl4.max(10);
         let mut hard = 0.0;
+        // the points at which the least step was too long, since the last step well above it
+        let mut shortest = 0;
         let use_trap = o.method != "gear" && o.method != "euler";
         let delayed = self.has_delays();
         // a switch changed at the last point: the voltages jump within the step that follows it
@@ -1621,6 +1638,17 @@ impl Engine {
                     }
                     xprev = Some((std::mem::replace(&mut x, xn), h));
                     let grow = fit;
+                    // A step accepted for being the least there is does not lead to a shorter one: across a jump of
+                    // the circuit a few pass, but where they do not end the errors are not those of the steps.
+                    let least = h.min(10.0 * hmin);
+                    if h > 1e3 * hmin {
+                        shortest = 0;
+                    } else if h <= 10.0 * hmin && fit < 1.0 {
+                        shortest += 1;
+                    }
+                    if shortest > SHORTEST {
+                        bail!("transient analysis: the time step fell below {least:.3e} s at t = {t:.6e} s (its error stays above the tolerance)");
+                    }
                     h *= if !keep {
                         grow.clamp(0.3, 2.0)
                     } else if grow >= 3.0 {
@@ -1630,6 +1658,7 @@ impl Engine {
                     } else {
                         0.5
                     };
+                    h = h.max(least);
                     // (before the transition nothing has happened that asks for shorter steps)
                     if entry.take().is_some() || !at_bp && matches!(landing, Some((_, false))) {
                         h = whole;
@@ -1640,8 +1669,8 @@ impl Engine {
                         let gap = bps.get(next_bp + at_bp as usize).copied().unwrap_or(tstop) - t;
                         h = h.min(0.05 * gap.max(hmin * 100.0)).min(hmax / 10.0).max(hmin * 10.0);
                         xprev = None;
-                        if self.jumps.1 { error.forget() } else { error.corner() }
-                    } else if jump || self.jumps.0 {
+                        if self.jumps.1 || error.impulse { error.forget() } else { error.corner() }
+                    } else if jump || self.jumps.0 || error.impulse {
                         // the voltages before a jump say nothing about those after it
                         trap = false;
                         h = h.min(xprev.as_ref().unwrap().1);
@@ -3456,6 +3485,22 @@ Q1 c b e qn
             assert!((at(&r, b, 20e-6) - 112.0).abs() < 1e-3, "{options}: {} V on the ramp", at(&r, b, 20e-6));
             // (all of the current, but for the 1 kOhm: L2 di/dt over it, 11.2 mA)
             assert!((at(&r, l2, 20e-6) - (0.56 * 20.0 - 11.2e-3)).abs() < 1e-3, "{options}: {} A on the ramp", at(&r, l2, 20e-6));
+        }
+    }
+
+    #[test]
+    fn a_step_across_an_impulse_does_not_shrink_to_nothing() {
+        // The voltage of L1 sets the current of L2: it jumps with every corner of the source, and the voltage of L2
+        // is an impulse, larger the shorter the step. The steps went down to 1e-100 s, points at the same time.
+        // On the ramp the current of L2 is 0.4 mS * 5 nH * 0.4 A/ns = 0.8 mA. (ngspice 45.2: 138 points for the first.)
+        for options in ["", ".options reltol=1e-5\n", ".options method=gear\n"] {
+            let mut e = engine(&format!("impulse\nI1 0 a pulse(4 8 10n 10n 10n 50n 200n)\nL1 a 0 5n\nG1 0 b a 0 0.4m\nL2 b 0 160n\n{options}"));
+            let r = e.tran(2e-9, 200e-9, 0.0, None, false).unwrap_or_else(|why| panic!("{options}: {why}"));
+            assert!(r.time.len() < 600 && r.time.windows(2).all(|t| t[1] > t[0]), "{options}: {} points", r.time.len());
+            let i = e.unknown("i(l2)").unwrap();
+            for (t, exact) in [(5e-9, 0.0), (15e-9, 0.8e-3), (50e-9, 0.0), (75e-9, -0.8e-3), (150e-9, 0.0)] {
+                assert!((at(&r, i, t) - exact).abs() < 1e-3 * 0.8e-3, "{options}: {} A at {t} s, exact {exact} A", at(&r, i, t));
+            }
         }
     }
 

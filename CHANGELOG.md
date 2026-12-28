@@ -8,6 +8,8 @@
 
 - The first step of a transient is as short as the one after any corner of a source, a twentieth of the time to the next corner at most, and both are checked. Before, they were always accepted: a tank could lose 9 % of its energy in the first step at any `reltol`, and a ramp that ended within the first step was integrated in one. A tank now keeps its energy to one part in 100,000.
 
+- No step of a transient is shorter than 1e-13 of the run, and those that follow an accepted one no shorter than 1e-12 of it. Where the local error stayed above its tolerance the steps shrank to nothing, with many points at the same time; after 1000 of the shortest ones the run now stops with an error. A flux that jumps with the slope of a source passes in one step.
+
 - A switch without hysteresis (`vh` zero or negative) asks for a time point where its control enters the transition and one where it leaves it, so that it changes on time.
 
 - Liberty characterisation runs its transients at `reltol=1e-5`, so that the steps resolve a fast output edge behind a slow input. At the default tolerance an output slew could be 13 % and a delay 5 % off where the input was the slowest and the load the lightest; the four SG13G2 cells compared (1078 slews and as many delays) are now within 0.5 % and 0.3 % of ngspice 45.2 with converged steps. An `.options reltol=` in the model include has the last word.
