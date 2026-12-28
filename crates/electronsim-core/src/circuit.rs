@@ -492,7 +492,18 @@ pub struct BjtModel {
     pub ikr: f64,
     pub isc: f64,
     pub nc: f64,
+    /// The exponent of the high-level injection in the base charge, `q1 (1 + (1 + 4 q2)^nk) / 2`.
+    #[serde(default = "half")]
+    pub nk: f64,
+    /// The base resistance without current.
     pub rb: f64,
+    /// The base resistance at high current (`NaN`: `rb` at every current).
+    #[serde(default = "nan")]
+    pub rbm: f64,
+    /// The base current at which the base resistance is half-way between `rb` and `rbm`
+    /// (0: it follows the base charge, `rbm + (rb - rbm) / qb`).
+    #[serde(default)]
+    pub irb: f64,
     pub re: f64,
     pub rc: f64,
     pub cje: f64,
@@ -512,10 +523,22 @@ pub struct BjtModel {
     pub vtf: f64,
     #[serde(default)]
     pub itf: f64,
+    /// The excess phase of the transport current at `1 / (2 pi tf)`, in degrees: a delay of `ptf pi / 180 tf`
+    /// in the analyses over frequency.
+    #[serde(default)]
+    pub ptf: f64,
     pub tr: f64,
     pub cjs: f64,
     pub vjs: f64,
     pub mjs: f64,
+    /// The saturation current and the emission coefficient of the substrate junction (0: it carries no current).
+    #[serde(default)]
+    pub iss: f64,
+    #[serde(default = "one")]
+    pub ns: f64,
+    /// Where the substrate junction is: 1 at the collector (vertical), -1 at the base (lateral).
+    #[serde(default = "one")]
+    pub subs: f64,
     pub xtb: f64,
     pub eg: f64,
     pub xti: f64,
@@ -530,12 +553,9 @@ pub struct BjtModel {
 }
 
 pub const BJT_KEYS: &[&str] = &[
-    "is", "bf", "nf", "vaf", "va", "ikf", "ik", "ise", "ne", "br", "nr", "var", "vb", "ikr", "isc", "nc", "rb", "re", "rc", "cje", "vje", "pe", "mje", "me", "tf", "xtf", "vtf", "itf", "cjc", "vjc", "pc", "mjc", "mc", "xcjc", "tr", "cjs", "ccs", "vjs", "ps", "mjs",
-    "ms", "xtb", "eg", "xti", "fc", "kf", "af", "tnom", "level",
+    "is", "bf", "nf", "vaf", "va", "ikf", "ik", "ise", "ne", "br", "nr", "var", "vb", "ikr", "isc", "nc", "nk", "nkf", "rb", "rbm", "irb", "re", "rc", "cje", "vje", "pe", "mje", "me", "tf", "xtf", "vtf", "itf", "ptf", "cjc", "vjc", "pc", "mjc", "mc", "xcjc", "tr", "cjs", "ccs", "csub", "vjs", "ps", "mjs",
+    "ms", "iss", "ns", "subs", "xtb", "eg", "xti", "fc", "kf", "af", "tnom", "level",
 ];
-/// Parameters that are read but not modelled (they change little in most
-/// circuits; a netlist that sets them is told so).
-pub const BJT_UNMODELLED: &[&str] = &["irb", "rbm", "ptf", "nk", "iss", "ns"];
 
 impl BjtModel {
     pub fn from_params(p: &HashMap<String, f64>, npn: bool) -> BjtModel {
@@ -554,7 +574,10 @@ impl BjtModel {
             ikr: get(p, "ikr", 0.0),
             isc: get(p, "isc", 0.0),
             nc: get(p, "nc", 2.0),
+            nk: get(p, "nk", get(p, "nkf", 0.5)),
             rb: get(p, "rb", 0.0),
+            rbm: get(p, "rbm", f64::NAN),
+            irb: get(p, "irb", 0.0),
             re: get(p, "re", 0.0),
             rc: get(p, "rc", 0.0),
             cje: get(p, "cje", 0.0),
@@ -568,10 +591,18 @@ impl BjtModel {
             xtf: get(p, "xtf", 0.0),
             vtf: get(p, "vtf", 0.0),
             itf: get(p, "itf", 0.0),
+            ptf: get(p, "ptf", 0.0),
             tr: get(p, "tr", 0.0),
-            cjs: get(p, "cjs", get(p, "ccs", 0.0)),
+            cjs: get(p, "cjs", get(p, "ccs", get(p, "csub", 0.0))),
             vjs: get(p, "vjs", get(p, "ps", 0.75)),
             mjs: get(p, "mjs", get(p, "ms", 0.0)),
+            iss: get(p, "iss", 0.0),
+            ns: get(p, "ns", 1.0),
+            // (as ngspice: npn transistors are vertical and pnp transistors lateral unless the card says otherwise)
+            subs: match get(p, "subs", 0.0) {
+                x if x == 1.0 || x == -1.0 => x,
+                _ => if npn { 1.0 } else { -1.0 },
+            },
             xtb: get(p, "xtb", 0.0),
             eg: get(p, "eg", 1.11),
             xti: get(p, "xti", 3.0),
@@ -654,7 +685,7 @@ pub struct MosModel {
 /// The parameters of the MOSFET levels 2 and 3 that level 1 does not have
 /// (level 2 has no `theta`, `eta`, `kappa`, `wd`, `xw`, `xl` and `delvto`,
 /// level 3 no `neff`, `ucrit` and `uexp`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct MosShort {
     /// Depth of the source and drain junctions (m).
     pub xj: f64,

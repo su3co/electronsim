@@ -437,7 +437,7 @@ value of the unknown over the period, plus `vntol` or `abstol`), the usual
 ratio of shooting methods. Where rounding or the step control keeps the
 update from falling that far, it is accepted within the tolerance itself.
 In either case the end of the period meets its start within that
-tolerance. A Newton update is damped by halving; when no step along it
+tolerance (but see relaxation oscillators below). A Newton update is damped by halving; when no step along it
 brings the orbit nearer to closing, as when the update of one conduction
 mode points into another, the circuit runs on for one period, then two,
 then four, as a transient would, and Newton resumes from there. A
@@ -466,9 +466,13 @@ independent of `.options method`, which applies to `.tran`.
 
 A relaxation oscillator with a comparator that switches within one step is
 the hardest case for shooting, since each turn moves with the steps around
-it. The accuracy of its period follows `reltol` as in a transient. If the
-analysis stops with a closure error, change `reltol` (1e-4 or below) or
-keep equal steps with a large `trtol`.
+it, and with it the end of the period. After 30 updates the orbit of an
+oscillator is therefore accepted when its start stands within the
+tolerance of a transient step and its period within half an output
+interval, whether or not the end meets the start. The accuracy of the
+period follows `reltol` as in a transient. If the analysis stops with a
+closure error, change `reltol` (1e-4 or below) or keep equal steps with a
+large `trtol`.
 
 ```python
 from electronsim import Circuit

@@ -20,6 +20,7 @@ use crate::sparse::{Pattern, Solver};
 use anyhow::{Context, Result, bail};
 use num_complex::Complex64;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Slot marker of an entry in a ground row or column.
@@ -94,11 +95,10 @@ impl Storage {
                 Elem::Cap { a, b, st, .. } => (rows[*st], by[*st]) = ([*a, *b], vec![[*a, *b]]),
                 Elem::Ind { br, st, .. } => rows[*st] = [-1, *br as i32],
                 Elem::Diode { chg, .. } => branch(chg),
-                Elem::Bjt { br, cs, cx, .. } => br.iter().chain(cs).chain(cx).for_each(branch),
+                Elem::Bjt { br, cs, cx, .. } => br.iter().chain(cs.as_deref()).chain(cx.as_deref()).for_each(branch),
                 Elem::Cryo(m) => m.charges.iter().for_each(branch),
-                Elem::Mos { br, meyer, .. } | Elem::Fet { br, meyer, .. } => {
-                    br.iter().chain(meyer.iter().map(|m| &m.br)).for_each(branch);
-                }
+                Elem::Mos { wires, .. } => wires.br.iter().chain(wires.meyer.iter().map(|m| &m.br)).for_each(branch),
+                Elem::Fet { br, meyer, .. } => br.iter().chain(meyer.iter().map(|m| &m.br)).for_each(branch),
                 Elem::Behav { br, .. } => branch(br),
                 Elem::Osdi(o) => o.charge.iter().for_each(|&(l, st)| rows[st] = [o.glob[l], -1]),
                 _ => {}
@@ -143,12 +143,73 @@ struct Meyer {
     br: Branch,
     s: [usize; 4],
     st: usize,
+    overlap: f64,
+}
+
+/// What such a capacitance keeps from one time point to the next.
+#[derive(Clone, Copy, Debug, Default)]
+struct Gate {
     /// Half capacitance at the previous accepted time point, and now.
     half1: f64,
     half0: f64,
     /// Voltage at the previous accepted time point.
     v1: f64,
-    overlap: f64,
+}
+
+/// The branches of a MOSFET with their places in the matrix, for the
+/// analyses that write them one by one. The load of a solution, which a
+/// large circuit repeats for every transistor, does without them: it reads
+/// the parameters that equal transistors share and the state of each.
+#[derive(Debug)]
+struct Wires {
+    br: Vec<Branch>,
+    meyer: Vec<Meyer>,
+    res: Vec<([usize; 4], f64)>,
+}
+
+/// The parameters of the transistors of a circuit, each set once however
+/// many transistors have it.
+#[derive(Default)]
+struct Shared(HashMap<[u64; 6], Vec<Arc<MosOp>>>);
+
+impl Shared {
+    fn get(&mut self, op: MosOp) -> Arc<MosOp> {
+        let alike = self.0.entry([op.beta, op.vto, op.cox, op.cbd, op.cbs, op.isd].map(f64::to_bits)).or_default();
+        // (where they differ in something else, as in a statistical analysis, not all are compared with all)
+        if let Some(same) = alike.iter().rev().take(8).find(|known| ***known == op) {
+            return same.clone();
+        }
+        alike.push(Arc::new(op));
+        alike[alike.len() - 1].clone()
+    }
+}
+
+/// What the branches between the inner nodes of a MOSFET (gate, drain, bulk
+/// and source, in this order) add to the equations of these nodes. They are
+/// gathered here and written once: the channel, two junctions and up to six
+/// charges share the sixteen entries of the matrix.
+#[derive(Default)]
+struct Inner {
+    g: [[f64; 4]; 4],
+    i: [f64; 4],
+}
+
+impl Inner {
+    /// A branch from node `p` to node `n` with the equivalent source `ieq`
+    /// and the slopes `g` to the voltages of the first three nodes against
+    /// the fourth.
+    #[inline]
+    fn add(&mut self, p: usize, n: usize, ieq: f64, g: [f64; 3]) {
+        for k in 0..3 {
+            self.g[p][k] += g[k];
+            self.g[n][k] -= g[k];
+        }
+        let sum = g[0] + g[1] + g[2];
+        self.g[p][3] -= sum;
+        self.g[n][3] += sum;
+        self.i[p] -= ieq;
+        self.i[n] += ieq;
+    }
 }
 
 #[derive(Debug)]
@@ -164,15 +225,18 @@ enum Elem {
     Vccs { s: [usize; 4], gm: f64 },
     Cccs { s: [usize; 2], gain: f64 },
     Ccvs { br: usize, s: [usize; 5], r: f64 },
-    Diode { photo: Option<Photocurrent>, op: DiodeOp, cur: Branch, chg: Branch, rs: Option<[usize; 4]>, vold: f64 },
-    /// `cs`: the substrate junction capacitance; `cx`: the part of the base-collector capacitance between
-    /// the external base and the internal collector (`xcjc` below 1).
-    Bjt { op: BjtOp, br: Vec<Branch>, res: Vec<([usize; 4], f64)>, vbe: f64, vbc: f64, cs: Option<Branch>, cx: Option<Branch> },
+    Diode { photo: Option<Box<Photocurrent>>, op: Box<DiodeOp>, cur: Branch, chg: Branch, rs: Option<[usize; 4]>, vold: f64 },
+    /// `cs`: the charge of the substrate junction, `sub`: its current and its last voltage; `cx`: the part of the
+    /// base-collector capacitance between the external base and the internal collector (`xcjc` below 1); `rb`: a base
+    /// resistance that depends on the current.
+    Bjt { op: Box<BjtOp>, br: Vec<Branch>, res: Vec<([usize; 4], f64)>, vbe: f64, vbc: f64, cs: Option<Box<Branch>>, sub: Option<Box<(Branch, f64)>>, cx: Option<Box<Branch>>, rb: Option<Box<Branch>> },
     Cryo(Box<CryoElem>),
-    Mos { op: MosOp, br: Vec<Branch>, meyer: Vec<Meyer>, res: Vec<([usize; 4], f64)>, vgs: f64, vds: f64, vbs: f64, ev: MosEval },
+    /// `at`: gate, drain, bulk and source; `inner`: the entries of the matrix between them; `st`: the first of its
+    /// charges (the two junctions, then the gate); `von`: the threshold voltage of the last load.
+    Mos { op: Arc<MosOp>, at: [i32; 4], inner: Box<[u32; 16]>, st: usize, gate: [Gate; 3], vgs: f64, vds: f64, vbs: f64, von: f64, wires: Box<Wires> },
     /// A JFET or a MESFET. `br`: the channel current, the two gate junctions and (JFET) their charges;
     /// `meyer`: the gate capacitances of the MESFET, which are no charges of their own voltages.
-    Fet { op: FetOp, br: Vec<Branch>, meyer: Vec<Meyer>, res: Vec<([usize; 4], f64)>, vgs: f64, vgd: f64 },
+    Fet { op: Box<FetOp>, br: Vec<Branch>, meyer: Vec<Meyer>, gate: [Gate; 2], res: Vec<([usize; 4], f64)>, vgs: f64, vgd: f64 },
     /// `width`: the half-width of the smooth step of a switch without a state (`None`: a switch with a state). `on`
     /// and `at`: the state and the control at the last accepted point; `now` and `flips`: the state in the
     /// iterations of the solution in hand and how often it changed there; `during`: the state in that solution or,
@@ -189,11 +253,11 @@ enum Elem {
     /// `res`: a resistor written as a formula (the current `v / r`): what its current is divided by at the temperature
     /// of the element, and 4 k T there (0 for a noiseless one). `rate`: of a derivative in time,
     /// the entry 1 of its equation and whether it is taken from the values alone.
-    Behav { br: Branch, vs: Option<(usize, [usize; 4], Vec<[usize; 2]>)>, prog: Program, work: Vec<f64>, grad: Vec<f64>, xv: Vec<f64>, res: Option<(f64, f64)>, rate: Option<(usize, bool)> },
+    Behav { br: Branch, vs: Option<Box<(usize, [usize; 4], Vec<[usize; 2]>)>>, prog: Box<Program>, work: Vec<f64>, grad: Vec<f64>, xv: Vec<f64>, res: Option<(f64, f64)>, rate: Option<(usize, bool)> },
     /// An ideal transmission line: the currents into its two ports are
     /// unknowns. `hist` holds, at the accepted time points, the time and the
     /// waves `v + z0 i` that left each port; `w` the waves of the last load.
-    Tline { ports: [i32; 4], b1: usize, b2: usize, s: [usize; 16], z0: f64, td: f64, hist: Vec<[f64; 3]>, w: [f64; 2] },
+    Tline { ports: [i32; 4], b1: usize, b2: usize, s: Box<[usize; 16]>, z0: f64, td: f64, hist: Vec<[f64; 3]>, w: [f64; 2] },
     /// A linear block given by its scattering matrix ([`crate::block`]).
     Block(Box<Block>),
     /// A compact model from an OSDI library.
@@ -739,6 +803,7 @@ impl Engine {
             nstate - 1
         };
         let mut elems = vec![];
+        let mut shared = Shared::default();
         let branch_of = |di: usize| -> Result<usize> {
             let carries = matches!(ckt.devices[di].kind, Kind::Inductor { .. } | Kind::Vsource { .. } | Kind::Vcvs { .. } | Kind::Ccvs { .. } | Kind::Behav { mode: BMode::Voltage | BMode::Derivative { .. }, .. } | Kind::Tline { .. });
             match extra[di].first() {
@@ -816,7 +881,7 @@ impl Engine {
                     Elem::Ccvs { br: br as usize, s: [slot(&mut pat, p, br), slot(&mut pat, n, br), slot(&mut pat, br, p), slot(&mut pat, br, n), slot(&mut pat, br, cbr)], r: *r }
                 }
                 Kind::Diode { a, k, model, area, optical } => {
-                    let op = DiodeOp::new(model, *area, temp, tnom);
+                    let op = Box::new(DiodeOp::new(model, *area, temp, tnom));
                     let (a, k) = (idx(*a), idx(*k));
                     let ai = if op.gs > 0.0 { extra[di][0] } else { a };
                     let rs = if op.gs > 0.0 { Some(quad(&mut pat, a, ai, a, ai)) } else { None };
@@ -827,17 +892,17 @@ impl Engine {
                         let cp=idx(node);
                         let mut branch=mk(&mut pat,None);
                         branch.ctrl.push(Ctrl {cp,cn:-1,s:quad(&mut pat,ai,k,cp,-1)});
-                        Photocurrent {branch,response:model.responsivity.clone()}
+                        Box::new(Photocurrent {branch,response:model.responsivity.clone()})
                     });
                     Elem::Diode { vold: op.v0, op, cur, chg, rs, photo }
                 }
                 Kind::Bjt { c, b, e, s, model, area } => {
-                    let op = BjtOp::new(model, *area, temp, tnom);
+                    let op = Box::new(BjtOp::new(model, *area, temp, tnom));
                     let (c, b, e, s) = (idx(*c), idx(*b), idx(*e), idx(*s));
                     let pick = |k: usize, ext: i32| if extra[di][k] >= 0 { extra[di][k] } else { ext };
                     let (ci, bi, ei) = (pick(0, c), pick(1, b), pick(2, e));
                     let mut res = vec![];
-                    for (ext, int, g) in [(c, ci, op.gc), (b, bi, op.gb), (e, ei, op.ge)] {
+                    for (ext, int, g) in [(c, ci, op.gc), (b, bi, if op.rbi == 0.0 { op.gb } else { 0.0 }), (e, ei, op.ge)] {
                         if g > 0.0 {
                             res.push((quad(&mut pat, ext, int, ext, int), g));
                         }
@@ -845,13 +910,16 @@ impl Engine {
                     let mut mk = |p: i32, n: i32, ctrls: &[(i32, i32)], charge: Option<usize>| Branch { p, n, ctrl: ctrls.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: quad(&mut pat, p, n, *cp, *cn) }).collect(), charge };
                     // transport current c' -> e', the two junction currents, the two charges
                     let br = vec![mk(ci, ei, &[(bi, ei), (bi, ci)], None), mk(bi, ei, &[(bi, ei)], None), mk(bi, ci, &[(bi, ci)], None), mk(bi, ei, &[(bi, ei), (bi, ci)], Some(state())), mk(bi, ci, &[(bi, ci)], Some(state()))];
-                    // collector-substrate junction capacitance
-                    let cs = if op.cjs > 0.0 { Some(mk(s, ci, &[(s, ci)], Some(state()))) } else { None };
-                    let cx = if op.cjx != 0.0 { Some(mk(b, ci, &[(b, ci)], Some(state()))) } else { None };
-                    Elem::Bjt { vbe: op.vcrit + op.lift[0] * op.vt, vbc: 0.0, op, br, res, cs, cx }
+                    // the junction to the substrate, at the collector or at the base: its capacitance and its current
+                    let well = if op.m.subs > 0.0 { ci } else { bi };
+                    let cs = if op.cjs > 0.0 { Some(Box::new(mk(s, well, &[(s, well)], Some(state())))) } else { None };
+                    let sub = if op.iss > 0.0 { Some(Box::new((mk(s, well, &[(s, well)], None), 0.0))) } else { None };
+                    let rb = if op.rbi != 0.0 { Some(Box::new(mk(b, bi, &[(b, bi), (bi, ei), (bi, ci)], None))) } else { None };
+                    let cx = if op.cjx != 0.0 { Some(Box::new(mk(b, ci, &[(b, ci)], Some(state())))) } else { None };
+                    Elem::Bjt { vbe: op.vcrit + op.lift[0] * op.vt, vbc: 0.0, op, br, res, cs, sub, cx, rb }
                 }
                 Kind::Fet { d: dn, g, s, model, area } => {
-                    let op = FetOp::new(model, *area, temp, tnom);
+                    let op = Box::new(FetOp::new(model, *area, temp, tnom));
                     let (dn, g, s) = (idx(*dn), idx(*g), idx(*s));
                     let pick = |k: usize, ext: i32| if extra[di][k] >= 0 { extra[di][k] } else { ext };
                     let (dp, sp) = (pick(0, dn), pick(1, s));
@@ -871,10 +939,10 @@ impl Engine {
                     } else if op.cgs != 0.0 || op.cgd != 0.0 {
                         for n in [sp, dp] {
                             let st = state();
-                            meyer.push(Meyer { br: mk(g, n, &[(g, sp), (g, dp)], Some(st)), s: mk(g, n, &[(g, n)], None).ctrl[0].s, st, half1: 0.0, half0: 0.0, v1: 0.0, overlap: 0.0 });
+                            meyer.push(Meyer { br: mk(g, n, &[(g, sp), (g, dp)], Some(st)), s: mk(g, n, &[(g, n)], None).ctrl[0].s, st, overlap: 0.0 });
                         }
                     }
-                    Elem::Fet { vgs: -1.0, vgd: -1.0, op, br, meyer, res }
+                    Elem::Fet { vgs: -1.0, vgd: -1.0, op, br, meyer, gate: Default::default(), res }
                 }
                 Kind::CryoEkv { nodes,card,scale } => {
                     let temperature=temp+273.15;
@@ -895,7 +963,7 @@ impl Engine {
                     Elem::Cryo(Box::new(CryoElem { nodes,card,temperature,current,charges,previous:[0.;4] }))
                 }
                 Kind::Mosfet { d: dn, g, s, b, model, w, l, ad, as_, pd, ps, m } => {
-                    let op = MosOp::new(model, *w, *l, *ad, *as_, *pd, *ps, *m, temp, tnom);
+                    let op = shared.get(MosOp::new(model, *w, *l, *ad, *as_, *pd, *ps, *m, temp, tnom));
                     // (the surface potential falls with temperature, as the energy gap does)
                     anyhow::ensure!(op.phi > 0.0, "{}: the surface potential of its model is {:.3} V at {temp} C; the level-1 equations need a positive one", d.name, op.phi);
                     let (dn, g, s, b) = (idx(*dn), idx(*g), idx(*s), idx(*b));
@@ -910,20 +978,24 @@ impl Engine {
                     let mut mk = |p: i32, n: i32, ctrls: &[(i32, i32)], charge: Option<usize>| Branch { p, n, ctrl: ctrls.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: quad(&mut pat, p, n, *cp, *cn) }).collect(), charge };
                     // channel d' -> s' controlled by vgs, vds, vbs; bulk diodes; bulk charges
                     let mut br = vec![mk(dint, sint, &[(g, sint), (dint, sint), (b, sint)], None), mk(b, dint, &[(b, dint)], None), mk(b, sint, &[(b, sint)], None)];
-                    br.push(mk(b, dint, &[(b, dint)], Some(state())));
+                    let st = state();
+                    br.push(mk(b, dint, &[(b, dint)], Some(st)));
                     br.push(mk(b, sint, &[(b, sint)], Some(state())));
                     let mut meyer = vec![];
                     if op.conserved_charge {
                         for p in [g,dint,b] {
                             br.push(mk(p,sint,&[(g,sint),(dint,sint),(b,sint)],Some(state())));
                         }
-                    } else if op.cox != 0.0 || op.cgso != 0.0 || op.cgdo != 0.0 || op.cgbo != 0.0 {
+                    } else if op.has_gate_capacitance() {
                         for (p, n, overlap) in [(g, sint, op.cgso), (g, dint, op.cgdo), (g, b, op.cgbo)] {
                             let st = state();
-                            meyer.push(Meyer { br: mk(p, n, &[(g, sint), (dint, sint), (b, sint)], Some(st)), s: mk(p, n, &[(p, n)], None).ctrl[0].s, st, half1: 0.0, half0: 0.0, v1: 0.0, overlap });
+                            meyer.push(Meyer { br: mk(p, n, &[(g, sint), (dint, sint), (b, sint)], Some(st)), s: mk(p, n, &[(p, n)], None).ctrl[0].s, st, overlap });
                         }
                     }
-                    Elem::Mos { vgs: op.vto * op.polarity, vds: 0.0, vbs: -1.0, ev: MosEval::default(), op, br, meyer, res }
+                    let at = [g, dint, b, sint];
+                    let place = |k: usize| (at[k / 4] >= 0 && at[k % 4] >= 0).then(|| pat.find(at[k / 4] as usize, at[k % 4] as usize)).flatten();
+                    let inner = Box::new(std::array::from_fn(|k| place(k).map_or(u32::MAX, |s| s as u32)));
+                    Elem::Mos { vgs: op.vto * op.polarity, vds: 0.0, vbs: -1.0, von: 0.0, op, at, inner, st, gate: Default::default(), wires: Box::new(Wires { br, meyer, res }) }
                 }
                 Kind::Switch { p, n, cp, cn, model, initially_on } => {
                     let (p, n, cp, cn) = (idx(*p), idx(*n), idx(*cp), idx(*cn));
@@ -958,12 +1030,12 @@ impl Engine {
                         let s = [slot(&mut pat, p, b), slot(&mut pat, n, b), slot(&mut pat, b, p), slot(&mut pat, b, n)];
                         let cs: Vec<[usize; 2]> = cols.iter().map(|(cp, cn)| [slot(&mut pat, b, *cp), slot(&mut pat, b, *cn)]).collect();
                         let br = Branch { p, n, ctrl: cols.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: [NONE; 4] }).collect(), charge: None };
-                        Elem::Behav { br, vs: Some((b as usize, s, cs)), prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res: None, rate: None }
+                        Elem::Behav { br, vs: Some(Box::new((b as usize, s, cs))), prog: Box::new(prog.clone()), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res: None, rate: None }
                     } else if let BMode::Derivative { backward } = mode {
                         // the unknown b of the equation 1 b - d(prog)/dt = 0: a charge that flows into the row of b
                         let b = extra[di][0];
                         let br = Branch { p: -1, n: b, ctrl: cols.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: quad(&mut pat, -1, b, *cp, *cn) }).collect(), charge: Some(state()) };
-                        Elem::Behav { br, vs: None, prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res: None, rate: Some((slot(&mut pat, b, b), *backward)) }
+                        Elem::Behav { br, vs: None, prog: Box::new(prog.clone()), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res: None, rate: Some((slot(&mut pat, b, b), *backward)) }
                     } else {
                         let charge = if *mode == BMode::Charge { Some(state()) } else { None };
                         let br = Branch { p, n, ctrl: cols.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: quad(&mut pat, p, n, *cp, *cn) }).collect(), charge };
@@ -976,7 +1048,7 @@ impl Engine {
                             }
                             None => None,
                         };
-                        Elem::Behav { br, vs: None, prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res, rate: None }
+                        Elem::Behav { br, vs: None, prog: Box::new(prog.clone()), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res, rate: None }
                     }
                 }
                 Kind::Tline { p1, n1, p2, n2, z0, td } => {
@@ -1000,7 +1072,7 @@ impl Engine {
                         slot(&mut pat, b2, n1),
                         slot(&mut pat, b2, b1),
                     ];
-                    Elem::Tline { ports: [p1, n1, p2, n2], b1: b1 as usize, b2: b2 as usize, s, z0: *z0, td: *td, hist: vec![], w: [0.0; 2] }
+                    Elem::Tline { ports: [p1, n1, p2, n2], b1: b1 as usize, b2: b2 as usize, s: Box::new(s), z0: *z0, td: *td, hist: vec![], w: [0.0; 2] }
                 }
                 Kind::Line { ports, r, l, g, c, len } => {
                     let whole = |m: &[f64]| m.iter().map(|x| x * len).collect::<Vec<f64>>();
@@ -1128,13 +1200,26 @@ impl Engine {
     }
 
     fn stamp(&mut self, b: &Branch, value: f64, der: &[f64], vc: &[f64], ld: &Load) {
-        let (i, scale) = match b.charge {
+        let Some((ieq, scale)) = self.branch((b.p, b.n), b.charge, value, der, vc, ld) else { return };
+        for (c, d) in b.ctrl.iter().zip(der) {
+            self.quad_add(&c.s, d * scale);
+        }
+        self.radd(b.p, -ieq);
+        self.radd(b.n, ieq);
+    }
+
+    /// The current of a branch as the equations take it: its equivalent
+    /// source, and the factor from `der` to the conductances. A charge is
+    /// noted on the way; in a DC solution it has no current.
+    #[inline]
+    fn branch(&mut self, (p, n): (i32, i32), charge: Option<usize>, value: f64, der: &[f64], vc: &[f64], ld: &Load) -> Option<(f64, f64)> {
+        let (i, scale) = match charge {
             None => (value, 1.0),
             Some(st) => {
                 self.q0[st] = value;
                 if ld.dc {
                     self.i0[st] = 0.0;
-                    return;
+                    return None;
                 }
                 let mut c = 0.0;
                 for (t, (d, v)) in self.tangent[self.storage.controls(st)].iter_mut().zip(der.iter().zip(vc)) {
@@ -1147,15 +1232,8 @@ impl Engine {
                 (i, ld.a0)
             }
         };
-        self.carry(b.p, b.n, i);
-        let mut ieq = i;
-        for (k, c) in b.ctrl.iter().enumerate() {
-            let g = der[k] * scale;
-            ieq -= g * vc[k];
-            self.quad_add(&c.s, g);
-        }
-        self.radd(b.p, -ieq);
-        self.radd(b.n, ieq);
+        self.carry(p, n, i);
+        Some((der.iter().zip(vc).fold(i, |ieq, (d, v)| ieq - d * scale * v), scale))
     }
 
     /// The same for a charge `q` between two nodes that their own voltage
@@ -1409,7 +1487,7 @@ impl Engine {
                     let (q, c) = op.charge(vd, i - ld.gmin * vd, g - ld.gmin);
                     self.stamp(chg, q, &[c], &[vd], ld);
                 }
-                Elem::Bjt { op, br, res, vbe, vbc, cs, cx } => {
+                Elem::Bjt { op, br, res, vbe, vbc, cs, sub, cx, rb } => {
                     for (s, g) in res.iter() {
                         let s = *s;
                         self.quad_add(&s, *g);
@@ -1417,6 +1495,7 @@ impl Engine {
                     let pol = op.polarity;
                     let (bi, ei, ci) = (br[1].p, br[1].n, br[2].n);
                     let (mut ve, mut vc) = (pol * (v(bi) - v(ei)), pol * (v(bi) - v(ci)));
+                    let mut held = ld.init;
                     if ld.init {
                         ve = if op.m.off { 0.0 } else { op.vcrit + op.lift[0] * op.vt };
                         vc = 0.0;
@@ -1425,7 +1504,8 @@ impl Engine {
                         let (l2, f2) = pnjlim_from(op.lift[0] * op.m.nr * op.vt, vc, *vbc, op.m.nr * op.vt, op.vcrit);
                         ve = l1;
                         vc = l2;
-                        self.noncon |= f1 || f2;
+                        held = f1 || f2;
+                        self.noncon |= held;
                     }
                     *vbe = ve;
                     *vbc = vc;
@@ -1438,10 +1518,32 @@ impl Engine {
                     self.stamp(&br[2], pol * e.ibc, &[e.gmu], &[pvc], ld);
                     self.stamp(&br[3], pol * e.qbe, &[e.cbe_dvbe, e.cbe_dvbc], &[pve, pvc], ld);
                     self.stamp(&br[4], pol * e.qbc, &[e.cbc], &[pvc], ld);
+                    if let Some(b) = rb {
+                        // (while the junctions are held back, the resistance stays that of their voltages)
+                        let vr = v(b.p) - v(b.n);
+                        let d = if held { 0.0 } else { pol * vr };
+                        self.stamp(b, e.gb * vr, &[e.gb, d * e.dgb_dvbe, d * e.dgb_dvbc], &[vr, pve, pvc], ld);
+                    }
+                    let sign = op.substrate_sign();
                     if let Some(b) = cs {
-                        let vs = pol * (v(b.p) - v(b.n));
-                        let (q, c) = depletion(vs, op.cjs, op.m.vjs, op.m.mjs, op.m.fc);
-                        self.stamp(b, pol * q, &[c], &[pol * vs], ld);
+                        // (in forward bias the capacitance goes on in a straight line from 0 V, as in SPICE: `fc` is for the other two)
+                        let vs = sign * (v(b.p) - v(b.n));
+                        let (q, c) = depletion(vs, op.cjs, op.m.vjs, op.m.mjs, 0.0);
+                        self.stamp(b, sign * q, &[c], &[sign * vs], ld);
+                    }
+                    if let Some((b, vold)) = sub.as_deref_mut() {
+                        let mut vs = sign * (v(b.p) - v(b.n));
+                        if ld.init {
+                            vs = 0.0;
+                        } else {
+                            let vt = op.m.ns * op.vt;
+                            let (lim, limited) = pnjlim_from(op.lift_sub * vt, vs, *vold, vt, op.vcrit_sub);
+                            vs = lim;
+                            self.noncon |= limited;
+                        }
+                        *vold = vs;
+                        let (i, g) = op.substrate(vs, ld.gmin);
+                        self.stamp(b, sign * i, &[g], &[sign * vs], ld);
                     }
                     if let Some(b) = cx {
                         let vx = pol * (v(b.p) - v(b.n));
@@ -1449,7 +1551,7 @@ impl Engine {
                         self.stamp(b, pol * q, &[c], &[pol * vx], ld);
                     }
                 }
-                Elem::Fet { op, br, meyer, res, vgs, vgd } => {
+                Elem::Fet { op, br, meyer, gate, res, vgs, vgd } => {
                     for (s, g) in res.iter() {
                         let s = *s;
                         self.quad_add(&s, *g);
@@ -1482,15 +1584,15 @@ impl Engine {
                     }
                     // the gate capacitances of the MESFET, integrated as Meyer's
                     let volts = [pvs, pvd];
-                    for (k, (m, c)) in meyer.iter_mut().zip([e.cgs, e.cgd]).enumerate() {
-                        m.half0 = 0.5 * c;
+                    for (k, ((m, was), c)) in meyer.iter().zip(gate.iter_mut()).zip([e.cgs, e.cgd]).enumerate() {
+                        was.half0 = 0.5 * c;
                         if ld.dc {
                             self.q0[m.st] = c * volts[k];
                             self.i0[m.st] = 0.0;
                             continue;
                         }
-                        let c = m.half0 + m.half1;
-                        let since = volts[k] - m.v1;
+                        let c = was.half0 + was.half1;
+                        let since = volts[k] - was.v1;
                         let mut der = e.slopes[k].map(|d| 0.5 * pol * d * since);
                         der[k] += c;
                         self.stamp(&m.br, self.q1[m.st] + c * since, &der, &volts, ld);
@@ -1517,14 +1619,14 @@ impl Engine {
                         self.stamp(br,op.charge[k],&op.dq_dv[k],&volts,ld);
                     }
                 }
-                Elem::Mos { op, br, meyer, res, vgs, vds, vbs, ev } => {
-                    for (s, g) in res.iter() {
-                        let s = *s;
-                        self.quad_add(&s, *g);
+                Elem::Mos { op, at, inner, st, gate, vgs, vds, vbs, von: threshold, wires } => {
+                    if op.gd > 0.0 || op.gs > 0.0 {
+                        for (s, g) in &wires.res {
+                            self.quad_add(s, *g);
+                        }
                     }
                     let pol = op.polarity;
-                    let (d, s, b) = (br[0].p, br[0].n, br[1].p);
-                    let g = br[0].ctrl[0].cp;
+                    let [g, d, b, s] = *at;
                     let (mut vg, mut vd, mut vb) = (pol * (v(g) - v(s)), pol * (v(d) - v(s)), pol * (v(b) - v(s)));
                     if ld.init {
                         vg = op.vto * pol;
@@ -1536,7 +1638,7 @@ impl Engine {
                         }
                     } else {
                         // limit in the frame of the conducting direction, as SPICE does
-                        let von = ev.von;
+                        let von = *threshold;
                         // (a limited gate or drain voltage, like a limited junction, asks for another iteration
                         // of a DC solution: the equations are then not those of the iterate)
                         let limited;
@@ -1562,47 +1664,66 @@ impl Engine {
                     *vds = vd;
                     *vbs = vb;
                     let e = op.eval(vg, vd, vb);
-                    *ev = e;
-                    self.stamp(&br[0], pol * e.ids, &[e.gm, e.gds, e.gmbs], &[pol * vg, pol * vd, pol * vb], ld);
-                    let vbd = vb - vd;
-                    let (ibd, gbd) = op.bulk_diode(vbd, op.isd, ld.gmin);
-                    let (ibs, gbs) = op.bulk_diode(vb, op.iss, ld.gmin);
-                    self.stamp(&br[1], pol * ibd, &[gbd], &[pol * vbd], ld);
-                    self.stamp(&br[2], pol * ibs, &[gbs], &[pol * vb], ld);
-                    let (qbd, cbd) = op.bulk_charge(vbd, op.cbd, op.cbdsw);
-                    let (qbs, cbs) = op.bulk_charge(vb, op.cbs, op.cbssw);
-                    self.stamp(&br[3], pol * qbd, &[cbd], &[pol * vbd], ld);
-                    self.stamp(&br[4], pol * qbs, &[cbs], &[pol * vb], ld);
-                    if op.conserved_charge {
-                        for (branch,q) in br[5..].iter().zip(op.terminal_charges(vg,vd,vb)) {
-                            self.stamp(branch,pol*q.v,&q.d,&[pol*vg,pol*vd,pol*vb],ld);
-                        }
-                        continue;
-                    }
-                    // Meyer capacitances, in the frame of the conducting direction
+                    *threshold = e.von;
                     let by = [pol * vg, pol * vd, pol * vb];
-                    for (k, (m, half)) in meyer.iter_mut().zip(op.gate_capacitances(vg, vd, &e)).enumerate() {
-                        let volts = if k == 0 { by[0] } else { by[0] - by[k] };
-                        m.half0 = half.v;
-                        if ld.dc {
-                            self.q0[m.st] = (2.0 * half.v + m.overlap) * volts;
-                            self.i0[m.st] = 0.0;
-                            continue;
+                    let mut sum = Inner::default();
+                    let mut put = |engine: &mut Self, (p, n): (usize, usize), charge: Option<usize>, value: f64, der: [f64; 3]| {
+                        if let Some((ieq, k)) = engine.branch((at[p], at[n]), charge, value, &der, &by, ld) {
+                            sum.add(p, n, ieq, der.map(|d| d * k));
                         }
-                        let c = half.v + m.half1 + m.overlap;
-                        // The current of the capacitance follows its own voltage and, through the capacitance,
-                        // all the others. That part, `dC/dv dv/dt`, does not become small with the time step:
-                        // without it in the matrix the iterations do not converge at a fast edge, however
-                        // short the step.
-                        let since = volts - m.v1;
-                        let mut der = half.d.map(|d| pol * d * since);
-                        der[0] += c;
-                        if k > 0 {
-                            der[k] -= c;
+                    };
+                    put(self, (1, 3), None, pol * e.ids, [e.gm, e.gds, e.gmbs]);
+                    if op.conserved_charge {
+                        for (k, q) in op.terminal_charges(vg, vd, vb).into_iter().enumerate() {
+                            put(self, (k, 3), Some(*st + 2 + k), pol * q.v, q.d);
                         }
-                        self.stamp(&m.br, self.q1[m.st] + c * since, &der, &by, ld);
-                        // (the charge sums what has flowed: it says nothing of what the capacitance holds)
-                        self.size[m.st][0] = (c * volts).abs();
+                    } else if op.has_gate_capacitance() {
+                        // Meyer capacitances, in the frame of the conducting direction
+                        let overlap = [op.cgso, op.cgdo, op.cgbo];
+                        for (k, (was, half)) in gate.iter_mut().zip(op.gate_capacitances(vg, vd, &e)).enumerate() {
+                            let st = *st + 2 + k;
+                            let volts = if k == 0 { by[0] } else { by[0] - by[k] };
+                            was.half0 = half.v;
+                            if ld.dc {
+                                self.q0[st] = (2.0 * half.v + overlap[k]) * volts;
+                                self.i0[st] = 0.0;
+                                continue;
+                            }
+                            let c = half.v + was.half1 + overlap[k];
+                            // The current of the capacitance follows its own voltage and, through the capacitance,
+                            // all the others. That part, `dC/dv dv/dt`, does not become small with the time step:
+                            // without it in the matrix the iterations do not converge at a fast edge, however
+                            // short the step.
+                            let since = volts - was.v1;
+                            let mut der = half.d.map(|d| pol * d * since);
+                            der[0] += c;
+                            if k > 0 {
+                                der[k] -= c;
+                            }
+                            put(self, (0, if k == 0 { 3 } else { k }), Some(st), self.q1[st] + c * since, der);
+                            // (the charge sums what has flowed: it says nothing of what the capacitance holds)
+                            self.size[st][0] = (c * volts).abs();
+                        }
+                    }
+                    // the junctions between the bulk and the drain and source, each with its charge
+                    for (k, (v, is, c, side)) in [(vb - vd, op.isd, op.cbd, op.cbdsw), (vb, op.iss, op.cbs, op.cbssw)].into_iter().enumerate() {
+                        let end = if k == 0 { 1 } else { 3 };
+                        let (i, g) = op.bulk_diode(v, is, ld.gmin);
+                        let (q, c) = op.bulk_charge(v, c, side);
+                        for (charge, value, slope) in [(None, i, g), (Some(*st + k), q, c)] {
+                            if let Some((ieq, scale)) = self.branch((b, at[end]), charge, pol * value, &[slope], &[pol * v], ld) {
+                                let g = slope * scale;
+                                sum.add(2, end, ieq, [0.0, if k == 0 { -g } else { 0.0 }, g]);
+                            }
+                        }
+                    }
+                    for (s, g) in inner.iter().zip(sum.g.as_flattened()) {
+                        if *s != u32::MAX {
+                            self.solver.values[*s as usize] += g;
+                        }
+                    }
+                    for (n, i) in at.iter().zip(sum.i) {
+                        self.radd(*n, i);
                     }
                 }
                 Elem::Switch { br, model, on, at, now, flips, during, width, vc, rise, answers, .. } => {
@@ -1704,7 +1825,7 @@ impl Engine {
                             self.blame = Some(format!("the formula of the source between {} and {} has no finite value at the iterate", name_of(&self.names, br.p), name_of(&self.names, br.n)));
                         }
                     }
-                    match vs {
+                    match vs.as_deref_mut() {
                         // a current or a charge from p to n
                         None => {
                             match rate {
@@ -2322,10 +2443,15 @@ impl Engine {
         let time = self.time;
         for e in self.elems.iter_mut() {
             match e {
-                Elem::Mos { meyer, .. } | Elem::Fet { meyer, .. } => {
-                    for m in meyer.iter_mut() {
-                        m.half1 = m.half0;
-                        m.v1 = v(m.br.p) - v(m.br.n);
+                Elem::Mos { at, gate, .. } => {
+                    let [g, d, b, s] = at.map(v);
+                    for (gate, n) in gate.iter_mut().zip([s, d, b]) {
+                        *gate = Gate { half1: gate.half0, v1: g - n, ..*gate };
+                    }
+                }
+                Elem::Fet { meyer, gate, .. } => {
+                    for (gate, m) in gate.iter_mut().zip(meyer) {
+                        *gate = Gate { half1: gate.half0, v1: v(m.br.p) - v(m.br.n), ..*gate };
                     }
                 }
                 Elem::Tline { hist, w, td, .. } => {
@@ -2593,9 +2719,9 @@ impl Engine {
             self.load(x,ld);
             if let Some(message)=self.fault.take() { anyhow::bail!("{message}"); }
             if !self.noncon && self.elems.iter().all(|e| match e {
-                Elem::Mos {op,br,vgs,vds,vbs,..} => {
-                    let s=v(br[0].n);
-                    [(*vgs,v(br[0].ctrl[0].cp)),(*vds,v(br[0].p)),(*vbs,v(br[1].p))].iter()
+                Elem::Mos {op,at,vgs,vds,vbs,..} => {
+                    let [g,d,b,s]=at.map(v);
+                    [(*vgs,g),(*vds,d),(*vbs,b)].iter()
                         .all(|(actual,node)| (actual-op.polarity*(node-s)).abs()<=1e-13*(1.+actual.abs()))
                 }
                 _ => true,
@@ -2726,11 +2852,10 @@ impl Engine {
                 Elem::Cap { a,b,st,.. } => add(*a,*b,*st),
                 Elem::Ind { br,st,.. } => add(-1,*br as i32,*st),
                 Elem::Diode { chg,.. } => branch(chg),
-                Elem::Bjt { br,cs,cx,.. } => br.iter().chain(cs).chain(cx).for_each(branch),
+                Elem::Bjt { br,cs,cx,.. } => br.iter().chain(cs.as_deref()).chain(cx.as_deref()).for_each(branch),
                 Elem::Cryo(m) => m.charges.iter().for_each(branch),
-                Elem::Mos { br,meyer,.. } | Elem::Fet { br,meyer,.. } => {
-                    br.iter().chain(meyer.iter().map(|m| &m.br)).for_each(branch);
-                }
+                Elem::Mos { wires,.. } => wires.br.iter().chain(wires.meyer.iter().map(|m| &m.br)).for_each(branch),
+                Elem::Fet { br,meyer,.. } => br.iter().chain(meyer.iter().map(|m| &m.br)).for_each(branch),
                 Elem::Behav { br,.. } => branch(br),
                 Elem::Osdi(o) => { for &(l,st) in &o.charge { add(o.glob[l],-1,st); } }
                 _ => {}
@@ -2759,7 +2884,11 @@ impl Engine {
 
     /// Whether the small-signal equations of an element are not of the form `G + j w C`.
     pub(crate) fn is_distributed(&self) -> bool {
-        self.elems.iter().any(|e| matches!(e, Elem::Tline { .. } | Elem::Block(_)))
+        self.elems.iter().any(|e| match e {
+            Elem::Tline { .. } | Elem::Block(_) => true,
+            Elem::Bjt { op, .. } => op.delay != 0.0,
+            _ => false,
+        })
     }
 
     /// The noise of the blocks that have a noise of their own, at the
@@ -2802,6 +2931,17 @@ impl Engine {
     /// frequency `omega`: fills `solver` (same pattern) and returns the
     /// right-hand side of the AC sources.
     pub fn load_ac(&mut self, x: &[f64], omega: f64, solver: &mut Solver<Complex64>) -> Vec<Complex64> {
+        self.load_linear(x, omega, true, solver)
+    }
+
+    /// The small-signal system `G + j w C` of the equations in time: as [`Engine::load_ac`], without the excess
+    /// phase of the bipolar transistors, which the analyses in time do not have.
+    pub(crate) fn load_in_time(&mut self, x: &[f64], omega: f64, solver: &mut Solver<Complex64>) -> Vec<Complex64> {
+        self.load_linear(x, omega, false, solver)
+    }
+
+    /// `excess`: with the excess phase of the bipolar transistors.
+    fn load_linear(&mut self, x: &[f64], omega: f64, excess: bool, solver: &mut Solver<Complex64>) -> Vec<Complex64> {
         solver.clear();
         let mut rhs = vec![Complex64::new(0.0, 0.0); self.n];
         let gmin = self.ckt.options.gmin;
@@ -2888,21 +3028,31 @@ impl Engine {
                     let (_, c) = op.charge(vd, i - gmin * vd, g - gmin);
                     branch(solver, chg, &[c]);
                 }
-                Elem::Bjt { op, br, res, cs, cx, .. } => {
+                Elem::Bjt { op, br, res, cs, sub, cx, rb, .. } => {
                     for (s, g) in res {
                         quadc(solver, s, one * *g);
                     }
                     let pol = op.polarity;
                     let (bi, ei, ci) = (br[1].p, br[1].n, br[2].n);
                     let ev = op.eval(pol * (v(bi) - v(ei)), pol * (v(bi) - v(ci)), gmin);
-                    branch(solver, &br[0], &[ev.dit_dvbe, ev.dit_dvbc]);
+                    // the transport current follows the emitter junction with the excess phase, as in SPICE
+                    let late = if excess && op.delay != 0.0 { Complex64::from_polar(1.0, -omega * op.delay) } else { one };
+                    quadc(solver, &br[0].ctrl[0].s, late * ev.dit_dvbe);
+                    quadc(solver, &br[0].ctrl[1].s, one * ev.dit_dvbc);
                     branch(solver, &br[1], &[ev.gpi]);
                     branch(solver, &br[2], &[ev.gmu]);
                     branch(solver, &br[3], &[ev.cbe_dvbe, ev.cbe_dvbc]);
                     branch(solver, &br[4], &[ev.cbc]);
                     if let Some(b) = cs {
-                        let (_, c) = depletion(pol * (v(b.p) - v(b.n)), op.cjs, op.m.vjs, op.m.mjs, op.m.fc);
+                        let (_, c) = depletion(op.substrate_sign() * (v(b.p) - v(b.n)), op.cjs, op.m.vjs, op.m.mjs, 0.0);
                         branch(solver, b, &[c]);
+                    }
+                    if let Some((b, _)) = sub.as_deref() {
+                        branch(solver, b, &[op.substrate(op.substrate_sign() * (v(b.p) - v(b.n)), gmin).1]);
+                    }
+                    if let Some(b) = rb {
+                        let d = pol * (v(b.p) - v(b.n));
+                        branch(solver, b, &[ev.gb, d * ev.dgb_dvbe, d * ev.dgb_dvbc]);
                     }
                     if let Some(b) = cx {
                         let (_, c) = depletion(pol * (v(b.p) - v(b.n)), op.cjx, op.m.vjc, op.m.mjc, op.m.fc);
@@ -2932,13 +3082,13 @@ impl Engine {
                     branch(solver,&m.current,&op.did_dv);
                     for (k,b) in m.charges.iter().enumerate() { branch(solver,b,&op.dq_dv[k]); }
                 }
-                Elem::Mos { op, br, meyer, res, .. } => {
+                Elem::Mos { op, at, wires, .. } => {
+                    let Wires { br, meyer, res } = &**wires;
                     for (s, g) in res {
                         quadc(solver, s, one * *g);
                     }
                     let pol = op.polarity;
-                    let (d, s, b) = (br[0].p, br[0].n, br[1].p);
-                    let g = br[0].ctrl[0].cp;
+                    let [g, d, b, s] = *at;
                     let (vg, vd, vb) = (pol * (v(g) - v(s)), pol * (v(d) - v(s)), pol * (v(b) - v(s)));
                     let ev = op.eval(vg, vd, vb);
                     branch(solver, &br[0], &[ev.gm, ev.gds, ev.gmbs]);
@@ -2960,7 +3110,7 @@ impl Engine {
                     let (g, dg) = switch_conductance(model, *width, v(br.ctrl[1].cp) - v(br.ctrl[1].cn), *on);
                     branch(solver, br, &[g, dg * vsw]);
                 }
-                Elem::Behav { br, vs, grad, rate, .. } => match vs {
+                Elem::Behav { br, vs, grad, rate, .. } => match vs.as_deref() {
                     None => {
                         branch(solver, br, grad);
                         if let Some((unit, _)) = rate {
@@ -3078,15 +3228,19 @@ impl Engine {
                         thermal(&mut out, name, "thermal rs", ext, cur.p, op.gs);
                     }
                 }
-                Elem::Bjt { op, br, .. } => {
+                Elem::Bjt { op, br, sub, .. } => {
                     let pol = op.polarity;
                     let (ci, bi, ei) = (br[0].p, br[1].p, br[1].n);
                     let ev = op.eval(pol * (v(bi) - v(ei)), pol * (v(bi) - v(ci)), gmin);
                     out.push(NoiseSource { device: name.into(), kind: "shot ic".into(), p: ci, n: ei, white: shot(ev.it), flicker: 0.0, exponent:1., model: None });
                     out.push(NoiseSource { device: name.into(), kind: "shot ib".into(), p: bi, n: ei, white: shot(ev.ibe), flicker: op.m.kf * ev.ibe.abs().powf(op.m.af), exponent:1., model: None });
+                    if let Some((b, _)) = sub.as_deref() {
+                        let i = op.substrate(op.substrate_sign() * (v(b.p) - v(b.n)), 0.0).0;
+                        out.push(NoiseSource { device: name.into(), kind: "shot isub".into(), p: b.p, n: b.n, white: shot(i), flicker: 0.0, exponent: 1., model: None });
+                    }
                     if let Some(d) = self.ckt.find_device(name) {
                         if let Kind::Bjt { c, b, e, .. } = &self.ckt.devices[d].kind {
-                            for (ext, int, g, kind) in [(idx(*c), ci, op.gc, "thermal rc"), (idx(*b), bi, op.gb, "thermal rb"), (idx(*e), ei, op.ge, "thermal re")] {
+                            for (ext, int, g, kind) in [(idx(*c), ci, op.gc, "thermal rc"), (idx(*b), bi, if op.rbi == 0.0 { op.gb } else { ev.gb }, "thermal rb"), (idx(*e), ei, op.ge, "thermal re")] {
                                 if g > 0.0 {
                                     thermal(&mut out, name, kind, ext, int, g);
                                 }
@@ -3117,10 +3271,9 @@ impl Engine {
                             white:0.,flicker,exponent:1., model:None });
                     }
                 }
-                Elem::Mos { op, br, .. } => {
+                Elem::Mos { op, at, .. } => {
                     let pol = op.polarity;
-                    let (d, s, b) = (br[0].p, br[0].n, br[1].p);
-                    let g = br[0].ctrl[0].cp;
+                    let [g, d, b, s] = *at;
                     let ev = op.eval(pol * (v(g) - v(s)), pol * (v(d) - v(s)), pol * (v(b) - v(s)));
                     let (conductance,flicker,exponent)=op.channel_noise(&ev,pol*(v(d)-v(s)));
                     out.push(NoiseSource { device:name.into(),kind:"channel".into(),p:d,n:s,white:kt4*conductance,flicker,exponent,model:None });
@@ -3204,10 +3357,9 @@ impl Engine {
                     if let Some(log)=op.ln_abs_id { vars.push(("ln_abs_id",log)); }
                     out.push((name.to_string(),vars));
                 }
-                Elem::Mos { op, br, .. } => {
+                Elem::Mos { op, at, .. } => {
                     let pol = op.polarity;
-                    let (d, s, b) = (br[0].p, br[0].n, br[1].p);
-                    let g = br[0].ctrl[0].cp;
+                    let [g, d, b, s] = *at;
                     let (vg, vd, vb) = (pol * (v(g) - v(s)), pol * (v(d) - v(s)), pol * (v(b) - v(s)));
                     let ev = op.eval(vg, vd, vb);
                     let region = if ev.ids == 0.0 { 0.0 } else if vd.abs() >= ev.vdsat { 2.0 } else { 1.0 };
@@ -3816,9 +3968,97 @@ mod tests {
                 assert!((got.re - want[k].0).hypot(got.im - want[k].1) < 3e-5 * size, "{card} at {vbe} V, {name} at point {point}: {got} against {:?}", want[k]);
             }
         }
-        // the excess phase is not modelled: a card that sets it is told so
-        let c = parse("bjt\nVb b 0 0.8\nVc c 0 2\nQ1 c b 0 qn\n.model qn npn (tf=10p ptf=30)\n").unwrap();
-        assert!(c.warnings.iter().any(|w| w.contains("ptf")), "{:?}", c.warnings);
+    }
+
+    /// The parameters `rbm`, `irb`, `nk`, `iss`, `ns` and `subs` against ngspice 45.2.
+    #[test]
+    fn bjt_base_resistance_knee_and_substrate_follow_ngspice() {
+        type Row = (&'static str, &'static str, f64, f64, f64, f64, [f64; 3]);
+        // (type, card, area, vb, vs, temperature, i(vb), i(vc) and i(vs))
+        let rows: [Row; 9] = [
+            ("npn", "rbm=20", 1.0, 0.9, 0.00, 27.0, [-0.00028920292, -0.00987234591, 1.802553082e-12]),
+            ("npn", "rbm=20 irb=50u", 1.0, 0.9, 0.00, 27.0, [-0.000306675361, -0.0102265656, 1.795468688e-12]),
+            ("npn", "rbm=20 irb=50u", 3.0, 1.1, 0.00, 125.0, [-0.0148574371, -0.141825728, 1.054495147e-12]),
+            ("npn", "rbm=20 nk=0.8", 1.0, 0.9, 0.00, 27.0, [-0.000469914281, -0.00487959017, 1.902408197e-12]),
+            ("npn", "nkf=0.35 ikr=1m br=5", 1.0, 0.9, 0.00, -40.0, [-3.54040438e-05, -0.00271027005, 1.945794599e-12]),
+            ("npn", "cjs=200f mjs=0.4 iss=1e-15 ns=1.2", 1.0, 0.85, 2.55, 27.0, [-8.32545615e-05, -0.00444371587, -8.69722017e-07]),
+            ("pnp", "rbm=20 irb=50u", 1.0, -0.9, 0.00, 27.0, [0.000306675362, 0.01022656558, -8.83455027e-13]),
+            ("pnp", "cjs=200f mjs=0.4 iss=1e-15 ns=1.2", 1.0, -0.85, -0.20, 125.0, [0.0004676971168, 0.0110819188, -0.000118037169]),
+            ("pnp", "cjs=200f mjs=0.4 iss=1e-15 ns=1.2 subs=1", 1.0, -0.85, -2.60, 27.0, [8.325453909e-05, 0.00444024542, 4.345388761e-06]),
+        ];
+        for (kind, card, area, vb, vs, temp, want) in rows {
+            let mut e = engine(&format!("* bjt\nVb b 0 {vb}\nVc c 0 {}\nVs s 0 {vs}\nQ1 c b 0 s qn {area}\n.model qn {kind} (is=1e-16 bf=100 vaf=50 tf=10p cje=100f cjc=50f rb=150 re=2 rc=20 ikf=5m ise=1e-15 {card})\n.temp {temp}\n.options reltol=1e-8 abstol=1e-18 vntol=1e-12\n", vb.signum() * 2.0));
+            assert!(e.ckt.warnings.is_empty(), "{card}: {:?}", e.ckt.warnings);
+            let x = e.op().unwrap().x;
+            for (name, want) in ["i(vb)", "i(vc)", "i(vs)"].into_iter().zip(want) {
+                let got = x[e.unknown(name).unwrap()];
+                // (ngspice also has gmin across a substrate junction without a current)
+                assert!((got - want).abs() < 3e-5 * want.abs() + 4e-12, "{kind} {card} at {vb} V, {name}: {got} against {want}");
+            }
+        }
+    }
+
+    /// The small-signal currents are the derivatives of the operating point, also with a base resistance that
+    /// depends on the current and with a substrate junction that conducts.
+    #[test]
+    fn bjt_small_signal_currents_are_the_slopes_of_the_operating_point() {
+        for (card, vs) in [("rbm=20", 0.0), ("rbm=20 irb=50u", 0.0), ("rbm=20 nk=0.8 var=8", 0.0), ("iss=1e-15 ns=1.2", 2.6), ("iss=1e-15 subs=-1", 0.1)] {
+            for vb in [0.6, 0.8, 0.95] {
+                let net = |vb: f64| format!("* bjt\nVb b 0 {vb:e} ac 1\nRb b b1 50\nVc c 0 2\nRc c c1 30\nVs s 0 {vs}\nQ1 c1 b1 0 s qn\n.model qn npn (is=1e-16 bf=100 vaf=50 rb=150 re=2 rc=20 ikf=5m ise=1e-15 {card})\n.options reltol=1e-10 abstol=1e-18 vntol=1e-14\n");
+                let h = 1e-4;
+                let [up, down] = [vb + h, vb - h].map(|v| engine(&net(v)).op().unwrap().x);
+                let mut e = engine(&net(vb));
+                let ac = e.ac(SweepKind::Lin, 1, 1.0, 1.0).unwrap();
+                let slope: Vec<f64> = up.iter().zip(&down).map(|(a, b)| (a - b) / (2.0 * h)).collect();
+                for name in ["i(vb)", "i(vc)", "i(vs)"] {
+                    let k = e.unknown(name).unwrap();
+                    let size = slope[e.unknown("i(vc)").unwrap()].abs();
+                    assert!((ac.x[0][k].re - slope[k]).abs() < 2e-5 * size, "{card} at {vb} V, {name}: {} against {}", ac.x[0][k].re, slope[k]);
+                }
+            }
+        }
+        // the part of the base resistance that crowding leaves: its two forms meet, and the derivative is its slope
+        let part = crate::models::crowded;
+        assert!((part(0.02 - 1e-12).0 - part(0.02).0).abs() < 1e-11 && (part(0.02 - 1e-12).1 - part(0.02).1).abs() < 1e-9);
+        assert!((part(0.0).0 - 1.0).abs() < 1e-15 && part(std::f64::consts::FRAC_PI_2 + 5e-6).0.abs() < 1e-8);
+        for z in [0.01, 0.1, 0.7, 1.3, 1.55] {
+            let slope = (part(z + 1e-6).0 - part(z - 1e-6).0) / 2e-6;
+            assert!((part(z).1 - slope).abs() < 1e-8, "{z}: {} against {slope}", part(z).1);
+        }
+    }
+
+    /// The excess phase delays the transport current in the analyses over frequency, as in ngspice 45.2, and is
+    /// left out, with a warning, of those in time.
+    #[test]
+    fn bjt_excess_phase_follows_ngspice() {
+        type Row = (&'static str, [(f64, f64); 4]);
+        // (card, i(vb) at 1 and 10 GHz, i(vc) at 1 and 10 GHz)
+        let rows: [Row; 2] = [
+            ("ptf=40", [(-2.04876264e-03, -3.21830921e-03), (-9.35535878e-03, -2.08644906e-03), (-3.64428030e-02, 1.723384324e-02), (2.785014681e-03, 1.020098368e-02)]),
+            ("ptf=40 xtf=10 vtf=2 itf=20m xcjc=0.5", [(-2.29833516e-03, -3.61475239e-03), (-9.68605261e-03, -3.01670944e-03), (-3.54316694e-02, 1.818443194e-02), (2.685332324e-03, 1.036865090e-02)]),
+        ];
+        let net = |card: &str| format!("* bjt\nVb b 0 dc 0.8 ac 1\nVc c 0 dc 2\nQ1 c b 0 qn\n.model qn npn (is=1e-16 bf=100 vaf=50 tf=10p cje=100f cjc=50f rb=100 re=2 rc=20 ikf=5m ise=1e-15 {card})\n");
+        for (card, want) in rows {
+            let mut e = engine(&net(card));
+            assert!(e.ckt.warnings.len() == 1 && e.ckt.warnings[0].contains("ptf"), "{:?}", e.ckt.warnings);
+            let ac = e.ac(SweepKind::Dec, 1, 1e9, 1e10).unwrap();
+            for (k, (name, point)) in [("i(vb)", 0), ("i(vb)", 1), ("i(vc)", 0), ("i(vc)", 1)].into_iter().enumerate() {
+                let got = ac.x[point][e.unknown(name).unwrap()];
+                let size = want[k].0.hypot(want[k].1);
+                assert!((got.re - want[k].0).hypot(got.im - want[k].1) < 3e-5 * size, "{card}, {name} at point {point}: {got} against {:?}", want[k]);
+            }
+            // (a batch of frequencies solves `G + j w C`, which this is not)
+            let x = e.op().unwrap().x;
+            assert!(e.small_signal(&x).is_none());
+        }
+        // the poles are those of the equations in time
+        let [a, b] = ["", "ptf=40"].map(|card| {
+            let mut e = engine(&net(card).replace("Vc c 0 dc 2", "Vc d 0 dc 2\nRc d c 200\nC1 c 0 0.1p"));
+            let out = e.ckt.find_node("c").unwrap();
+            e.pz(out, 0, "vb").unwrap()
+        });
+        assert!(!a.poles.is_empty());
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
     }
 
     /// The capacitances of the transistor are the derivatives of its stored charges, also with the
@@ -4438,5 +4678,17 @@ mod tests {
         // series resistances are noisy: 4 k T / rs at the source of a FET that is off
         let r = noise("fet\nVdd dd 0 dc 5\nRd dd out 1k\nVg g 0 dc -5 ac 1\nJ1 out g 0 jn\n.model jn njf (vto=-2 beta=1m rd=50 rs=100)\n", "vg", 1e3, 1e3);
         assert!(r.contributions.iter().any(|(d, k, _)| d == "j1" && k == "thermal rs") && r.contributions.iter().any(|(d, k, _)| d == "j1" && k == "thermal rd"));
+    }
+}
+
+#[cfg(test)]
+mod sizes {
+    /// The elements lie one after the other, each as large as the largest kind, and a large circuit of transistors goes
+    /// through them at the speed of the memory: what the load does not read, and what few circuits have many of, is
+    /// behind a pointer.
+    #[test]
+    fn an_element_is_no_larger_than_a_mosfet_needs() {
+        let size = std::mem::size_of::<super::Elem>();
+        assert!(size <= 192, "{size} bytes");
     }
 }

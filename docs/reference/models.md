@@ -75,14 +75,20 @@ published as Verilog-A can be compiled and used as an `N` device.
 | `nf`, `nr` | emission coefficients | 1, 1 |
 | `vaf`, `var` | Early voltages (V) | infinite |
 | `ikf`, `ikr` | knee currents of high-level injection (A) | infinite |
+| `nk` | exponent of the high-level injection in the base charge (also `nkf`) | 0.5 |
 | `ise`, `ne`, `isc`, `nc` | leakage saturation currents and coefficients | 0, 1.5, 0, 2 |
 | `rb`, `re`, `rc` | series resistances (ohm) | 0 |
+| `rbm` | base resistance at high current (ohm) | `rb` |
+| `irb` | base current at which the base resistance is half-way from `rb` to `rbm` (A) | none: it follows the base charge |
 | `cje`, `vje`, `mje` | base-emitter junction capacitance | 0, 0.75, 0.33 |
 | `cjc`, `vjc`, `mjc` | base-collector junction capacitance | 0, 0.75, 0.33 |
 | `xcjc` | fraction of `cjc` at the internal base; the rest is between the base terminal and the internal collector | 1 |
-| `cjs`, `vjs`, `mjs` | collector-substrate capacitance | 0, 0.75, 0 |
+| `cjs`, `vjs`, `mjs` | capacitance of the substrate junction (`cjs` also `ccs`, `csub`) | 0, 0.75, 0 |
+| `iss`, `ns` | saturation current (A) and emission coefficient of the substrate junction | 0, 1 |
+| `subs` | where the substrate junction is: 1 at the collector (vertical), -1 at the base (lateral) | 1 for `npn`, -1 for `pnp` |
 | `tf`, `tr` | forward and reverse transit times (s) | 0 |
 | `xtf`, `vtf`, `itf` | rise of `tf` with the current and the base-collector voltage (-, V, A) | 0, infinite, 0 |
+| `ptf` | excess phase at 1 / (2 pi `tf`) (degrees) | 0 |
 | `xtb`, `eg`, `xti` | temperature dependence | 0, 1.11, 3 |
 | `fc`, `kf`, `af` | as for the diode | 0.5, 0, 1 |
 
@@ -99,9 +105,26 @@ q = tf (1 + xtf (i_be / (i_be + itf))^2 exp(v_bc / (1.44 vtf))) i_be / q_b
 `itf` scales with the area). With `xtf` the transit frequency falls again
 above its peak, as measured transistors do. With a base resistance, `xcjc`
 below 1 moves that part of the base-collector capacitance outside `rb`, which
-shortens the time constant `rb cjc` of the base. Read but not modelled:
-`irb`, `rbm`, `ptf` (the excess phase), `nk`, `iss`, `ns` (a netlist that
-sets them gets a warning).
+shortens the time constant `rb cjc` of the base.
+
+With `rbm` the base resistance falls with the current, as `rbm + (rb - rbm) /
+q_b`, or with `irb` by the current crowding of the base:
+
+```text
+r = rbm + 3 (rb - rbm) (tan z - z) / (z tan^2 z),   z = (sqrt(1 + 14.59025 i_b / irb) - 1) / (2.4317 sqrt(i_b / irb))
+```
+
+The small-signal analyses take the slope of the current through it, so that
+they agree with small steps of the operating point. ngspice takes the
+resistance itself there, and differs by up to 8 % in the base current of a
+transistor with `rb=150 rbm=20`. For the same reason the conductance of a
+substrate junction that conducts (`iss`) is part of the small-signal
+equations; ngspice leaves it out.
+
+`ptf` delays the transport current by `ptf pi / 180 tf` in the analyses over
+frequency (`ac`, `sp`, `noise`, stability and sensitivities), as in ngspice.
+The analyses in time, the periodic ones and `pz` run without the delay, and a
+netlist that sets `ptf` gets a warning that says so.
 
 Temperature: the saturation currents and the gain (`xtb`) as in SPICE, and
 the three junctions as for the diode: the potentials `vje`, `vjc` and `vjs`

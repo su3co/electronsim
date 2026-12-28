@@ -2862,7 +2862,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 }
                 let (c, b, e) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map), node(ctx, &pos[3], prefix, map));
                 let s = if has_sub { node(ctx, &pos[4], prefix, map) } else { 0 };
-                let p = model_params(&m, scope, BJT_KEYS, BJT_UNMODELLED, &pos[model_at], &mut ctx.circuit.warnings)?;
+                let p = model_params(&m, scope, BJT_KEYS, &[], &pos[model_at], &mut ctx.circuit.warnings)?;
                 // (`off` only says where the search for the operating point starts)
                 let area = match pos.get(model_at + 1).filter(|x| x.as_str() != "off").cloned().or_else(|| pair("area")) {
                     Some(x) => value(&x, scope)?,
@@ -2874,6 +2874,9 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 };
                 let mut model = BjtModel::from_params(&p, m.kind == "npn");
                 model.off = pos.iter().skip(model_at + 1).any(|x| x == "off");
+                if model.ptf != 0.0 && model.tf != 0.0 {
+                    ctx.circuit.warnings.push(format!(".model {}: ptf, the excess phase, acts in the analyses over frequency (ac, sp, noise, stability, sens); those in time, the periodic ones and pz run without it", pos[model_at]));
+                }
                 ctx.circuit.add(&name, Kind::Bjt { c, b, e, s, model, area: area * mult });
             }
             'j' | 'z' => {

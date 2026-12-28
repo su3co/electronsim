@@ -540,6 +540,18 @@ pub struct BjtOp {
     pub ikr: f64,
     /// The current at which the transit time has risen half-way (`itf` of this area; 0: none).
     pub itf: f64,
+    /// The saturation current of the substrate junction, by how much its exponential is moved, and its critical voltage.
+    pub iss: f64,
+    pub lift_sub: f64,
+    pub vcrit_sub: f64,
+    /// The delay of the transport current in the analyses over frequency (s).
+    pub delay: f64,
+    /// The base resistance at high current, how much it is higher without current (0: it does not depend on the
+    /// current) and the base current at which half of that is left (0: it follows the base charge), of this area.
+    pub rbm: f64,
+    pub rbi: f64,
+    pub irb: f64,
+    /// The conductances of the series resistances (of the base: without current).
     pub gb: f64,
     pub ge: f64,
     pub gc: f64,
@@ -565,6 +577,25 @@ pub struct BjtEval {
     pub cbe_dvbc: f64,
     pub qbc: f64,
     pub cbc: f64,
+    /// The conductance of a base resistance that depends on the current (`BjtOp::rbi`), and its derivatives.
+    pub gb: f64,
+    pub dgb_dvbe: f64,
+    pub dgb_dvbc: f64,
+}
+
+/// `3 (tan z - z) / (z tan^2 z)`, the part of the base resistance that current crowding leaves (1 at `z = 0`, 0 at
+/// `pi / 2`), and its derivative.
+pub(crate) fn crowded(z: f64) -> (f64, f64) {
+    if z < 0.02 {
+        let u = z * z;
+        return (1.0 - u * (4.0 / 15.0 + u * 4.0 / 105.0), -z * (8.0 / 15.0 + u * 16.0 / 105.0));
+    }
+    // (the constants of SPICE's formula reach beyond pi / 2 by 5e-6)
+    let z = z.min(std::f64::consts::FRAC_PI_2 - 1e-9);
+    let t = z.tan();
+    let f = 3.0 * (t - z) / (z * t * t);
+    let dt = 1.0 + t * t;
+    (f, 3.0 * (dt - 1.0) / (z * t * t) - f * (1.0 / z + 2.0 * dt / t))
 }
 
 impl BjtOp {
@@ -572,7 +603,11 @@ impl BjtOp {
         let tn = if m.tnom.is_nan() { tnom } else { m.tnom };
         let vt = thermal_voltage(temp);
         let [(is, lift), (ise, lifte), (isc, liftc)] = [(m.is, 1.0), (m.ise, m.ne), (m.isc, m.nc)].map(|(is, n)| saturation_at(is, temp, tn, m.eg, m.xti, n));
+        // (the current of the substrate junction follows the temperature as `is`, whatever `ns` is)
+        let (iss, lift_sub) = if m.iss > 0.0 { saturation_at(m.iss, temp, tn, m.eg, m.xti, 1.0) } else { (0.0, 0.0) };
+        let iss = iss * area;
         let is = is * area;
+        let rbm = if m.rbm.is_nan() { m.rb } else { m.rbm };
         let ratio = (temp + 273.15) / (tn + 273.15);
         let bfac = ratio.powf(m.xtb);
         // the junction potentials and their capacitances at the device temperature
@@ -596,6 +631,13 @@ impl BjtOp {
             ikf: m.ikf * area,
             ikr: m.ikr * area,
             itf: m.itf * area,
+            iss,
+            lift_sub,
+            vcrit_sub: if iss > 0.0 { vcrit(iss, m.ns * vt) } else { 0.0 },
+            delay: m.ptf.to_radians() * m.tf,
+            rbm: rbm / area,
+            rbi: if m.rb > 0.0 { (m.rb - rbm) / area } else { 0.0 },
+            irb: m.irb * area,
             gb: if m.rb > 0.0 { area / m.rb } else { 0.0 },
             ge: if m.re > 0.0 { area / m.re } else { 0.0 },
             gc: if m.rc > 0.0 { area / m.rc } else { 0.0 },
@@ -621,9 +663,16 @@ impl BjtOp {
             (q1, q1 * q1 * oavr, q1 * q1 * oavf)
         } else {
             let q2 = oik * cbe + oikr * cbc;
-            let sq = (1.0 + 4.0 * q2).max(0.0).sqrt();
+            let arg = (1.0 + 4.0 * q2).max(0.0);
+            // the root (or the power `nk`) and half its derivative in `q2`
+            let (sq, s) = if m.nk == 0.5 {
+                let sq = arg.sqrt();
+                (sq, if sq > 0.0 { 1.0 / sq } else { 0.0 })
+            } else {
+                let sq = arg.powf(m.nk);
+                (sq, if arg > 0.0 { 2.0 * m.nk * sq / arg } else { 0.0 })
+            };
             let qb = q1 * (1.0 + sq) / 2.0;
-            let s = if sq > 0.0 { 1.0 / sq } else { 0.0 };
             (qb, q1 * (qb * oavr + oik * gbe * s), q1 * (qb * oavf + oikr * gbc * s))
         };
         let it = (cbe - cbc) / qb;
@@ -637,6 +686,24 @@ impl BjtOp {
             gmu: gbc / self.br + gbcn + gmin,
             ..Default::default()
         };
+        // the base resistance: less of it with the base charge, or with the crowding of the base current
+        if self.rbi != 0.0 {
+            let (part, d_dvbe, d_dvbc) = if self.irb == 0.0 {
+                (1.0 / qb, -dqb_dvbe / (qb * qb), -dqb_dvbc / (qb * qb))
+            } else {
+                let x = (e.ibe + e.ibc) / self.irb;
+                let given = x > 1e-9;
+                let x = x.max(1e-9);
+                let (root, low) = ((1.0 + 14.59025 * x).sqrt(), 2.4317 * x.sqrt());
+                let z = (root - 1.0) / low;
+                let (part, dpart) = crowded(z);
+                let d = if given { dpart * (14.59025 / (2.0 * root * low) - z / (2.0 * x)) / self.irb } else { 0.0 };
+                (part, d * e.gpi, d * e.gmu)
+            };
+            e.gb = 1.0 / (self.rbm + self.rbi * part);
+            let d = -e.gb * e.gb * self.rbi;
+            (e.dgb_dvbe, e.dgb_dvbc) = (d * d_dvbe, d * d_dvbc);
+        }
         // charges: diffusion (transit times) and depletion
         let (qje, cje) = depletion(vbe, self.cje, m.vje, m.mje, m.fc);
         let (qjc, cjc) = depletion(vbc, self.cjc, m.vjc, m.mjc, m.fc);
@@ -663,6 +730,19 @@ impl BjtOp {
         e.qbc = m.tr * cbc + qjc;
         e.cbc = m.tr * gbc + cjc;
         e
+    }
+
+    /// The current of the substrate junction at the voltage `v` across it, and its derivative.
+    pub fn substrate(&self, v: f64, gmin: f64) -> (f64, f64) {
+        let vt = self.m.ns * self.vt;
+        let (i, g) = junction(v - self.lift_sub * vt, self.iss, vt);
+        (i + gmin * v, g + gmin)
+    }
+
+    /// The sign of the voltage of the substrate junction, seen from the substrate: that of the transistor for a
+    /// vertical one (the junction is at the collector), the other one for a lateral one (at the base).
+    pub fn substrate_sign(&self) -> f64 {
+        self.polarity * self.m.subs
     }
 }
 
@@ -833,7 +913,7 @@ impl FetOp {
 }
 
 /// A MOSFET prepared for a geometry and a temperature (levels 1, 2 and 3).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MosOp {
     pub nlev:u8,
     width:f64,
@@ -901,6 +981,11 @@ pub struct MosEval {
 }
 
 impl MosOp {
+    /// Whether its gate stores a charge.
+    pub fn has_gate_capacitance(&self) -> bool {
+        [self.cox, self.cgso, self.cgdo, self.cgbo].iter().any(|c| *c != 0.0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(m: &MosModel, w: f64, l: f64, ad: f64, as_: f64, pd: f64, ps: f64, mult: f64, temp: f64, tnom: f64) -> MosOp {
         let tn = if m.tnom.is_nan() { tnom } else { m.tnom };

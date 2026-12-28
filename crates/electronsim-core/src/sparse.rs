@@ -212,6 +212,8 @@ pub struct SmallPivot {
 const THRESHOLD: f64 = 1e-3;
 /// Columns and rows of the fewest entries in which a pivot is searched.
 const SEARCH: usize = 4;
+/// Entries of a column from which a pivot alone in its row is taken at any size.
+const LONG_COLUMN: usize = 64;
 /// A pivot this far below its row is a failed refactorisation.
 const REFACTOR_TOL: f64 = 1e-11;
 /// An entry smaller than this fraction of the largest update that went into
@@ -298,7 +300,14 @@ impl Lu {
             let mut best: (Option<(usize, usize, u32)>, usize, bool, f64) = (None, usize::MAX, false, 0.0);
             let consider = |best: &mut (Option<(usize, usize, u32)>, usize, bool, f64), r: usize, c: usize, s: u32, cmax: f64, v: &[T]| {
                 let m = v[s as usize].mag();
-                if m < THRESHOLD * cmax || !carries(m, scale[s as usize]) {
+                // (The only entry of its row, as of the equation of a voltage source, changes no other entry
+                // when it is eliminated, however large the ones in its column are: nothing can grow. Left for
+                // later, the column of a supply net would be searched for its largest entry at every step. A
+                // short column costs nothing to search, and what is in it is best eliminated by its size:
+                // the current of the source then has the same rounding in every iteration of an operating
+                // point.)
+                let alone = rows[r].len() == 1 && cols[c].len() > LONG_COLUMN;
+                if (m < THRESHOLD * cmax && !alone) || !carries(m, scale[s as usize]) {
                     return;
                 }
                 let cost = (rows[r].len() - 1) * (cols[c].len() - 1);
@@ -478,49 +487,51 @@ impl Lu {
     /// (see [`Solver::strict`]).
     fn replay<T: Num>(&self, v: &mut [T], strict: bool) -> Result<(), SmallPivot> {
         debug_assert_eq!(v.len(), self.nslots);
+        let mut row: Vec<T> = Vec::new();
         for k in 0..self.n {
             let piv = v[self.pslot[k] as usize];
-            let (u0, u1) = (self.ustart[k] as usize, self.ustart[k + 1] as usize);
-            let (l0, l1) = (self.lstart[k] as usize, self.lstart[k + 1] as usize);
-            let mut big = 0.0f64;
-            for u in u0..u1 {
-                big = big.max(v[self.uslot[u] as usize].mag());
-            }
-            for l in l0..l1 {
-                big = big.max(v[self.lslot[l] as usize].mag());
-            }
-            if !(piv.mag() > REFACTOR_TOL * big) || piv.mag() == 0.0 {
+            let above = &self.uslot[self.ustart[k] as usize..self.ustart[k + 1] as usize];
+            let below = &self.lslot[self.lstart[k] as usize..self.lstart[k + 1] as usize];
+            // (the row of the pivot: the updates change none of it)
+            row.clear();
+            row.extend(above.iter().map(|s| v[*s as usize]));
+            // (a pivot alone in its row changes no other entry, whatever its size)
+            let big = if row.is_empty() { 0.0 } else { row.iter().map(|x| x.mag()).chain(below.iter().map(|s| v[*s as usize].mag())).fold(0.0, f64::max) };
+            if !(piv.mag() > REFACTOR_TOL * big) || piv.mag() == 0.0 || (strict && self.cancelled(k, piv, v)) {
                 return Err(SmallPivot { step: k });
             }
-            // The same test of cancellation as in the analysis: a pivot within rounding of zero, or (when
-            // the analysis found pivots with all their digits) one that has lost them, sends the matrix
-            // to a new analysis.
-            let (c0, c1) = (self.cstart[k] as usize, self.cstart[k + 1] as usize);
-            if strict && c1 > c0 {
-                let (mut scale, mut total) = (0.0f64, 0.0f64);
-                for c in c0..c1 {
-                    let upd = (v[self.cl[c] as usize] * v[self.cu[c] as usize]).mag();
-                    scale = scale.max(upd);
-                    total += upd;
-                }
-                let left = piv.mag();
-                if left.is_nan() || left <= ROUNDING * total || (!self.weak && left <= CANCELLED * scale) {
-                    return Err(SmallPivot { step: k });
-                }
-            }
-            let nu = u1 - u0;
             let mut t = self.tstart[k] as usize;
-            for l in l0..l1 {
-                let m = v[self.lslot[l] as usize] / piv;
-                v[self.lslot[l] as usize] = m;
-                for u in 0..nu {
-                    let upd = m * v[self.uslot[u0 + u] as usize];
-                    v[self.tslot[t + u] as usize] -= upd;
+            for l in below {
+                let m = v[*l as usize] / piv;
+                v[*l as usize] = m;
+                for (s, x) in self.tslot[t..t + row.len()].iter().zip(&row) {
+                    v[*s as usize] -= m * *x;
                 }
-                t += nu;
+                t += row.len();
             }
         }
         Ok(())
+    }
+
+    /// The same test of cancellation as in the analysis: a pivot within
+    /// rounding of zero, or (when the analysis found pivots with all their
+    /// digits) one that has lost them, sends the matrix to a new analysis.
+    /// (Apart from the loop over the pivots, which a transient repeats
+    /// without it.)
+    #[inline(never)]
+    fn cancelled<T: Num>(&self, k: usize, piv: T, v: &[T]) -> bool {
+        let went = self.cstart[k] as usize..self.cstart[k + 1] as usize;
+        if went.is_empty() {
+            return false;
+        }
+        let (mut scale, mut total) = (0.0f64, 0.0f64);
+        for (l, u) in self.cl[went.clone()].iter().zip(&self.cu[went]) {
+            let upd = (v[*l as usize] * v[*u as usize]).mag();
+            scale = scale.max(upd);
+            total += upd;
+        }
+        let left = piv.mag();
+        left.is_nan() || left <= ROUNDING * total || (!self.weak && left <= CANCELLED * scale)
     }
 
     /// Solve with factorised values: `rhs` is overwritten by the solution.
@@ -985,6 +996,44 @@ mod tests {
             }
         }
         (p, v, a)
+    }
+
+    /// The node a source holds goes first, also where conductances of a
+    /// short time step stand beside the 1 of the source's equation: its
+    /// column, with an entry per device at the supply, is gone then.
+    #[test]
+    fn a_supply_net_leaves_the_matrix_first() {
+        let n = 300;
+        let (vdd, source) = (n, n + 1);
+        let mut p = Pattern::new(n + 2);
+        let mut v: Vec<f64> = vec![];
+        let mut add = |r: usize, c: usize, x: f64| {
+            let s = p.slot(r, c);
+            if s == v.len() {
+                v.push(0.0);
+            }
+            v[s] += x;
+        };
+        for i in 0..n {
+            for (a, b, g) in [(i, vdd, 1e7), (i, (i + 1) % n, 1.0 + i as f64)] {
+                for (r, c, x) in [(a, a, g), (a, b, -g), (b, a, -g), (b, b, g)] {
+                    add(r, c, x);
+                }
+            }
+            add(i, i, 1e7);
+        }
+        add(vdd, source, 1.0);
+        add(source, vdd, 1.0);
+        let (lu, f) = Lu::analyze(&p, &v, &|i| i.to_string()).unwrap();
+        assert!(lu.pcol[..2].contains(&(vdd as u32)), "{:?}", &lu.pcol[..5]);
+        let mut again = v.clone();
+        again.resize(lu.nslots, 0.0);
+        lu.factor(&mut again).unwrap();
+        assert_eq!(f, again);
+        let mut x = vec![0.0; n + 2];
+        x[source] = 2.0;
+        lu.solve(&f, &mut x);
+        assert!(x[..n].iter().all(|x| (x - 1.0).abs() < 1e-14) && x[vdd] == 2.0, "{:?}", &x[..3]);
     }
 
     /// A mesh of `m x m` nodes (a conductance between neighbours, a leak to

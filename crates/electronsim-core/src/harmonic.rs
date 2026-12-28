@@ -168,7 +168,7 @@ fn evaluate(e:&mut Engine,g:&Grid,s:&HbOptions,x:&[Z],rhs:&[Vec<f64>]) -> Result
         for (&(r,c),&a) in e.solver.pattern.entries.iter().zip(&e.solver.values) { static_r[r as usize]+=a*bias[c as usize]; }
         f.extend(static_r.into_iter().map(Z::from));
         q.extend(e.terminal_charge().into_iter().map(Z::from));
-        e.load_ac(&bias,1.,&mut ac);
+        e.load_in_time(&bias,1.,&mut ac);
         slopes.push(ac.values[..ac.pattern.len()].to_vec());
     }
     let mut residual=g.dynamic(f,q);

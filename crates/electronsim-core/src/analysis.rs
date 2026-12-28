@@ -1825,9 +1825,9 @@ impl Engine {
         let n = self.n;
         let mut solver = self.complex_solver();
         // G is the matrix at zero frequency, C the imaginary part at one radian per second
-        let _ = self.load_ac(&op.x, 0.0, &mut solver);
+        let _ = self.load_in_time(&op.x, 0.0, &mut solver);
         let g: Vec<f64> = solver.values.iter().map(|v| v.re).collect();
-        let _ = self.load_ac(&op.x, 1.0, &mut solver);
+        let _ = self.load_in_time(&op.x, 1.0, &mut solver);
         let c: Vec<f64> = solver.values.iter().map(|v| v.im).collect();
         let entries = solver.pattern.entries.clone();
         let mut b = vec![0.0; n];
@@ -2700,7 +2700,7 @@ fn parameters(element: &mut Device, ac: bool) -> Vec<(String, &mut f64)> {
         }
         Kind::Bjt { model, area, .. } => {
             let mut v = vec![("_area".to_string(), area)];
-            v.extend(named!(":", model, is bf nf vaf ikf ise ne br nr var ikr isc nc rb re rc cje vje mje tf xtf vtf itf cjc vjc mjc xcjc tr cjs vjs mjs xtb eg xti fc kf af tnom));
+            v.extend(named!(":", model, is bf nf vaf ikf ise ne br nr var ikr isc nc nk rb rbm irb re rc cje vje mje tf xtf vtf itf ptf cjc vjc mjc xcjc tr cjs vjs mjs iss ns xtb eg xti fc kf af tnom));
             v
         }
         Kind::Mosfet { model, w, l, ad, as_, pd, ps, m, .. } => {

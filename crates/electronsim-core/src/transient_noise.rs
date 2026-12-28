@@ -252,7 +252,7 @@ impl Engine {
             self.accept(&x);
             let changes:Vec<_>=before.iter().zip(self.switch_memory()).map(|(a,b)| *a!=b).collect();
             self.check_switching_instants("transient noise moment",&changes,None)?;
-            self.load_ac(&x,1.,&mut ac);
+            self.load_in_time(&x,1.,&mut ac);
             frames.push(Frame { factor,charge:ac.values.iter().map(|z| z.im).collect(),
                 density:sources.iter().map(|s| [s.white,s.flicker,s.exponent]).collect() });
         }

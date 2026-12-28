@@ -232,7 +232,7 @@ impl Engine {
             let (gain2,psd)=if stationary {
                 // A constant linearization has an analytic time derivative
                 // at the single observed frequency, including above mesh Nyquist.
-                self.load_ac(&orbit.x[0],TAU*fo,&mut ac);
+                self.load_in_time(&orbit.x[0],TAU*fo,&mut ac);
                 ac.factor()?;
                 let mut u=vec![Z::default();n];
                 if out>0 {u[out-1]+=1.;} if reference>0 {u[reference-1]-=1.;}

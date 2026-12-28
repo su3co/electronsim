@@ -494,6 +494,10 @@ const STEADY: f64 = 1e-3;
 /// part in 10^7 at a hundred steps a period.
 const START: usize = 255;
 
+/// After this many updates an oscillator whose period is known to less than half an output interval is taken as found
+/// (see `at_resolution` in [`Engine::pss`]).
+const PATIENCE: usize = 30;
+
 /// The most periods shooting lets a circuit run on where Newton's method does not lead to the orbit.
 const RUN_ON: usize = 256;
 
@@ -588,7 +592,7 @@ impl Engine {
         };
         if let Some(prior) = &from.prior {
             start_at(self,&mut error,prior,base-setup.seam()*period,None)?;
-            self.load_ac(prior,1.0,&mut ac);
+            self.load_in_time(prior,1.0,&mut ac);
             start_charge[0] = ac.values.iter().map(|z| z.im).collect();
             xprev = Some((prior.clone(),seconds(setup.seam())));
         }
@@ -596,7 +600,7 @@ impl Engine {
         self.set_switch_memory(&from.memory);
         start_at(self,&mut error,&from.state,base,xprev.as_ref().map(|(_,seam)| *seam))?;
         self.take_breakpoints();
-        self.load_ac(&from.state,1.0,&mut ac);
+        self.load_in_time(&from.state,1.0,&mut ac);
         start_charge[1] = ac.values.iter().map(|z| z.im).collect();
         let check_time = self.ckt.devices.iter().any(|d| matches!(&d.kind,Kind::Behav {prog,..} if prog.uses_time()));
         let mut x = from.state.clone();
@@ -738,7 +742,7 @@ impl Engine {
                 if self.linear && factors.len() < 64 { factors.push((key,f.clone())); }
                 f
             };
-            self.load_ac(&xn,1.0,&mut ac);
+            self.load_in_time(&xn,1.0,&mut ac);
             let charge = ac.values.iter().map(|z| z.im).collect();
             let conductance = if use_trap { ac.values.iter().map(|z| z.re).collect() } else { vec![] };
             let (alpha,beta) = match rule { Rule::Euler => (1.0/dt,0.0), Rule::Trap => (2.0/dt,0.0), Rule::Gear => (ld.a0+ld.a2,ld.a2) };
@@ -828,7 +832,7 @@ impl Engine {
             let ld = Load { time: base - (1-j) as f64*h, tran_op: true, ..Load::dc(gmin) };
             self.load_at_bias(x,&ld)?;
             self.accept(x);
-            self.load_ac(x,1.0,&mut ac);
+            self.load_in_time(x,1.0,&mut ac);
             initial_c[j] = ac.values.iter().map(|z| z.im).collect();
         }
         let mut x = start[n..].to_vec();
@@ -847,7 +851,7 @@ impl Engine {
                 self.solver.factor()?;
                 Arc::new(self.solver.save_factor())
             };
-            self.load_ac(&x,1.0,&mut ac);
+            self.load_in_time(&x,1.0,&mut ac);
             let charge = ac.values.iter().map(|z| z.im).collect();
             let mut period_rhs = vec![];
             if autonomous {
@@ -986,8 +990,13 @@ impl Engine {
                     let end = run.tangent(&entries,&d[..m],0.0);
                     (0..m).map(|i| end[i].abs()/tol[i%n]).fold(0.0,f64::max).max(if opts.oscillator { d[m].abs()/reltol } else { 0.0 })
                 };
-                if slow && within(1.0) {
-                    // Rounding in the sweep keeps the closure error where it is.
+                // A relaxation oscillator switches within a step or two, and where the steps lie moves that instant
+                // from one sweep to the next: the period then has no more digits than these, however often the start
+                // is updated. Such an orbit is found when its start stands and its period does to a part of a step.
+                let at_resolution = opts.oscillator && iteration >= PATIENCE
+                    && (0..m).all(|i| correction[i].abs() <= tol[i%n]) && correction[m].abs() <= 0.5/steps as f64;
+                if at_resolution || slow && within(1.0) {
+                    // (`slow`: rounding in the sweep keeps the closure error where it is)
                     converged = true;
                 } else if opts.oscillator && correction[m].abs() > 0.1 {
                     // The period of a running oscillator is known better than that.
@@ -1042,7 +1051,7 @@ impl Engine {
                 // Where the end of the period hangs on its start by a large factor (a
                 // comparator that switches within one time step), a small update does not
                 // make the orbit close.
-                if converged && largest_ratio(&gap(&run,&at,run.history),&self.step_tolerance(&run.peak)) > 1.0 { (converged,advance) = (false,true); }
+                if converged && !at_resolution && largest_ratio(&gap(&run,&at,run.history),&self.step_tolerance(&run.peak)) > 1.0 { (converged,advance) = (false,true); }
             }
             if !converged && (advance || iteration >= 50) && let Some(orbit) = found.take() {
                 (at,period,run) = orbit;
@@ -1219,6 +1228,22 @@ mod tests {
             let held: Vec<f64> = x.iter().map(|x| x[a]-x[b]).collect();
             let swing = held.iter().copied().fold(f64::MIN,f64::max)-held.iter().copied().fold(f64::MAX,f64::min);
             assert!((2.0*10e-9*swing/(mean/250.0*1e-6)-1.0).abs() < 1e-3,"{method:?}: {swing} V on C1");
+        }
+    }
+
+    /// A relaxation oscillator that switches in 0.2 ns, within one step: where the steps lie moves the switching
+    /// instant, and shooting stopped with "failed" for two of four first guesses of the period.
+    #[test]
+    fn a_relaxation_oscillator_closes_to_a_part_of_a_step() {
+        // An op-amp astable: 5 V rails, a gain of 1e4 and 1 us behind a tanh, thresholds at half the output,
+        // 10 kohm and 100 nF. Its period from the exponentials between the switching events, integrated
+        // through each event with a relative tolerance of 1e-12:
+        let exact = 2.1978829718173e-3;
+        let net = "* op-amp astable\nBx 0 x I = 0.005*tanh(2000*v(p,n))\nRx x 0 1k\nCx x 0 1n\nEo out 0 x 0 1\nR1 out p 10k\nR2 p 0 10k\nR out n 10k\nC n 0 100n\n.ic v(x)=5 v(n)=0\n.options reltol=1e-6\n";
+        for guess in [1.0,1.0+1e-9] {
+            let mut e = Engine::new(parse(net).unwrap()).unwrap();
+            let r = e.pss(&PssOptions { oscillator: true, period: Some(exact*guess), steps: 2048, phase: Some("n".into()), ..Default::default() }).unwrap();
+            assert!((r.period/exact-1.0).abs() < 1e-4,"{guess}: {}",r.period);
         }
     }
 

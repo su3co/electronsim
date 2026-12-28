@@ -100,7 +100,7 @@ impl Engine {
         let mut densities = vec![];
         for j in 0..ns {
             samples(self,orbit,j,orbit.start_time);
-            self.load_ac(&orbit.x[j],1.0,&mut ac);
+            self.load_in_time(&orbit.x[j],1.0,&mut ac);
             for (row,z) in spectra.iter_mut().zip(&ac.values) { row.push(*z); }
             densities.push(self.noise_sources(&orbit.x[j]));
         }
@@ -186,7 +186,7 @@ impl Engine {
         for j in 0..ns {
             self.accept_switches(&wave[j]);
             self.load(&wave[j],&Load {tran_op:true,time:orbit.start_time+time[j],..Load::dc(self.ckt.options.gmin)});
-            self.load_ac(&wave[j],1.,&mut ac);
+            self.load_in_time(&wave[j],1.,&mut ac);
             for (&(r,c),gc) in ac.pattern.entries.iter().zip(&ac.values) {
                 if *gc==Z::default() {continue}
                 let col=j*n+c as usize;

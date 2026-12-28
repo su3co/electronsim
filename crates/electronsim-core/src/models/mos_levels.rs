@@ -20,7 +20,7 @@ type D = Dual<3>;
 
 /// Constants of one device at its temperature, in the frame of an
 /// n-channel (`vbi`, `phi`, `beta`: those of [`super::MosOp`]).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Levels {
     /// Level 3 (else level 2).
     three: bool,
