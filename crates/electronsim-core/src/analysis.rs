@@ -442,7 +442,12 @@ const INSTANT: f64 = 1e-8;
 /// An error is judged relative to the largest charge that the capacitances
 /// of the node have held (a logic node that rests near 0 V between its
 /// swings would otherwise ask for steps that resolve microvolts), plus the
-/// charge of `vntol` there, or the flux of `abstol`.
+/// charge of `vntol` there, or the flux of `abstol`. The error of a step of
+/// backward Euler stays in the circuit (it takes energy from a resonance),
+/// so that step is judged by what was held before it: by the two absolute
+/// tolerances alone at the start. Only a charge that no current changes at
+/// first cannot be: its error is half its change however short the step is,
+/// and it is judged by what it was at the end of a longer step.
 #[derive(Debug)]
 pub(crate) struct LocalError {
     /// The largest amount of each charge or flux so far, and the largest
@@ -460,17 +465,19 @@ pub(crate) struct LocalError {
     /// How many of the two have a slope behind them that a voltage without a
     /// charge continues: none at a corner.
     known_free: usize,
-    /// The step behind a corner that was last tried, and the current of each
-    /// equation at its end.
-    tried: Option<(f64, Vec<f64>)>,
+    /// The step behind a corner that was last tried, with the current of each
+    /// equation at its end, and the largest amount at the end of any tried.
+    tried: Option<(f64, Vec<[f64; 2]>)>,
     /// The equations whose current has jumped at the corner behind the step
     /// last judged, and the voltages without a charge that jumped in the
     /// step before.
     jumped: [Vec<usize>; 2],
     /// The currents count beside the charges.
     currents: bool,
-    /// In the step last judged some current rang about the right value.
+    /// In the last accepted step, and in the one last judged, some current
+    /// rang about the right value.
     pub(crate) rings: bool,
+    rang: bool,
 }
 
 /// A time point as the estimate of the local error sees it.
@@ -504,7 +511,7 @@ impl LocalError {
     pub(crate) fn new(peak: Vec<[f64; 2]>) -> LocalError {
         let n = peak.len();
         let point = || Point { held: vec![Held::default(); n], mean: vec![0.0; n], step: 0.0, x: vec![0.0; n], slope: vec![0.0; n] };
-        LocalError { peak, now: point(), past: [point(), point()], known: 0, known_closed: 0, known_free: 0, tried: None, jumped: Default::default(), currents: false, rings: false }
+        LocalError { peak, now: point(), past: [point(), point()], known: 0, known_closed: 0, known_free: 0, tried: None, jumped: Default::default(), currents: false, rings: false, rang: false }
     }
 
     /// From the point `x` that the engine has accepted last. `known`: its
@@ -538,7 +545,7 @@ impl LocalError {
         let (per_step, per_two, per_three) = (1.0 / h, 1.0 / (h + a.step), 1.0 / (h + a.step + b.step));
         let (per_step_before, per_two_before) = (1.0 / a.step, 1.0 / (a.step + b.step));
         let (mut first, mut second) = (0.0f64, 0.0f64);
-        self.rings = false;
+        self.rang = false;
         jumped.iter_mut().for_each(Vec::clear);
         for &i in e.holding() {
             let (new, old, older) = (&now.held[i], &a.held[i], &b.held[i]);
@@ -550,19 +557,21 @@ impl LocalError {
             // the second derivative of the charge by its current, and half of it by the charge itself
             let slope = (new.current - old.current) * per_step;
             let bend = (now.mean[i] - a.mean[i]) * per_two;
-            let tolerance = o.trtol * (o.reltol * peak[i][0].max(new.amount) + new.least);
+            let tolerance = |amount: f64| o.trtol * (o.reltol * peak[i][0].max(amount) + new.least);
             if rule == Rule::Euler || known == 1 {
                 // A current that settles with the time constant tau changes by J h / (h + tau) in a step of backward
                 // Euler. From the changes in two such steps: it has jumped if tau is a tenth of the shorter or less.
-                if let (true, Some((before, tried))) = (a.step == 0.0, &*tried) {
-                    let (part, shorter) = ((new.current - old.current) / (tried[i] - old.current), h / before);
+                let [tried_current, soon] = tried.as_ref().map_or([0.0; 2], |(_, tried)| tried[i]);
+                if let (true, Some((before, _))) = (a.step == 0.0, &*tried) {
+                    let (part, shorter) = ((new.current - old.current) / (tried_current - old.current), h / before);
                     if 10.0 * (1.0 - part).abs() < part - shorter {
                         jumped[0].push(i);
                         continue;
                     }
                 }
                 let error = 0.5 * h * h * slope.abs().min(2.0 * bend.abs());
-                first = first.max(if error > 0.0 { error / tolerance } else { 0.0 });
+                let from_nothing = error > 0.4 * (new.charge - old.charge).abs();
+                first = first.max(if error > 0.0 { error / tolerance(if from_nothing { soon } else { 0.0 }) } else { 0.0 });
                 continue;
             }
             let slope_before = (old.current - older.current) * per_step_before;
@@ -570,15 +579,19 @@ impl LocalError {
             let by_current = left * 2.0 * ((slope - slope_before) * per_two).abs();
             let by_charge = left * 6.0 * ((bend - bend_before) * per_three).abs();
             let error = if self.currents { by_current.max(by_charge).min(APART * by_current.min(by_charge)) } else { by_charge };
-            second = second.max(if error > 0.0 { error / tolerance } else { 0.0 });
+            second = second.max(if error > 0.0 { error / tolerance(new.amount) } else { 0.0 });
             // The current went to and fro by more than its tolerance, and the charge knows nothing of it.
             let least = o.reltol * new.current.abs().max(old.current.abs()) + if e.is_voltage[i] { o.abstol } else { o.vntol };
-            self.rings |= rule == Rule::Trap && slope * slope_before < 0.0 && slope.abs() * h > least && by_current > APART * by_charge;
+            self.rang |= rule == Rule::Trap && slope * slope_before < 0.0 && slope.abs() * h > least && by_current > APART * by_charge;
         }
         for i in 0..x.len() {
             now.slope[i] = (x[i] - a.x[i]) * per_step;
             // (a node that has held no charge so far)
             if self.known_free == 0 || !e.judged[i] || peak[i][0] > 0.0 || now.held[i].least > 0.0 {
+                continue;
+            }
+            // (after a step in which currents rang, a voltage that rang with them goes back to the right value)
+            if self.rings && now.slope[i] * a.slope[i] <= 0.0 && now.slope[i].abs() * h <= a.slope[i].abs() * a.step {
                 continue;
             }
             let tolerance = o.trtol * (o.reltol * peak[i][1].max(x[i].abs()) + o.vntol);
@@ -597,9 +610,9 @@ impl LocalError {
             }
         }
         if a.step == 0.0 {
-            let (step, currents) = tried.get_or_insert_with(|| (h, vec![0.0; x.len()]));
+            let (step, tried) = tried.get_or_insert_with(|| (h, vec![[0.0; 2]; x.len()]));
             *step = h;
-            currents.iter_mut().zip(&now.held).for_each(|(current, held)| *current = held.current);
+            tried.iter_mut().zip(&now.held).for_each(|(p, held)| *p = [held.current, p[1].max(held.amount)]);
         }
         let (one, two) = (0.9 / first.sqrt(), 0.9 / second.cbrt());
         (self.known > 0).then_some(if one < two { (one, rule == Rule::Euler) } else { (two, true) })
@@ -648,6 +661,7 @@ impl LocalError {
             a.slope[i] = self.now.slope[i];
         }
         self.tried = None;
+        self.rings = self.rang;
         std::mem::swap(a, b);
         std::mem::swap(&mut self.now, a);
         self.known = (self.known + 1).min(2);
@@ -3299,19 +3313,23 @@ Q1 c b e qn
 
     #[test]
     fn a_tank_keeps_its_energy_and_its_phase() {
-        // 1 mH and 1 uF released from 1 V: v = cos(w t), and the energy v^2 + (L/C) i^2 stays 1. The steps
-        // are free up to half a period: a first step nobody checks would take 6 % of the energy.
+        // 1 mH and 1 uF released from 1 V: v = cos(w t) - Z i(0) sin(w t), Z^2 = L/C, and the energy v^2 + Z^2 i^2
+        // stays. The steps are free up to half a period: a first step nobody checks would take 6 % of the energy.
         let w = 1.0 / (1e-3f64 * 1e-6).sqrt();
         let period = std::f64::consts::TAU / w;
-        let run = |reltol: f64| {
-            let mut e = engine(&format!("tank\nL1 a 0 1m ic=0\nC1 a 0 1u ic=1\n.options reltol={reltol:e}\n"));
+        let run = |reltol: f64, start: f64| {
+            let mut e = engine(&format!("tank\nL1 a 0 1m ic={start}\nC1 a 0 1u ic=1\n.options reltol={reltol:e}\n"));
             let r = e.tran(period / 2.0, 20.0 * period, 0.0, None, true).unwrap();
             let (a, i) = (e.unknown("v(a)").unwrap(), e.unknown("i(l1)").unwrap());
-            let lost = r.x.iter().map(|x| (x[a] * x[a] + 1e3 * x[i] * x[i] - 1.0).abs()).fold(0.0, f64::max);
-            (lost, deviation(&e, &r, "v(a)", |t| (w * t).cos()), r.time.len())
+            let energy = 1.0 + 1e3 * start * start;
+            let lost = r.x.iter().map(|x| ((x[a] * x[a] + 1e3 * x[i] * x[i]) / energy - 1.0).abs()).fold(0.0, f64::max);
+            (lost, deviation(&e, &r, "v(a)", |t| (w * t).cos() - 1e3f64.sqrt() * start * (w * t).sin()), r.time.len())
         };
-        let ((lost, _, _), (tight, late, points)) = (run(1e-3), run(1e-6));
-        assert!(lost < 1e-5 && tight < 1e-5, "energy lost: {lost:e} at the default tolerance, {tight:e} at 1e-6");
+        for start in [0.0, 10e-3, -0.3] {
+            let (lost, tight) = (run(1e-3, start).0, run(1e-6, start).0);
+            assert!(lost < 1e-5 && tight < 1e-5, "{start} A: energy lost: {lost:e} at the default tolerance, {tight:e} at 1e-6");
+        }
+        let (_, late, points) = run(1e-6, 0.0);
         // A step of the angle x is late by x^3 / 12 and leaves an error of that size: an error of trtol reltol
         // allows x = 0.044, and 126 rad with such steps end x^2 / 12 of them late, 0.020 (and take 2900 steps).
         assert!(late < 0.025 && points < 3500, "{late} off after 20 periods, {points} points");
@@ -3421,6 +3439,41 @@ Q1 c b e qn
                     assert!((x[a] - exact).abs() < 1e-6 * 50.0, "{body}{options}: {} V at {t} s, exact {exact} V", x[a]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_coil_beside_a_large_capacitor_starts_from_rest() {
+        // The flux of L2 grows as t^2 at first: half of it is the error of the first step, in a step of any length.
+        // Judged by the flux at the point before, none, the steps went down to where a conductance of 1 mS vanishes
+        // beside that of 150 uF. The ramp is 14 A in 25 us: v(b) = 200 uH * 0.56 A/us = 112 V.
+        // (ngspice 45.2 stops: "Timestep too small".)
+        for (options, points) in [("", 250), (".options reltol=1e-5\n", 400)] {
+            let mut e = engine(&format!("rest\nI1 0 a pulse(0 14 0 25u 25u 500u 1.1m)\nR1 a b 1k\nC1 a c 150u\nL2 c b 20u\nL1 b 0 200u\n{options}"));
+            let r = e.tran(25e-6, 2.5e-3, 0.0, None, false).unwrap();
+            assert!(r.time.len() < points, "{options}: {} points", r.time.len());
+            let (b, l2) = (e.unknown("v(b)").unwrap(), e.unknown("i(l2)").unwrap());
+            assert!((at(&r, b, 20e-6) - 112.0).abs() < 1e-3, "{options}: {} V on the ramp", at(&r, b, 20e-6));
+            // (all of the current, but for the 1 kOhm: L2 di/dt over it, 11.2 mA)
+            assert!((at(&r, l2, 20e-6) - (0.56 * 20.0 - 11.2e-3)).abs() < 1e-3, "{options}: {} A on the ramp", at(&r, l2, 20e-6));
+        }
+    }
+
+    #[test]
+    fn voltages_that_ring_go_back_to_their_value() {
+        // A source drives its current through three coils, one of them beside a diode without a junction capacitance:
+        // no charge holds the voltages between them, and the trapezoidal rule lets them ring from step to step. The
+        // step that ends it takes them back to where they belong, and is no worse for that. v(a) = -L1 dI/dt.
+        // (ngspice 45.2, which does not judge voltages: 114 points.)
+        for l3 in ["0.5u", "0.7u", "0.8u"] {
+            let mut e = engine(&format!(
+                "coils\nI1 c d sin(0.2 0.4 190k)\nR0 d 0 600\nL1 0 a 0.24u\nL2 a b 0.12u\nL3 c b {l3}\nD1 b c dm\n.model dm d(is=1e-9 n=1.5)\n.options reltol=1e-5\n"
+            ));
+            let r = e.tran(0.1e-6, 10e-6, 0.0, None, false).unwrap_or_else(|why| panic!("{l3}: {why}"));
+            assert!(r.time.len() < 700, "{l3}: {} points", r.time.len());
+            let (a, w) = (e.unknown("v(a)").unwrap(), std::f64::consts::TAU * 190e3);
+            let off = r.time.iter().zip(&r.x).skip(2).map(|(t, x)| (x[a] + 0.24e-6 * 0.4 * w * (w * t).cos()).abs()).fold(0.0, f64::max);
+            assert!(off < 1e-3, "{l3}: v(a) is {off} V off");
         }
     }
 

@@ -108,8 +108,11 @@ largest charge the capacitances of the node have held (plus the charge of
 `vntol` on them, or the flux of `abstol`). The voltage of a node without a
 capacitance is tested in the same way for itself, relative to the largest it
 has had: the node between the switches of a converter changes on time. (ngspice
-does not test it.) Steps land on every corner of a source waveform; after one, and at the start, the integration restarts with a
-short backward-Euler step, which is checked by its own error, `h^2 q'' / 2`.
+does not test it.) Steps land on every corner of a source waveform; after one,
+and at the start, the integration restarts with a short backward-Euler step.
+Its error, `h^2 q'' / 2`, would stay in the circuit, so it is checked against
+the charges and fluxes held before the step (at the start against the parts of
+`vntol` and `abstol` alone): a tank keeps its energy at any tolerance.
 A switch without hysteresis gets a time point where its control enters the
 transition and one where it leaves it, and one with hysteresis at its threshold.
 `tmax` bounds the step (by default the smaller of `tstep` and a fiftieth of the

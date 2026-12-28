@@ -1176,7 +1176,7 @@ impl Engine {
 
     /// Bring what is stored at a time point to the solution `x` of the
     /// equations as the last load, at `at`, linearised them: the charges and
-    /// fluxes and their currents, and the waves of transmission lines. These
+    /// fluxes, their amounts and currents, and the waves of lines. These
     /// are the charges of the solution up to the square of the last
     /// correction, and they are the ones that satisfy Kirchhoff's current
     /// law there to the last digit: a node without a path for a current
@@ -1195,12 +1195,15 @@ impl Engine {
             }
             self.q0[st] += dq;
             self.i0[st] += ld.a0 * dq;
+            self.size[st][0] = self.size[st][0].max(self.q0[st].abs());
         }
         for e in self.elems.iter_mut() {
             match e {
                 Elem::Ind { a, b, br, l, st, coupled, .. } => {
-                    self.q0[*st] = *l * x[*br] + coupled.iter().map(|(ob, m, _)| m * x[*ob]).sum::<f64>();
+                    let fluxes = || std::iter::once(*l * x[*br]).chain(coupled.iter().map(|(ob, m, _)| m * x[*ob]));
+                    self.q0[*st] = fluxes().sum();
                     self.i0[*st] = v(*a) - v(*b);
+                    self.size[*st][0] = fluxes().map(f64::abs).sum();
                 }
                 Elem::Osdi(o) if !o.charge.is_empty() => {
                     let inst = &mut o.state.get_mut().inst;
