@@ -295,6 +295,8 @@
 
 - New: the lossy transmission line of SPICE, `O` with a `.model name ltra` (`r`, `l`, `g`, `c` per length and `len`), and `Y` with a `txl` model for the same line in ngspice's other notation. It takes lines with any losses, lines without inductance and lines of `r` and `g`. The small-signal analyses, the operating point and the noise solve the telegraph equations; the transient analysis takes the delays out and convolves with decaying exponentials, which follows the exact answer to a step within 1e-3 over a hundred reflections. Before, both elements were refused. The words of the card that steer the convolution of SPICE have no effect; `ic=` is not used, with a warning.
 
+- New: coupled transmission lines, `P` with a `.model name cpl` in ngspice's notation: the matrices `r`, `l`, `g` and `c` per length by their upper triangles, and the length. Lines without losses are taken apart into their modes; with losses the small-signal analyses, the operating point and the noise solve the matrix equations, and the transient analysis uses one passive model of delays and exponentials for all conductors. Before, the element was refused. `c` and `g` are Maxwell's matrices, with negative values beside the diagonal; a positive one gives a warning. The time points of a bundle follow `reltol`: a corner of a wave that bends too little for the step control to notice gets none.
+
 ## 0.1.2
 
 - The Windows wheel carries the Vulkan backend for frequency sweeps on a GPU

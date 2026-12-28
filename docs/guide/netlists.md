@@ -80,6 +80,7 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Tabulated source | `Ename n+ n- table {expr} = (x1, y1) (x2, y2) ...`, the same for `G` |
 | Transmission line | `Tname p1+ p1- p2+ p2- z0=.. td=..` (or `f=.. nl=..`: `nl` wavelengths at `f`) |
 | Lossy line | `Oname p1+ p1- p2+ p2- model` with `.model name ltra r=.. l=.. g=.. c=.. len=..`; also `Yname p1+ p1- p2+ p2- model [len=..]` with `.model name txl r=.. l=.. g=.. c=.. length=..` |
+| Coupled lines | `Pname in1 .. inN ref1 out1 .. outN ref2 model [len=..]` with `.model name cpl r=.. l=.. g=.. c=.. length=..`, each matrix by its upper triangle |
 | S-parameter block | `YLINname p1+ p1- p2+ p2- ... file="network.s2p"` (or a model: `.model name lin tstonefile="..."`) |
 | Subcircuit instance | `Xname n1 n2 ... subckt [param=value ...]` |
 | Compiled model | `Nname n1 n2 ... model [param=value ...]`: a device of a model whose type is a module of an OSDI library ([compact models](compact-models.md)) |
@@ -213,12 +214,44 @@ the only setting: the words of the card that steer the convolution of SPICE
 are read and have no effect. `ic=` on the line is not used: a transient
 starts from the operating point, or with `uic` from a line at rest.
 
-The resistance is the same at all frequencies. The skin effect of a cable or
-of a board trace grows with the root of the frequency: give such a line as a
+The resistance is the same at all frequencies. That of a cable or of a board
+trace with the skin effect grows with the root of the frequency: give such a line as a
 Touchstone file.
 
+`P` is a bundle of coupled lines, in ngspice's notation: the conductors at
+one end and their reference, the same at the other end, and a `cpl` model
+with the matrices per length. Each matrix is given by its upper triangle, row
+by row; for a pair with 60 nH/m between the conductors and 15 pF/m from one to
+the other:
+
+```spice
+P1 a1 a2 0 b1 b2 0 pair
+.model pair cpl r=5 0 5 l=300n 60n 300n g=0 0 0 c=120p -15p 120p length=0.3
+```
+
+`c` and `g` are Maxwell's matrices, as a field solver writes them: on the
+diagonal the sum of everything at a conductor, beside it *minus* what lies
+between two conductors. A positive value beside the diagonal gives a warning.
+`l` and `c` must be positive definite, and `r` and `g` must not give power;
+other matrices are refused. A resistance beside the diagonal of `r` is that
+of the common return. The references are used as they are written, and `r` may
+be zero (ngspice takes both references as ground and raises small
+resistances).
+
+Without losses the bundle is taken apart into its modes, ideal lines of
+their own delays. With losses the small-signal analyses and the operating
+point solve the matrix equations, and the transient analysis uses one model of
+delays and exponentials for all conductors: within a few 1e-5 of the
+scattering matrix for up to three conductors, about 1e-4 for twelve. The model
+is passive at every frequency. Finding it takes a second or two for eight
+conductors, and the cost of a time step grows with the cube of their number.
+Every reflection splits a corner between the modes, so in a bundle only those
+corners get a time point that the step control would notice at the `reltol`
+set. Noise is `onoise(p1:thermal)`; `.sens` has no derivatives with respect
+to the matrices.
+
 Poles and zeros, the periodic steady state by shooting and transient noise
-refuse a line by name; harmonic balance takes it.
+refuse a line by name, coupled or not; harmonic balance takes both.
 
 ### S-parameter blocks
 

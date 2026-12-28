@@ -120,6 +120,20 @@ impl Law {
 
 /// `exp(z)`, `(exp(z) - 1) / z` and `(exp(z) - 1 - z) / z^2`.
 pub(crate) fn exponentials(z: C) -> [C; 3] {
+    if z.im == 0.0 {
+        // (all poles of a line are real, and there are many)
+        let z = z.re;
+        let (e, p1, p2) = if z.abs() < 1.0 {
+            let p2 = 0.5 * (2..20).rev().fold(0.0, |p2, k| p2 * z / (k + 1) as f64 + 1.0);
+            let p1 = 1.0 + z * p2;
+            (1.0 + z * p1, p1, p2)
+        } else {
+            let e = z.exp();
+            let p1 = (e - 1.0) / z;
+            (e, p1, (p1 - 1.0) / z)
+        };
+        return [e.into(), p1.into(), p2.into()];
+    }
     if z.norm_sqr() < 1.0 {
         let mut p2 = ZERO;
         for k in (2..20).rev() {
@@ -154,6 +168,8 @@ struct Run {
     longest: f64,
     /// The ports and the delays after which a corner of the wave that enters there can be seen elsewhere.
     fronts: Vec<(usize, f64)>,
+    /// The largest wave there has been.
+    largest: f64,
     filters: Vec<Filter>,
     /// The accepted time points, and the waves that entered there (`n` per time point).
     times: Vec<f64>,
@@ -254,7 +270,13 @@ impl Block {
 
     /// Accept the solution `x` at `time`. The times at which corners of the
     /// waves arrive at a port go to `ask`.
-    pub(crate) fn accept(&mut self, time: f64, x: &[f64], mut ask: impl FnMut(f64)) {
+    ///
+    /// Between two ports a corner arrives once. With more ports every
+    /// reflection makes several of it, one for each way on, each with its own
+    /// delay: soon more than there are time steps. There only a corner counts
+    /// that the step control would notice, one whose bend times `coarse` (the
+    /// longest step over the relative error allowed) exceeds the largest wave.
+    pub(crate) fn accept(&mut self, time: f64, x: &[f64], coarse: f64, mut ask: impl FnMut(f64)) {
         let n = self.n;
         let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
         let a: Vec<f64> = (0..n).map(|i| (0..n).map(|j| self.u[i * n + j] * (v(self.ports[j].0) - v(self.ports[j].1)) + self.w[i * n + j] * x[self.currents[j]]).sum()).collect();
@@ -270,13 +292,18 @@ impl Block {
                 *x = k + g * a[p.from];
             }
         }
+        run.largest = a.iter().fold(run.largest, |m, a| m.max(a.abs()));
         run.times.push(time);
         run.waves.extend(a);
         let m = run.times.len();
         if m >= 4 && run.longest > 0.0 {
             for j in 0..n {
-                if corner([4, 3, 2, 1].map(|k| (run.times[m - k], run.waves[(m - k) * n + j]))) {
-                    run.fronts.iter().filter(|(from, _)| *from == j).for_each(|(_, delay)| ask(run.times[m - 2] + delay));
+                let p = [4, 3, 2, 1].map(|k| (run.times[m - k], run.waves[(m - k) * n + j]));
+                if corner(p) {
+                    let bend = ((p[3].1 - p[2].1) / (p[3].0 - p[2].0) - (p[2].1 - p[1].1) / (p[2].0 - p[1].0)).abs();
+                    if n <= 2 || bend * coarse > run.largest {
+                        run.fronts.iter().filter(|(from, _)| *from == j).for_each(|(_, delay)| ask(p[2].0 + delay));
+                    }
                 }
             }
         }
@@ -302,7 +329,8 @@ impl Run {
         let mut fronts: Vec<(usize, f64)> = model.parts.iter().filter(|p| p.delay > 0.0 && p.front() > 1e-2).map(|p| (p.from, p.delay)).collect();
         fronts.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
         fronts.dedup();
-        Run { model, longest, fronts, filters, times: vec![time], waves: a, span: (f64::NAN, f64::NAN), s: vec![0.0; n * n], c: vec![0.0; n] }
+        let largest = a.iter().fold(0.0, |m: f64, a| m.max(a.abs()));
+        Run { model, longest, fronts, largest, filters, times: vec![time], waves: a, span: (f64::NAN, f64::NAN), s: vec![0.0; n * n], c: vec![0.0; n] }
     }
 
     /// The wave into port `j` at `t`, up to the last time point.
@@ -396,7 +424,7 @@ mod tests {
 
     #[test]
     fn exponentials_on_both_sides_of_the_series() {
-        for z in [C::new(-1e-9, 0.0), C::new(-0.6, 0.79), C::new(-0.61, 0.8), C::new(-40.0, 3.0)] {
+        for z in [C::new(-1e-9, 0.0), C::new(-0.7, 0.0), C::new(-30.0, 0.0), C::new(-0.6, 0.79), C::new(-0.61, 0.8), C::new(-40.0, 3.0)] {
             let [e, p1, p2] = exponentials(z);
             assert!((e - z.exp()).norm() < 1e-15);
             // z p1 = e - 1 and z p2 = p1 - 1

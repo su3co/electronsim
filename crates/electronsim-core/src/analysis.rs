@@ -598,6 +598,7 @@ impl Engine {
         let o = self.ckt.options.clone();
         let hmax = tmax.unwrap_or_else(|| tstep.min((tstop - tstart) / 50.0)).min(tstop);
         let hmin = 1e-13 * tstop;
+        self.coarse = hmax / (o.trtol * o.reltol);
         let mut bps = self.breakpoints(tstop);
         bps.push(tstop);
         let mut next_bp = 0usize;

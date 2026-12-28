@@ -395,6 +395,9 @@ pub struct Engine {
     /// control of a switch at its threshold); the transient analysis takes
     /// them with [`Engine::take_breakpoints`].
     bp_req: Vec<(f64, bool)>,
+    /// The longest step of the transient analysis over the relative error
+    /// its step control allows.
+    pub(crate) coarse: f64,
     /// Those of the second kind that the analysis has taken.
     crossings: Vec<f64>,
     /// How near the threshold, relative to it, the control of a switch with
@@ -770,7 +773,7 @@ impl Engine {
         solver.reuse = linear;
         solver.method = ckt.options.solver;
         let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:None,..}).then_some(i)).collect();
-        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, jumps: (false, false), linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, a0: 0.0, bp_req: vec![], crossings: vec![], landing: 1.0, fault: None, batch: None })
+        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, jumps: (false, false), linear, solver, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, temp, time: 0.0, a0: 0.0, bp_req: vec![], coarse: f64::INFINITY, crossings: vec![], landing: 1.0, fault: None, batch: None })
     }
 
     #[inline]
@@ -1418,7 +1421,7 @@ impl Engine {
                         hist.drain(0..old - 1);
                     }
                 }
-                Elem::Block(b) => b.accept(time, x, |t| self.bp_req.push((t, false))),
+                Elem::Block(b) => b.accept(time, x, self.coarse, |t| self.bp_req.push((t, false))),
                 _ => {}
             }
         }

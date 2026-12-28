@@ -217,6 +217,7 @@ impl Ctx {
             'l' => "an inductor",
             't' => "a transmission line",
             'o' => "a lossy line",
+            'p' => "coupled lines",
             'd' => "a diode",
             'q' => "a bipolar transistor",
             'm' => "a MOSFET",
@@ -1225,6 +1226,26 @@ fn model_pairs(toks: &[String], line: &str) -> Result<Vec<(String, String)>> {
     Ok(params)
 }
 
+/// The parameters of a model card whose values may be lists: `key = value value ...`, each as one text.
+fn model_lists(toks: &[String], line: &str) -> Result<Vec<(String, String)>> {
+    let mut params: Vec<(String, String)> = vec![];
+    for (i, t) in toks.iter().enumerate().filter(|(_, t)| *t != "=") {
+        if toks.get(i + 1).is_some_and(|t| t == "=") {
+            params.push((t.clone(), String::new()));
+        } else {
+            let Some((_, v)) = params.last_mut() else { bail!("{line}: {t:?} stands before the first parameter") };
+            if !v.is_empty() {
+                v.push(' ');
+            }
+            v.push_str(t);
+        }
+    }
+    if let Some((k, _)) = params.iter().find(|(_, v)| v.is_empty()) {
+        bail!("{line}: the model parameter {k:?} has no value");
+    }
+    Ok(params)
+}
+
 /// Words on a model card of a lossy line (`ltra`) that steer how SPICE computes the convolution and the time step.
 const LTRA_CONTROL: [&str; 9] = ["ltra", "nocontrol", "steplimit", "nosteplimit", "lininterp", "quadinterp", "mixedinterp", "truncnr", "truncdontcut"];
 
@@ -1260,7 +1281,8 @@ fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
     if pos[2] == "ltra" {
         toks.retain(|t| !LTRA_CONTROL.contains(&t.as_str()));
     }
-    let mut params = model_pairs(&toks, line)?;
+    // (the matrices of coupled lines have several values for a name)
+    let mut params = if pos[2] == "cpl" { model_lists(&toks, line)? } else { model_pairs(&toks, line)? };
     let card = if pos[2]=="cryoekv" {
         let mut card = Card::default();
         if let Some(i) = params.iter().position(|(k,_)| k=="file") {
@@ -1296,6 +1318,11 @@ fn model(ctx: &mut Ctx, name: &str, scope: &mut Scope) -> Option<RawModel> {
             for (k, v) in m.params.iter_mut() {
                 let text = matches!(k.as_str(), "file" | "tstonefile" | "polarity") || module.as_ref().and_then(|md| md.param(k)).is_some_and(|p| matches!(p.ty, osdi::Type::Text));
                 if text || crate::expr::parse_number(v).is_some() {
+                    continue;
+                }
+                if m.kind == "cpl" {
+                    let each = tokens(v).into_iter().map(|t| value(&t, scope).map_or(t, |x| format!("{x:e}")));
+                    *v = each.collect::<Vec<_>>().join(" ");
                     continue;
                 }
                 if let Ok(x) = value(v, scope)
@@ -1676,6 +1703,38 @@ fn line_card(ctx: &mut Ctx, line: &str, name: &str, kinds: &[&str], scope: &mut 
     let p = model_params(&m, scope, known, &[], name, &mut warnings)?;
     ctx.circuit.warnings.extend(warnings);
     Ok((["r", "l", "g", "c"].map(|k| p.get(k).copied().unwrap_or(0.0)), p.get("len").or(p.get("length")).copied()))
+}
+
+/// The matrices of a `cpl` model for `n` conductors (r, l, g and c per length, row-major) and its length.
+fn coupled_card(ctx: &mut Ctx, line: &str, name: &str, n: usize, scope: &mut Scope) -> Result<([Vec<f64>; 4], Option<f64>)> {
+    let m = model(ctx, name, scope).ok_or_else(|| anyhow!("{line}: model {name:?} is not defined"))?;
+    if m.kind != "cpl" {
+        bail!("{line}: model {name:?} is of the type {}; this element takes cpl", m.kind);
+    }
+    let mut lists: HashMap<&str, Vec<f64>> = HashMap::new();
+    for (k, v) in &m.params {
+        if !["r", "l", "g", "c", "length", "len"].contains(&k.as_str()) {
+            ctx.circuit.warnings.push(format!(".model {name}: unknown parameter {k} ignored"));
+            continue;
+        }
+        let list = tokens(v).iter().map(|t| value(t, scope)).collect::<Result<Vec<f64>>>().with_context(|| format!(".model {name}, parameter {k}"))?;
+        lists.insert(k, list);
+    }
+    let mut full = |k: &str| -> Result<Vec<f64>> {
+        let v = lists.get(k).ok_or_else(|| anyhow!("{line}: the model {name} has no {k} (the upper triangle of its matrix, row by row)"))?;
+        if v.len() != n * (n + 1) / 2 {
+            bail!("{line}: the {k} of the model {name} has {} values; the upper triangle of the matrix of {n} conductors has {}", v.len(), n * (n + 1) / 2);
+        }
+        let entry = |i: usize, j: usize| v[i * n + j - i * (i + 1) / 2];
+        // (of l the coupling adds to the flux; of c and g the terms beside the diagonal are minus what lies between
+        // two conductors)
+        if matches!(k, "c" | "g") && (0..n).any(|i| (i + 1..n).any(|j| entry(i, j) > 0.0)) {
+            ctx.circuit.warnings.push(format!(".model {name}: a value of {k} beside the diagonal is positive; the matrix is that of Maxwell, with minus the {} between two conductors there and the sum of all at a conductor on the diagonal", if k == "c" { "capacitance" } else { "conductance" }));
+        }
+        Ok((0..n * n).map(|e| entry((e / n).min(e % n), (e / n).max(e % n))).collect())
+    };
+    let matrices = [full("r")?, full("l")?, full("g")?, full("c")?];
+    Ok((matrices, lists.get("length").or(lists.get("len")).map(|v| v[0])))
 }
 
 fn node(ctx: &mut Ctx, name: &str, prefix: &str, map: &HashMap<String, String>) -> Node {
@@ -2261,6 +2320,34 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 // (the numbers of ic= after the first are words of the line)
                 ignored.extend(pos.iter().skip(6).filter(|_| !pairs.iter().any(|(k, _)| k == "ic")).cloned());
             }
+            // Pname in1 ... inN ref1 out1 ... outN ref2 model [length=]     with  .model model cpl r= l= g= c= length=
+            'p' => {
+                need(6)?;
+                let n = (pos.len() - 4) / 2;
+                if pos.len() != 2 * n + 4 {
+                    bail!("{line}: P takes the nodes of the conductors at one end and their reference, as many at the other end and theirs, then a cpl model");
+                }
+                let mut nodes = vec![];
+                for name in &pos[1..pos.len() - 1] {
+                    nodes.push(node(ctx, name, prefix, map));
+                }
+                let ports = [0, n + 1].into_iter().flat_map(|end| (0..n).map(move |k| (end + k, end + n))).map(|(p, r)| (nodes[p], nodes[r])).collect();
+                let (matrices, mut len) = coupled_card(ctx, line, &pos[pos.len() - 1], n, scope)?;
+                if let Some(own) = pair("length").or_else(|| pair("len")) {
+                    len = Some(value(&own, scope)?);
+                }
+                let len = len.ok_or_else(|| anyhow!("{line}: the model {} has no length", pos[pos.len() - 1]))?;
+                if len.is_nan() || len <= 0.0 {
+                    bail!("{line}: the length of the lines must be positive");
+                }
+                // (m of them side by side)
+                let [r, l, g, c] = matrices;
+                let times = |m: Vec<f64>, factor: f64| m.into_iter().map(|x| x * factor).collect::<Vec<f64>>();
+                let (r, l, g, c) = (times(r, 1.0 / mult), times(l, 1.0 / mult), times(g, mult), times(c, mult));
+                let whole = [&r, &l, &g, &c].map(|m| m.iter().map(|x| x * len).collect::<Vec<f64>>());
+                crate::line::Line::new(n, &whole[0], &whole[1], &whole[2], &whole[3]).with_context(|| line.to_string())?;
+                ctx.circuit.add(&name, Kind::Line { ports, r, l, g, c, len });
+            }
             'y' => {
                 // YLIN name p1 n1 p2 n2 ... model      with  .model model LIN TSTONEFILE="file.s2p"
                 // YLIN name p1 n1 p2 n2 ... file="file.s2p"
@@ -2798,7 +2885,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 let kind = compiled_device(ctx, scope, module, &model_name, &m, DeviceLine { text: line, first: &[], used: &[], pairs: &pairs, nodes, lengths: &[], areas: &[], unit: 1.0, parallel: mult, strict: true })?;
                 ctx.circuit.add(&name, kind);
             }
-            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T O Y D Q J Z M S W X, and N for a model of an OSDI library)"),
+            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T O P Y D Q J Z M S W X, and N for a model of an OSDI library)"),
         }
         }
         // what the line holds and the element does not take

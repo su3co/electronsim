@@ -57,7 +57,7 @@ pub(crate) struct Line {
     w: Vec<f64>,
 }
 
-/// The model is fitted to within this, where the losses allow it.
+/// The model of one conductor is fitted to within this, that of several to ten times as much.
 const CLOSE: f64 = 1e-6;
 
 /// The ridge of the least-squares problem, relative to the columns.
@@ -85,6 +85,12 @@ impl Line {
             let mi = Mat::<f64>::from_fn(n, n, |i, j| (0..n).map(|m| k[(i, m)] * q[(m, j)]).sum::<f64>() / tau[j].sqrt());
             let mv = Mat::<f64>::from_fn(n, n, |i, j| (0..n).map(|m| back[(m, i)] * q[(m, j)]).sum::<f64>() * tau[j].sqrt());
             let (p, h) = (mi.transpose() * of(r) * &mi, mv.transpose() * of(g) * &mv);
+            for (m, what) in [(&p, "resistance"), (&h, "conductance")] {
+                let least = m.self_adjoint_eigenvalues(Side::Lower).map_or(f64::NAN, |v| v[0]);
+                if least.is_nan() || least < -1e-9 * m.norm_max() {
+                    bail!("the {what} matrix has a negative eigenvalue: the line would give power");
+                }
+            }
             let flat = |m: &Mat<f64>| (0..n * n).map(|e| 0.5 * (m[(e / n, e % n)] + m[(e % n, e / n)])).collect::<Vec<f64>>();
             let d: Vec<f64> = tau.iter().map(|t| t / unit).collect();
             let turned = |m: &Mat<f64>| (0..n * n).map(|e| m[(e % n, e / n)]).collect::<Vec<f64>>();
@@ -223,20 +229,20 @@ impl Line {
             return model;
         }
         let mut best: Option<(f64, f64, Fit, Fit)> = None;
-        for (turns, poles) in self.poles(&delay) {
+        for (turns, poles, apart) in self.poles() {
             let w = self.frequencies(&delay, &poles);
             let s: Vec<C> = w.iter().map(|w| C::new(0.0, *w)).collect();
             let weight: Vec<f64> = w.iter().map(|w| if *w == 0.0 { 1e3 } else { 1.0 }).collect();
             // (both matrices are symmetric; the entries of the upper triangle)
             let values: Vec<(Vec<C>, Vec<C>)> = s.iter().map(|s| self.ends(*s)).collect();
             let upper: Vec<usize> = (0..n * n).filter(|e| e % n >= e / n).collect();
-            let near = Fit::new(&poles, delays(&delay, &[0, 2, 4][..=turns]), &s, &upper.iter().map(|e| values.iter().map(|v| v.0[*e]).collect()).collect::<Vec<Vec<C>>>(), &weight);
-            let far = Fit::new(&poles, delays(&delay, &[1, 3, 5][..=turns]), &s, &upper.iter().map(|e| values.iter().map(|v| v.1[*e]).collect()).collect::<Vec<Vec<C>>>(), &weight);
+            let near = Fit::new(&poles, delays(&delay, &[0, 2, 4][..=turns], apart), &s, &upper.iter().map(|e| values.iter().map(|v| v.0[*e]).collect()).collect::<Vec<Vec<C>>>(), &weight);
+            let far = Fit::new(&poles, delays(&delay, &[1, 3, 5][..=turns], apart), &s, &upper.iter().map(|e| values.iter().map(|v| v.1[*e]).collect()).collect::<Vec<Vec<C>>>(), &weight);
             let (max, rms) = (near.max.max(far.max), near.rms.max(far.rms));
             if best.as_ref().is_none_or(|b| max < 0.5 * b.0) {
                 best = Some((max, rms, near, far));
             }
-            if max <= CLOSE {
+            if max <= if n == 1 { CLOSE } else { 10.0 * CLOSE } {
                 break;
             }
         }
@@ -261,7 +267,7 @@ impl Line {
     }
 
     /// Sets of poles to try, each with how often the waves turn back that it counts.
-    fn poles(&self, delay: &[f64]) -> Vec<(usize, Vec<Pole>)> {
+    fn poles(&self) -> Vec<(usize, Vec<Pole>, f64)> {
         let spread = |lo: f64, hi: f64, per_decade: f64| -> Vec<Pole> {
             let count = (per_decade * (hi / lo).log10()).ceil().max(1.0) as usize;
             (0..=count).map(|k| Pole { re: -lo * (hi / lo).powf(k as f64 / count as f64), im: 0.0 }).collect()
@@ -269,29 +275,21 @@ impl Line {
         if !self.has_delay() {
             // the time constants of a line that only diffuses go from r c down without end; those below 1e-9 of it
             // are left out
-            return vec![(0, spread(0.5, 1e9, 6.0))];
+            return vec![(0, spread(0.5, 1e9, 6.0), APART)];
         }
         let m = self.damping();
         if self.heavy() {
-            return [(0, 1.0, 4.0), (1, 1.0, 4.0), (1, 1.0, 7.0), (1, 8.0, 7.0)].map(|(turns, more, per)| (turns, spread(0.5 / m, more * m, per))).to_vec();
+            return [(0, 1.0, 4.0), (1, 1.0, 4.0), (1, 1.0, 7.0), (1, 8.0, 7.0)].map(|(turns, more, per)| (turns, spread(0.5 / m, more * m, per), APART)).to_vec();
         }
         let m = m.max(4.0);
-        // Modes of nearly one delay exchange what the losses couple in the time between their arrivals.
-        let mut gap = 1.0f64;
-        for (i, a) in delay.iter().enumerate() {
-            gap = delay[..i].iter().map(|b| (a - b).abs()).filter(|g| *g > SAME).fold(gap, f64::min);
+        if self.n == 1 {
+            return vec![(1, spread(0.02 * m, m, 6.0), APART), (2, spread(0.02 * m, m, 6.0), APART)];
         }
-        let mut sets = vec![(1, spread(0.02 * m, m, 6.0))];
-        // (the sums of five delays of many modes are too many)
-        if self.n <= 2 {
-            sets.push((2, spread(0.02 * m, m, 6.0)));
-        }
-        for more in [4.0, 16.0, 64.0] {
-            if more < 8.0 / gap {
-                sets.push((1, spread(0.02 * m, more * m, 6.0)));
-            }
-        }
-        sets
+        // Modes of nearly one delay exchange what the losses couple in the time between their arrivals: each has a
+        // tail of its own, with faster poles. (The sums of five delays of three modes are too many.)
+        let fast = |more: f64| (1, spread(0.02 * m, more * m, 4.0), 0.1 * APART);
+        let twice = (self.n == 2).then(|| (2, spread(0.02 * m, m, 6.0), 0.1 * APART));
+        [fast(4.0)].into_iter().chain(twice).chain([fast(16.0), fast(64.0)]).collect()
     }
 
     /// The frequencies of the fit: zero, three decades below the lowest pole to two above the highest, and those
@@ -328,7 +326,7 @@ const APART: f64 = 0.02;
 /// One that has been turned back by the losses on its way arrives as a step at most, and the more often it turned
 /// the smaller. Of several with nearly the same delay the first stands for all, and so does the tail behind the
 /// first of several impulses.
-fn delays(delay: &[f64], crossings: &[usize]) -> Vec<(f64, bool)> {
+fn delays(delay: &[f64], crossings: &[usize], apart: f64) -> Vec<(f64, bool)> {
     let mut all: Vec<(f64, bool)> = vec![];
     for count in crossings {
         let mut sums = vec![0.0];
@@ -337,7 +335,7 @@ fn delays(delay: &[f64], crossings: &[usize]) -> Vec<(f64, bool)> {
         }
         sums.sort_by(f64::total_cmp);
         sums.dedup_by(|a, b| *a - *b <= SAME);
-        let apart = if *count > 2 { 5.0 * APART } else { APART };
+        let apart = if *count > 2 { 5.0 * apart } else { apart };
         let mut last = f64::NEG_INFINITY;
         for sum in sums {
             let tail = sum - last >= apart;
@@ -603,6 +601,37 @@ mod tests {
     }
 
     #[test]
+    fn a_coupled_pair_in_the_other_analyses() {
+        let pair = "V1 s 0 dc 1 ac 1 sin(0 1 100meg)\nR1 s a1 30\nR2 a2 0 30\nP1 a1 a2 0 b1 b2 0 m\nR3 b1 0 200\nR4 b2 0 200\n.model m cpl r=20 2 20 l=300n 60n 300n g=1m -0.2m 1m c=120p -15p 120p length=1\n";
+        let mut e = Engine::new(crate::parse::parse(&format!("a pair\n{pair}")).unwrap()).unwrap();
+        assert!(format!("{:#}", e.pz(1, 0, "v1").unwrap_err()).contains("lumped elements"));
+        assert!(format!("{:#}", e.pss(&crate::periodic::PssOptions { period: Some(1e-8), ..Default::default() }).unwrap_err()).contains("does not support p1"));
+        assert!(format!("{:#}", e.transient_noise(&serde_json::from_value(serde_json::json!({ "tstep": 1e-10, "tstop": 1e-8, "tstart": 0.0, "uic": false, "seed": 1 })).unwrap()).unwrap_err()).contains("transmission lines"));
+        let op = e.op().unwrap();
+        assert!(e.small_signal(&op.x).is_none());
+        // harmonic balance: the even mode has the sum of the terms of a row, the odd mode their difference
+        let t = e.hb(&crate::harmonic::HbOptions { frequencies: vec![100e6], harmonics: vec![2], guard: 0, tstab: 0.0 }).unwrap();
+        let mode = |k: f64| ends([20.0 + k * 2.0, 300e-9 + k * 60e-9, 1e-3 - k * 0.2e-3, 120e-12 - k * 15e-12], 1.0, 30.0, 200.0, C::new(0.0, 2e8 * PI)).0;
+        for (node, sign) in [("v(b1)", 1.0), ("v(b2)", -1.0)] {
+            let i = t.names.iter().position(|n| n == node).unwrap();
+            let got = C::new(t.data[i][1], t.imag.as_ref().unwrap()[i][1]);
+            let want = 0.5 * (mode(1.0) + sign * mode(-1.0)) * C::new(0.0, -0.5);
+            assert!((got - want).norm() < 1e-9, "{node}: {got} {want}");
+        }
+        // the sensitivities to the other elements, against differences: the pair has none of its own
+        let t = run(&format!("{pair}.sens v(b2) ac lin 1 100meg 100meg\n"));
+        assert!(!t[0].names.iter().any(|n| n.contains("p1")), "{:?}", t[0].names);
+        let i = t[0].names.iter().position(|n| n.contains("r4")).unwrap();
+        let at = |r4: f64| {
+            let t = run(&format!("{}.ac lin 1 100meg 100meg\n", pair.replace("R4 b2 0 200", &format!("R4 b2 0 {r4}"))));
+            let i = t[0].names.iter().position(|n| n == "v(b2)").unwrap();
+            C::new(t[0].data[i][0], t[0].imag.as_ref().unwrap()[i][0])
+        };
+        let (got, want) = (C::new(t[0].data[i][0], t[0].imag.as_ref().unwrap()[i][0]), (at(200.01) - at(199.99)) / 0.02);
+        assert!((got - want).norm() < 1e-6 * want.norm(), "{got} {want}");
+    }
+
+    #[test]
     fn what_no_line_is_made_of_is_refused() {
         let read = |lines: &str| crate::parse::parse(&format!("a line\nV1 a 0 1\nR1 b 0 50\n{lines}\n.op\n.end\n"));
         for (lines, why) in [
@@ -623,5 +652,210 @@ mod tests {
         let c = read(".subckt x p q\nY1 p 0 q 0 m len=3\n.ends\nX1 a b x m=2\n.model m txl r=1 l=4n g=1m c=8p length=2").unwrap();
         let Some(crate::circuit::Kind::Line { r, l, g, c, len, .. }) = c.devices.iter().map(|d| &d.kind).find(|k| matches!(k, crate::circuit::Kind::Line { .. })) else { panic!() };
         assert_eq!((r[0], l[0], g[0], c[0], *len), (0.5, 2e-9, 2e-3, 16e-12, 3.0));
+    }
+
+    /// A symmetric pair: l, c and r with their coupling, 0.3 m. In its even mode the conductors do the same, in its
+    /// odd mode the opposite; each mode is a line of its own.
+    const PAIR: &str = "p1 a1 a2 0 b1 b2 0 pair length=0.3\n.model pair cpl r=8 1 8 l=300n 60n 300n g=1m -0.2m 1m c=120p -15p 120p length=1\n";
+    const EVEN: [f64; 4] = [9.0, 360e-9, 0.8e-3, 105e-12];
+    const ODD: [f64; 4] = [7.0, 240e-9, 1.2e-3, 135e-12];
+
+    #[test]
+    fn a_symmetric_pair_is_its_even_and_its_odd_mode() {
+        // one conductor driven through 40 ohm, all other ends at 40 ohm and 70 ohm
+        let net = format!("V1 s 0 dc 1 ac 1 pulse(0 1 0 0.1n 1 1 2)\nR1 s a1 40\nR2 a2 0 40\n{PAIR}R3 b1 0 70\nR4 b2 0 70\n");
+        let t = run(&format!("{net}.op\n.ac dec 20 1k 100g\n.noise v(b2) v1 dec 5 1k 10g\n.tran 20p 40n\n"));
+        let modes = |s: C| {
+            let (even, odd) = (ends(EVEN, 0.3, 40.0, 70.0, s), ends(ODD, 0.3, 40.0, 70.0, s));
+            [("v(b1)", 0.5 * (even.0 + odd.0)), ("v(b2)", 0.5 * (even.0 - odd.0)), ("v(a1)", 0.5 * (even.1 + odd.1)), ("v(a2)", 0.5 * (even.1 - odd.1))]
+        };
+        for (k, (node, want)) in modes(ZERO).into_iter().enumerate() {
+            assert!((t[0].signal(node).unwrap()[0] - want.re).abs() < 1e-9, "{node}");
+            let i = t[1].names.iter().position(|n| n == node).unwrap();
+            for (j, f) in t[1].sweep.iter().enumerate() {
+                let (got, want) = (C::new(t[1].data[i][j], t[1].imag.as_ref().unwrap()[i][j]), modes(C::new(0.0, 2.0 * PI * f))[k].1);
+                assert!((got - want).norm() < 1e-9, "{node} at {f:e}: {got} {want}");
+            }
+            // a ramp of 0.1 ns, delays of 1.8 and 1.7 ns, through 40 ns of reflections (0.09 V of crosstalk)
+            let times: Vec<f64> = (1..=300).map(|k| (k as f64 - 0.363) / 300.0 * 40e-9).collect();
+            let truth = inverse(|s| modes(s)[k].1 * (1.0 - (-s * 0.1e-9).exp()) / (s * s * 0.1e-9), &times, 80e-9, 4e12);
+            let (time, v) = (&t[3].sweep, t[3].signal(node).unwrap());
+            for (x, truth) in times.iter().zip(&truth) {
+                let k = time.partition_point(|t| t < x).min(v.len() - 1);
+                let got = v[k - 1] + (v[k] - v[k - 1]) * (x - time[k - 1]) / (time[k] - time[k - 1]);
+                assert!((got - truth).abs() < 5e-4, "{node} at {x:e}: {got} {truth}");
+            }
+        }
+        // the thermal noise at b2 is that of the real part of the impedance there: the mean of the two modes'
+        for (k, f) in t[2].sweep.iter().enumerate() {
+            let s = C::new(0.0, 2.0 * PI * f);
+            let z = |[r, l, g, c]: [f64; 4]| {
+                let (z, y) = ((r + s * l) * 0.3, (g + s * c) * 0.3);
+                let gamma = (z * y).sqrt();
+                let tanhc = gamma.tanh() / gamma;
+                1.0 / ((1.0 + 40.0 * y * tanhc) / (40.0 + z * tanhc) + 1.0 / 70.0)
+            };
+            let nyquist = 4.0 * 1.380649e-23 * 300.15 * 0.5 * (z(EVEN) + z(ODD)).re;
+            assert!((t[2].signal("onoise").unwrap()[k] / nyquist - 1.0).abs() < 1e-9, "{f:e}");
+        }
+    }
+
+    #[test]
+    fn a_pair_without_losses_is_two_ideal_lines() {
+        // the modes of 300n / 60n and 120p / -15p over 0.5 m as T lines: even 58.55 ohm and 3.074 ns, odd 42.16 ohm and
+        // 2.846 ns; the voltages of the pair are half the sum and half the difference
+        let line = |name: &str, l: f64, c: f64| format!("R{name}s s a{name} 20\nT{name} a{name} 0 b{name} 0 z0={:e} td={:e}\nR{name}l b{name} 0 300\n", (l / c).sqrt(), 0.5 * (l * c).sqrt());
+        let source = "V1 s 0 pulse(0 1 0 0.2n 0.2n 3n 60n)\n";
+        let ideal = run(&format!("{source}{}{}.options reltol=1e-5\n.tran 10p 100n 0 10p\n", line("e", 360e-9, 105e-12), line("o", 240e-9, 135e-12)));
+        let pair = run(&format!("{source}R1 s a1 20\nR2 a2 0 20\nP1 a1 a2 0 b1 b2 0 m\nR3 b1 0 300\nR4 b2 0 300\n.model m cpl r=0 0 0 l=300n 60n 300n g=0 0 0 c=120p -15p 120p length=0.5\n.options reltol=1e-5\n.tran 10p 100n 0 10p\n"));
+        let at = |t: &Table, node: &str, x: f64| {
+            let (time, v) = (&t.sweep, t.signal(node).unwrap());
+            let k = time.partition_point(|t| *t < x);
+            v[k - 1] + (v[k] - v[k - 1]) * (x - time[k - 1]) / (time[k] - time[k - 1])
+        };
+        let mut largest = 0.0f64;
+        for k in 1..2000 {
+            let x = (k as f64 + 0.31) * 0.05e-9 - 0.01e-9;
+            let (even, odd) = (at(&ideal[0], "v(be)", x), at(&ideal[0], "v(bo)", x));
+            let got = [at(&pair[0], "v(b1)", x), at(&pair[0], "v(b2)", x)];
+            // (to the relative tolerance of both runs: a corner that bends less has no time point of its own)
+            assert!((got[0] - 0.5 * (even + odd)).abs() < 1e-5 && (got[1] - 0.5 * (even - odd)).abs() < 1e-5, "{x:e}: {got:?} {even} {odd}");
+            largest = largest.max(got[1].abs());
+        }
+        assert!(largest > 0.1, "{largest}");
+    }
+
+    #[test]
+    fn the_time_points_of_a_reflecting_bus_stay_few() {
+        // four open conductors without losses: each reflection splits every corner between modes of different delays,
+        // and a time point for each of them would make hundreds of thousands
+        let (mut net, mut ends) = (String::new(), [String::new(), String::new()]);
+        for k in 0..4 {
+            net += &format!("V{k} s{k} 0 pulse(0 {} 0.1n 0.1n 0.1n 2n 5n)\nR{k} s{k} a{k} 10\nC{k} b{k} 0 0.2p\n", 1 - k % 2);
+            ends[0] += &format!("a{k} ");
+            ends[1] += &format!("b{k} ");
+        }
+        net += &format!("P1 {}0 {}0 m\n.model m cpl r=0 0 0 0 0 0 0 0 0 0 l=300n 50n 10n 2n 300n 50n 10n 300n 50n 300n\n+ g=0 0 0 0 0 0 0 0 0 0 c=120p -12p -2.4p -0.48p 120p -12p -2.4p 120p -12p 120p length=0.2\n", ends[0], ends[1]);
+        let t = run(&format!("{net}.tran 20p 50n\n"));
+        // (2500 steps of 20 ps, and a few more behind each corner)
+        assert!(t[0].sweep.len() < 15_000, "{}", t[0].sweep.len());
+    }
+
+    /// `exp(m)` by its series and squaring.
+    fn exponential(m: &Mat<C>) -> Mat<C> {
+        let n = m.nrows();
+        let halvings = (m.norm_l2() / 0.1).log2().ceil().max(0.0) as i32;
+        let m = m * faer::Scale(C::new(0.5f64.powi(halvings), 0.0));
+        let one = Mat::<C>::from_fn(n, n, |i, j| if i == j { C::new(1.0, 0.0) } else { ZERO });
+        let mut e = one.clone();
+        for k in (1..16).rev() {
+            e = &one + &m * &e * faer::Scale(C::new(1.0 / k as f64, 0.0));
+        }
+        for _ in 0..halvings {
+            e = &e * &e;
+        }
+        e
+    }
+
+    #[test]
+    fn three_unequal_lines_solve_the_matrix_equations() {
+        // three conductors that nothing is symmetric in, against the exponential of [0 z; y 0]
+        let r = [[4.0, 0.5, 0.2], [0.5, 9.0, 0.5], [0.2, 0.5, 20.0]];
+        let l = [[320e-9, 70e-9, 25e-9], [70e-9, 280e-9, 60e-9], [25e-9, 60e-9, 410e-9]];
+        let g = [[1e-3, -1e-4, 0.0], [-1e-4, 5e-4, 0.0], [0.0, 0.0, 2e-3]];
+        let c = [[110e-12, -14e-12, -2e-12], [-14e-12, 140e-12, -11e-12], [-2e-12, -11e-12, 90e-12]];
+        let list = |m: &[[f64; 3]; 3]| (0..3).flat_map(|i| (i..3).map(move |j| m[i][j])).map(|x| format!("{x:e} ")).collect::<String>();
+        let (rs, rl) = ([25.0, 50.0, 100.0], [80.0, 1e4, 60.0]);
+        let mut net = "V1 s1 0 ac 1 dc 1 pulse(0 1 0 0.2n 1 1 2)\nV2 s2 0 0\nV3 s3 0 0\n".to_string();
+        for k in 0..3 {
+            net += &format!("Ra{0} s{0} a{0} {1}\nRb{0} b{0} 0 {2}\n", k + 1, rs[k], rl[k]);
+        }
+        net += &format!("P1 a1 a2 a3 0 b1 b2 b3 0 m\n.model m cpl r={} l={} g={} c={} length=0.4\n", list(&r), list(&l), list(&g), list(&c));
+        let far = |s: C| -> [C; 3] {
+            let m = Mat::<C>::from_fn(6, 6, |i, j| 0.4 * if i < 3 && j >= 3 { r[i][j - 3] + s * l[i][j - 3] } else if i >= 3 && j < 3 { g[i - 3][j] + s * c[i - 3][j] } else { ZERO });
+            let e = exponential(&m);
+            // v1 = E11 v2 + E12 i2, i1 = E21 v2 + E22 i2, i2 = v2 / rl, v1 + rs i1 = (1, 0, 0)
+            let a = Mat::<C>::from_fn(3, 3, |i, j| e[(i, j)] + e[(i, j + 3)] / rl[j] + rs[i] * (e[(i + 3, j)] + e[(i + 3, j + 3)] / rl[j]));
+            let v = a.partial_piv_lu().solve(Mat::<C>::from_fn(3, 1, |i, _| C::new(if i == 0 { 1.0 } else { 0.0 }, 0.0)));
+            [v[(0, 0)], v[(1, 0)], v[(2, 0)]]
+        };
+        let t = run(&format!("{net}.op\n.ac dec 10 1k 20g\n.tran 40p 40n\n"));
+        let times: Vec<f64> = (1..=200).map(|k| (k as f64 - 0.363) / 200.0 * 40e-9).collect();
+        for (k, node) in ["v(b1)", "v(b2)", "v(b3)"].into_iter().enumerate() {
+            assert!((t[0].signal(node).unwrap()[0] - far(ZERO)[k].re).abs() < 1e-9);
+            let i = t[1].names.iter().position(|n| n == node).unwrap();
+            for (j, f) in t[1].sweep.iter().enumerate() {
+                let (got, want) = (C::new(t[1].data[i][j], t[1].imag.as_ref().unwrap()[i][j]), far(C::new(0.0, 2.0 * PI * f))[k]);
+                assert!((got - want).norm() < 1e-8, "{node} at {f:e}: {got} {want}");
+            }
+            let truth = inverse(|s| far(s)[k] * (1.0 - (-s * 0.2e-9).exp()) / (s * s * 0.2e-9), &times, 80e-9, 1e12);
+            let (time, v) = (&t[2].sweep, t[2].signal(node).unwrap());
+            for (x, truth) in times.iter().zip(&truth) {
+                let k = time.partition_point(|t| t < x).min(v.len() - 1);
+                let got = v[k - 1] + (v[k] - v[k - 1]) * (x - time[k - 1]) / (time[k] - time[k - 1]);
+                assert!((got - truth).abs() < 1e-3, "{node} at {x:e}: {got} {truth}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_model_of_any_line_is_close_passive_and_exact_at_zero() {
+        let mut state = 7u64;
+        let mut random = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as f64 / 2f64.powi(31)
+        };
+        for round in 0..24 {
+            let n = 1 + round % 3;
+            // neighbours couple by up to 30 %; the losses go from none to 1000 times the characteristic impedance
+            let size = 10f64.powf(-3.0 + 8.0 * random());
+            let leak = if random() < 0.5 { 0.0 } else { 1e-3 * 10f64.powf(-2.0 + 4.0 * random()) };
+            let mut matrix = |own: f64, vary: f64, near: f64| {
+                let mut m = vec![0.0; n * n];
+                (0..n).for_each(|i| m[i * n + i] = own * (1.0 + vary * random()));
+                for i in 1..n {
+                    let x = near * random() * own;
+                    (m[(i - 1) * n + i], m[i * n + i - 1]) = (x, x);
+                }
+                m
+            };
+            let line = Line::new(n, &matrix(size, 2.0, 0.0), &matrix(300e-9, 0.5, 0.3), &matrix(leak, 2.0, 0.0), &matrix(120e-12, 0.5, -0.3)).unwrap();
+            let m = line.model();
+            let mut worst = 0.0f64;
+            for k in 0..2000 {
+                let w = 1e-3 * 1e6f64.powf((k as f64 + 0.41) / 2000.0) / line.unit;
+                let (model, exact) = (m.at(C::new(0.0, w)), line.at(w));
+                worst = worst.max(model.iter().zip(&exact).map(|(a, b)| (a - b).norm()).fold(0.0, f64::max));
+                assert!(norm(&model, 2 * n) <= 1.0 + 1e-12, "{round}: {:e}", norm(&model, 2 * n) - 1.0);
+            }
+            let dc = m.dc().iter().zip(line.at(0.0)).map(|(a, b)| (a - b.re).abs()).fold(0.0, f64::max);
+            assert!(dc < 1e-9 && worst < if n == 1 { 2e-6 } else { 1e-4 } && worst < 2.0 * m.max_error + 1e-9, "{round}: {worst:e} {:e} {dc:e}", m.max_error);
+        }
+    }
+
+    #[test]
+    fn what_no_coupled_lines_are_made_of_is_refused() {
+        let read = |card: &str, nodes: &str| crate::parse::parse(&format!("a pair\nV1 a 0 1\nR1 d 0 50\nP1 {nodes} m\n.model m cpl {card}\n.op\n.end\n"));
+        let good = "r=0 0 0 l=300n 60n 300n g=0 0 0 c=120p -15p 120p length=0.5";
+        for (card, nodes, why) in [
+            (good, "a b 0 c d", "reference"),
+            (good, "a 0 c 0", "has 3 values"),
+            ("r=0 0 0 l=300n 60n 300n g=0 0 0 c=120p -15p 120p", "a b 0 c d 0", "no length"),
+            ("r=0 0 0 l=300n 60n 300n c=120p -15p 120p length=1", "a b 0 c d 0", "no g"),
+            ("r=0 0 0 l=300n 400n 300n g=0 0 0 c=120p -15p 120p length=1", "a b 0 c d 0", "inductance matrix is not positive definite"),
+            ("r=0 0 0 l=300n 60n 300n g=0 0 0 c=120p -150p 120p length=1", "a b 0 c d 0", "capacitance matrix is not positive definite"),
+            ("r=1 2 1 l=300n 60n 300n g=0 0 0 c=120p -15p 120p length=1", "a b 0 c d 0", "resistance matrix has a negative eigenvalue"),
+            ("r=0 0 0 l= g=0 0 0 c=120p -15p 120p length=1", "a b 0 c d 0", "no value"),
+        ] {
+            let e = format!("{:#}", read(card, nodes).unwrap_err());
+            assert!(e.contains(why), "{card} {nodes}: {e}");
+        }
+        assert!(read(good, "a b 0 c d 0").unwrap().warnings.is_empty());
+        let c = read(&good.replace("-15p", "15p"), "a b 0 c d 0").unwrap();
+        assert!(c.warnings.len() == 1 && c.warnings[0].contains("Maxwell"), "{:?}", c.warnings);
+        // expressions, in the card of an outer block too; the length on the line; two pairs side by side
+        let c = crate::parse::parse("a pair\n.param k=4 l0=300n\n.subckt two a b c d k=1\nP1 a b 0 c d 0 m length={k}\n.ends\nX1 a b c d two k=2 m=2\n.model m cpl r=1 0 1 l={l0} {l0 / 5} {l0} g=0 0 0\n+ c=120p {-k * 1p} 120p length=1\nV1 a 0 1\nR1 c 0 1\nR2 d 0 1\nR3 b 0 1\n.op\n").unwrap();
+        let Some(crate::circuit::Kind::Line { r, l, c, len, .. }) = c.devices.iter().map(|d| &d.kind).find(|k| matches!(k, crate::circuit::Kind::Line { .. })) else { panic!() };
+        assert!(r[0] == 0.5 && (l[1] / 30e-9 - 1.0).abs() < 1e-12 && (c[2] / -8e-12 - 1.0).abs() < 1e-12 && *len == 2.0, "{r:?} {l:?} {c:?} {len}");
     }
 }
