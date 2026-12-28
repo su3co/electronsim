@@ -160,7 +160,7 @@ pub fn spectra_with_fields(section:&CrossSection,t:f64,volts:&[[f64;4]],frequenc
     };
     let mut result=on_own_threads(|| volts.par_iter().enumerate().map(at_bias).collect::<Result<Vec<_>>>())?;
     let (grid,ohmic_contacts)=result[0].0.clone();
-    Ok(Output {axes:result[0].2.take(),temperature:t,grid,ohmic_contacts,points:result.into_iter().map(|(_,p,_)|p).collect(),transient:None,run_profile:None})
+    Ok(Output {axes:result[0].2.take(),temperature:t,grid,ohmic_contacts,points:result.into_iter().map(|(_,p,_)|p).collect(),transient:None,run_profile:None,solver_fallback:None})
 }
 
 #[derive(Clone,Copy,Deserialize,Hash,PartialEq,Eq)]

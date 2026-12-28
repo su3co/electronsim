@@ -56,6 +56,8 @@ pub mod thermal;
 const NONE: usize = usize::MAX;
 // The cost benchmark brackets the volume crossover between 11k and 99k nodes.
 pub(crate) const KRYLOV_VOLUME_POINTS:usize = 20_000;
+/// Iterative solves that may stall on the way to one bias point.
+const STALLS:usize = 4;
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Serialize,Deserialize)]
 #[serde(rename_all="lowercase")]
@@ -65,6 +67,8 @@ pub enum LinearSolver {#[default] Auto, Lu, Gmres}
 pub struct LinearProfile {
     pub assembly_seconds:f64, pub first_assembly_seconds:f64, pub symbolic_seconds:f64, pub factor_seconds:f64, pub solve_seconds:f64,
     pub linear_solves:usize, pub krylov_iterations:usize, pub newton_iterations:usize,
+    /// Iterative solves that ended without a solution.
+    pub stalled_solves:usize,
     pub device_submissions:usize, pub device_host_waits:usize,
 }
 
@@ -77,6 +81,7 @@ impl LinearProfile {
         self.solve_seconds += other.solve_seconds;
         self.linear_solves += other.linear_solves;
         self.krylov_iterations += other.krylov_iterations;
+        self.stalled_solves += other.stalled_solves;
     }
 }
 
@@ -189,6 +194,16 @@ impl Stamps {
             self.cursor += 1;
         }
     }
+    /// The memory of a sparse LU factorization (bytes) from the count of its
+    /// updates: the factors of a volume grow as its power 2/3. Wires and
+    /// extruded sections of up to 260,000 unknowns take 60 to 110% of this.
+    fn direct_bytes(&self) -> Result<f64> { Ok(160.*self.pattern.predicted_updates()?.powf(2./3.)) }
+
+    /// The same equations for sparse LU on the CPU, from the next assembly on.
+    fn solve_directly(&mut self) {
+        *self=Stamps { profile:self.profile, ..Stamps::new(self.pattern.n,true) };
+    }
+
     fn record_assembly(&mut self,start:std::time::Instant,matrix:bool) {
         let elapsed=start.elapsed().as_secs_f64();
         self.profile.assembly_seconds+=elapsed;
@@ -249,7 +264,9 @@ impl Stamps {
 
     fn backsolve(&mut self,rhs:&mut [f64]) -> Result<()> {
         let start=std::time::Instant::now();
-        if let Some(solver)=&self.gmres {self.profile.krylov_iterations+=solver.solve(rhs)?;}
+        if let Some(solver)=&self.gmres {
+            self.profile.krylov_iterations+=solver.solve(rhs).inspect_err(|_|self.profile.stalled_solves+=1)?;
+        }
         else if let Some(lu)=&self.lu {lu.solve(rhs,false);}
         else {
             #[cfg(feature="gpu")]
@@ -379,6 +396,9 @@ pub struct Simulation {
     interpolated:bool,
     selected_device:String,
     pub(crate) device_reason:Option<String>,
+    pub(crate) solver_reason:Option<String>,
+    // Stalled solves in the profile at which a bias point is given up.
+    stall_limit:usize,
     pub(crate) step_profiles:Vec<StepProfile>,
     pub device: Device,
     pub geometry: Geometry,
@@ -546,7 +566,7 @@ impl Simulation {
         }
         let mut sim = Simulation {
             seed_light:!log_pairs.is_empty(),log_pairs,log_light,
-            selected_device:controls.device.clone(),device_reason,interpolated:false,trace_steps:std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some(),
+            selected_device:controls.device.clone(),device_reason,solver_reason:None,stall_limit:STALLS,interpolated:false,trace_steps:std::env::var_os("ELECTRONSIM_DEVICE_STEP_LOG").is_some(),
             step_profiles:vec![],neutral_seconds:0.,mobility_table_seconds:0.,
             state: State { psi: vec![0.0; nn], phi: [vec![0.0; nn], vec![0.0; nn]] },
             bias: vec![0.0; device.contacts.len()],
@@ -588,7 +608,7 @@ impl Simulation {
             sim.attach_volume(&name,automatic,VolumeDevice::automatic_budget)?;
         }
         let iterative=sim.controls.linear_solver==LinearSolver::Gmres ||
-            sim.controls.linear_solver==LinearSolver::Auto && volume && nn>=KRYLOV_VOLUME_POINTS;
+            sim.controls.linear_solver==LinearSolver::Auto && volume && nn>=krylov::volume_points();
         #[cfg(feature="gpu")]
         if !iterative && sim.coupled.adapter.is_some() && n>np && (128..=20000).contains(&n) {
             let (nx,ny)=(sim.device.nx(),sim.device.ny());
@@ -1424,7 +1444,7 @@ impl Simulation {
             let before = size(&r);
             r.iter_mut().for_each(|x| *x = -*x);
             if let Err(error)=self.coupled.solve(&mut r) {
-                if self.controls.device!="cpu" {return Err(error);}
+                if self.controls.device!="cpu" || self.gives_up(&self.coupled,&error)? {return Err(error);}
                 break;
             }
             self.factorisations += 1;
@@ -1473,7 +1493,10 @@ impl Simulation {
             let before=norm(&step);
             self.coupled.profile.newton_iterations+=1;
             step.iter_mut().for_each(|v|*v= -*v);
-            if self.coupled.solve(&mut step).is_err() {return Ok(false);}
+            if let Err(error)=self.coupled.solve(&mut step) {
+                if self.gives_up(&self.coupled,&error)? {return Err(error);}
+                return Ok(false);
+            }
             self.factorisations+=1;
             let far=step.iter().map(|v|v.abs()).fold(0.,f64::max);
             let base=self.state.clone();
@@ -1742,6 +1765,7 @@ impl Simulation {
             p.solve_seconds+=m.profile.solve_seconds;
             p.linear_solves+=m.profile.linear_solves;
             p.krylov_iterations+=m.profile.krylov_iterations;
+            p.stalled_solves+=m.profile.stalled_solves;
             p.newton_iterations+=m.profile.newton_iterations;
             p.device_submissions+=m.profile.device_submissions;
             p.device_host_waits+=m.profile.device_host_waits;
@@ -1875,8 +1899,49 @@ impl Simulation {
             self.continue_on_cpu(format!("{}: {error:#}",self.selected_device));
             return true;
         }
-        let _=error;
-        false
+        if !self.takes_direct(&self.coupled,error).unwrap_or(false) {return false;}
+        self.continue_directly(format!("{error:#}"));
+        true
+    }
+
+    // Return to the last accepted bias with sparse LU in place of GMRES.
+    fn continue_directly(&mut self,reason:String) {
+        self.solver_reason=Some(reason);
+        self.controls.linear_solver=LinearSolver::Lu;
+        self.capacitance_stamps=None;
+        for m in [&mut self.poisson,&mut self.coupled].into_iter().chain(self.continuity.iter_mut()) {m.solve_directly();}
+    }
+
+    // Sparse LU takes over from GMRES on the CPU where the choice was left
+    // to the simulator, up to a memory that does not depend on the machine.
+    fn takes_direct(&self,matrix:&Stamps,error:&anyhow::Error) -> Result<bool> {
+        let stalled=error.chain().any(|e|e.is::<krylov::Stalled>());
+        Ok(stalled && self.controls.linear_solver==LinearSolver::Auto && self.direct_bytes(matrix)?<=krylov::direct_limit())
+    }
+
+    // The potential alone couples as many neighbors as every carrier does.
+    fn direct_bytes(&self,matrix:&Stamps) -> Result<f64> {
+        if !matrix.recording() {return matrix.direct_bytes();}
+        let fields=1.+self.solved.iter().filter(|&&s|s).count() as f64;
+        Ok(fields*fields*self.poisson.direct_bytes()?)
+    }
+
+    // A Newton step without a solution is left to Gummel's iteration,
+    // unless sparse LU can take it or it has happened too often.
+    fn gives_up(&self,matrix:&Stamps,error:&anyhow::Error) -> Result<bool> {
+        Ok(self.takes_direct(matrix,error)? || self.stalled_out())
+    }
+
+    fn stalled_out(&self) -> bool { self.linear_profile().stalled_solves>=self.stall_limit }
+
+    fn explain_stall(&self,error:anyhow::Error) -> anyhow::Error {
+        if !error.chain().any(|e|e.is::<krylov::Stalled>()) {return error;}
+        error.context(if self.controls.linear_solver==LinearSolver::Gmres {
+            "this device needs controls.linear_solver \"lu\" or \"auto\"".to_string()
+        } else {
+            format!("this device needs a coarser grid or controls.linear_solver \"lu\", which takes about {:.0} GB (it is not chosen above {:.0} GB)",
+                self.direct_bytes(&self.coupled).unwrap_or(f64::NAN)/1e9,krylov::direct_limit()/1e9)
+        })
     }
 
     fn check_selected_device(&self) -> Result<()> {
@@ -1908,6 +1973,7 @@ impl Simulation {
         let pieces = ((span / self.controls.max_step).ceil() as usize).max(1);
         let mut effort = Effort::default();
         let before = self.factorisations;
+        self.stall_limit = self.linear_profile().stalled_solves+STALLS;
         let mut at = 0.0;
         let mut piece = 1.0 / pieces as f64;
         while at < 1.0 {
@@ -1937,7 +2003,7 @@ impl Simulation {
                 Err(e)=>{
                     (self.state,self.bias)=saved;
                     if self.fallback(&e) {self.refresh_mobility();continue;}
-                    return Err(e);
+                    return Err(self.explain_stall(e));
                 }
             };
             if let Some((start,old))=timing {
@@ -1949,6 +2015,7 @@ impl Simulation {
                 linear.solve_seconds-=old.solve_seconds;
                 linear.linear_solves-=old.linear_solves;
                 linear.krylov_iterations-=old.krylov_iterations;
+                linear.stalled_solves-=old.stalled_solves;
                 linear.newton_iterations-=old.newton_iterations;
                 linear.device_submissions-=old.device_submissions;
                 linear.device_host_waits-=old.device_host_waits;
@@ -1971,6 +2038,7 @@ impl Simulation {
                     (self.state, self.bias) = saved;
                     if let Some(old) = old_shift { self.shift = old; }
                     if self.fallback(&e) { self.refresh_mobility(); continue; }
+                    if self.stalled_out() { self.refresh_mobility(); return Err(self.explain_stall(e)); }
                     piece *= 0.5;
                     if piece * span < 1e-6 {
                         self.refresh_mobility();
@@ -2184,7 +2252,7 @@ impl Simulation {
         anyhow::ensure!(self.heat.is_none(),"capacitance requires an isothermal operating point");
         match self.contact_capacitance() {
             Err(e) if self.fallback(&e)=>self.contact_capacitance(),
-            result=>result,
+            result=>result.map_err(|e|self.explain_stall(e)),
         }
     }
 

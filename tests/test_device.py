@@ -96,6 +96,13 @@ def test_the_capacitance_of_a_junction_is_that_of_its_depletion_layer():
     gate.charge("top")
 
 
+def test_a_change_of_the_linear_solver_is_reported(monkeypatch):
+    out = {"grid": [2, 2], "points": [], "solver_fallback": "GMRES stalled"}
+    monkeypatch.setattr(device._core, "device_run", lambda spec: json.dumps(out))
+    with pytest.warns(RuntimeWarning, match="GMRES stalled. Sparse LU took over"):
+        assert device.run({}).solver_fallback == "GMRES stalled"
+
+
 def test_mobility_models_and_opt_in_capacitance():
     layer = [{"material": "silicon", "thickness": 1e-4, "donors": 1e16}]
     r = device.stack(4.2, layer, [{}], physics={"mobility_model": "bulk"})

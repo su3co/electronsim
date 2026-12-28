@@ -101,6 +101,9 @@ pub struct Output {
     pub points: Vec<Point>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transient: Option<Vec<TimePoint>>,
+    /// Why sparse LU took over from the iterative solver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solver_fallback: Option<String>,
 }
 
 /// The simulation a specification describes, at equilibrium.
@@ -243,9 +246,10 @@ pub fn run(spec: &Spec) -> Result<Output> {
     }
     let axes=(matches!(spec.structure,Structure::QuantumDot(_)) || points.iter().any(|p|p.fields.is_some())).then(||[sim.device.x.clone(),sim.device.y.clone(),sim.device.z.clone()]);
     let ohmic_contacts=sim.device.ohmic_contacts();
+    let solver_fallback=sim.solver_reason.take();
     drop(sim);
     if let Some(p)=&mut profile {p.release_seconds=start.elapsed().as_secs_f64();}
-    Ok(Output { axes, run_profile:profile, temperature:spec.temperature, grid, ohmic_contacts, points, transient:trace })
+    Ok(Output { axes, run_profile:profile, temperature:spec.temperature, grid, ohmic_contacts, points, transient:trace, solver_fallback })
 }
 
 /// [`run`] from JSON to JSON. A current too small to be a number is 0 with

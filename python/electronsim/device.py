@@ -49,6 +49,9 @@ class Result:
         self.points = out["points"]
         self._profile = out.get("run_profile")
         self._transient = out.get("transient")
+        #: Why sparse LU finished a run that the iterative solver could not
+        #: (a `RuntimeWarning` says so), else None.
+        self.solver_fallback = out.get("solver_fallback")
         first = self.points[0]["terminals"] if self.points else []
         #: The names of the contacts.
         self.contacts = [t["contact"] for t in first]
@@ -516,7 +519,11 @@ def run(spec: dict | str) -> Result:
     where it was, 0 V at first), and optionally `physics` and `controls`.
     A name the simulator does not know is refused."""
     text = spec if isinstance(spec, str) else json.dumps(spec)
-    return Result(json.loads(_core.device_run(text)))
+    result = Result(json.loads(_core.device_run(text)))
+    if result.solver_fallback:
+        warnings.warn(f"{result.solver_fallback}. Sparse LU took over. controls={{'linear_solver': 'lu'}} starts with it",
+                      RuntimeWarning, stacklevel=3)
+    return result
 
 
 def _spec(temperature: float, structure: dict, bias, physics, controls) -> dict:

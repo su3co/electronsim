@@ -333,6 +333,8 @@ pub struct TimePoint {
 pub struct TransientProfile {
     pub device:String,
     #[serde(skip_serializing_if="Option::is_none")] pub device_reason:Option<String>,
+    /// Why sparse LU took over from GMRES.
+    #[serde(skip_serializing_if="Option::is_none")] pub solver_reason:Option<String>,
     pub seconds:f64, pub accepted_steps:usize, pub rejected_steps:usize, pub linear:LinearProfile,
 }
 
@@ -478,6 +480,11 @@ impl Simulation {
                     solver.profile.device="cpu".into();
                     ac.matrix.reset_to_cpu();
                     // No Newton update has been applied. Restamp exactly this iterate.
+                    continue;
+                }
+                if self.takes_direct(&ac.matrix,&error)? {
+                    solver.profile.solver_reason=Some(format!("{error:#}"));
+                    ac.matrix.solve_directly();
                     continue;
                 }
                 return Err(error);
@@ -632,6 +639,7 @@ impl Simulation {
         if self.controls.device!=result.1.device {
             self.continue_on_cpu(result.1.device_reason.clone().expect("automatic transient fallback"));
         }
+        if let Some(reason)=&result.1.solver_reason {self.continue_directly(reason.clone());}
         Ok(result)
     }
 
@@ -664,7 +672,7 @@ impl Simulation {
             if matrix.pattern.n==self.coupled.pattern.n {matrix.grid_coordinates=self.coupled.grid_coordinates.clone();}
         }
         let mut solver=TimeSolver {jacobian:SmallSignal {lift:vec![],rhs:vec![],matrix},
-            profile:TransientProfile {device:self.selected_device.clone(),device_reason:self.device_reason.clone(),seconds:0.,
+            profile:TransientProfile {device:self.selected_device.clone(),device_reason:self.device_reason.clone(),solver_reason:None,seconds:0.,
                 accepted_steps:0,rejected_steps:0,linear:LinearProfile::default()}};
         let probes=probes::Probes::new(&sim)?;
         let zeros = vec![0.0; self.bias.len()];
