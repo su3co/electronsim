@@ -15,7 +15,7 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | `.if`, `.elseif`, `.else`, `.endif` | yes |
 | Foundry model files for ngspice, read unmodified | partly: the IHP SG13G2 MOSFET library is read down to its devices; no compiled foundry model has been run yet |
 | `.ic`, `.nodeset`, `uic` | yes |
-| Behavioural sources (`B`), `value = {...}` on `E` and `G`, `POLY`, `TABLE`, `.func` | yes, with exact derivatives; `ddt(x)`; a resistance, capacitance or inductance given by a formula of voltages and currents; no `idt` |
+| Behavioural sources (`B`), `value = {...}` on `E` and `G`, `POLY`, `TABLE`, `.func` | yes, with exact derivatives; `ddt(x)`, `hertz` in the small-signal analyses; a resistance, capacitance or inductance given by a formula of voltages and currents; no `idt` |
 | Ideal transmission line (`T`) | yes |
 | S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted rational model in the operating point and transient analyses; the noise parameters of a two-port file in noise analyses, not in transient noise |
 | Lossy and coupled lines (`O`, `U`, `P`, W-element) | no |

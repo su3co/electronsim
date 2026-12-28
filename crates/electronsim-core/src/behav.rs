@@ -3,11 +3,11 @@
 //! `cur = '...'`), and of polynomial (`POLY`) and tabulated sources.
 //!
 //! An expression of node voltages `v(a)`, `v(a, b)`, branch currents
-//! `i(vname)`, `time` and `temper` is compiled once into a short program of
-//! operations. Evaluating the program gives the value and, by one backward
-//! sweep over the same operations (reverse mode), its exact derivative with
-//! respect to every variable: what the Newton iteration and the small-signal
-//! analyses stamp.
+//! `i(vname)`, `time`, `temper` and `hertz` is compiled once into a short
+//! program of operations. Evaluating the program gives the value and, by one
+//! backward sweep over the same operations (reverse mode), its exact
+//! derivative with respect to every variable: what the Newton iteration and
+//! the small-signal analyses stamp.
 //!
 //! `ddt(x)` is one more variable of the program: the current of an element
 //! that solves `i = dx/dt` with the circuit
@@ -116,6 +116,7 @@ enum Op {
     Var(u32),
     Time,
     Temp,
+    Hertz,
     Un(Un, u32),
     Bin(Bin, u32, u32),
     /// `c != 0 ? a : b`
@@ -165,10 +166,20 @@ impl Program {
         self.ops.iter().any(|o| matches!(o, Op::Time))
     }
 
+    /// Whether the value depends on the frequency of a small-signal analysis.
+    pub fn uses_hertz(&self) -> bool {
+        self.ops.iter().any(|o| matches!(o, Op::Hertz))
+    }
+
     /// The value at the variable values `x` (one per entry of `vars`);
     /// `grad[k]` receives the derivative with respect to `x[k]`. `work` is
     /// scratch space kept by the caller between evaluations.
     pub fn eval(&self, x: &[f64], time: f64, temp: f64, work: &mut Vec<f64>, grad: &mut [f64]) -> f64 {
+        self.eval_at(x, time, temp, 0.0, work, grad)
+    }
+
+    /// [`Program::eval`] at the frequency `hertz` of a small-signal analysis.
+    pub fn eval_at(&self, x: &[f64], time: f64, temp: f64, hertz: f64, work: &mut Vec<f64>, grad: &mut [f64]) -> f64 {
         let n = self.ops.len();
         work.clear();
         work.resize(2 * n, 0.0);
@@ -179,6 +190,7 @@ impl Program {
                 Op::Var(k) => x[*k as usize],
                 Op::Time => time,
                 Op::Temp => temp,
+                Op::Hertz => hertz,
                 Op::Un(u, a) => un_value(*u, val[*a as usize]),
                 Op::Bin(b, l, r) => bin_value(*b, val[*l as usize], val[*r as usize]),
                 Op::Select(c, a, b) => {
@@ -205,7 +217,7 @@ impl Program {
                 continue;
             }
             match &self.ops[i] {
-                Op::Const(_) | Op::Time | Op::Temp => {}
+                Op::Const(_) | Op::Time | Op::Temp | Op::Hertz => {}
                 Op::Var(k) => grad[*k as usize] += a,
                 Op::Un(u, j) => adj[*j as usize] += a * un_slope(*u, val[*j as usize], val[i]),
                 Op::Bin(b, l, r) => {
@@ -299,7 +311,7 @@ impl Program {
     pub(crate) fn only_of(&self, var: &BVar) -> bool {
         let at = |x: f64| self.value(&[x], 0.0, 27.0).abs();
         // (a division by zero gives a large number, not an infinite one)
-        matches!(self.vars.as_slice(), [v] if v == var) && !self.uses_time() && at(0.0).is_finite() && at(0.0) <= 1e3 * at(1e-9).max(at(-1e-9))
+        matches!(self.vars.as_slice(), [v] if v == var) && !self.uses_time() && !self.uses_hertz() && at(0.0).is_finite() && at(0.0) <= 1e3 * at(1e-9).max(at(-1e-9))
     }
 
     /// `k` times the variable.
@@ -341,7 +353,7 @@ impl Op {
     /// The operations whose values it uses.
     fn uses(&self) -> impl Iterator<Item = u32> {
         let (a, b, c) = match self {
-            Op::Const(_) | Op::Var(_) | Op::Time | Op::Temp => (None, None, None),
+            Op::Const(_) | Op::Var(_) | Op::Time | Op::Temp | Op::Hertz => (None, None, None),
             Op::Un(_, a) | Op::Table(a, _) | Op::Pwl(a, _) | Op::Integral(a, _) => (Some(*a), None, None),
             Op::Bin(_, a, b) => (Some(*a), Some(*b), None),
             Op::Select(a, b, c) | Op::Limit(a, b, c) => (Some(*a), Some(*b), Some(*c)),
@@ -353,7 +365,7 @@ impl Op {
     fn renumber(&mut self, place: &[u32]) {
         let to = |j: &mut u32| *j = place[*j as usize];
         match self {
-            Op::Const(_) | Op::Var(_) | Op::Time | Op::Temp => {}
+            Op::Const(_) | Op::Var(_) | Op::Time | Op::Temp | Op::Hertz => {}
             Op::Un(_, a) | Op::Table(a, _) | Op::Pwl(a, _) | Op::Integral(a, _) => to(a),
             Op::Bin(_, a, b) => [a, b].into_iter().for_each(to),
             Op::Select(a, b, c) | Op::Limit(a, b, c) => [a, b, c].into_iter().for_each(to),
@@ -938,10 +950,7 @@ impl Compiler<'_> {
                 Ok(match name.as_str() {
                     "time" => self.push(Op::Time),
                     "temper" | "temp" => self.push(Op::Temp),
-                    "hertz" => {
-                        self.scope.notes.add("hertz", || "hertz is read as 0 in a formula: the frequency of an AC analysis is not given to formulas, which have their value of the operating point at every frequency".into());
-                        self.push(Op::Const(0.0))
-                    }
+                    "hertz" => self.push(Op::Hertz),
                     "pi" => self.push(Op::Const(std::f64::consts::PI)),
                     "e" => self.push(Op::Const(std::f64::consts::E)),
                     "boltz" => self.push(Op::Const(1.380649e-23)),
@@ -1583,6 +1592,8 @@ L1 l 0 L='10m*(1+0.5*i(L1)*i(L1)*1e6)'
         let w = warnings("t\nV1 in 0 1\nR1 in a 1k\nC1 a 0 c='1n*(1+v(a))' ic=1\n.end\n");
         assert!(w.len() == 1 && w[0].contains("ic = is not used"), "{w:?}");
         let error = |net: &str| format!("{:#}", crate::parse::parse(net).unwrap_err());
+        let e = error("t\nV1 a 0 1\nL1 a 0 l='1m*(1+i(l1))'\nL2 b 0 1m\nK1 l1 l2 0.5\nR1 b 0 1\n.end\n");
+        assert!(e.contains("the inductance of l1 is a formula"), "{e}");
         // the current of an element inside a block that stands twice is that of both
         let e = error("t\nV1 in 0 1\nX1 in b m=2\n.subckt b x\nVs x y 0\nC1 y 0 c='1n*(1+i(vs))'\n.ends\n.end\n");
         assert!(e.contains("i(x1.vs)") && e.contains("2 times in parallel"), "{e}");

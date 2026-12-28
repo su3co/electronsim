@@ -72,6 +72,17 @@ pub struct NoiseResult {
     pub total_input: f64,
 }
 
+impl NoiseResult {
+    /// The totals from the densities, by the trapezoidal rule.
+    pub(crate) fn integrate(&mut self) {
+        for i in 1..self.freqs.len() {
+            let df = self.freqs[i] - self.freqs[i - 1];
+            self.total_output += 0.5 * (self.output[i] + self.output[i - 1]) * df;
+            self.total_input += 0.5 * (self.input[i] + self.input[i - 1]) * df;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TfResult {
     pub gain: f64,
@@ -225,6 +236,9 @@ impl Engine {
     /// when `noise` names the resistors that terminate the ports: their
     /// noise is not that of the network.
     fn sp_between(&mut self, ports: &[(Node, Node, f64)], freqs: &[f64], noise: Option<&[String]>) -> Result<SpResult> {
+        if self.one_by_one() {
+            return self.sp_one_by_one(freqs, |e, f| e.sp_between(ports, f, noise));
+        }
         let op = self.op()?;
         let mut solver = self.complex_solver();
         let np = ports.len();
@@ -1052,6 +1066,9 @@ impl Engine {
 
     /// Small-signal frequency response around the operating point.
     pub fn ac(&mut self, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<AcResult> {
+        if self.one_by_one() {
+            return self.ac_one_by_one(ac_points(kind, points, fstart, fstop)?);
+        }
         let op = self.op()?;
         let freqs = ac_points(kind, points, fstart, fstop)?;
         // On a batch device: every frequency as one system of a batch, when
@@ -1316,6 +1333,9 @@ impl Engine {
     /// input source, with the contribution of every device.
     #[allow(clippy::too_many_arguments)]
     pub fn noise(&mut self, out: usize, reference: usize, input: &str, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<NoiseResult> {
+        if self.one_by_one() {
+            return self.noise_one_by_one(out, reference, input, sweep_points(kind, points, fstart, fstop)?);
+        }
         let op = self.op()?;
         let freqs = sweep_points(kind, points, fstart, fstop)?;
         let sources = self.noise_sources(&op.x);
@@ -1362,11 +1382,7 @@ impl Engine {
             r.gain2.push(g2);
             r.input.push(if g2 > 0.0 { total / g2 } else { f64::INFINITY });
         }
-        for i in 1..freqs.len() {
-            let df = freqs[i] - freqs[i - 1];
-            r.total_output += 0.5 * (r.output[i] + r.output[i - 1]) * df;
-            r.total_input += 0.5 * (r.input[i] + r.input[i - 1]) * df;
-        }
+        r.integrate();
         Ok(r)
     }
 
@@ -1406,6 +1422,7 @@ impl Engine {
         if self.ckt.devices.iter().any(|d| matches!(d.kind, Kind::Tline { .. } | Kind::Nport { .. })) {
             bail!("a pole-zero analysis needs a circuit of lumped elements: a transmission line or an S-parameter block has no finite set of poles");
         }
+        self.refuse_hertz("a pole-zero analysis")?;
         let op = self.op()?;
         let di = self.ckt.find_device(input).ok_or_else(|| anyhow!("pz: no source named {input:?}"))?;
         let n = self.n;
@@ -2045,6 +2062,9 @@ impl Engine {
     /// cryogenic cards. A model parameter is that of the one device.
     pub fn sens(&mut self, output: &[(String, f64)], ac: Option<(SweepKind, usize, f64, f64)>) -> Result<SensResult> {
         let c: Vec<(usize, f64)> = output.iter().map(|(name, k)| self.unknown(name).map(|i| (i, *k)).ok_or_else(|| anyhow!("sens: {name} is not an unknown of the circuit; the output is a node voltage, or the current of a voltage source, an inductor or a controlled voltage source"))).collect::<Result<_>>()?;
+        if let Some((kind, points, fstart, fstop)) = ac.filter(|_| self.one_by_one()) {
+            return self.sens_one_by_one(output, sweep_points(kind, points, fstart, fstop)?);
+        }
         let op = self.op()?;
         let ld = Load::dc(self.ckt.options.gmin);
         self.load_at_bias(&op.x, &ld)?;
@@ -2090,6 +2110,10 @@ impl Engine {
         let ckt = self.circuit_as_it_stands();
         let ckt = &ckt;
         r.parameters = (0..ckt.devices.len()).into_par_iter().map(|di| -> Result<Vec<_>> {
+            // (formulas, blocks and cryogenic cards have none; the element that stands for them has a value)
+            if matches!(ckt.devices[di].kind, Kind::CryoEkv { .. } | Kind::Behav { .. } | Kind::Nport { .. }) {
+                return Ok(vec![]);
+            }
             let (alone, me) = element_alone(ckt, di);
             let count = parameters(&mut alone.devices[me].clone(), ac.is_some()).len();
             let mut found = vec![];

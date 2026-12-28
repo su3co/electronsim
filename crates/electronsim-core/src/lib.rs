@@ -11,6 +11,7 @@ pub mod characterize;
 pub mod dual;
 pub mod engine;
 pub mod expr;
+mod frequency;
 pub mod kept;
 pub mod measure;
 pub mod models;

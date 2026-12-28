@@ -144,8 +144,8 @@ The device simulator exports `bias_v` in increasing anode-to-cathode volts, `ida
 ### Formulas
 
 A formula may use node voltages `v(a)` and `v(a, b)`, the currents of
-voltage sources and inductors `i(vname)`, `time`, `temper`, the parameters
-of `.param` and the functions of `.func`:
+voltage sources and inductors `i(vname)`, `time`, `temper`, `hertz`, the
+parameters of `.param` and the functions of `.func`:
 
 ```text
 .func sq(x) = x*x
@@ -172,8 +172,18 @@ continues linearly above an argument of 100 so that a poor iterate cannot
 overflow.
 
 `tc1 = ` and `tc2 = ` after the formula of a B source multiply its value by
-1 + tc1 (T - Tnom) + tc2 (T - Tnom)^2. `hertz` is read as 0, with a warning:
-the frequency of an AC analysis is not given to formulas.
+1 + tc1 (T - Tnom) + tc2 (T - Tnom)^2.
+
+`hertz` is the frequency of the point in the small-signal analyses `.ac`,
+`.noise`, `.sp` and `.sens ... ac`, and zero at the operating point, in DC
+sweeps and in a transient, as in ngspice: `R1 a b r = '100 + 1m*hertz'`. As
+there, each frequency has its own operating point, solved with that value,
+so a sweep takes longer than without `hertz`. (The noise analysis of
+ngspice 45.2 takes the frequency of the point before.) The CPU does these
+circuits: a GPU takes a sweep whose matrix is `G + j omega C`. `.pz`, PAC,
+PTF, periodic noise and phase noise refuse a formula with `hertz`. A value
+that depends on the frequency describes a filter only where its response is
+that of a causal circuit; nothing checks this.
 
 `Q = ...` gives the charge of a nonlinear capacitor; the simulator takes its
 time derivative. A capacitor may be written the same way, `C1 a b q =

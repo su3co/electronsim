@@ -1426,6 +1426,32 @@ D2 0 c dclip
     assert pad.sparameters(["a", "b"], "lin", 2, 1e6, 2e6).measures["loss"] == pytest.approx(-6.0206, abs=1e-3)
 
 
+def test_elements_and_sources_given_by_formulas():
+    # a capacitance of its own voltage has the charge 1n (v + v^3 / 6): what the source gives over a ramp from 0 to 1 V
+    ckt = es.Circuit("""V1 a 0 pulse(0 1 0 1u 1u 1u 10u)
+C1 a 0 c='1n*(1 + 0.5*v(a)*v(a))'
+V2 b 0 1
+L1 b c l='1m*(1 + 1k*i(l1))'
+R1 c 0 1k
+""")
+    t = ckt.tran(1e-8, 1e-6, tmax=1e-8)
+    charge = -np.sum(0.5 * (t["i(v1)"][1:] + t["i(v1)"][:-1]) * np.diff(t.time))
+    assert charge == pytest.approx(1e-9 * (1 + 1 / 6), rel=1e-3, abs=0.)
+    # at the operating point the inductance is 1m (1 + 1k 1m) = 2 mH
+    f = np.array([1e4, 1e5])
+    ac = es.Circuit("V1 b 0 1 ac 1\nL1 b c l='1m*(1 + 1k*i(l1))'\nR1 c 0 1k\nB1 d 0 V=1u*ddt(v(c))").ac("lin", 2, 1e4, 1e5)
+    vc = 1 / (1 + 2j * np.pi * f * 2e-3 / 1e3)
+    np.testing.assert_allclose(ac["v(c)"], vc, rtol=1e-9, atol=0.)
+    np.testing.assert_allclose(ac["v(d)"], 2j * np.pi * f * 1e-6 * vc, rtol=1e-9, atol=0.)
+    # the frequency in a formula: |v| of 1 A in 100 ohm + 1 ohm per hertz (at 1 kHz: 1100 V), 100 V at the operating point
+    ckt = es.Circuit("I1 0 b dc 1 ac 1\nR1 b 0 r='100+hertz'")
+    ac = ckt.ac("dec", 1, 1e3, 1e5)
+    np.testing.assert_allclose(ac["v(b)"], 100 + ac.frequency, rtol=1e-9, atol=0.)
+    assert ckt.op()["v(b)"] == pytest.approx(100, rel=1e-9, abs=0.)
+    with pytest.raises(Exception, match="idt.. is not supported in a formula"):
+        es.Circuit("V1 a 0 1\nB1 b 0 V=idt(v(a))").op()
+
+
 def test_steps_and_temperature_sweeps(tmp_path):
     net = """.param r=1k
 V1 in 0 pulse(0 1 0 1n 1n 1 2)

@@ -46,8 +46,9 @@ interface-trap charge, quasi-static gate C-V and inversion subbands ([device sim
   modules are model types and `N` elements their devices, with internal
   nodes, limiting, noise and operating-point variables.
 - **Sources by formula:** `B` sources (a voltage, a current or a nonlinear
-  charge), `value = {...}`, `POLY` and `TABLE` on controlled sources, with
-  exact derivatives.
+  charge), `value = {...}`, `POLY` and `TABLE` on controlled sources, and
+  resistances, capacitances and inductances that are formulas, with exact
+  derivatives; `ddt()` and the frequency (`hertz`) in a formula.
 - **Lines and networks:** the ideal transmission line, and blocks given by
   Touchstone files (`YLIN`): S-parameters from a field solver or an
   instrument, used as they are in small-signal analyses and through a fitted

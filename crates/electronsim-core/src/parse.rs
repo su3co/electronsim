@@ -1136,6 +1136,9 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
             }
             Kind::Mutual { l1, l2, .. } => {
                 if !is_l {
+                    if name.starts_with('l') && matches!(ctx.circuit.devices[target].kind, Kind::Behav { .. }) {
+                        bail!("{dname}: the inductance of {name} is a formula: a coupling takes inductors with a number for their value");
+                    }
                     bail!("{dname}: {name:?} is not an inductor");
                 }
                 if *l1 == usize::MAX {
@@ -3954,9 +3957,10 @@ S10 d2 0 ctl 0 swx
         }
         // `table` keeps its end values outside its points (the TABLE of PSpice and of an E source)
         assert_eq!(op_value(&format!("{head}B1 n 0 v = table(v(in), -1,-1, 0,0, 0.5,1, 1,3)\n"), "v(n)"), 3.0);
-        // the frequency of an AC analysis is not given to a formula: a warning says so
+        // `hertz` is the frequency of an AC analysis, and zero here
         let c = parse(&format!("{head}B1 n 0 v = v(in)*hertz/1k\n")).unwrap();
-        assert!(c.warnings.len() == 1 && c.warnings[0].starts_with("line 7: hertz is read as 0 in a formula"), "{:?}", c.warnings);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert_eq!(op_value(&format!("{head}B1 n 0 v = v(in)*hertz/1k\n"), "v(n)"), 0.0);
     }
 
     #[test]

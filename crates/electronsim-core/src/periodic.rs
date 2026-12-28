@@ -1290,6 +1290,7 @@ impl Engine {
         let steps = orbit.x.len()-1;
         let changes = self.switching_along(orbit.resolved.as_ref().map_or(&orbit.x,|(_,x)| x));
         self.check_switching_instants("phase noise",&changes,None)?;
+        self.refuse_hertz("phase noise")?;
         let (sweep,period) = self.even_orbit(orbit)?;
         let wave = &sweep.wave;
         let n = self.n;

@@ -557,6 +557,10 @@ pub struct Engine {
     /// a formula). Volts per second and the like have no tolerance of their
     /// own: what the formula makes of them is judged.
     pub(crate) is_rate: Vec<bool>,
+    /// The frequency that `hertz` stands for in the formulas (zero without
+    /// one), and whether a formula uses it.
+    pub(crate) hertz: Option<f64>,
+    pub(crate) uses_hertz: bool,
     /// The times of the last two accepted points.
     times: [f64; 2],
     elems: Vec<Elem>,
@@ -1019,7 +1023,8 @@ impl Engine {
         solver.method = ckt.options.solver;
         let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:None,..}).then_some(i)).collect();
         let smooth=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:Some(_),..}).then_some(i)).collect();
-        Ok(Engine { ckt, names, n, is_voltage, is_rate, times: [0.0; 2], elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], crossings: vec![], landing: 1.0, fault: None, batch: None, reread: None })
+        let uses_hertz = ckt.devices.iter().any(|d| matches!(&d.kind, Kind::Behav { prog, .. } if prog.uses_hertz()));
+        Ok(Engine { ckt, names, n, is_voltage, is_rate, hertz: None, uses_hertz, times: [0.0; 2], elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], crossings: vec![], landing: 1.0, fault: None, batch: None, reread: None })
     }
 
     #[inline]
@@ -1521,7 +1526,7 @@ impl Engine {
                     for (k, c) in br.ctrl.iter().enumerate() {
                         xv[k] = v(c.cp) - v(c.cn);
                     }
-                    let mut val = prog.eval(xv, ld.time, self.temp, work, grad);
+                    let mut val = prog.eval_at(xv, ld.time, self.temp, self.hertz.unwrap_or(0.0), work, grad);
                     if let Some((factor, _)) = res {
                         val /= *factor;
                         grad.iter_mut().for_each(|g| *g /= *factor);
@@ -2863,7 +2868,7 @@ impl Engine {
                 Elem::Behav { br, prog, res: Some((factor, kt4)), .. } if *kt4 > 0.0 => {
                     let xv: Vec<f64> = br.ctrl.iter().map(|c| v(c.cp) - v(c.cn)).collect();
                     let (mut work, mut grad) = (vec![], vec![0.0; xv.len()]);
-                    let i = prog.eval(&xv, 0.0, self.temp, &mut work, &mut grad) / factor;
+                    let i = prog.eval_at(&xv, 0.0, self.temp, self.hertz.unwrap_or(0.0), &mut work, &mut grad) / factor;
                     let vd = v(br.p) - v(br.n);
                     let g = if vd.abs() > 1e-6 {
                         i / vd

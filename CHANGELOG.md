@@ -10,11 +10,15 @@
 
 - A capacitance or an inductance may be a formula of voltages, currents and the time (`C1 a b c = '1p*(1 + v(a, b)**2)'`), and a formula may take a derivative in time, `ddt(x)`. Both were refused. The current is `C dv/dt`, as in ngspice; a capacitance that depends on its own voltage alone is integrated by its charge, so that no charge is lost over a cycle (`C dv/dt` integrated step by step, as in ngspice, leaves a small direct current). An inductance that depends on its own current is integrated by its flux. `ddt(x)` is `j omega x` in the small-signal analyses, where ngspice 45.2 gives zero. [Formulas](docs/guide/netlists.md#formulas)
 
+- `hertz` in a formula is the frequency of the point in the small-signal analyses `.ac`, `.noise`, `.sp` and `.sens ... ac` (a resistor `r = '100 + hertz'`), and zero elsewhere, as in ngspice. It was read as 0 at every frequency. Each frequency has its own operating point then, and the CPU solves such a circuit also where a GPU is asked for, with a warning. The pole-zero analysis, PAC, PTF, periodic noise and phase noise refuse a formula with `hertz`.
+
+- `.sens` no longer lists the elements that are formulas, with a sensitivity of zero. The guide says that they are left out.
+
 - `temp` in an expression is the circuit temperature, as `temper` is: Xyce, HSPICE and LTspice call it so. It was an unknown parameter, except in the formula of a behavioural source. A parameter `temp` that the netlist defines stands before it. `.global_param`, the parameters of Xyce that may depend on the temperature, is read as `.param`; the line was skipped with a warning.
 
 - Heat and current in thin films: `electronsim.thermoelectric` solves conduction, the Seebeck voltage, Peltier and Thomson heat, Johnson noise, gas and radiation losses on a plan view, steady, in time and against frequency. It includes doped silicon, polysilicon, aluminium, oxide and nitride with their sources. `electronsim.thermopile` draws a thermopile and gives its responsivity, noise and time constant. Three examples compare silicon with its measured Seebeck coefficient, reproduce a published detector and follow an Earth horizon sensor to the error of its angle.
 
-- Formulas of B, E and G sources follow ngspice 45.2 and its manual (5.1) in four places where they did not. `pwr(x, y)` is `|x| ** y` with the sign of `x` (it was `|x| ** y`: for a negative `x` the sign changes). `pwl(x, ...)` continues its first and its last segment outside its points (it kept the end values, which `table` still does). `u(0)` is 0.5 (it was 0). `hertz` gives a warning: it is read as 0, also in an AC analysis.
+- Formulas of B, E and G sources follow ngspice 45.2 and its manual (5.1) in three places where they did not. `pwr(x, y)` is `|x| ** y` with the sign of `x` (it was `|x| ** y`: for a negative `x` the sign changes). `pwl(x, ...)` continues its first and its last segment outside its points (it kept the end values, which `table` still does). `u(0)` is 0.5 (it was 0).
 
 - New in formulas: `u2`, `asinh`, `acosh`, `atanh`, and `tc1 = ` and `tc2 = ` after the formula of a B source. A capacitor may be given by its charge, `C1 a b q = '...'`.
 
