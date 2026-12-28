@@ -245,8 +245,10 @@ feed a capacitor of 1 F with a current source, its voltage is the integral.
 
 `T` is an ideal (lossless) line: a delay and a characteristic impedance. A
 corner of a wave that enters one end, also one at t = 0, gets a time point
-where it arrives at the other, so edges stay sharp over many reflections; a time step much
-longer than the delay turns the line into a wire.
+where it arrives at the other, so edges stay sharp over many reflections. A
+corner that bends the wave by less than a tenth of `reltol` of the largest
+one over a time step gets none: late reflections do not cost steps. A time
+step much longer than the delay turns the line into a wire.
 
 `O` is a line with losses, as in SPICE: resistance, inductance, conductance
 and capacitance per length, and the length (`.model name ltra`; what is left
@@ -264,7 +266,7 @@ and `.sens` gives the derivatives with respect to `o1_r`, `o1_l`, `o1_g`,
 and a tail behind it, which a dozen or more decaying exponentials follow to
 1e-6 (a line without inductance to 1e-5); the cost of a time step does not
 grow with the time simulated. A wave does not arrive before the delay, the
-corners of a wave get time points where they arrive, and the resistance at
+corners of a wave get time points where they arrive, as on a `T` line, and the resistance at
 the end of a transient is the one of the operating point. The time step is
 the only setting: the words of the card that steer the convolution of SPICE
 (`rel`, `abs`, `compactrel`, `compactabs`, `steplimit`, `mixedinterp`, ...)

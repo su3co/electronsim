@@ -897,7 +897,7 @@ Rl2 b2 0 50
         // 2 ns between a source of 1 ohm and an open end: a hundred round trips
         let line = |f: f64| crate::delayed::exact::line([1.0, 5.0, 300e-9, 100e-12], 0.365, 50.0, f);
         let table = crate::delayed::exact::table(line, (0..=600).map(|k| k as f64 * 20e6));
-        let netlist = "ringing\nV1 s 0 pulse(0 1 0 0.2n)\nRs s a 1\nYLIN1 a 0 b 0 file=\"file.s2p\"\nRl b 0 1g\n.tran 0.1n 400n 0 0.1n\n";
+        let netlist = "ringing\nV1 s 0 pulse(0 1 0 0.2n)\nRs s a 1\nYLIN1 a 0 b 0 file=\"file.s2p\"\nRl b 0 1g\n.options reltol=1e-4\n.tran 0.1n 400n 0 0.1n\n";
         let (t, warnings) = with_block("ringing", &table.to_text(""), netlist);
         assert!(warnings.is_empty(), "{warnings:?}");
         let v = t[0].signal("v(b)").unwrap();

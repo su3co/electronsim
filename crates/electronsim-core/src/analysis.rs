@@ -408,6 +408,14 @@ const APART: f64 = 3.0;
 /// between them, before it stops where the local error asks for shorter ones.
 const SHORTEST: usize = 1000;
 
+/// How many of them pass before the least step becomes ten times longer, and
+/// how much longer than the shortest it may become. In a step short enough
+/// the rounding of a stored charge, divided by the step, is a current that
+/// moves the voltages: where a few such steps do not lead across a jump, the
+/// error they are judged by is that rounding.
+const SHORT: usize = 100;
+const LEAST: f64 = 1e4;
+
 /// The time step that finds the solution at the start of a transient, in
 /// parts of `tstep`: so short that no current changes a charge by more than
 /// about this part of itself, so long that the rounding of the charges,
@@ -1506,6 +1514,7 @@ impl Engine {
         let hmax = tmax.unwrap_or_else(|| tstep.min((tstop - tstart) / 50.0)).min(tstop);
         let hmin = 1e-13 * tstop;
         self.coarse = hmax / (o.trtol * o.reltol);
+        self.least = 0.1 * o.reltol;
         let mut bps = self.breakpoints(tstop);
         bps.push(tstop);
         let mut next_bp = 0usize;
@@ -1526,6 +1535,8 @@ impl Engine {
         let mut hard = 0.0;
         // the points at which the least step was too long, since the last step well above it
         let mut shortest = 0;
+        // the length a step need not go below for its error
+        let mut floor = 10.0 * hmin;
         let use_trap = o.method != "gear" && o.method != "euler";
         let delayed = self.has_delays();
         // a switch changed at the last point: the voltages jump within the step that follows it
@@ -1614,7 +1625,7 @@ impl Engine {
                     let keep = self.linear && self.solver.in_use().is_general();
                     // (a step is taken again when it should have been markedly shorter: with the third
                     // derivative known, 0.6 of it, which is three times the error asked for)
-                    if fit < if own && rule != Rule::Euler { 0.6 } else { 0.45 } && h > 16.0 * hmin && !at_bp_forced(h, hmin) {
+                    if fit < if own && rule != Rule::Euler { 0.6 } else { 0.45 } && h > 1.6 * floor && !at_bp_forced(h, hmin) {
                         entry = None;
                         res.rejected += 1;
                         h *= if keep { if fit < 0.1125 { 0.25 } else { 0.5 } } else { fit.clamp(0.2, 0.7) };
@@ -1654,11 +1665,14 @@ impl Engine {
                     let grow = fit;
                     // A step accepted for being the least there is does not lead to a shorter one: across a jump of
                     // the circuit a few pass, but where they do not end the errors are not those of the steps.
-                    let least = h.min(10.0 * hmin);
-                    if h > 1e3 * hmin {
-                        shortest = 0;
-                    } else if h <= 10.0 * hmin && fit < 1.0 {
+                    let least = if floor > 10.0 * hmin { floor.min(2.0 * h) } else { h.min(floor) };
+                    if h > 100.0 * floor {
+                        (shortest, floor) = (0, 10.0 * hmin);
+                    } else if h <= floor && fit < 1.0 {
                         shortest += 1;
+                        if shortest > SHORT && floor < 10.0 * LEAST * hmin {
+                            (shortest, floor) = (0, 10.0 * floor);
+                        }
                     }
                     if shortest > SHORTEST {
                         bail!("transient analysis: the time step fell below {least:.3e} s at t = {t:.6e} s (its error stays above the tolerance)");
@@ -2829,6 +2843,26 @@ mod tests {
     }
     fn v(e: &Engine, x: &[f64], name: &str) -> f64 {
         x[e.unknown(name).unwrap_or_else(|| panic!("{name} missing in {:?}", e.names))]
+    }
+
+    #[test]
+    fn a_string_of_diodes_without_junction_capacitance_turns_off_at_any_tolerance() {
+        // the charge of a transit time runs out in no time, and the voltages between the diodes jump
+        let net = |reltol: f64, diode: &str| format!("string\nV1 in 0 pulse(0 4 1n 1n 1n 20n 40n)\nVc 5 0 5\nR1 in a 50\nC1 a 0 5p\nR5 1 5 7.5k\nD1 1 a dm\nD2 1 3 dm\nD3 3 2 dm\nD4 2 0 dm\n.model dm d tt=0.75n rs=909 {diode}\n.options reltol={reltol}\n");
+        let run = |reltol: f64, diode: &str| {
+            let mut e = engine(&net(reltol, diode));
+            let r = e.tran(1e-10, 60e-9, 0.0, None, false).unwrap();
+            let k = e.unknown("v(1)").unwrap();
+            [10e-9, 21.5e-9, 30e-9, 45e-9, 59e-9].map(|t| {
+                let p = r.time.partition_point(|u| *u < t);
+                r.x[p - 1][k] + (r.x[p][k] - r.x[p - 1][k]) * (t - r.time[p - 1]) / (r.time[p] - r.time[p - 1])
+            })
+        };
+        let small = run(1e-6, "cjo=0.1f");
+        for reltol in [1e-3, 1e-4, 1e-5, 1e-6, 1e-7] {
+            let v = run(reltol, "");
+            assert!(v.iter().zip(&small).all(|(a, b)| (a - b).abs() < 2e-3), "{reltol:e}: {v:?} {small:?}");
+        }
     }
 
     #[test]

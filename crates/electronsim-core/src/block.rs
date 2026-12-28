@@ -205,12 +205,15 @@ pub(crate) fn last_four(m: usize, at: impl Fn(usize) -> (f64, f64)) -> [(f64, f6
 }
 
 /// Whether a curve through four points `(time, value)` has a corner at the
-/// third: its slope changes there, by much more than at the point before.
-pub(crate) fn corner(p: [(f64, f64); 4]) -> bool {
+/// third: its slope changes there, by much more than at the point before, and
+/// by enough to matter. Over the shorter of the two steps at the corner the
+/// bend must stand out from the rounding of the values, over the longer one it
+/// must exceed `least()`.
+pub(crate) fn corner(p: [(f64, f64); 4], least: impl FnOnce() -> f64) -> bool {
     let slope = |k: usize| (p[k + 1].1 - p[k].1) / (p[k + 1].0 - p[k].0);
     let (bend, before) = ((slope(2) - slope(1)).abs(), (slope(1) - slope(0)).abs());
-    let step = (p[3].0 - p[2].0).min(p[2].0 - p[1].0);
-    bend > 4.0 * before && bend * step > 1e-6 * (p[2].1.abs() + p[3].1.abs()) + 1e-9
+    let (first, second) = (p[2].0 - p[1].0, p[3].0 - p[2].0);
+    bend > 4.0 * before && bend * first.min(second) > 1e-6 * (p[2].1.abs() + p[3].1.abs()) + 1e-9 && bend * first.max(second) > least()
 }
 
 impl Block {
@@ -276,14 +279,15 @@ impl Block {
     }
 
     /// Accept the solution `x` at `time`. The times at which corners of the
-    /// waves arrive at a port go to `ask`.
+    /// waves arrive at a port go to `ask`, if a wave bends there by more than the
+    /// part `least` of the largest one over a step.
     ///
     /// Between two ports a corner arrives once. With more ports every
     /// reflection makes several of it, one for each way on, each with its own
     /// delay: soon more than there are time steps. There only a corner counts
     /// that the step control would notice, one whose bend times `coarse` (the
     /// longest step over the relative error allowed) exceeds the largest wave.
-    pub(crate) fn accept(&mut self, time: f64, x: &[f64], coarse: f64, mut ask: impl FnMut(f64)) {
+    pub(crate) fn accept(&mut self, time: f64, x: &[f64], coarse: f64, least: f64, mut ask: impl FnMut(f64)) {
         let n = self.n;
         let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
         let a: Vec<f64> = (0..n).map(|i| (0..n).map(|j| self.u[i * n + j] * (v(self.ports[j].0) - v(self.ports[j].1)) + self.w[i * n + j] * x[self.currents[j]]).sum()).collect();
@@ -306,7 +310,7 @@ impl Block {
         if run.longest > 0.0 {
             for j in 0..n {
                 let p = last_four(m, |k| (run.times[k], run.waves[k * n + j]));
-                if corner(p) {
+                if corner(p, || least * run.largest) {
                     let bend = ((p[3].1 - p[2].1) / (p[3].0 - p[2].0) - (p[2].1 - p[1].1) / (p[2].0 - p[1].0)).abs();
                     if n <= 2 || bend * coarse > run.largest {
                         run.fronts.iter().filter(|(from, _)| *from == j).for_each(|(_, delay)| ask(p[2].0 + delay));

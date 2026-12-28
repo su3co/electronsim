@@ -10,6 +10,10 @@
 
 - No step of a transient is shorter than 1e-13 of the run, and those that follow an accepted one no shorter than 1e-12 of it. Where the local error stayed above its tolerance the steps shrank to nothing, with many points at the same time; after 1000 of the shortest ones the run now stops with an error. A flux that jumps with the slope of a source passes in one step.
 
+- Where a hundred of those shortest steps in a row do not lead across a jump, the least step becomes ten times longer, up to 1e-8 of the run. In a step of 1e-20 s the rounding of a stored charge is a current that moves the voltages, and the error never came down: a string of diodes with a transit time and no junction capacitance stopped the run at `reltol=1e-6`, four of the line examples of ngspice at 1e-5.
+
+- Transmission lines (`T`, `O`, `Y`, `P` and blocks with delays) ask for a time point only where a corner arrives that bends a wave by more than a tenth of `reltol` of the largest one over a step. Before, any corner above the rounding of the numbers got one, each reflection brought more of them, and each restarted the integration. Five of six line examples of ngspice take 3 to 27 times fewer points (240,000 became 17,000 in one), the sixth as many as before, and their r.m.s. error at the default tolerance stays between 0.04 and 0.15 % of the largest voltage.
+
 - A switch without hysteresis (`vh` zero or negative) asks for a time point where its control enters the transition and one where it leaves it, so that it changes on time.
 
 - Liberty characterisation runs its transients at `reltol=1e-5`, so that the steps resolve a fast output edge behind a slow input. At the default tolerance an output slew could be 13 % and a delay 5 % off where the input was the slowest and the load the lightest; the four SG13G2 cells compared (1078 slews and as many delays) are now within 0.5 % and 0.3 % of ngspice 45.2 with converged steps. An `.options reltol=` in the model include has the last word.

@@ -747,6 +747,21 @@ mod tests {
         assert!(t[0].sweep.len() < 15_000, "{}", t[0].sweep.len());
     }
 
+    #[test]
+    fn a_line_with_reflections_takes_few_time_points_and_keeps_its_accuracy() {
+        // two lines in a row between ends that do not match, with diodes: every corner comes back many times, and only
+        // those that the tolerance would notice get a time point
+        let net = |set: &str| format!("V1 s 0 pulse(0 4 1n 1n 1n 20n 40n)\nR1 s a 10\nO1 a 0 b 0 m\nO2 b 0 c 0 m\nC1 c 0 1p\nD1 0 c dm\nD2 c d dm\nV2 d 0 5\n.model dm d cjo=1p\n.model m ltra r=0.2 l=9.13n c=3.65p len=12\n{set}\n.tran 0.1n 60n\n");
+        let (default, strict) = (run(&net("")), run(&net(".options reltol=1e-5")));
+        let (t, v) = (&default[0].sweep, default[0].signal("v(c)").unwrap());
+        let (exact, w) = (&strict[0].sweep, strict[0].signal("v(c)").unwrap());
+        let square = t.iter().zip(v).map(|(t, v)| {
+            let k = exact.partition_point(|u| u < t).clamp(1, exact.len() - 1);
+            (v - w[k - 1] - (w[k] - w[k - 1]) * (t - exact[k - 1]) / (exact[k] - exact[k - 1])).powi(2)
+        }).sum::<f64>() / t.len() as f64;
+        assert!(t.len() < 4000 && square.sqrt() < 0.02, "{} points, {:e} V", t.len(), square.sqrt());
+    }
+
     /// `exp(m)` by its series and squaring.
     fn exponential(m: &Mat<C>) -> Mat<C> {
         let n = m.nrows();

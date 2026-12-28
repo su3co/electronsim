@@ -636,6 +636,10 @@ pub struct Engine {
     /// The longest step of the transient analysis over the relative error
     /// its step control allows.
     pub(crate) coarse: f64,
+    /// A corner of a wave on a transmission line asks for a time point where
+    /// it arrives if the wave bends by more than this part of the largest one
+    /// over a step: a tenth of the relative error allowed.
+    pub(crate) least: f64,
     /// Those of the second kind that the analysis has taken.
     crossings: Vec<f64>,
     /// When the control of a switch without hysteresis is next at an end of
@@ -1070,7 +1074,7 @@ impl Engine {
         }
         let smooth=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:Some(_),..}).then_some(i)).collect();
         let uses_hertz = ckt.devices.iter().any(|d| matches!(&d.kind, Kind::Behav { prog, .. } if prog.uses_hertz()));
-        Ok(Engine { ckt, names, n, is_voltage, is_rate, judged, hertz: None, uses_hertz, times: [0.0; 2], elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], storage, tangent, size: vec![[0.0; 2]; nstate], closed, diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], coarse: f64::INFINITY, crossings: vec![], transition: None, landing: 1.0, fault: None, batch: None, reread: None })
+        Ok(Engine { ckt, names, n, is_voltage, is_rate, judged, hertz: None, uses_hertz, times: [0.0; 2], elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], storage, tangent, size: vec![[0.0; 2]; nstate], closed, diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], coarse: f64::INFINITY, least: 0.0, crossings: vec![], transition: None, landing: 1.0, fault: None, batch: None, reread: None })
     }
 
     #[inline]
@@ -2336,7 +2340,7 @@ impl Engine {
                     if hist.len() > 1 {
                         for k in [1, 2] {
                             let p = last_four(hist.len(), |j| (hist[j][0], hist[j][k]));
-                            if corner(p) {
+                            if corner(p, || self.least * hist.iter().fold(0.0, |m: f64, w| m.max(w[1].abs()).max(w[2].abs()))) {
                                 self.bp_req.push((p[2].0 + *td, false));
                             }
                         }
@@ -2347,7 +2351,7 @@ impl Engine {
                         hist.drain(0..old - 1);
                     }
                 }
-                Elem::Block(b) => b.accept(time, x, self.coarse, |t| self.bp_req.push((t, false))),
+                Elem::Block(b) => b.accept(time, x, self.coarse, self.least, |t| self.bp_req.push((t, false))),
                 _ => {}
             }
         }
