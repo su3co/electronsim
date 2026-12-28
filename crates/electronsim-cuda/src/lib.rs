@@ -24,7 +24,7 @@
 use anyhow::{Context as _, Result, anyhow, bail};
 use cuda_core::{CudaContext, CudaModule, CudaStream, DeviceBuffer, Function, IntoResult as _, launch_kernel_on_stream};
 use electronsim_core::batch::{Device, SmallSignal, check};
-use electronsim_core::kept::Kept;
+use electronsim_core::kept::{Kept, forked};
 use electronsim_core::sparse::{Lu, Pattern};
 use num_complex::Complex64;
 use std::ffi::c_void;
@@ -49,14 +49,43 @@ fn ptx(var: &str, built_in: &'static str) -> std::borrow::Cow<'static, str> {
 /// The oldest compute capability the PTX runs on (it targets sm_80).
 const CAPABILITY: (i32, i32) = (8, 0);
 
-/// Why this machine has no usable CUDA device, in words: no NVIDIA driver,
-/// one that is too old, or one that finds no GPU. `None` when there is one.
-pub fn unavailable() -> Option<String> {
-    match CudaContext::device_count() {
-        Ok(n) if n > 0 => None,
-        Ok(_) => Some("the NVIDIA driver finds no GPU on this machine".into()),
-        Err(e) => Some(driver_problem(&e)),
+/// What the driver said of this machine when it was first asked.
+struct Answer {
+    devices: Vec<DeviceInfo>,
+    /// Why there is no device.
+    reason: Option<String>,
+}
+
+/// Plain data, which a process forked from the one that asked can still read.
+static ANSWER: Mutex<Answer> = Mutex::new(Answer { devices: Vec::new(), reason: None });
+
+/// The driver's answer, asked for once in the life of the process, and
+/// whether this process may use the driver: one forked from a process that
+/// has asked may not (see [`forked`]), and is given its parent's answer.
+fn asked<R>(f: impl FnOnce(&Answer, bool) -> R) -> R {
+    static ASKED: Kept<()> = Kept::new();
+    let inherited = ASKED.inherited();
+    if !inherited {
+        ASKED.with(|asked| {
+            if asked.is_empty() {
+                asked.push(());
+                let answer = match CudaContext::device_count() {
+                    Ok(n) if n > 0 => Answer { devices: (0..n as usize).filter_map(|index| info_of(index).ok()).collect(), reason: None },
+                    Ok(_) => Answer { devices: vec![], reason: Some("the NVIDIA driver finds no GPU on this machine".into()) },
+                    Err(e) => Answer { devices: vec![], reason: Some(driver_problem(&e)) },
+                };
+                *ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = answer;
+            }
+        });
     }
+    f(&ANSWER.lock().unwrap_or_else(|e| e.into_inner()), !inherited)
+}
+
+/// Why this process has no usable CUDA device, in words: no NVIDIA driver,
+/// one that is too old, one that finds no GPU, or a process forked from one
+/// that has used it. `None` when there is one.
+pub fn unavailable() -> Option<String> {
+    asked(|answer, may_use| answer.reason.clone().or_else(|| (!may_use).then(|| forked("CUDA"))))
 }
 
 /// What a failed call into the driver means for the user.
@@ -71,8 +100,9 @@ fn driver_problem(e: &cuda_core::DriverError) -> String {
         Some(load) => format!("there is no NVIDIA driver: its library (libcuda) could not be loaded ({load})"),
         None if e.0 == cuda_core::sys::cudaError_enum_CUDA_ERROR_NO_DEVICE => "the NVIDIA driver finds no GPU on this machine".into(),
         None if e.0 == cuda_core::sys::cudaError_enum_CUDA_ERROR_NOT_INITIALIZED => format!(
-            "the NVIDIA driver answered: {}. CUDA does not work in a process forked from one that has used it: start the process afresh (Python: multiprocessing.get_context(\"spawn\"))",
-            said(e)
+            "the NVIDIA driver answered: {}. {}",
+            said(e),
+            forked("CUDA")
         ),
         None => format!("the NVIDIA driver answered: {}", said(e)),
     }
@@ -88,7 +118,7 @@ fn said(e: &cuda_core::DriverError) -> String {
 
 /// Number of CUDA devices of this machine (0 without an NVIDIA driver).
 pub fn device_count() -> usize {
-    CudaContext::device_count().map_or(0, |n| n.max(0) as usize)
+    devices().len()
 }
 
 /// What a device offers.
@@ -116,7 +146,7 @@ impl DeviceInfo {
 /// The CUDA devices of this machine, in the order `cuda:N` counts them.
 /// Empty without an NVIDIA driver ([`unavailable`] gives the reason).
 pub fn devices() -> Vec<DeviceInfo> {
-    (0..device_count()).filter_map(|index| info_of(index).ok()).collect()
+    asked(|answer, _| answer.devices.clone())
 }
 
 fn info_of(index: usize) -> Result<DeviceInfo> {
@@ -172,11 +202,11 @@ impl Opened {
         if let Some(reason) = unavailable() {
             bail!("cuda:{index} was requested, but {reason}");
         }
-        let found = device_count();
-        if index >= found {
+        let list = devices();
+        let found = list.len();
+        let Some(info) = list.into_iter().find(|d| d.index == index) else {
             bail!("cuda:{index} was requested, but this machine has {found} CUDA device(s)");
-        }
-        let info = info_of(index).with_context(|| format!("asking the NVIDIA driver about cuda:{index}"))?;
+        };
         if !info.usable() {
             bail!("cuda:{index} ({}) has compute capability {}.{}, and the kernels need {}.{} or later (Ampere, Ada, Hopper, Blackwell)", info.name, info.capability.0, info.capability.1, CAPABILITY.0, CAPABILITY.1);
         }
@@ -326,9 +356,8 @@ impl Cuda {
     /// pay each time. The batches of a shared device run one after another.
     /// An idle process therefore keeps the context's device memory reserved
     /// until it exits or calls [`release_devices`]. A device on which a
-    /// batch has failed is opened afresh. A process forked after using the
-    /// GPU does not get its parent's device: CUDA itself refuses to work
-    /// there.
+    /// batch has failed is opened afresh. A process forked from one that has
+    /// used CUDA is refused.
     pub fn shared(index: usize) -> Result<Arc<Cuda>> {
         drop_failed();
         SHARED.with(|shared| {

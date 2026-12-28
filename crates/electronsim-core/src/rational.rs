@@ -14,9 +14,13 @@
 //! the band, each iteration solves a linear least-squares problem whose
 //! solution moves the poles to better places; complex poles come in
 //! conjugate pairs, so that the model is real in time; unstable poles are
-//! mirrored into the left half plane. The entries share the poles through
+//! mirrored into the left half plane. The iteration is the relaxed one of
+//! Gustavsen (IEEE Trans. Power Delivery 21(3), 1587-1592, 2006), which
+//! noise in the data does not hold back. The entries share the poles through
 //! the QR reduction of Deschrijver et al. (2008): one small problem per
-//! entry instead of one large problem.
+//! entry instead of one large problem. Networks with long delays are the
+//! business of [`crate::delayed`], which calls this module for what is left
+//! of each term without its delay.
 //!
 //! The dense least squares and the eigenvalues are faer's.
 
@@ -86,7 +90,7 @@ impl Rational {
 /// The basis functions of a pole set at `s`: `1 / (s - p)` for a real pole;
 /// for a pair, `1/(s - p) + 1/(s - p*)` and `j/(s - p) - j/(s - p*)`, whose
 /// real coefficients are the real and imaginary parts of the residue.
-fn basis(poles: &[Pole], s: C, out: &mut Vec<C>) {
+pub(crate) fn basis(poles: &[Pole], s: C, out: &mut Vec<C>) {
     out.clear();
     for p in poles {
         if p.im == 0.0 {
@@ -99,14 +103,24 @@ fn basis(poles: &[Pole], s: C, out: &mut Vec<C>) {
     }
 }
 
-fn start_poles(count: usize, wmin: f64, wmax: f64) -> Vec<Pole> {
-    // pairs spread linearly over the band, weakly damped
+/// The number of real states of a set of poles.
+pub(crate) fn states(poles: &[Pole]) -> usize {
+    poles.iter().map(|p| if p.im == 0.0 { 1 } else { 2 }).sum()
+}
+
+/// Starting poles: pairs with little damping spread like the points `w` of
+/// the table (evenly over an even grid, evenly per decade over a
+/// logarithmic one), and one real pole when `count` is odd.
+pub(crate) fn start_poles(count: usize, w: &[f64]) -> Vec<Pole> {
     let pairs = count / 2;
-    let lo = if wmin > 0.0 { wmin } else { wmax / (pairs.max(1) as f64 * 2.0) };
+    let wmax = w[w.len() - 1];
+    let lo = if w[0] > 0.0 { w[0] } else { w[1].min(wmax / (pairs.max(1) as f64 * 2.0)) };
     let mut p = vec![];
     for k in 0..pairs {
-        let w = if pairs == 1 { 0.5 * (lo + wmax) } else { lo + (wmax - lo) * k as f64 / (pairs - 1) as f64 };
-        p.push(Pole { re: -w / 100.0, im: w });
+        let at = if pairs == 1 { 0.5 } else { k as f64 / (pairs - 1) as f64 } * (w.len() - 1) as f64;
+        let i = (at as usize).min(w.len() - 2);
+        let x = (w[i] + (at - i as f64) * (w[i + 1] - w[i])).max(lo);
+        p.push(Pole { re: -x / 100.0, im: x });
     }
     if count % 2 == 1 {
         p.push(Pole { re: -0.5 * (lo + wmax), im: 0.0 });
@@ -114,53 +128,86 @@ fn start_poles(count: usize, wmin: f64, wmax: f64) -> Vec<Pole> {
     p
 }
 
-/// One relocation of the poles. `f[e][k]` is entry `e` at `s[k]`.
-fn relocate(poles: &[Pole], s: &[C], f: &[Vec<C>]) -> Result<Vec<Pole>> {
-    let m: usize = poles.iter().map(|p| if p.im == 0.0 { 1 } else { 2 }).sum();
-    let k = s.len();
-    let mut phi: Vec<Vec<C>> = Vec::with_capacity(k);
-    let mut row = vec![];
-    for sk in s {
-        basis(poles, *sk, &mut row);
-        phi.push(row.clone());
+/// The least-squares solution of `a x = b` with the columns of `a` scaled to
+/// equal norm. More poles than the data has make columns that depend on one
+/// another: of the solutions, the one with small coefficients is taken (a
+/// ridge of 1e-12 of the columns).
+pub(crate) fn least_squares(a: &Mat<f64>, b: &Mat<f64>) -> Mat<f64> {
+    let (rows, m) = (a.nrows(), a.ncols());
+    let norms: Vec<f64> = (0..m).map(|j| a.col(j).norm_l2().max(1e-300)).collect();
+    let full = Mat::<f64>::from_fn(rows + m, m, |i, j| if i < rows { a[(i, j)] / norms[j] } else if i - rows == j { 1e-12 } else { 0.0 });
+    let rhs = Mat::<f64>::from_fn(rows + m, b.ncols(), |i, e| if i < rows { b[(i, e)] } else { 0.0 });
+    let mut x = full.col_piv_qr().solve_lstsq(&rhs);
+    for e in 0..b.ncols() {
+        for j in 0..m {
+            x[(j, e)] /= norms[j];
+        }
     }
-    // per entry: [phi | 1 | -f phi | f] (real and imaginary parts stacked), reduced by QR to
-    // the rows that involve the weights of sigma(s) = 1 + sum c phi only
-    let cols = 2 * m + 2;
-    let mut big = Mat::<f64>::zeros(f.len() * m, m);
-    let mut rhs = Mat::<f64>::zeros(f.len() * m, 1);
+    x
+}
+
+/// [`basis`] at every point.
+pub(crate) fn table(poles: &[Pole], s: &[C]) -> Vec<Vec<C>> {
+    s.iter().map(|s| {
+        let mut row = vec![];
+        basis(poles, *s, &mut row);
+        row
+    }).collect()
+}
+
+/// One relocation of the poles. `f[e][k]` is entry `e` at `s[k]`, `weight[k]` the weight of that frequency.
+/// Every entry is a sum over `delays` of `exp(-s delay)` times a rational function with these poles.
+pub(crate) fn relocate(poles: &[Pole], s: &[C], f: &[Vec<C>], weight: &[f64], delays: &[f64]) -> Result<Vec<Pole>> {
+    let m = states(poles);
+    let k = s.len();
+    let phi = table(poles, s);
+    let turn: Vec<Vec<C>> = s.iter().map(|s| delays.iter().map(|t| (-s * *t).exp()).collect()).collect();
+    // sigma(s) = d + sum c phi multiplies the data, and sigma f is fitted with the same poles. Per entry:
+    // [phi | 1 (for each delay) | -f phi | -f] (real and imaginary parts stacked), reduced by QR to the
+    // rows that involve the weights c and d of sigma only
+    let own = delays.len() * (m + 1);
+    let mut big = Mat::<f64>::zeros(f.len() * (m + 1) + 1, m + 1);
     for (e, fe) in f.iter().enumerate() {
-        let a = Mat::<f64>::from_fn(2 * k, cols, |i, j| {
+        let a = Mat::<f64>::from_fn(2 * k, own + m + 1, |i, j| {
             let (kk, im) = (i % k, i >= k);
-            let v = if j < m {
-                phi[kk][j]
-            } else if j == m {
-                C::new(1.0, 0.0)
-            } else if j < 2 * m + 1 {
-                -fe[kk] * phi[kk][j - m - 1]
-            } else {
-                fe[kk]
-            };
-            if im { v.im } else { v.re }
+            let q = j % (m + 1);
+            let v = if j < own { turn[kk][j / (m + 1)] } else { -fe[kk] } * if q < m { phi[kk][q] } else { C::new(1.0, 0.0) };
+            weight[kk] * if im { v.im } else { v.re }
         });
         let qr = a.qr();
         let r = qr.thin_R();
-        for i in 0..m {
-            for j in 0..m {
-                big[(e * m + i, j)] = r[(m + 1 + i, m + 1 + j)];
+        // (no more rows than points: the last ones are zero)
+        for i in 0..(m + 1).min(r.nrows().saturating_sub(own)) {
+            for j in i..m + 1 {
+                big[(e * (m + 1) + i, j)] = r[(own + i, own + j)];
             }
-            rhs[(e * m + i, 0)] = r[(m + 1 + i, 2 * m + 1)];
         }
     }
-    let c = big.col_piv_qr().solve_lstsq(&rhs);
-    // the zeros of sigma are the eigenvalues of A - b c^T
+    // sigma = 0 would solve these: the mean of its real part over the points is one, a row that weighs as
+    // much as the data
+    let last = f.len() * (m + 1);
+    let scale = f.iter().map(|fe| fe.iter().zip(weight).map(|(x, w)| x.norm_sqr() * w * w).sum::<f64>()).sum::<f64>().sqrt() / k as f64;
+    let scale = if scale > 0.0 { scale } else { 1.0 / k as f64 };
+    for j in 0..m {
+        big[(last, j)] = scale * phi.iter().map(|p| p[j].re).sum::<f64>();
+    }
+    big[(last, m)] = scale * k as f64;
+    let mut rhs = Mat::<f64>::zeros(last + 1, 1);
+    rhs[(last, 0)] = scale * k as f64;
+    let c = least_squares(&big, &rhs);
+    let mut d = c[(m, 0)];
+    if d.abs() < 1e-8 {
+        d = 1e-8f64.copysign(d);
+    }
+    let c: Vec<f64> = (0..m).map(|j| c[(j, 0)] / d).collect();
+    // the zeros of sigma are the eigenvalues of A - b c^T / d
     let mut h = Mat::<f64>::zeros(m, m);
     let mut i = 0;
     for p in poles {
         if p.im == 0.0 {
             h[(i, i)] = p.re;
             for j in 0..m {
-                h[(i, j)] -= c[(j, 0)];
+                h[(i, j)] -= c[j];
             }
             i += 1;
         } else {
@@ -169,7 +216,7 @@ fn relocate(poles: &[Pole], s: &[C], f: &[Vec<C>]) -> Result<Vec<Pole>> {
             h[(i + 1, i)] = -p.im;
             h[(i + 1, i + 1)] = p.re;
             for j in 0..m {
-                h[(i, j)] -= 2.0 * c[(j, 0)];
+                h[(i, j)] -= 2.0 * c[j];
             }
             i += 2;
         }
@@ -196,23 +243,42 @@ fn relocate(poles: &[Pole], s: &[C], f: &[Vec<C>]) -> Result<Vec<Pole>> {
     Ok(out)
 }
 
-/// Residues and constants for fixed poles, and the errors of the fit.
-fn residues(poles: &[Pole], s: &[C], f: &[Vec<C>]) -> Rational {
-    let m: usize = poles.iter().map(|p| if p.im == 0.0 { 1 } else { 2 }).sum();
-    let k = s.len();
-    let mut phi: Vec<Vec<C>> = Vec::with_capacity(k);
-    let mut row = vec![];
-    for sk in s {
-        basis(poles, *sk, &mut row);
-        phi.push(row.clone());
+/// Up to `iterations` relocations, fewer when the poles have come to rest.
+pub(crate) fn settle(mut poles: Vec<Pole>, s: &[C], f: &[Vec<C>], weight: &[f64], delays: &[f64], iterations: usize) -> Result<Vec<Pole>> {
+    for round in 0..iterations {
+        let next = match relocate(&poles, s, f, weight, delays) {
+            Err(_) if round > 0 => break,
+            next => next?,
+        };
+        let rest = next.len() == poles.len() && next.iter().zip(&poles).all(|(a, b)| (a.re - b.re).hypot(a.im - b.im) <= 1e-9 * a.re.hypot(a.im));
+        poles = next;
+        if rest {
+            break;
+        }
     }
-    let a = Mat::<f64>::from_fn(2 * k, m + 1, |i, j| {
+    Ok(poles)
+}
+
+/// The coefficients for fixed poles: for each delay those of [`basis`] and the constant, one column per entry.
+pub(crate) fn coefficients(poles: &[Pole], s: &[C], f: &[Vec<C>], weight: &[f64], delays: &[f64]) -> Mat<f64> {
+    let m = states(poles);
+    let k = s.len();
+    let phi = table(poles, s);
+    let turn: Vec<Vec<C>> = s.iter().map(|s| delays.iter().map(|t| (-s * *t).exp()).collect()).collect();
+    let a = Mat::<f64>::from_fn(2 * k, delays.len() * (m + 1), |i, j| {
         let (kk, im) = (i % k, i >= k);
-        let v = if j < m { phi[kk][j] } else { C::new(1.0, 0.0) };
-        if im { v.im } else { v.re }
+        let q = j % (m + 1);
+        let v = turn[kk][j / (m + 1)] * if q < m { phi[kk][q] } else { C::new(1.0, 0.0) };
+        weight[kk] * if im { v.im } else { v.re }
     });
-    let b = Mat::<f64>::from_fn(2 * k, f.len(), |i, e| if i >= k { f[e][i % k].im } else { f[e][i].re });
-    let x = a.col_piv_qr().solve_lstsq(&b);
+    let b = Mat::<f64>::from_fn(2 * k, f.len(), |i, e| weight[i % k] * if i >= k { f[e][i % k].im } else { f[e][i].re });
+    least_squares(&a, &b)
+}
+
+/// Residues and constants for fixed poles, and the errors of the fit.
+fn residues(poles: &[Pole], s: &[C], f: &[Vec<C>], weight: &[f64]) -> Rational {
+    let (m, k) = (states(poles), s.len());
+    let x = coefficients(poles, s, f, weight, &[0.0]);
     let mut res = vec![];
     let mut i = 0;
     for p in poles {
@@ -252,11 +318,9 @@ pub fn fit_order(freqs: &[f64], f: &[Vec<C>], order: usize, iterations: usize) -
     // frequencies are scaled to the top of the band: the least-squares problems stay well conditioned
     let w0 = 2.0 * std::f64::consts::PI * freqs[freqs.len() - 1];
     let s: Vec<C> = freqs.iter().map(|x| C::new(0.0, 2.0 * std::f64::consts::PI * x / w0)).collect();
-    let mut poles = start_poles(order, s[0].im, 1.0);
-    for _ in 0..iterations {
-        poles = relocate(&poles, &s, f)?;
-    }
-    let mut r = residues(&poles, &s, f);
+    let (w, even): (Vec<f64>, Vec<f64>) = s.iter().map(|s| (s.im, 1.0)).unzip();
+    let poles = settle(start_poles(order, &w), &s, f, &even, &[0.0], iterations)?;
+    let mut r = residues(&poles, &s, f, &even);
     for (p, res) in r.poles.iter_mut().zip(r.residues.iter_mut()) {
         p.re *= w0;
         p.im *= w0;

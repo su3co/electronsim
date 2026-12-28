@@ -3,6 +3,7 @@
 
 use crate::circuit::{Analysis, BOLTZMANN, Circuit, DcSweep, Device, Kind, Node, SweepKind};
 use crate::engine::{Engine, Held, ITERATIONS, Load, NoiseSource};
+use crate::kept::on_own_threads;
 use crate::sparse::Solver;
 use anyhow::{Result, anyhow, bail};
 use num_complex::Complex64;
@@ -18,9 +19,17 @@ pub struct OpPoint {
     pub method: &'static str,
 }
 
+/// What a DC sweep changes from point to point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Swept {
+    Source,
+    Resistor,
+    Temperature,
+}
+
 #[derive(Clone, Debug)]
 pub struct DcResult {
-    /// Name and values of the (inner) swept source.
+    /// Name and values of the (inner) swept source (or resistor, or `temp`).
     pub sweep: String,
     pub values: Vec<f64>,
     /// Second sweep, when there is one: its value at each point.
@@ -41,7 +50,8 @@ pub struct TranResult {
     pub time: Vec<f64>,
     /// One solution vector per time point.
     pub x: Vec<Vec<f64>>,
-    /// The unknowns in its entries, where it does not hold all of them.
+    /// The unknowns in its entries, where it does not hold all of them: those
+    /// of the `.save` lines, and what `.measure` and `.four` look at.
     pub kept: Option<Vec<usize>>,
     pub accepted: usize,
     pub rejected: usize,
@@ -64,6 +74,17 @@ pub struct NoiseResult {
     pub total_output: f64,
     /// Integrated input-referred noise over the band.
     pub total_input: f64,
+}
+
+impl NoiseResult {
+    /// The totals from the densities, by the trapezoidal rule.
+    pub(crate) fn integrate(&mut self) {
+        for i in 1..self.freqs.len() {
+            let df = self.freqs[i] - self.freqs[i - 1];
+            self.total_output += 0.5 * (self.output[i] + self.output[i - 1]) * df;
+            self.total_input += 0.5 * (self.input[i] + self.input[i - 1]) * df;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -219,6 +240,9 @@ impl Engine {
     /// when `noise` names the resistors that terminate the ports: their
     /// noise is not that of the network.
     fn sp_between(&mut self, ports: &[(Node, Node, f64)], freqs: &[f64], noise: Option<&[String]>) -> Result<SpResult> {
+        if self.one_by_one() {
+            return self.sp_one_by_one(freqs, |e, f| e.sp_between(ports, f, noise));
+        }
         let op = self.op()?;
         let mut solver = self.complex_solver();
         let np = ports.len();
@@ -273,7 +297,7 @@ impl Engine {
                 }
                 for (_, rows, w) in self.block_noise(*f) {
                     for k in 0..4 {
-                        c[k] += block_density(&rows, &w, &to_wave[k / 2], &to_wave[k % 2]);
+                        c[k] += block_density(rows, &w, &to_wave[k / 2], &to_wave[k % 2]);
                     }
                 }
                 noise.push(NoiseParameters::of(&m, &c, ports[0].2, out.kelvin));
@@ -529,7 +553,7 @@ impl LocalError {
         for i in 0..x.len() {
             now.slope[i] = (x[i] - a.x[i]) * per_step;
             // (a node that has held no charge so far)
-            if self.known_free == 0 || !e.is_voltage[i] || peak[i][0] > 0.0 || now.held[i].least > 0.0 {
+            if self.known_free == 0 || !e.judged[i] || peak[i][0] > 0.0 || now.held[i].least > 0.0 {
                 continue;
             }
             let tolerance = o.trtol * (o.reltol * peak[i][1].max(x[i].abs()) + o.vntol);
@@ -712,7 +736,7 @@ impl Engine {
             if conv && !exact {
                 // (the unknowns that changed by more than their tolerance)
                 let mut moved: Vec<(usize, f64, f64)> = Vec::new();
-                for i in 0..self.n {
+                for i in (0..self.n).filter(|i| !self.is_rate[*i]) {
                     let tol = o.reltol * xn[i].abs().max(x[i].abs()) + if self.is_voltage[i] { o.vntol } else { o.abstol };
                     let d = (xn[i] - x[i]).abs();
                     if d > tol {
@@ -1132,26 +1156,49 @@ impl Engine {
         Ok(x)
     }
 
-    /// DC sweep of one or two independent sources. Each point starts from
-    /// the solution of the one before (`itl2` iterations); a point that
-    /// does not converge from there, or lands far outside the sources when
-    /// the one before was not, gets the whole search of an operating point
-    /// before the sweep stops, as in SPICE. The swept sources have their own
-    /// values again afterwards.
+    /// DC sweep of one or two quantities, each an independent source, a
+    /// resistor or the temperature of the circuit (`temp`, degrees C), as in
+    /// ngspice. Each point starts from the solution of the one before
+    /// (`itl2` iterations); a point that does not converge from there, or
+    /// lands far outside the sources when the one before was not, gets the
+    /// whole search of an operating point before the sweep stops, as in
+    /// SPICE. The circuit has its own values again afterwards.
     pub fn dc_sweep(&mut self, sweeps: &[DcSweep]) -> Result<DcResult> {
-        let mut own = vec![];
-        for s in sweeps {
-            own.push((s.source.clone(), self.source(&s.source)?));
-        }
-        let result = self.sweep_points(sweeps);
-        for (name, src) in &own {
-            self.put_source(name, src)?;
+        let kinds = sweeps.iter().map(|s| self.swept(&s.source)).collect::<Result<Vec<_>>>()?;
+        let own: Vec<_> = sweeps.iter().map(|s| (&s.source, self.source(&s.source).ok(), self.resistance(&s.source))).collect();
+        let result = self.sweep_points(sweeps, &kinds);
+        for (name, source, resistance) in own {
+            if let Some(src) = source {
+                self.put_source(name, &src)?;
+            }
+            if let Some(r) = resistance {
+                self.put_resistance(name, r);
+            }
         }
         result
     }
 
-    fn sweep_points(&mut self, sweeps: &[DcSweep]) -> Result<DcResult> {
-        let o = self.ckt.options.clone();
+    /// What the name in a DC sweep is: an element of the circuit, else the temperature.
+    fn swept(&self, name: &str) -> Result<Swept> {
+        match self.ckt.find_device(name).map(|d| &self.ckt.devices[d].kind) {
+            Some(Kind::Vsource { .. } | Kind::Isource { .. }) => Ok(Swept::Source),
+            Some(Kind::Resistor { .. }) => Ok(Swept::Resistor),
+            Some(_) => bail!("{name} is neither an independent source nor a resistor with a value, which a DC sweep takes (a .step line steps other elements)"),
+            None if name.eq_ignore_ascii_case("temp") => Ok(Swept::Temperature),
+            None => bail!("no source named {name:?}: a DC sweep is over an independent source, a resistor or temp (a .step line steps a parameter)"),
+        }
+    }
+
+    /// Bring one of the quantities of a DC sweep to its next value.
+    fn sweep_to(&mut self, sweep: &DcSweep, kind: Swept, value: f64) -> Result<()> {
+        match kind {
+            Swept::Source => self.set_source(&sweep.source, value),
+            Swept::Resistor => self.set_resistance(&sweep.source, value),
+            Swept::Temperature => Ok(()),
+        }
+    }
+
+    fn sweep_points(&mut self, sweeps: &[DcSweep], kinds: &[Swept]) -> Result<DcResult> {
         let points = |s: &DcSweep| -> Result<Vec<f64>> {
             if s.step == 0.0 || (s.stop - s.start) * s.step < 0.0 {
                 bail!("sweep of {}: the step must be non-zero and point from start to stop", s.source);
@@ -1165,38 +1212,41 @@ impl Engine {
             Some(s) => points(s)?,
             None => vec![f64::NAN],
         };
-        let mut out = DcResult { sweep: inner.source.clone(), values: vec![], outer: sweeps.get(1).map(|s| (s.source.clone(), vec![])), x: vec![] };
+        let mut out = DcResult { sweep: inner.source.to_ascii_lowercase(), values: vec![], outer: sweeps.get(1).map(|s| (s.source.clone(), vec![])), x: vec![] };
+        // the circuit at the temperature of the point, when the temperature is swept
+        let mut there: Option<Box<Engine>> = None;
         for ov in &outer_vals {
-            if let Some(s) = sweeps.get(1) {
-                self.set_source(&s.source, *ov)?;
-            }
             let mut prev: Option<Vec<f64>> = None;
-            for v in &iv {
-                self.set_source(&inner.source, *v)?;
-                // continuation from the previous point (a step that takes a device from between the sources
-                // to far outside them is not one: the search of an operating point then judges, see `find_op`)
-                let near = prev.take().and_then(|before| {
-                    let mut x = before.clone();
-                    self.newton(&mut x, Load::dc(o.gmin), o.itl2).ok()?;
-                    (self.outside(&x).is_none() || self.outside(&before).is_some()).then_some(x)
-                });
-                if near.is_some() {
-                    self.note_rest(false);
-                }
-                let x = match near {
-                    Some(x) => x,
-                    None => match self.op() {
-                        Ok(op) => op.x,
-                        Err(e) => {
-                            let at = match sweeps.get(1) {
-                                Some(s) => format!("{} = {v} ({} = {ov})", inner.source, s.source),
-                                None => format!("{} = {v}", inner.source),
-                            };
-                            bail!("the DC sweep stopped at {at}, after {} of {} points: {e}", out.x.len(), iv.len() * outer_vals.len());
-                        }
-                    },
+            for (k, v) in iv.iter().enumerate() {
+                let temp = if kinds[0] == Swept::Temperature {
+                    Some(*v)
+                } else {
+                    (kinds.get(1) == Some(&Swept::Temperature) && k == 0).then_some(*ov)
                 };
-                self.accept_switches(&x);
+                if let Some(temp) = temp {
+                    let next = self.at_temperature(temp, there.as_deref().unwrap_or(self))?;
+                    self.keep_warnings(there.take());
+                    there = Some(Box::new(next));
+                }
+                let e = match &mut there {
+                    Some(e) => &mut **e,
+                    None => &mut *self,
+                };
+                if let Some(s) = sweeps.get(1).filter(|_| k == 0 || temp.is_some()) {
+                    e.sweep_to(s, kinds[1], *ov)?;
+                }
+                e.sweep_to(inner, kinds[0], *v)?;
+                let x = match e.next_point(prev.take(), temp.is_some()) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        let at = match sweeps.get(1) {
+                            Some(s) => format!("{} = {v} ({} = {ov})", inner.source, s.source),
+                            None => format!("{} = {v}", inner.source),
+                        };
+                        bail!("the DC sweep stopped at {at}, after {} of {} points: {e}", out.x.len(), iv.len() * outer_vals.len());
+                    }
+                };
+                e.accept_switches(&x);
                 prev = Some(x.clone());
                 out.values.push(*v);
                 if let Some((_, vals)) = &mut out.outer {
@@ -1205,11 +1255,48 @@ impl Engine {
                 out.x.push(x);
             }
         }
+        self.keep_warnings(there);
         Ok(out)
+    }
+
+    /// The solution of the next point of a DC sweep, from the one `before`.
+    /// `other`: this engine has not solved that point, the devices limit
+    /// their steps from it all the same.
+    fn next_point(&mut self, before: Option<Vec<f64>>, other: bool) -> Result<Vec<f64>> {
+        let o = self.ckt.options.clone();
+        // continuation from the previous point (a step that takes a device from between the sources
+        // to far outside them is not one: the search of an operating point then judges, see `find_op`)
+        let near = before.and_then(|before| {
+            if other {
+                self.restart_at(&before, &Load::dc(o.gmin));
+            }
+            let mut x = before.clone();
+            self.newton(&mut x, Load::dc(o.gmin), o.itl2).ok()?;
+            (self.outside(&x).is_none() || self.outside(&before).is_some()).then_some(x)
+        });
+        match near {
+            Some(x) => {
+                self.note_rest(false);
+                Ok(x)
+            }
+            None => Ok(self.op()?.x),
+        }
+    }
+
+    /// Take over what the analysis of the same circuit at another temperature found worth telling.
+    fn keep_warnings(&mut self, other: Option<Box<Engine>>) {
+        for w in other.into_iter().flat_map(|e| e.warnings) {
+            if !self.warnings.contains(&w) {
+                self.warnings.push(w);
+            }
+        }
     }
 
     /// Small-signal frequency response around the operating point.
     pub fn ac(&mut self, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<AcResult> {
+        if self.one_by_one() {
+            return self.ac_one_by_one(ac_points(kind, points, fstart, fstop)?);
+        }
         let op = self.op()?;
         let freqs = ac_points(kind, points, fstart, fstop)?;
         // On a batch device: every frequency as one system of a batch, when
@@ -1244,18 +1331,19 @@ impl Engine {
         self.tran_keeping(tstep, tstop, tstart, tmax, uic, None)
     }
 
-    /// The unknowns that the `.save` lines of the netlist name, for a
-    /// transient to keep: `v(node)`, or the node alone, and `v(a,b)` for both
-    /// nodes, `i(name)` or `name#branch` for the current of an element that
-    /// has one of its own. `None`, for all of them, without a `.save` line,
-    /// with `.save all`, and where no line names one.
-    fn saved(&mut self) -> Option<Vec<usize>> {
-        let saves = self.ckt.saves.clone();
+    /// The unknowns that the `.save` lines of the netlist name, for the
+    /// result of a transient: `v(node)`, or the node alone, and `v(a,b)` for
+    /// both nodes, `i(name)` or `name#branch` for the current of an element
+    /// that has one of its own. `None`, for all of them, without a `.save`
+    /// line, with `.save all`, and where no line names one. With a warning
+    /// about the names that are no unknown.
+    pub(crate) fn saved(&self) -> (Option<Vec<usize>>, Option<String>) {
+        let saves = &self.ckt.saves;
         if saves.is_empty() || saves.iter().any(|s| s == "all") {
-            return None;
+            return (None, None);
         }
         let (mut kept, mut missing) = (vec![], vec![]);
-        for item in &saves {
+        for item in saves {
             let within = |start: &str| item.strip_prefix(start).and_then(|s| s.strip_suffix(')'));
             let names: Vec<String> = match (within("v("), item.strip_suffix("#branch")) {
                 (Some(nodes), _) => nodes.split(',').filter(|n| self.ckt.find_node(n) != Some(0)).map(|n| format!("v({n})")).collect(),
@@ -1272,11 +1360,9 @@ impl Engine {
         }
         kept.sort_unstable();
         kept.dedup();
-        if !missing.is_empty() {
-            let all = if kept.is_empty() { "; every signal is kept" } else { "" };
-            self.warnings.push(format!(".save: a transient has the voltages of the nodes and the currents of voltage sources and inductors; {} is not among them{all}", missing.join(", ")));
-        }
-        (!kept.is_empty()).then_some(kept)
+        let all = if kept.is_empty() { "; every signal is kept" } else { "" };
+        let warning = (!missing.is_empty()).then(|| format!(".save: a transient has the voltages of the nodes and the currents of voltage sources and inductors; {} is not among them{all}", missing.join(", ")));
+        ((!kept.is_empty()).then_some(kept), warning)
     }
 
     /// [`Engine::tran`] that keeps the unknowns `kept` only.
@@ -1325,6 +1411,7 @@ impl Engine {
         let o = self.ckt.options.clone();
         let hmax = tmax.unwrap_or_else(|| tstep.min((tstop - tstart) / 50.0)).min(tstop);
         let hmin = 1e-13 * tstop;
+        self.coarse = hmax / (o.trtol * o.reltol);
         let mut bps = self.breakpoints(tstop);
         bps.push(tstop);
         let mut next_bp = 0usize;
@@ -1351,7 +1438,7 @@ impl Engine {
         let mut xprev: Option<(Vec<f64>, f64)> = None;
         let mut error = LocalError::from(self, &x, !self.jumps.0 && !self.jumps.1);
         // the largest magnitude each voltage has had, and the largest of all (of a circuit with lines)
-        let mut vmax: Vec<f64> = (0..self.n).map(|i| if self.is_voltage[i] { x[i].abs() } else { 0.0 }).collect();
+        let mut vmax: Vec<f64> = (0..self.n).map(|i| if self.judged[i] { x[i].abs() } else { 0.0 }).collect();
         let mut vglob = vmax.iter().copied().fold(0.0f64, f64::max);
         while t < tstop * (1.0 - 1e-12) {
             while next_bp < bps.len() && bps[next_bp] <= t * (1.0 + 1e-12) + 1e-300 {
@@ -1412,7 +1499,7 @@ impl Engine {
                         let floor = 0.01 * vglob;
                         let mut err = 0.0f64;
                         for i in 0..self.n {
-                            if self.is_voltage[i] {
+                            if self.judged[i] {
                                 let tol = o.reltol * xn[i].abs().max(xp[i].abs()).max(vmax[i]).max(floor) + o.vntol;
                                 err = err.max((xn[i] - xp[i]).abs() / tol);
                             }
@@ -1439,7 +1526,7 @@ impl Engine {
                     res.accepted += 1;
                     t += h;
                     for i in 0..self.n {
-                        if self.is_voltage[i] && xn[i].abs() > vmax[i] {
+                        if self.judged[i] && xn[i].abs() > vmax[i] {
                             vmax[i] = xn[i].abs();
                             vglob = vglob.max(vmax[i]);
                         }
@@ -1509,24 +1596,13 @@ impl Engine {
         }).collect()
     }
 
-    /// The noise of the S-parameter blocks whose files give noise
-    /// parameters, at the frequency `f`: the block, the rows of its two
-    /// equations and the correlation of what the noise adds to them.
-    fn block_noise(&self, f: f64) -> Vec<(&str, [usize; 2], [Complex64; 4])> {
-        self.ckt.devices.iter().filter_map(|d| {
-            let Kind::Nport { net, model, .. } = &d.kind else { return None };
-            // the matrix that the small-signal equations use
-            let inside = f >= net.freqs[0] * (1.0 - 1e-9) && f <= net.freqs[net.freqs.len() - 1] * (1.0 + 1e-9);
-            let s = if inside { net.at(f) } else { model.at(Complex64::new(0.0, 2.0 * std::f64::consts::PI * f)) };
-            let w = net.noise_waves(f, &s)?;
-            Some((d.name.as_str(), [1, 2].map(|k| self.unknown(&format!("i({}#{k})", d.name)).expect("the current of a port")), w))
-        }).collect()
-    }
-
     /// Noise analysis: output density at the node pair, referred to the
     /// input source, with the contribution of every device.
     #[allow(clippy::too_many_arguments)]
     pub fn noise(&mut self, out: usize, reference: usize, input: &str, kind: SweepKind, points: usize, fstart: f64, fstop: f64) -> Result<NoiseResult> {
+        if self.one_by_one() {
+            return self.noise_one_by_one(out, reference, input, sweep_points(kind, points, fstart, fstop)?);
+        }
         let op = self.op()?;
         let freqs = sweep_points(kind, points, fstart, fstop)?;
         let sources = self.noise_sources(&op.x);
@@ -1539,7 +1615,7 @@ impl Engine {
         };
         let mut solver = self.complex_solver();
         let mut r = NoiseResult { freqs: freqs.clone(), output: vec![], input: vec![], gain2: vec![], contributions: sources.iter().map(|s| (s.device.clone(), s.kind.clone(), vec![])).collect(), total_output: 0.0, total_input: 0.0 };
-        r.contributions.extend(self.block_noise(0.0).into_iter().map(|(name, ..)| (name.to_string(), "noise".to_string(), vec![])));
+        r.contributions.extend(self.block_noise(0.0).into_iter().map(|([name, kind], ..)| (name.to_string(), kind.to_string(), vec![])));
         let zero = Complex64::new(0.0, 0.0);
         for f in &freqs {
             let _ = self.load_ac(&op.x, 2.0 * std::f64::consts::PI * f, &mut solver);
@@ -1573,11 +1649,7 @@ impl Engine {
             r.gain2.push(g2);
             r.input.push(if g2 > 0.0 { total / g2 } else { f64::INFINITY });
         }
-        for i in 1..freqs.len() {
-            let df = freqs[i] - freqs[i - 1];
-            r.total_output += 0.5 * (r.output[i] + r.output[i - 1]) * df;
-            r.total_input += 0.5 * (r.input[i] + r.input[i - 1]) * df;
-        }
+        r.integrate();
         Ok(r)
     }
 
@@ -1614,9 +1686,10 @@ impl Engine {
     /// poles and zeros is compared with the response of the circuit at
     /// points between the roots; the analysis is an error when they differ.
     pub fn pz(&mut self, out: usize, reference: usize, input: &str) -> Result<PzResult> {
-        if self.ckt.devices.iter().any(|d| matches!(d.kind, Kind::Tline { .. } | Kind::Nport { .. })) {
+        if self.ckt.devices.iter().any(|d| matches!(d.kind, Kind::Tline { .. } | Kind::Line { .. } | Kind::Nport { .. })) {
             bail!("a pole-zero analysis needs a circuit of lumped elements: a transmission line or an S-parameter block has no finite set of poles");
         }
+        self.refuse_hertz("a pole-zero analysis")?;
         let op = self.op()?;
         let di = self.ckt.find_device(input).ok_or_else(|| anyhow!("pz: no source named {input:?}"))?;
         let n = self.n;
@@ -2256,6 +2329,9 @@ impl Engine {
     /// cryogenic cards. A model parameter is that of the one device.
     pub fn sens(&mut self, output: &[(String, f64)], ac: Option<(SweepKind, usize, f64, f64)>) -> Result<SensResult> {
         let c: Vec<(usize, f64)> = output.iter().map(|(name, k)| self.unknown(name).map(|i| (i, *k)).ok_or_else(|| anyhow!("sens: {name} is not an unknown of the circuit; the output is a node voltage, or the current of a voltage source, an inductor or a controlled voltage source"))).collect::<Result<_>>()?;
+        if let Some((kind, points, fstart, fstop)) = ac.filter(|_| self.one_by_one()) {
+            return self.sens_one_by_one(output, sweep_points(kind, points, fstart, fstop)?);
+        }
         let op = self.op()?;
         let ld = Load::dc(self.ckt.options.gmin);
         self.load_at_bias(&op.x, &ld)?;
@@ -2300,7 +2376,11 @@ impl Engine {
         // (each element is evaluated in a circuit of its own: a switch there starts in the state it has here)
         let ckt = self.circuit_as_it_stands();
         let ckt = &ckt;
-        r.parameters = (0..ckt.devices.len()).into_par_iter().map(|di| -> Result<Vec<_>> {
+        let of_element = |di: usize| -> Result<Vec<_>> {
+            // (formulas, blocks and cryogenic cards have none; the element that stands for them has a value)
+            if matches!(ckt.devices[di].kind, Kind::CryoEkv { .. } | Kind::Behav { .. } | Kind::Nport { .. }) {
+                return Ok(vec![]);
+            }
             let (alone, me) = element_alone(ckt, di);
             let count = parameters(&mut alone.devices[me].clone(), ac.is_some()).len();
             let mut found = vec![];
@@ -2345,7 +2425,8 @@ impl Engine {
                 found.push((format!("{}{name}", ckt.devices[di].name), p, d));
             }
             Ok(found)
-        }).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
+        };
+        r.parameters = on_own_threads(|| (0..ckt.devices.len()).into_par_iter().map(of_element).collect::<Result<Vec<_>>>())?.into_iter().flatten().collect();
         Ok(r)
     }
 
@@ -2412,7 +2493,14 @@ impl Engine {
                 Analysis::TranNoiseMoment { step,stop,low,high,out,reference,seeds,source,common_draws } => Outcome::Conversion(self.transient_noise_moment(step,stop,low,high,out,reference,&seeds,source.as_deref(),common_draws)?),
                 Analysis::TranNoise(options) => Outcome::Tran(self.transient_noise(&options)?),
                 Analysis::Tran { tstep, tstop, tstart, tmax, uic } => {
-                    let kept = self.saved();
+                    let (mut kept, warning) = self.saved();
+                    self.warnings.extend(warning);
+                    // the statements evaluated on the result see what they name, saved or not
+                    if let Some(kept) = &mut kept {
+                        kept.extend(self.ckt.statements.signals("tran").iter().filter_map(|name| self.unknown(name)));
+                        kept.sort_unstable();
+                        kept.dedup();
+                    }
                     Outcome::Tran(self.tran_keeping(tstep, tstop, tstart, tmax, uic, kept)?)
                 }
                 Analysis::Noise { out: o, reference, input, kind, points, fstart, fstop } => Outcome::Noise(self.noise(o, reference, &input, kind, points, fstart, fstop)?),
@@ -2430,8 +2518,9 @@ impl Engine {
 /// The cross density of two outputs from the noise that a block adds to its
 /// equations `rows` with the correlation `w`; `a` and `b` lead from every
 /// equation to the outputs.
-fn block_density(rows: &[usize; 2], w: &[Complex64; 4], a: &[Complex64], b: &[Complex64]) -> Complex64 {
-    (0..4).map(|k| a[rows[k / 2]] * w[k] * b[rows[k % 2]].conj()).sum()
+fn block_density(rows: &[usize], w: &[Complex64], a: &[Complex64], b: &[Complex64]) -> Complex64 {
+    let n = rows.len();
+    (0..n * n).map(|k| a[rows[k / n]] * w[k] * b[rows[k % n]].conj()).sum()
 }
 
 /// The parameters of an element that are not zero, each with what its name
@@ -2459,6 +2548,11 @@ fn parameters(element: &mut Device, ac: bool) -> Vec<(String, &mut f64)> {
         Kind::Vccs { gm, .. } => vec![(String::new(), gm)],
         Kind::Ccvs { r, .. } => vec![(String::new(), r)],
         Kind::Tline { z0, td, .. } => vec![("_z0".into(), z0), ("_td".into(), td)],
+        // (of one conductor; zero stays zero)
+        Kind::Line { r, l, g, c, len, .. } if r.len() == 1 => {
+            let own = [("_r", &mut r[0]), ("_l", &mut l[0]), ("_g", &mut g[0]), ("_c", &mut c[0]), ("_len", len)];
+            own.into_iter().filter(|(_, x)| **x != 0.0).map(|(n, x)| (n.to_string(), x)).collect()
+        }
         Kind::Switch { model, .. } => named!(":", model, ron roff vt vh),
         Kind::CSwitch { model, .. } => {
             let mut v = named!(":", model, ron roff);
@@ -2511,7 +2605,7 @@ fn parameters(element: &mut Device, ac: bool) -> Vec<(String, &mut f64)> {
             }
             v
         }
-        Kind::CryoEkv { .. } | Kind::Behav { .. } | Kind::Nport { .. } => vec![],
+        Kind::CryoEkv { .. } | Kind::Behav { .. } | Kind::Line { .. } | Kind::Nport { .. } => vec![],
     };
     // what the line of a resistor, capacitor or inductor says beyond its value
     if let Some(own) = &mut element.passive {
@@ -2567,6 +2661,7 @@ fn element_alone(ckt: &Circuit, di: usize) -> (Circuit, usize) {
             Kind::Mosfet { d, g, s, b, .. } => [d, g, s, b].into_iter().for_each(&mut node),
             Kind::Tline { p1, n1, p2, n2, .. } => [p1, n1, p2, n2].into_iter().for_each(&mut node),
             Kind::Osdi(dev) => dev.nodes.iter_mut().for_each(&mut node),
+            Kind::Line { ports, .. } => ports.iter_mut().flat_map(|(p, n)| [p, n]).for_each(&mut node),
             // without parameters
             Kind::CryoEkv { .. } | Kind::Behav { .. } | Kind::Nport { .. } => kind = Kind::Resistor { a: 0, b: 0, r: 1.0, tc1: 0.0, tc2: 0.0 },
         }
@@ -4151,6 +4246,79 @@ M4 b a vdd vdd p w=4u l=1u
         let op = e.op().unwrap();
         assert!((v(&e, &op.x, "v(die)") - 1.8).abs() < 1e-6, "{}", v(&e, &op.x, "v(die)"));
         assert_eq!(op.method, "pseudo-transient");
+    }
+
+    /// `.dc` over the temperature and over a resistor, alone and nested, with
+    /// values that are expressions of the temperature, against ngspice 45.2
+    /// (`option reltol=1e-7 abstol=1e-16 vntol=1e-9`, `run`,
+    /// `print v(d) v(e) i(v1)`).
+    #[test]
+    fn a_dc_sweep_takes_the_temperature_and_resistors() {
+        let deck = |dc: &str| format!("sweeps\n.param rx={{1k*(1+0.002*(temper-27))}}\nV1 a 0 5\nR1 a d {{rx}} tc1=1m\nD1 d 0 dm\nR2 a e 2k m=2 tc1=2m\nR3 e 0 1k\n.model dm d (is=1e-14 n=1.1 eg=1.11 xti=3 rs=2)\n.options reltol=1e-7 abstol=1e-16 vntol=1e-9\n{dc}\n");
+        let run = |dc: &str| crate::run::simulate(&deck(dc), &[], &Default::default()).unwrap_or_else(|e| panic!("{dc}: {e:#}")).0.remove(0);
+        // (d, e, i(v1)) at 2 V and at 5 V, at -40, 15, 70 and 125 C
+        let cold = [(8.3376841787e-01, 1.0718113612, -2.515206580e-03), (7.4894218477e-01, 1.0121457490, -2.309535964e-03), (6.6078314051e-01, 9.5877277085e-01, -2.141097503e-03), (5.6981514610e-01, 9.1074681239e-01, -1.999823984e-03)];
+        let hot = [(8.6905804530e-01, 2.6795284030, -7.792219534e-03), (7.8823902179e-01, 2.5303643725, -6.898106145e-03), (7.0391860298e-01, 2.3969319271, -6.189718175e-03), (6.1658360525e-01, 2.2768670310, -5.614812273e-03)];
+        let same = |t: &crate::run::Table, want: &[(f64, f64, f64)], what: &str| {
+            assert_eq!(t.sweep.len(), want.len(), "{what}");
+            for (k, (d, e, i)) in want.iter().enumerate() {
+                for (name, w) in [("v(d)", d), ("v(e)", e), ("i(v1)", i)] {
+                    let got = t.signal(name).unwrap()[k];
+                    assert!((got / w - 1.0).abs() < 2e-6, "{what}, point {k}: {name} = {got} against {w}");
+                }
+            }
+        };
+        let t = run(".dc temp -40 125 55");
+        assert_eq!((t.sweep_name.as_str(), t.sweep.as_slice()), ("temp", &[-40.0, 15.0, 70.0, 125.0][..]));
+        same(&t, &hot, "temperature");
+        // (the capitals of a name do not matter)
+        same(&run(".DC TEMP -40 125 55 V1 2 5 3"), &[cold, hot].concat(), "temperature at two voltages");
+        let nested: Vec<_> = cold.iter().zip(&hot).flat_map(|(a, b)| [*a, *b]).collect();
+        let t = run(".dc v1 2 5 3 temp -40 125 55");
+        assert_eq!(t.meta["outer"]["name"], "temp");
+        same(&t, &nested, "two voltages at each temperature");
+        // the resistance of one of two in parallel, at 27 and at 127 C
+        let r = |t: f64| [(1e3, 0.0), (4e3, 0.0), (7e3, 0.0), (1e4, 0.0)].map(|(r, _): (f64, f64)| 5e3 / (1e3 + 0.5 * r * (1.0 + 2e-3 * (t - 27.0))));
+        let t = run(".dc r2 1k 10k 3k temp 27 127 100");
+        assert_eq!((t.sweep_name.as_str(), t.sweep.as_slice()), ("r2", &[1e3, 4e3, 7e3, 1e4, 1e3, 4e3, 7e3, 1e4][..]));
+        let d = [7.7012130503e-01, 6.1335597532e-01];
+        for (k, e) in r(27.0).iter().chain(&r(127.0)).enumerate() {
+            assert!((t.signal("v(e)").unwrap()[k] / e - 1.0).abs() < 1e-12 && (t.signal("v(d)").unwrap()[k] / d[k / 4] - 1.0).abs() < 2e-6, "point {k}");
+        }
+        // the circuit has its own values again: an operating point after the sweeps is the one before them
+        let all = crate::run::simulate(&deck(".op\n.dc r2 1k 10k 3k temp 27 127 100\n.dc temp -40 125 55 r2 1k 2k 1k\n.op"), &[], &Default::default()).unwrap().0;
+        assert_eq!(all[0].data, all[3].data);
+        // the same sweep as a request, and what cannot be swept
+        let ask = |net: &str, what: &str, a: f64, b: f64| crate::run::simulate(net, &[crate::run::Request::Dc { source: what.into(), start: a, stop: b, step: (b - a) / 3.0, source2: None }], &Default::default());
+        same(&ask(&deck(""), "TEMP", -40.0, 125.0).unwrap().0[0], &hot, "a request");
+        for (what, says) in [("d1", "neither an independent source nor a resistor"), ("rx", "a .step line steps a parameter"), ("r2", "0 ohm")] {
+            let e = format!("{:#}", ask(&deck(""), what, 0.0, 1.0).unwrap_err());
+            assert!(e.contains(says), "{what}: {e}");
+        }
+        let e = ask(&deck(""), "temp", -280.0, 0.0).unwrap_err().to_string();
+        assert!(e.contains("absolute zero"), "{e}");
+        // an engine without the netlist cannot evaluate the expressions of the temperature again, and says so
+        let sweep = [DcSweep { source: "temp".into(), start: 27.0, stop: 127.0, step: 100.0 }];
+        let e = Engine::new(parse(&deck("")).unwrap()).unwrap().dc_sweep(&sweep).unwrap_err().to_string();
+        assert!(e.contains("expressions of its temperature"), "{e}");
+        let plain = Engine::new(parse("t\nI1 0 a 1m\nR1 a 0 1k tc1=0.01\n").unwrap()).unwrap().dc_sweep(&sweep).unwrap();
+        assert!((plain.x[0][0] - 1.0).abs() < 1e-9 && (plain.x[1][0] - 2.0).abs() < 1e-9);
+    }
+
+    /// A switch with hysteresis keeps its state from one temperature to the
+    /// next: its control rises through the upper threshold and falls again,
+    /// above the lower one.
+    #[test]
+    fn a_sweep_of_the_temperature_carries_the_state_of_a_switch() {
+        let net = "t\nI1 0 c 1m\nR1 c 0 1k tc1=0.01\nV1 a 0 1\nS1 a b c 0 sw\nR2 b 0 1k\n.model sw sw (vt=1.5 vh=0.3 ron=1 roff=1e9)\n";
+        let mut e = Engine::new(parse(net).unwrap()).unwrap();
+        let up = e.dc_sweep(&[DcSweep { source: "temp".into(), start: 27.0, stop: 127.0, step: 25.0 }]).unwrap();
+        let b = e.unknown("v(b)").unwrap();
+        // control 1, 1.25, 1.5, 1.75, 2 V: on above 1.8 V
+        assert_eq!(up.x.iter().map(|x| x[b] > 0.5).collect::<Vec<_>>(), [false, false, false, false, true]);
+        // down again from 2 V to 1.25 V: off below 1.2 V
+        let down = e.dc_sweep(&[DcSweep { source: "temp".into(), start: 127.0, stop: 27.0, step: -25.0 }]).unwrap();
+        assert_eq!(down.x.iter().map(|x| x[b] > 0.5).collect::<Vec<_>>(), [true, true, true, true, false]);
     }
 
     #[test]

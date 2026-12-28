@@ -4,7 +4,7 @@
 
 | Path | What |
 |---|---|
-| `crates/electronsim-core` | parser (`parse`, `expr`), circuit model (`circuit`), device physics (`models`), equations (`engine`), solver (`sparse`), analyses (`analysis`), small-signal systems in batches (`batch`), runs and Monte Carlo (`run`), the plan of a volume solve on a GPU (`volume`) |
+| `crates/electronsim-core` | parser (`parse`, `expr`), circuit model (`circuit`), device physics (`models`), equations (`engine`), solver (`sparse`), analyses (`analysis`; `frequency` where the equations depend on the frequency), measurements (`measure`), `.step` (`step`), small-signal systems in batches (`batch`), runs and Monte Carlo (`run`), the plan of a volume solve on a GPU (`volume`) |
 | `crates/electronsim-cli` | the `electronsim` command; the devices a device string names (`devices`) |
 | `crates/electronsim-py` | Python extension module `electronsim._core` |
 | `crates/electronsim-wgpu` | GPU device through wgpu (kernels in WGSL): batches of small-signal systems on Vulkan in double precision and on Metal in pairs of single-precision numbers, the device simulator's volume solve on Vulkan |

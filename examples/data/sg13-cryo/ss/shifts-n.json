@@ -5,9 +5,9 @@
     "ion_ratio": 0.7978106988371784
   },
   "grid": {
-    "threshold_mv": 67.97075673155601,
-    "ion_ua_um": -96.83254506316587,
-    "ion_ratio": 0.7675681687110799
+    "threshold_mv": 67.9811879610947,
+    "ion_ua_um": -96.83252843956389,
+    "ion_ratio": 0.7579189707906712
   },
   "ratios": {
     "toxo": 1.04,
@@ -17,6 +17,6 @@
     "cjorsti": 1.08,
     "cjorgat": 1.08
   },
-  "current_error_pct": 0.019318098040899123,
-  "threshold_error_mv": -0.6703360250000401
+  "current_error_pct": 0.02038192822524376,
+  "threshold_error_mv": -0.659904795461344
 }

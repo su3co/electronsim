@@ -67,11 +67,16 @@ mesh, say, reshaped to a map), after any analysis.
 ## DC sweep
 
 `.dc source start stop step [source2 start stop step]`,
-`ckt.dc(source, start, stop, step, source2=(...))`. Each point starts from the
-solution of the previous one (`itl2` iterations). A point that does not
+`ckt.dc(source, start, stop, step, source2=(...))`. What is swept is an
+independent source, a resistor (its name; the value is the one on its line,
+before `m=` and `scale=`), or the temperature of the circuit, `temp`, in
+degrees C, as in ngspice: `ckt.dc("temp", -40, 125, 5)`. With the temperature
+the devices change and so do the values that are expressions of `temper`.
+Other quantities are stepped with
+[`.step`](netlists.md#steps). Each point starts from the solution of the previous one (`itl2` iterations). A point that does not
 converge from there gets the whole search of an operating point; when that
 fails too the sweep stops, and the message gives the value it stopped at and
-the number of points before it. The swept sources have their own values
+the number of points before it. What was swept has its own value
 again afterwards: an analysis that follows a `.dc` in the same netlist sees
 the circuit as it is written.
 
@@ -291,7 +296,7 @@ size cannot be told apart in double precision and count as cancelled. A root
 is as good as the matrix entries it comes from: 1 fF beside 1 uF at one node
 is known to seven digits, and so is a pole that it makes. The eigenvalue steps work on dense matrices, so the
 analysis is for circuits of up to a few thousand unknowns, and of lumped
-elements: a transmission line or an S-parameter block has no finite set of
+elements: a transmission line, lossy or not, or an S-parameter block has no finite set of
 poles.
 
 ## S-parameters
@@ -384,7 +389,7 @@ defines them, and `YLIN` puts the stage with its noise into another circuit.
 
 `sp.write("filter.s2p")` writes the file, `es.SParameters.read(path)` reads
 one, and `sp.block(name, nodes, path)` writes it and returns the `YLIN` line
-that puts the network in another circuit ([netlists](netlists.md#transmission-lines-and-s-parameter-blocks)).
+that puts the network in another circuit ([netlists](netlists.md#s-parameter-blocks)).
 `es.SParameters(frequency, s, z0)` takes arrays from elsewhere, for example
 the S-parameters a field solver computed.
 
@@ -529,8 +534,8 @@ GMRES, applying the boundary with backward sweeps over the stored real step
 factors. Request `method="dense"` or `method="gmres"` on `pnoise`,
 `sampled_noise` or `edge_jitter` to compare them. The result records
 `boundary` and `unknowns`. On the 64-stage 4.2 K FO4 chain, 1,024 steps and 24
-samples per decade give 668.9 fs for the last rising edge over 100 kHz
-to 500 MHz (261 unknowns, 43 s, 97 MiB peak RSS on one CPU).
+samples per decade give 636.9 fs for the last rising edge over 100 kHz
+to 500 MHz (261 unknowns, 97 MiB peak RSS on one CPU).
 Run `examples/driven_clock_noise.py --stages 64 --temperature 4.2 --steps 1024`.
 A third-order charge-derivative
 defect correction reduces Gear discretisation error on steep switching edges.
@@ -557,8 +562,8 @@ PSP induced gate noise remains unresolved through 63 sidebands because its
 internal conductance switches by many orders of magnitude. The example
 checks mesh convergence before reporting a noise figure. On the same
 8,192-step grid the calibrated card mixer’s worst contribution at 63 Fourier
-sidebands differs from the time solver by 1.88% at 300 K and 2.76% at 4.2 K.
-With 127 sidebands the differences fall to 0.0064% and 0.634%, respectively.
+sidebands differs from the time solver by 2.07% at 300 K and 2.38% at 4.2 K.
+With 127 sidebands the differences fall to 0.032% and 0.543%, respectively.
 
 For a sampled output, `Circuit.sampled_noise(output, phase, sweep, points, fstart, fstop)`
 computes the voltage spectrum observed once per period. Phase is a fraction
@@ -582,7 +587,7 @@ observed voltage has power above 50 MHz. Integrating its spectrum to
 fan-out-of-four buffer, including receiver transistor loads at every stage.
 At 1 GHz its final rising edge has 263.2 fs of rms jitter with the kit's PSP
 model at 300 K. At 300, 77 and 4.2 K the measurement-transfer cards give
-253.9, 219.2 and 153.2 fs. The device-grid selection gives 208.8, 92.2 and 19.9 fs (100 kHz to 500 MHz, 4,096 steps).
+251.8, 211.6 and 147.6 fs. The device-grid selection gives 206.7, 90.3 and 19.3 fs (100 kHz to 500 MHz, 4,096 steps).
 
 ## Transient noise
 
@@ -638,19 +643,19 @@ and 4.2 K. A resistor's spectrum is 1.0008 ± 0.0017 of 4kTR between 1 and
 80 kHz. A diode's flicker spectrum between 200 Hz and 20 kHz has 0.994 ± 0.009
 of its level and a slope of −0.985 ± 0.009. The end-of-hold variance of the
 switched capacitor is 0.962 ± 0.045 of the sampled-noise result. For the
-clock buffer above, 32 seeded trajectories of 32 periods at 768 steps per period give 211.1 ± 5.5, 92.9 ± 1.9
-and 20.7 ± 0.5 fs with the device-grid selection at 300, 77 and 4.2 K. Edge jitter on the same
-mesh gives 208.8, 91.7 and 20.1 fs. With the measurement-transfer cards the clock gives 260.6 ± 4.1 fs against 254.4 fs at 300 K (80 runs, 2,048 steps), and 152.0 ± 2.2 fs against 151.8 fs at 4.2 K (48 runs, 1,024 steps).
+clock buffer above, 32 seeded trajectories of 32 periods at 768 steps per period give 206.6 ± 5.3, 92.3 ± 1.8
+and 20.1 ± 0.4 fs with the device-grid selection at 300, 77 and 4.2 K. Edge jitter on the same
+mesh gives 203.8, 90.2 and 19.2 fs. Eight other seeds at 4.2 K average 19.1 ± 0.2 fs. With the measurement-transfer cards the clock gives 257.8 ± 3.8 fs against 250.6 fs at 300 K (80 runs, 2,048 steps), and 146.6 ± 2.1 fs against 147.9 fs at 4.2 K (48 runs, 1,024 steps).
 
 The `ring` case measures timing error over one to sixteen periods. The
 prediction integrates the generator's finite-band spectrum through the
 window for that number of periods, shifted to each harmonic of the phase
 projection. With 112 independent runs of the measurement-transfer cards,
-the one-period measured/predicted variance ratios are 0.985 ± 0.015,
-1.007 ± 0.013 and 1.009 ± 0.013 at 300, 77 and 4.2 K. The corresponding
-sixteen-period ratios are 1.011 ± 0.073, 0.981 ± 0.045 and 0.992 ± 0.049.
+the one-period measured/predicted variance ratios are 0.986 ± 0.015,
+1.008 ± 0.013 and 1.010 ± 0.013 at 300, 77 and 4.2 K. The corresponding
+sixteen-period ratios are 1.013 ± 0.072, 0.984 ± 0.044 and 0.998 ± 0.047.
 With `--fmax 1e8` and the same 112 runs per temperature, the one-period
-ratios are 0.987 ± 0.012, 0.993 ± 0.012 and 0.993 ± 0.012. Each uncertainty
+ratios are 0.988 ± 0.012, 0.997 ± 0.011 and 0.995 ± 0.012. Each uncertainty
 is one standard error across trajectories.
 
 The ring and clock cases start from fixed seeds, so their runs at different
@@ -658,9 +663,9 @@ temperatures and with different noise selections share their random numbers:
 such rows are repeats of one sample, not independent samples. `--seed` sets
 the first seed. With the device-grid selection at 77 K and `--fmax 1e8`,
 3,584 runs on eight other seed ranges (`--seed 100303`, `200303`, ... `800303`
-with `--runs 448`) give 0.9988 ± 0.0037 of the prediction after one period
-and 0.979 ± 0.014 after sixteen. The example's default seeds give 0.980 ± 0.009
-and 0.957 ± 0.037 with 448 runs. The `band` case checks the generator
+with `--runs 448`) give 0.9992 ± 0.0034 of the prediction after one period
+and 0.979 ± 0.014 after sixteen. The example's default seeds give 0.983 ± 0.009
+and 0.956 ± 0.036 with 448 runs. The `band` case checks the generator
 alone in that band: the flicker current of a diode, averaged over 384 ps,
 has 1.007 ± 0.007 of the variance of the modelled spectrum, and the
 difference of adjacent windows 1.000 ± 0.002 (32,768 runs).
@@ -753,43 +758,36 @@ SG13G2 LC and five-stage ring oscillators, with 8,192 and 32,768 steps.
 
 | Oscillator | Noise | K | L at 100 kHz / 1 MHz / 10 MHz (dBc/Hz) | Corner (kHz) | White period jitter (fs) | 1 MHz resistor / channel / flicker (%) |
 |---|---|---:|---|---:|---:|---|
-| lc | grid | 300 | -100.15 / -120.30 / -140.32 | 3.91 | 2.759 | 55.08 / 44.38 / 0.53 |
-| ring | grid | 300 | -46.82 / -76.71 / -105.72 | 3.4e+04 | 251.009 | 0.00 / 2.70 / 97.29 |
-| lc | grid | 77 | -108.12 / -131.21 / -151.69 | 131 | 0.742 | 52.70 / 35.61 / 11.68 |
-| ring | grid | 77 | -49.70 / -79.62 / -108.86 | 4.62e+04 | 111.833 | 0.00 / 1.99 / 98.01 |
-| lc | grid | 4.2 | -122.13 / -146.30 / -167.06 | 218 | 0.126 | 37.08 / 44.91 / 18.01 |
-| ring | grid | 4.2 | -60.96 / -90.87 / -120.07 | 4.37e+04 | 25.025 | 0.00 / 2.12 / 97.88 |
-| lc | measured | 300 | -100.10 / -120.25 / -140.27 | 3.87 | 2.776 | 54.43 / 45.04 / 0.53 |
-| ring | measured | 300 | -46.82 / -76.63 / -105.10 | 2.03e+04 | 324.827 | 0.00 / 4.55 / 95.45 |
-| lc | measured | 77 | -103.33 / -127.94 / -148.84 | 265 | 1.024 | 24.79 / 53.99 / 21.22 |
-| ring | measured | 77 | -49.19 / -78.66 / -105.35 | 6.89e+03 | 305.441 | 0.00 / 12.56 / 87.44 |
-| lc | measured | 4.2 | -104.97 / -133.19 / -156.78 | 1.67e+03 | 0.386 | 1.81 / 35.33 / 62.86 |
-| ring | measured | 4.2 | -49.13 / -78.72 / -105.94 | 9.05e+03 | 213.806 | 0.00 / 9.84 / 90.16 |
-
-The 4.2 K mesh refinement raises the grid-derived LC phase noise by
-0.36, 0.78 and 0.92 dB at the three offsets in the table. The five-stage
-ring increases by 0.20, 0.20 and 0.23 dB. On the driven four-stage clock
-buffer, rms edge jitter rises from 19.35 to 19.93 fs at 4,096 steps.
-Repeating the 300 and 77 K runs and the measurement-transfer runs at all
-three temperatures reproduces the earlier values at the precision shown.
+| lc | grid | 300 | -100.09 / -120.21 / -140.22 | 3.01 | 2.784 | 54.16 / 45.40 / 0.44 |
+| ring | grid | 300 | -46.84 / -76.72 / -105.68 | 3.22e+04 | 252.644 | 0.00 / 2.85 / 97.14 |
+| lc | grid | 77 | -108.76 / -131.29 / -151.65 | 96.4 | 0.745 | 51.04 / 40.04 / 8.92 |
+| ring | grid | 77 | -49.66 / -79.56 / -108.73 | 4.14e+04 | 112.211 | 0.00 / 2.23 / 97.77 |
+| lc | grid | 4.2 | -123.11 / -147.15 / -167.87 | 206 | 0.115 | 42.01 / 40.83 / 17.15 |
+| ring | grid | 4.2 | -61.16 / -91.06 / -120.17 | 3.84e+04 | 24.647 | 0.00 / 2.43 / 97.57 |
+| lc | measured | 300 | -100.15 / -120.26 / -140.27 | 3.05 | 2.766 | 54.87 / 44.69 / 0.44 |
+| ring | measured | 300 | -46.83 / -76.64 / -105.05 | 1.94e+04 | 325.483 | 0.00 / 4.75 / 95.25 |
+| lc | measured | 77 | -103.96 / -128.05 / -148.78 | 210 | 1.030 | 24.18 / 58.19 / 17.63 |
+| ring | measured | 77 | -49.33 / -78.76 / -105.28 | 6.33e+03 | 296.094 | 0.00 / 13.52 / 86.48 |
+| lc | measured | 4.2 | -105.80 / -133.70 / -156.85 | 1.34e+03 | 0.387 | 1.90 / 40.40 / 57.70 |
+| ring | measured | 4.2 | -49.29 / -78.85 / -105.91 | 8.3e+03 | 207.060 | 0.00 / 10.65 / 89.35 |
 
 Use `--model card` for the measurement transfer and `--model grid` for the
 device calculation. The 300 K PSP reference gives −100.00 / −120.09 /
 −140.09 dBc/Hz (LC) and −47.66 / −77.48 / −106.00 dBc/Hz (ring).
 
 At 10 MHz and 100 kHz, cooling improves the measured-description LC by
-16.51 and 4.87 dB. The grid gives 26.74 and 21.97 dB. Gong et al. report about 11 and
+16.58 and 5.66 dB. The grid gives 27.66 and 23.02 dB. Gong et al. report about 11 and
 3.7 dB improvement in normalized phase noise for their calibrated 40 nm LC
 at the respective offsets.
-At 4.2 K the transferred flicker contribution carries 63% of the 1 MHz
+At 4.2 K the transferred flicker contribution carries 58% of the 1 MHz
 LC spectrum. The modeled winding loss and transistor shot suppression
 still come from different technologies. The five-stage ring improves
-by 0.85 and 2.31 dB with the transfer and 14.36 and 14.13 dB on
+by 0.85 and 2.45 dB with the transfer and 14.49 and 14.32 dB on
 the grid. [Gong et al., Fig. 15 and Sec. V](https://doi.org/10.1109/TCSI.2022.3199997)
 
-The original device-grid 101-stage ring (`ring --model grid --stages 101
---steps 16384`) took 118 s and 1.0 GB with the iterated phase vector.
-Its normalization error was 9.4e-5 at 16,384 steps.
+The device-grid 101-stage ring (`ring --model grid --stages 101
+--steps 16384`) took 168 s on one thread and 0.97 GB with the iterated phase
+vector. Its normalization error was 8.5e-5 at 16,384 steps.
 
 ## Harmonic balance
 

@@ -9,16 +9,21 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | Capability | electronsim |
 |---|---|
 | SPICE elements `R C L K V I E G F H B T D Q M S X`, and `N` for compiled models | yes |
-| `.model`, nested `.subckt` with parameters, `.param`, expressions | yes |
+| `.model`, nested `.subckt` with parameters, `.param`, expressions | yes; the circuit temperature is `temper` or `temp` in an expression |
+| `.global_param` (Xyce) | yes, read as `.param`: every parameter may depend on the temperature |
 | `.include`, `.lib` sections, `.global`, `.temp`, `.options` | yes |
 | `.if`, `.elseif`, `.else`, `.endif` | yes |
 | Foundry model files for ngspice, read unmodified | partly: the IHP SG13G2 MOSFET library is read down to its devices; no compiled foundry model has been run yet |
 | `.ic`, `.nodeset`, `uic` | yes |
-| Behavioural sources (`B`), `value = {...}` on `E` and `G`, `POLY`, `TABLE`, `.func` | yes, with exact derivatives; no `ddt`/`idt` inside a formula (a charge is written `Q = ...`) |
+| Behavioural sources (`B`), `value = {...}` on `E` and `G`, `POLY`, `TABLE`, `.func` | yes, with exact derivatives; `ddt(x)`, `hertz` in the small-signal analyses; a resistance, capacitance or inductance given by a formula of voltages and currents; no `idt` |
 | Ideal transmission line (`T`) | yes |
-| S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted rational model in the operating point and transient analyses; the noise parameters of a two-port file in noise analyses, not in transient noise |
-| Lossy and coupled lines (`O`, `U`, `P`, W-element) | no |
-| `.measure`, `.four`, `.step`, `.control` scripts | no (the Python API takes their place) |
+| Lossy transmission line (`O` with an `ltra` model, `Y` with a `txl` model) | yes: r, l, g and c per length, constant over frequency; the telegraph equations in small-signal analyses, a fitted recursive convolution in time; its thermal noise |
+| S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted passive model of delays and rational functions in the operating point and transient analyses; the noise parameters of a two-port file in noise analyses, not in transient noise |
+| Coupled lines (`P` with a `cpl` model) | yes: any number of conductors with the matrices r, l, g and c per length; modes without losses, the matrix equations in small-signal analyses, one fitted passive model in time; their thermal noise |
+| Lines `U` and the W-element | no |
+| `.measure` for transient, AC, DC, noise and S-parameter analyses; `.four` | yes, with the forms of the ngspice manual, `DERIV` included; `ERR` no |
+| `.step` over a parameter, the temperature, an element or a model, in the forms of LTspice, PSpice and Xyce; `.temp` with several temperatures | yes; not over the rows of a `.data` table, nor over the waveform of a source |
+| `.control` scripts | no (the Python API takes their place) |
 | HSPICE forms | partly: those the [netlist guide](guide/netlists.md) names (numbers such as `1.5x` and `1d3`, `$` comments, functions in `.param`, `.options scale`, `vcvs` and `vccs` with `min` and `max`, the waveforms `pu` and `pl`) |
 | Spectre netlist language | no: a line of it is refused with a message that names the language |
 
@@ -32,13 +37,13 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | Bipolar transistor, Gummel-Poon | yes, without base-resistance modulation and excess phase |
 | JFET (`J`, level 1) and MESFET (`Z`, level 1 of Statz et al.) | yes, with the equations of ngspice; other levels are refused by their level |
 | MOSFET level 1 | Meyer capacitances by default, conserved terminal charges with `capmod=1` |
-| Cryogenic four-terminal MOSFET | `CRYOEKV` with JSON cards, charge-conserving transient, AC, and selectable grid or measurement-transferred channel and flicker noise for all committed library lengths and corners. Independent uniform and local meshes agree within 4.87% on the 4.2 K noise spectra at all 40 biases. [Cold circuits](guide/device-simulation.md#circuits-with-an-extracted-card) · [Mesh comparison](guide/device-simulation.md#42-k-spatial-convergence) |
+| Cryogenic four-terminal MOSFET | `CRYOEKV` with JSON cards, charge-conserving transient, AC, and selectable grid or measurement-transferred channel and flicker noise for all committed library lengths and corners. Independent uniform and local meshes agree within 4.63% on the 4.2 K noise spectra at all 40 biases. [Cold circuits](guide/device-simulation.md#circuits-with-an-extracted-card) · [Mesh comparison](guide/device-simulation.md#42-k-spatial-convergence) |
 | MOSFET levels 2 and 3 | yes, with the equations of ngspice (short and narrow channels, field-dependent mobility, velocity saturation, weak inversion) and exact derivatives; Meyer capacitances |
 | BSIM3, BSIM4 built in | no. A BSIM4 card (level 14 or 54, also in bins of length and width) is simulated with BSIM4 compiled from Verilog-A when that library is loaded: the transistors of the sky130 and gf180mcu kits run from the kits' files, within 5e-4 of ngspice's built-in BSIM4 in the drain currents ([how, and what differs](guide/compact-models.md#kits-written-for-built-in-models)) |
-| Three-dimensional silicon device simulation | Classical isothermal Poisson and drift–diffusion on tensor grids with CPU and double-precision GPU linear solvers (CUDA, Vulkan), including interface traps, band tails, surface mobility and quasi-static contact capacitances. Extruding a planar MOSFET reproduces every signed capacitance entry within 2.30e−11 relative over the tested transfer curves. [Volume devices](guide/device-simulation.md#three-dimensional-devices) |
-| Trench-isolated MOSFET and gate-all-around wire | Reducing active width from 1 µm to 150 nm lowers the simulated threshold by 25.1 mV at 300 K and 53.1 mV at 4.2 K. The gated wire with a 3.5 meV band tail gives 8.416 mV/dec at 0.1 K over a transfer with zero retried steps. [Device checks](guide/device-simulation.md#what-was-checked) |
+| Three-dimensional silicon device simulation | Classical isothermal Poisson and drift–diffusion on tensor grids with CPU and double-precision GPU linear solvers (CUDA, Vulkan), including interface traps, band tails, surface mobility and quasi-static contact capacitances. Extruding a planar MOSFET reproduces every signed capacitance entry within 2.37e−11 relative over the tested transfer curves. [Volume devices](guide/device-simulation.md#three-dimensional-devices) |
+| Trench-isolated MOSFET and gate-all-around wire | Reducing active width from 1 µm to 150 nm lowers the simulated threshold by 26.1 mV at 300 K and 53.8 mV at 4.2 K. The gated wire with a 3.5 meV band tail gives 8.416 mV/dec at 0.1 K over a transfer with zero retried steps. [Device checks](guide/device-simulation.md#what-was-checked) |
 | Compact models compiled from Verilog-A (OSDI 0.3 and 0.4: PSP, BSIM-BULK, BSIM-CMG, BSIM-SOI, HiSIM, HICUM, ...) | yes; checked against ngspice on the IHP SG13G2 open kit, whose transistors, resistors and varactors are PSP 103, r3_cmc and MOSVAR models compiled by OpenVAF (within 0.03 % in DC, small-signal, transient and noise analyses, [validation](validation.md)), and on a hand-written library; other model families go through the same interface and have not been run |
-| Temperature dependence | the MOSFET levels 1 to 3 as in ngspice (gain, surface potential, threshold, junction currents, potentials and capacitances); diode and bipolar transistor: saturation currents, gain, junction potentials and capacitances, and the diode card's coefficients of breakdown, resistance, transit time and grading |
+| Temperature dependence | the MOSFET levels 1 to 3 as in ngspice (gain, surface potential, threshold, junction currents, potentials and capacitances); diode and bipolar transistor: saturation currents, gain, junction potentials and capacitances, and the diode card's coefficients of breakdown, resistance, transit time and grading. Junctions carry current at any temperature above absolute zero, also below about 10 K, where their saturation current is smaller than the smallest double |
 
 Foundry design kits describe their transistors with PSP or BSIM (bulk
 CMOS) or BSIM-CMG (FinFET), as Verilog-A that OpenVAF compiles to an OSDI
@@ -51,7 +56,7 @@ except its bipolar transistors, which are VBIC models.
 | Capability | electronsim |
 |---|---|
 | Operating point with gmin stepping (nodes, then devices), source stepping and a pseudo-transient, each with steps that follow the iterations | yes |
-| DC sweep, one or two sources | yes |
+| DC sweep of one or two sources, resistors or the temperature | yes |
 | AC | yes |
 | Transient, trapezoidal, adaptive | yes |
 | Transient noise | fixed-step white and band-limited flicker generators, seeded CPU ensembles, individual generator selection, and the correlated current of compiled noise probes |
@@ -60,7 +65,7 @@ except its bipolar transistors, which are VBIC models.
 | Transfer function | yes |
 | S-parameters of a circuit (`.sp` between RF ports, or between named nodes from Python), written as a Touchstone file | yes: each port with its own reference resistance; noise figure, minimum noise figure, noise resistance and best source of a two-port |
 | Pole-zero | yes, for circuits of lumped elements up to a few thousand unknowns |
-| Sensitivity to every element and model parameter, at DC and over frequency (`.sens`) | yes, not to formula sources, S-parameter blocks and cryogenic cards |
+| Sensitivity to every element and model parameter, at DC and over frequency (`.sens`) | yes, not to formula sources, coupled lines, S-parameter blocks and cryogenic cards |
 | Distortion | no |
 | Periodic steady state | Shooting for driven and autonomous charge-based lumped circuits |
 | Periodic AC and transfer | driven-orbit sideband gains |
@@ -197,10 +202,12 @@ sequence of short sweeps would otherwise pay each time. An idle process
 therefore holds a few hundred megabytes of the GPU's memory until it exits
 or calls `electronsim.release_gpus()`. Batches of several threads on one GPU
 run one after another. A GPU that has reported an error is opened afresh for
-the next call. A process forked from one that has used the GPU opens it for
-itself through Vulkan; CUDA and Metal do not work in such a process and are
-refused there, so with Python's `multiprocessing` start the workers with
-`spawn`.
+the next call.
+
+No GPU interface works in a process forked from one that has used it: the
+copy has the memory of the driver but not its threads. The GPU is refused
+there with that reason. With Python's `multiprocessing`, start the workers
+with `spawn`.
 
 The CUDA kernels are committed as PTX (`crates/electronsim-cuda/ptx`), so a
 build needs no kernel compiler. `scripts/build_kernels.sh` rebuilds them
@@ -328,8 +335,7 @@ In the order planned:
    there, so that operating points and transients of Monte Carlo batches run
    on it. The measurement below sets the bar: a GPU thread per system only
    matches some tens of CPU threads.
-3. `.measure`, lossy and coupled lines.
-4. Co-simulation with atomsim: a MEMS device as a circuit element with its
+3. Co-simulation with atomsim: a MEMS device as a circuit element with its
    mechanics solved alongside.
 
 The ngspice manual describes experimental time-domain shooting for autonomous

@@ -4,8 +4,9 @@
 //! (nested, with parameters), `.param`, `.func`, `.include`, `.lib`,
 //! `.if/.elseif/.else/.endif`, `.global`, `.temp`, `.options`, `.ic`,
 //! `.nodeset`, the analyses `.op .dc .ac .tran .noise .tf .pz .sp`, and
-//! `.print/.plot/.save/.probe`. The first line is the title, as in every
-//! SPICE. Expressions go in braces or quotes.
+//! `.print/.plot/.save/.probe`, `.measure` and `.four` (see
+//! [`crate::measure`]), and `.step` (see [`crate::step`]). The first line is the title, as in every SPICE.
+//! Expressions go in braces or quotes.
 //!
 //! Compact models compiled from Verilog-A: `.osdi FILE` (or `pre_osdi FILE`
 //! in a `.control` block, as ngspice takes it) loads an OSDI library, a
@@ -27,6 +28,7 @@ use crate::circuit::*;
 use crate::expr::{Rng, Scope, UnknownName, value, value_any};
 use crate::osdi;
 use crate::models::cryo_ekv::Card;
+use crate::step::{Given, Known, Step, Target};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -48,6 +50,11 @@ pub struct ParseOptions {
     /// text that has none: the line numbers of messages count the lines
     /// after it.
     pub added_title: bool,
+    /// The circuit temperature (degrees C) in place of the one that `.temp`
+    /// or `.options temp=` asks for.
+    pub temp: Option<f64>,
+    /// Values in place of those of elements and models of the netlist.
+    pub given: Vec<crate::step::Given>,
 }
 
 /// A logical line of a netlist (comments removed, continuation lines
@@ -151,12 +158,31 @@ struct Ctx {
     /// formula sources placed in a block that stands several times in
     /// parallel: (device index, that number)
     multiplied: Vec<(usize, f64)>,
+    /// the circuit temperature that stands in place of the one of the netlist
+    temp: Option<f64>,
+    /// values that stand in place of those of elements and models, and whether each has found its place
+    given: Vec<(Given, bool)>,
 }
 
 impl Ctx {
     /// Where the line being read stands: `line 12`, or `models.lib, line 12`.
     fn place(&self) -> String {
         place(&self.files, self.here.0, self.here.1)
+    }
+    /// The value that the element of that full name is given in place of the one on its line.
+    fn value_given(&mut self, name: &str) -> Option<f64> {
+        self.given.iter_mut().find(|(g, _)| g.parameter.is_none() && g.name == name).map(|(g, used)| {
+            *used = true;
+            g.value
+        })
+    }
+    /// The parameters that an element line, or a model of the netlist, is given in place of its own.
+    fn parameters_given(&mut self, name: &str) -> Vec<(String, f64)> {
+        self.given.iter_mut().filter(|(g, _)| g.name == name).filter_map(|(g, used)| {
+            let p = g.parameter.clone()?;
+            *used = true;
+            Some((p, g.value))
+        }).collect()
     }
     /// The model `name` as the block being read sees it, and the block that defines it.
     fn find_model(&self, name: &str) -> Option<(usize, &RawModel)> {
@@ -216,6 +242,8 @@ impl Ctx {
             'c' => "a capacitor",
             'l' => "an inductor",
             't' => "a transmission line",
+            'o' => "a lossy line",
+            'p' => "coupled lines",
             'd' => "a diode",
             'q' => "a bipolar transistor",
             'm' => "a MOSFET",
@@ -330,13 +358,15 @@ fn active_lines(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String, f
 /// The directives that have several spellings, in the one the reader
 /// knows: `.parameter` and `.parameters` (and any `.para...`) are `.param`,
 /// and `.opt`, `.opts`, `.optio` and `.option` are `.options`, as in ngspice.
+/// `.global_param` of Xyce, a parameter that may depend on the temperature
+/// and may be stepped, is a `.param`: every parameter may.
 fn full_directive(line: &mut String) {
-    if !line.starts_with(".para") && !line.starts_with(".opt") {
+    if !line.starts_with(".para") && !line.starts_with(".opt") && !line.starts_with(".global_param") {
         return;
     }
     let end = line.find(|c: char| c.is_whitespace()).unwrap_or(line.len());
     let head = &line[..end];
-    let full = if head != ".param" && (".parameters".starts_with(head) || head == ".params") {
+    let full = if head != ".param" && (".parameters".starts_with(head) || matches!(head, ".params" | ".global_param" | ".global_params")) {
         ".param"
     } else if head != ".options" && (".options".starts_with(head) || head == ".opts") {
         ".options"
@@ -384,7 +414,9 @@ fn times_formula(k: f64, text: &str) -> String {
     format!("({k:e})*({t})")
 }
 
-/// Compile a formula written inside the subcircuit instance `prefix`.
+/// Compile a formula written inside the subcircuit instance `prefix`. What
+/// it takes the derivative of with `ddt()` becomes an element of its own (see
+/// [`derivative`]).
 fn formula(text: &str, scope: &Scope, prefix: &str, map: &HashMap<String, String>, ctx: &mut Ctx, line: &str) -> Result<Program> {
     let mut cur = vec![];
     let r = {
@@ -397,10 +429,61 @@ fn formula(text: &str, scope: &Scope, prefix: &str, map: &HashMap<String, String
                 }
             })
         };
-        behav::compile(text, scope, &scope.funcs, &mut resolve).with_context(|| line.to_string())
+        behav::compile_with_derivatives(text, scope, &scope.funcs, &mut resolve).with_context(|| line.to_string())
     };
     ctx.pending_cur.extend(cur);
-    r
+    let (mut prog, inner) = r?;
+    let own = format!("{prefix}{}", line.split_whitespace().next().unwrap_or_default());
+    let mut names: Vec<BVar> = vec![];
+    let settle = |prog: &mut Program, names: &[BVar]| {
+        for v in &mut prog.vars {
+            if let Some(k) = (0..names.len()).find(|k| *v == behav::derivative_name(*k)) {
+                *v = names[k].clone();
+            }
+        }
+    };
+    for mut part in inner {
+        settle(&mut part, &names);
+        names.push(derivative(&own, part, true, ctx));
+    }
+    settle(&mut prog, &names);
+    Ok(prog)
+}
+
+/// The derivative in time of `prog` for a formula of the element `own`: the
+/// current of an element of its own, `own#ddt`, whose equation the integrator
+/// solves with those of the circuit (see [`BMode::Derivative`] for `backward`).
+fn derivative(own: &str, prog: Program, backward: bool, ctx: &mut Ctx) -> BVar {
+    let mut name = format!("{own}#ddt");
+    for k in 2.. {
+        if ctx.circuit.find_device(&name).is_none() {
+            break;
+        }
+        name = format!("{own}#ddt{k}");
+    }
+    let d = ctx.circuit.add(&name, Kind::Behav { p: 0, n: 0, mode: BMode::Derivative { backward }, prog });
+    if ctx.mult != 1.0 {
+        ctx.multiplied.push((d, ctx.mult));
+    }
+    BVar::I(name)
+}
+
+/// Whether the value of an element is a formula that the circuit has to be
+/// solved for: with a voltage, a current, a derivative, or the time in it.
+fn of_the_circuit(text: &str, scope: &Scope) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.');
+    let mut rest = text;
+    while let Some(at) = rest.find(word) {
+        let end = rest[at..].find(|c| !word(c)).map_or(rest.len(), |k| at + k);
+        let called = rest[end..].trim_start().starts_with('(');
+        match &rest[at..end] {
+            "v" | "i" | "ddt" if called => return true,
+            name @ ("time" | "hertz") if !called && scope.get(name).is_none() => return true,
+            _ => {}
+        }
+        rest = &rest[end..];
+    }
+    false
 }
 
 /// A function of the netlist: its name, the names of its arguments and its body.
@@ -919,7 +1002,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         l.text = lower_outside_quotes(&l.text);
         full_directive(&mut l.text);
     }
-    let mut ctx = Ctx { circuit: Circuit::new(&title), blocks: vec![Block::default()], block: 0, globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), levels: osdi::levels(), wnflag: false, files, here: (0, 0), names: HashMap::new(), scale: 1.0, unused: vec![], mult: 1.0, multiplied: vec![] };
+    let mut ctx = Ctx { circuit: Circuit::new(&title), blocks: vec![Block::default()], block: 0, globals: HashSet::new(), pending: vec![], rng: opts.seed.map(Rng::new), pending_cur: vec![], base: base.clone(), osdi: HashMap::new(), levels: osdi::levels(), wnflag: false, files, here: (0, 0), names: HashMap::new(), scale: 1.0, unused: vec![], mult: 1.0, multiplied: vec![], temp: opts.temp, given: opts.given.iter().map(|g| (g.clone(), false)).collect() };
     for lib in &opts.osdi {
         ctx.load_osdi(&lib.to_string_lossy())?;
     }
@@ -957,9 +1040,13 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
     // `temper` in an expression is the circuit temperature of `.temp` or `.options temp=`, wherever the
     // file sets it: the parameters are read with it, and read again when the temperature that the file
     // asks for is itself an expression of them and comes out as another one.
+    let top = with_stepped_parameters(top);
     let rng = ctx.rng.take();
+    if let Some(t) = opts.temp {
+        ctx.circuit.options.temp = t;
+    }
     let default = ctx.circuit.options.temp;
-    let mut temper = asked_temperature(&top, &Scope::default()).unwrap_or(default);
+    let mut temper = opts.temp.or_else(|| asked_temperature(&top, &Scope::default())).unwrap_or(default);
     let mut passes = 0;
     let (mut scope, top) = loop {
         let mut scope = Scope { rng: rng.clone(), ..Default::default() };
@@ -968,7 +1055,7 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
             Ok(kept) => kept,
             Err(e) => bail!("{}: {e:#}", ctx.place()),
         };
-        let asked = asked_temperature(&kept, &scope).unwrap_or(default);
+        let asked = opts.temp.or_else(|| asked_temperature(&kept, &scope)).unwrap_or(default);
         if asked == temper {
             break (scope, kept);
         }
@@ -1051,6 +1138,9 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
             }
             Kind::Mutual { l1, l2, .. } => {
                 if !is_l {
+                    if name.starts_with('l') && matches!(ctx.circuit.devices[target].kind, Kind::Behav { .. }) {
+                        bail!("{dname}: the inductance of {name} is a formula: a coupling takes inductors with a number for their value");
+                    }
                     bail!("{dname}: {name:?} is not an inductor");
                 }
                 if *l1 == usize::MAX {
@@ -1069,7 +1159,12 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
         if let Kind::Behav { prog, .. } = &ctx.circuit.devices[di].kind {
             for (k, v) in prog.vars.iter().enumerate() {
                 if let BVar::I(name) = v {
-                    if ctx.circuit.find_device(name).is_some()
+                    // (a derivative in the formula is one of the element itself; the formula of an inductance has its
+                    // own current as that of one of them)
+                    let own = ctx.circuit.devices[di].name.split('#').next().unwrap_or_default();
+                    let known = name.contains('#') || name == own && own.rsplit('.').next().is_some_and(|n| n.starts_with('l'));
+                    if !known
+                        && ctx.circuit.find_device(name).is_some()
                         && let Some((_, mult)) = ctx.multiplied.iter().find(|(d, _)| *d == di)
                     {
                         bail!("{}: the formula uses i({name}), a current inside a subcircuit instance that stands {mult} times in parallel (m = {mult}): that current is the sum of all of them, which a formula cannot be given yet; write the multiplier into the subcircuit", ctx.circuit.devices[di].name);
@@ -1106,7 +1201,27 @@ pub fn parse_with(text: &str, opts: &ParseOptions) -> Result<Circuit> {
             ctx.circuit.warnings.push(format!(".sp: noise parameters are those of a two-port, and this circuit has {ports} port{}: the S-parameters come without them", if ports == 1 { "" } else { "s" }));
         }
     }
+    if let Some((g, _)) = ctx.given.iter().find(|(_, used)| !used) {
+        bail!("the netlist has no {} {:?} to give a value to", if g.parameter.is_some() { "element or model" } else { "element" }, g.name);
+    }
+    ctx.circuit.uses_temper = scope.used_temper.load(std::sync::atomic::Ordering::Relaxed);
     Ok(ctx.circuit)
+}
+
+/// The lines of the netlist with a `.param` line for every parameter that a
+/// `.step param` line steps and no line defines (LTspice needs none): its
+/// value outside the steps is the first of them.
+fn with_stepped_parameters(mut top: Vec<Line>) -> Vec<Line> {
+    let mut added = vec![];
+    for l in top.iter().filter(|l| l.starts_with(".step")) {
+        let Some((name, first)) = crate::step::parameter(l, tokens) else { continue };
+        let defines = |l: &Line| l.starts_with(".param") && split_pairs(&tokens(&whole_values(&param_functions(l).0))).1.iter().any(|(k, _)| *k == name);
+        if !matches!(name.as_str(), "temp" | "temper") && !top.iter().any(defines) {
+            added.push(Line { text: format!(".param {name}={first}"), file: l.file, no: l.no });
+        }
+    }
+    top.extend(added);
+    top
 }
 
 fn read_subckt(lines: &[Line], start: usize) -> Result<(String, Subckt, usize)> {
@@ -1155,6 +1270,7 @@ fn resolve_params(lines: &[Line], scope: &mut Scope, overrides: &HashMap<String,
     }
     // (`temper` is the circuit temperature: a parameter of that name does not replace it)
     todo.retain(|(k, ..)| !overrides.contains_key(k) && !(k == "temper" && scope.params.contains_key("temper")));
+    scope.own_temp |= todo.iter().any(|(k, ..)| k == "temp");
     while !todo.is_empty() {
         let before = todo.len();
         let mut rest = vec![];
@@ -1224,6 +1340,29 @@ fn model_pairs(toks: &[String], line: &str) -> Result<Vec<(String, String)>> {
     Ok(params)
 }
 
+/// The parameters of a model card whose values may be lists: `key = value value ...`, each as one text.
+fn model_lists(toks: &[String], line: &str) -> Result<Vec<(String, String)>> {
+    let mut params: Vec<(String, String)> = vec![];
+    for (i, t) in toks.iter().enumerate().filter(|(_, t)| *t != "=") {
+        if toks.get(i + 1).is_some_and(|t| t == "=") {
+            params.push((t.clone(), String::new()));
+        } else {
+            let Some((_, v)) = params.last_mut() else { bail!("{line}: {t:?} stands before the first parameter") };
+            if !v.is_empty() {
+                v.push(' ');
+            }
+            v.push_str(t);
+        }
+    }
+    if let Some((k, _)) = params.iter().find(|(_, v)| v.is_empty()) {
+        bail!("{line}: the model parameter {k:?} has no value");
+    }
+    Ok(params)
+}
+
+/// Words on a model card of a lossy line (`ltra`) that steer how SPICE computes the convolution and the time step.
+const LTRA_CONTROL: [&str; 9] = ["ltra", "nocontrol", "steplimit", "nosteplimit", "lininterp", "quadinterp", "mixedinterp", "truncnr", "truncdontcut"];
+
 /// The circuit temperature that the lines ask for (`.temp`, `.options temp=`; the last one counts).
 /// (One that cannot be evaluated is reported when the line itself is read.)
 fn asked_temperature(lines: &[Line], scope: &Scope) -> Option<f64> {
@@ -1252,7 +1391,12 @@ fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
         bail!("{line}: .model needs a name and a type");
     }
     let pos = &toks[..3];
-    let mut params = model_pairs(&toks[3..], line)?;
+    let mut toks = toks[3..].to_vec();
+    if pos[2] == "ltra" {
+        toks.retain(|t| !LTRA_CONTROL.contains(&t.as_str()));
+    }
+    // (the matrices of coupled lines have several values for a name)
+    let mut params = if pos[2] == "cpl" { model_lists(&toks, line)? } else { model_pairs(&toks, line)? };
     let card = if pos[2]=="cryoekv" {
         let mut card = Card::default();
         if let Some(i) = params.iter().position(|(k,_)| k=="file") {
@@ -1262,6 +1406,12 @@ fn read_model(line: &str, ctx: &mut Ctx) -> Result<()> {
         }
         Some(std::sync::Arc::new(card))
     } else { None };
+    if ctx.block == 0 {
+        for (k, x) in ctx.parameters_given(&pos[1]) {
+            params.retain(|(own, _)| *own != k);
+            params.push((k, format!("{x:e}")));
+        }
+    }
     // of two cards of one name in a block the first stands, as in ngspice
     if let Some(first) = ctx.blocks[ctx.block].models.get(&pos[1]) {
         let first = place(&ctx.files, first.at.0, first.at.1);
@@ -1288,6 +1438,11 @@ fn model(ctx: &mut Ctx, name: &str, scope: &mut Scope) -> Option<RawModel> {
             for (k, v) in m.params.iter_mut() {
                 let text = matches!(k.as_str(), "file" | "tstonefile" | "polarity") || module.as_ref().and_then(|md| md.param(k)).is_some_and(|p| matches!(p.ty, osdi::Type::Text));
                 if text || crate::expr::parse_number(v).is_some() {
+                    continue;
+                }
+                if m.kind == "cpl" {
+                    let each = tokens(v).into_iter().map(|t| value(&t, scope).map_or(t, |x| format!("{x:e}")));
+                    *v = each.collect::<Vec<_>>().join(" ");
                     continue;
                 }
                 if let Ok(x) = value(v, scope)
@@ -1428,6 +1583,33 @@ struct DeviceLine<'a> {
     strict: bool,
 }
 
+/// What a row of the table of levels sets before the parameters of the card,
+/// and the nominal temperature: a card that gives no `tnom` was extracted at
+/// that of the circuit (`.options tnom`, 27 C), as for every built-in model
+/// of a SPICE. Verilog-A sources have defaults of their own (25 C in the
+/// public BSIM4).
+fn row_params(ctx: &Ctx, row: &osdi::Level, module: &osdi::Module) -> Vec<(String, f64)> {
+    let mut params = row.params.clone();
+    if module.param("tnom").is_some_and(|p| !p.instance) && !params.iter().any(|(k, _)| k == "tnom") {
+        params.push(("tnom".into(), ctx.circuit.options.tnom));
+    }
+    params
+}
+
+/// `version = 4.8.0`: the cards of the BSIM models write the version of their
+/// equations in three parts, which Verilog-A sources take as a number whose
+/// decimals are the last two (4.8.0 is 4.80, 4.6.5 is 4.65).
+fn version_in_parts(raw: &str) -> Option<f64> {
+    let text = raw.trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ' '));
+    let parts: Vec<&str> = text.split('.').collect();
+    let digits = |s: &&str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let [major, minor, patch] = parts[..] else { return None };
+    if ![major, minor, patch].iter().all(digits) {
+        return None;
+    }
+    format!("{major}.{minor}{patch}").parse().ok()
+}
+
 /// A device of a compiled module: the parameters of its model card and of
 /// its line go to the module by name.
 fn compiled_device(ctx: &mut Ctx, scope: &mut Scope, module: osdi::Module, model_name: &str, m: &RawModel, line: DeviceLine) -> Result<Kind> {
@@ -1438,6 +1620,7 @@ fn compiled_device(ctx: &mut Ctx, scope: &mut Scope, module: osdi::Module, model
     let read = |p: &osdi::Param, raw: &str, scope: &mut Scope| -> Result<osdi::Value> {
         Ok(match p.ty {
             osdi::Type::Text => osdi::Value::Text(raw.trim_matches(|c| c == '"' || c == '\'').to_string()),
+            _ if p.names.iter().any(|n| n.eq_ignore_ascii_case("version")) && let Some(x) = version_in_parts(raw) => osdi::Value::Real(x),
             _ => osdi::Value::Real(value(raw, scope).with_context(|| format!("parameter {}", p.names[0]))?),
         })
     };
@@ -1653,6 +1836,53 @@ fn model_params(m: &RawModel, scope: &mut Scope, known: &[&str], ignored: &[&str
         }
     }
     Ok(p)
+}
+
+/// The values per length of a model card for uniform lines and its length: `ltra` (`len`), or `txl` (`length`).
+fn line_card(ctx: &mut Ctx, line: &str, name: &str, kinds: &[&str], scope: &mut Scope) -> Result<([f64; 4], Option<f64>)> {
+    let m = model(ctx, name, scope).ok_or_else(|| anyhow!("{line}: model {name:?} is not defined"))?;
+    if !kinds.contains(&m.kind.as_str()) {
+        bail!("{line}: model {name:?} is of the type {}; this element takes {}", m.kind, kinds.join(" or "));
+    }
+    // (`rel`, `abs`, `compactrel` and `compactabs` set how SPICE steps in time and shortens its convolution)
+    let known = ["r", "l", "g", "c", "len", "length", "rel", "abs", "compactrel", "compactabs"];
+    let known = if m.kind == "ltra" { &known[..] } else { &known[..6] };
+    let mut warnings = vec![];
+    let p = model_params(&m, scope, known, &[], name, &mut warnings)?;
+    ctx.circuit.warnings.extend(warnings);
+    Ok((["r", "l", "g", "c"].map(|k| p.get(k).copied().unwrap_or(0.0)), p.get("len").or(p.get("length")).copied()))
+}
+
+/// The matrices of a `cpl` model for `n` conductors (r, l, g and c per length, row-major) and its length.
+fn coupled_card(ctx: &mut Ctx, line: &str, name: &str, n: usize, scope: &mut Scope) -> Result<([Vec<f64>; 4], Option<f64>)> {
+    let m = model(ctx, name, scope).ok_or_else(|| anyhow!("{line}: model {name:?} is not defined"))?;
+    if m.kind != "cpl" {
+        bail!("{line}: model {name:?} is of the type {}; this element takes cpl", m.kind);
+    }
+    let mut lists: HashMap<&str, Vec<f64>> = HashMap::new();
+    for (k, v) in &m.params {
+        if !["r", "l", "g", "c", "length", "len"].contains(&k.as_str()) {
+            ctx.circuit.warnings.push(format!(".model {name}: unknown parameter {k} ignored"));
+            continue;
+        }
+        let list = tokens(v).iter().map(|t| value(t, scope)).collect::<Result<Vec<f64>>>().with_context(|| format!(".model {name}, parameter {k}"))?;
+        lists.insert(k, list);
+    }
+    let mut full = |k: &str| -> Result<Vec<f64>> {
+        let v = lists.get(k).ok_or_else(|| anyhow!("{line}: the model {name} has no {k} (the upper triangle of its matrix, row by row)"))?;
+        if v.len() != n * (n + 1) / 2 {
+            bail!("{line}: the {k} of the model {name} has {} values; the upper triangle of the matrix of {n} conductors has {}", v.len(), n * (n + 1) / 2);
+        }
+        let entry = |i: usize, j: usize| v[i * n + j - i * (i + 1) / 2];
+        // (of l the coupling adds to the flux; of c and g the terms beside the diagonal are minus what lies between
+        // two conductors)
+        if matches!(k, "c" | "g") && (0..n).any(|i| (i + 1..n).any(|j| entry(i, j) > 0.0)) {
+            ctx.circuit.warnings.push(format!(".model {name}: a value of {k} beside the diagonal is positive; the matrix is that of Maxwell, with minus the {} between two conductors there and the sum of all at a conductor on the diagonal", if k == "c" { "capacitance" } else { "conductance" }));
+        }
+        Ok((0..n * n).map(|e| entry((e / n).min(e % n), (e / n).max(e % n))).collect())
+    };
+    let matrices = [full("r")?, full("l")?, full("g")?, full("c")?];
+    Ok((matrices, lists.get("length").or(lists.get("len")).map(|v| v[0])))
 }
 
 fn node(ctx: &mut Ctx, name: &str, prefix: &str, map: &HashMap<String, String>) -> Node {
@@ -1912,8 +2142,9 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 bail!("{line}: the Spectre netlist language is not read: a netlist is written in SPICE (`simulator lang=spice` and the SPICE lines after it are read)");
             }
         }
-        let (pos, pairs) = split_pairs(&toks);
         let name = format!("{prefix}{head}");
+        let toks = if ctx.given.is_empty() { toks.clone() } else { with_given_parameters(toks.clone(), &name, ctx) };
+        let (pos, pairs) = split_pairs(&toks);
         if let Some((file, no)) = ctx.names.insert(name.clone(), ctx.here) {
             bail!("{line}: the name {name} is used a second time; the first element of that name is at {} (the names of elements are their identity: give one of them another name)", place(&ctx.files, file, no));
         }
@@ -1933,6 +2164,8 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
             if pos.len() < n { bail!("{line}: too few fields") } else { Ok(()) }
         };
         let kind = head.chars().next().unwrap();
+        // (what the element is called where a word on its line is not used)
+        let mut called = kind;
         'element: {
         match kind {
             'r' | 'c' | 'l' => {
@@ -1940,7 +2173,8 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 let (a, b) = (node(ctx, &pos[1], prefix, map), node(ctx, &pos[2], prefix, map));
                 let key = kind.to_string();
                 // a capacitor given by its charge (`C1 a b q = '1n * v(a, b)'`): the charge of a behavioural source
-                if let Some(q) = pair("q").filter(|_| kind == 'c' && pos.len() == 3) {
+                let given = ctx.value_given(&name).map(|x| format!("{x:e}"));
+                if let Some(q) = pair("q").filter(|_| kind == 'c' && pos.len() == 3 && given.is_none()) {
                     let m = mult * match pair("m") {
                         Some(x) => value(&x, scope).with_context(|| line.to_string())?,
                         None => 1.0,
@@ -1984,6 +2218,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 };
                 let of = |k: &str| model.as_ref().and_then(|p| p.get(k).copied());
                 let raw = value_at.map(|i| pos[i].clone()).or_else(|| pair(&key)).or_else(|| pair("value"));
+                let raw = given.or(raw);
                 let (m, scale) = (num("m", scope)?.unwrap_or(1.0) * mult, num("scale", scope)?.unwrap_or(1.0));
                 // (`.options scale`: the lengths on the line are in that unit)
                 let unit = ctx.scale;
@@ -1999,22 +2234,55 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 let mut own = Passive { temp: num("temp", scope)?, dtemp: num("dtemp", scope)?.unwrap_or(0.0), tnom: of("tnom"), ..Default::default() };
                 // a value that is a formula of voltages or currents of the circuit
                 let inner = raw.as_ref().map(|raw| raw.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).or_else(|| raw.strip_prefix('{').and_then(|t| t.strip_suffix('}'))).unwrap_or(raw));
-                let probes = |t: &str| {
-                    let t = t.replace(' ', "");
-                    ["v(", "i("].iter().any(|f| t.match_indices(f).any(|(at, _)| at == 0 || !t.as_bytes()[at - 1].is_ascii_alphanumeric() && t.as_bytes()[at - 1] != b'_'))
-                };
-                let inner = inner.filter(|t| probes(t));
-                if inner.is_some() && kind == 'c' {
-                    bail!("{line}: a capacitance that is a formula of voltages or currents is not read; give the charge instead (the integral of the capacitance over the voltage): {head} {} {} q = '...', or a B source with Q = ...", pos[1], pos[2]);
-                }
-                if inner.is_some() && kind == 'l' {
-                    bail!("{line}: an inductance that is a formula of voltages or currents is not read (a formula can give a voltage, a current or a charge, not a flux)");
+                let inner = inner.filter(|t| of_the_circuit(t, scope));
+                // a capacitance or an inductance written as a formula
+                if let Some(inner) = inner.filter(|_| kind != 'r') {
+                    if num("ic", scope)?.is_some() {
+                        ctx.circuit.warnings.push(format!("{name}: ic = is not used by a capacitor or an inductor that is a formula (`.ic` gives a node its voltage)"));
+                    }
+                    let mut text = format!("({scale:e})*({inner})");
+                    if tc1 != 0.0 || tc2 != 0.0 {
+                        let t = own.temp.map_or(format!("(temper+({:e}))", own.dtemp), |t| format!("({t:e})"));
+                        let dt = format!("({t}-({:e}))", own.tnom.unwrap_or(ctx.circuit.options.tnom));
+                        text.push_str(&format!("*(1+({tc1:e})*{dt}+({tc2:e})*{dt}*{dt})"));
+                    }
+                    let prog = formula(&text, scope, prefix, map, ctx, line)?.differences();
+                    let (mode, prog) = if kind == 'c' {
+                        // I = m C dv/dt. A capacitance that is a function of its own voltage has a charge, its integral,
+                        // and the current is the derivative of that one: no charge is lost over a cycle
+                        if prog.only_of(&BVar::V(a, b)) {
+                            (BMode::Charge, prog.integral(m))
+                        } else if prog.only_of(&BVar::V(b, a)) {
+                            (BMode::Charge, prog.integral(-m))
+                        } else {
+                            let dv = derivative(&name, Program::proportional(BVar::V(a, b), m, &format!("v({},{})", pos[1], pos[2])), false, ctx);
+                            (BMode::Current, prog.times(dv))
+                        }
+                    } else {
+                        // V = L di/dt with the current of one of the m inductors, and in the same way the flux of an
+                        // inductance that is a function of its own current
+                        let i = BVar::I(name.clone());
+                        let prog = prog.scaled(&i, 1.0 / m);
+                        if prog.only_of(&i) {
+                            let dflux = derivative(&name, prog.integral(1.0 / m), false, ctx);
+                            (BMode::Voltage, Program::proportional(dflux, 1.0, inner))
+                        } else {
+                            let di = derivative(&name, Program::proportional(i, 1.0 / m, &format!("i({head})")), false, ctx);
+                            (BMode::Voltage, prog.times(di))
+                        }
+                    };
+                    let d = ctx.circuit.add(&name, Kind::Behav { p: a, n: b, mode, prog });
+                    if mult != 1.0 {
+                        ctx.multiplied.push((d, mult));
+                    }
+                    break 'element;
                 }
                 let made = match kind {
                     'r' => {
                         own.tce = num("tce", scope)?.or(of("tce"));
                         own.noiseless = num("noisy", scope)?.or(num("noise", scope)?).is_some_and(|x| x == 0.0);
                         own.ac = num("ac", scope)?.map(|r| r * scale / m);
+                        own.share = Some(scale / m).filter(|k| *k != 1.0);
                         // the formula of a resistor: the current v / r of a behavioural source
                         if let Some(inner) = inner {
                             if own.ac.take().is_some() {
@@ -2130,6 +2398,9 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 }
                 asked.borrow_mut().fill(true);
                 let mut src = read_source(&words, scope, line)?;
+                if let Some(x) = ctx.value_given(&name) {
+                    src.dc = x;
+                }
                 if kind == 'i' {
                     src.scale(times);
                 }
@@ -2215,17 +2486,66 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 ctx.circuit.add(&name, Kind::Tline { p1: n[0], n1: n[1], p2: n[2], n2: n[3], z0: z0 / mult, td });
                 ignored.extend(pos.iter().skip(5).cloned());
             }
+            // Oname p1+ p1- p2+ p2- model     with  .model model ltra r= l= g= c= len=
+            // Yname p1 ref1 p2 ref2 model     with  .model model txl r= l= g= c= length=
+            'o' | 'y' if kind == 'o' || pos.get(5).and_then(|m| ctx.find_model(m)).is_some_and(|(_, m)| m.kind == "txl") => {
+                called = 'o';
+                need(6)?;
+                let n: Vec<Node> = (1..5).map(|i| node(ctx, &pos[i], prefix, map)).collect();
+                let (par, mut len) = line_card(ctx, line, &pos[5], if kind == 'o' { &["ltra"] } else { &["txl"] }, scope)?;
+                if let Some(own) = if kind == 'y' { pair("len").or_else(|| pair("length")) } else { None } {
+                    len = Some(value(&own, scope)?);
+                }
+                let len = len.ok_or_else(|| anyhow!("{line}: the model {} has no length ({} = )", pos[5], if kind == 'o' { "len" } else { "length" }))?;
+                if len.is_nan() || len <= 0.0 || par.iter().any(|x| x.is_nan() || *x < 0.0) {
+                    bail!("{line}: the length of a line must be positive, and r, l, g and c not negative");
+                }
+                // (m lines side by side)
+                let [r, l, g, c] = [par[0] / mult, par[1] / mult, par[2] * mult, par[3] * mult].map(|x| vec![x]);
+                crate::line::Line::new(1, &[r[0] * len], &[l[0] * len], &[g[0] * len], &[c[0] * len]).with_context(|| line.to_string())?;
+                ctx.circuit.add(&name, Kind::Line { ports: vec![(n[0], n[1]), (n[2], n[3])], r, l, g, c, len });
+                // (the numbers of ic= after the first are words of the line)
+                ignored.extend(pos.iter().skip(6).filter(|_| !pairs.iter().any(|(k, _)| k == "ic")).cloned());
+            }
+            // Pname in1 ... inN ref1 out1 ... outN ref2 model [length=]     with  .model model cpl r= l= g= c= length=
+            'p' => {
+                need(6)?;
+                let n = (pos.len() - 4) / 2;
+                if pos.len() != 2 * n + 4 {
+                    bail!("{line}: P takes the nodes of the conductors at one end and their reference, as many at the other end and theirs, then a cpl model");
+                }
+                let mut nodes = vec![];
+                for name in &pos[1..pos.len() - 1] {
+                    nodes.push(node(ctx, name, prefix, map));
+                }
+                let ports = [0, n + 1].into_iter().flat_map(|end| (0..n).map(move |k| (end + k, end + n))).map(|(p, r)| (nodes[p], nodes[r])).collect();
+                let (matrices, mut len) = coupled_card(ctx, line, &pos[pos.len() - 1], n, scope)?;
+                if let Some(own) = pair("length").or_else(|| pair("len")) {
+                    len = Some(value(&own, scope)?);
+                }
+                let len = len.ok_or_else(|| anyhow!("{line}: the model {} has no length", pos[pos.len() - 1]))?;
+                if len.is_nan() || len <= 0.0 {
+                    bail!("{line}: the length of the lines must be positive");
+                }
+                // (m of them side by side)
+                let [r, l, g, c] = matrices;
+                let times = |m: Vec<f64>, factor: f64| m.into_iter().map(|x| x * factor).collect::<Vec<f64>>();
+                let (r, l, g, c) = (times(r, 1.0 / mult), times(l, 1.0 / mult), times(g, mult), times(c, mult));
+                let whole = [&r, &l, &g, &c].map(|m| m.iter().map(|x| x * len).collect::<Vec<f64>>());
+                crate::line::Line::new(n, &whole[0], &whole[1], &whole[2], &whole[3]).with_context(|| line.to_string())?;
+                ctx.circuit.add(&name, Kind::Line { ports, r, l, g, c, len });
+            }
             'y' => {
                 // YLIN name p1 n1 p2 n2 ... model      with  .model model LIN TSTONEFILE="file.s2p"
                 // YLIN name p1 n1 p2 n2 ... file="file.s2p"
                 if !head.starts_with("ylin") {
-                    bail!("{line}: of the Y elements, YLIN (a linear N-port given by a Touchstone file) is supported");
+                    bail!("{line}: of the Y elements, YLIN (a linear N-port given by a Touchstone file) and a line with a txl model are supported");
                 }
                 if mult != 1.0 {
                     bail!("{line}: an S-parameter block inside a subcircuit instance with m = {mult} is not supported (the instance cannot be taken {mult} times in parallel)");
                 }
                 let mut nodes = pos[1..].to_vec();
-                let (mut file, mut tol, mut order) = (pair("file").or_else(|| pair("tstonefile")), 1e-3, 40.0);
+                let (mut file, mut tol, mut order) = (pair("file").or_else(|| pair("tstonefile")), 1e-3, None);
                 if file.is_none() {
                     let mname = nodes.pop().ok_or_else(|| anyhow!("{line}: YLIN takes the port nodes, then a model name or file = \"...\""))?;
                     let m = model(ctx, &mname, scope).ok_or_else(|| anyhow!("{line}: model {mname:?} is not defined"))?;
@@ -2236,7 +2556,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                         match k.as_str() {
                             "tstonefile" | "file" => file = Some(v.clone()),
                             "tol" => tol = value(v, scope)?,
-                            "order" => order = value(v, scope)?,
+                            "order" => order = Some(value(v, scope)?),
                             other => ctx.circuit.warnings.push(format!("model {mname}: parameter {other} is not used")),
                         }
                     }
@@ -2245,7 +2565,10 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     tol = value(&v, scope)?;
                 }
                 if let Some(v) = pair("order") {
-                    order = value(&v, scope)?;
+                    order = Some(value(&v, scope)?);
+                }
+                if tol.is_nan() || tol <= 0.0 || order.is_some_and(|n| n.is_nan() || n < 1.0) {
+                    bail!("{line}: tol must be positive and order at least one");
                 }
                 let file = file.ok_or_else(|| anyhow!("{line}: no Touchstone file is given (file = \"...\", or TSTONEFILE in the model)"))?;
                 if nodes.is_empty() || nodes.len() % 2 != 0 {
@@ -2260,14 +2583,14 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 if net.freqs.len() < 4 {
                     bail!("{line}: {} has {} frequencies; at least four are needed to model the network between and beyond them", path.display(), net.freqs.len());
                 }
-                // the rational model of the operating point and of the transient analysis
-                let entries: Vec<Vec<num_complex::Complex64>> = (0..net.n * net.n).map(|e| net.s.iter().map(|m| m[e]).collect()).collect();
-                let model = crate::rational::fit(&net.freqs, &entries, tol, order as usize).with_context(|| line.to_string())?;
+                // the model of the operating point and of the transient analysis
+                let model = crate::delayed::fit_cached(&net, tol, order.map(|n| n as usize)).with_context(|| line.to_string())?;
                 if model.max_error > tol {
-                    ctx.circuit.warnings.push(format!("{name}: the rational model of {} (order {}) deviates from the file by up to {:.2e}; the operating point and transient analyses use the model, the small-signal analyses the file", path.display(), model.order(), model.max_error));
+                    let (_, (i, j), f) = model.deviation(&net);
+                    ctx.circuit.warnings.push(format!("{name}: the rational model of {} (order {}) deviates from the file by up to {:.2e}; the largest deviation is that of S{}{}{} at {f:.4e} Hz, the root-mean-square {:.2e}, tol = {tol:e} was asked for; the operating point and transient analyses use the model, the small-signal analyses the file", path.display(), model.order(), model.max_error, i + 1, if net.n > 9 { "," } else { "" }, j + 1, model.rms_error));
                 }
                 let excess = net.passivity_excess();
-                if excess > 1e-3 {
+                if excess > crate::delayed::ACTIVE {
                     ctx.circuit.warnings.push(format!("{name}: the S-parameters of {} are not passive (largest singular value {:.4}): a transient analysis may be unstable", path.display(), 1.0 + excess));
                 }
                 if let Some(p) = net.unphysical_noise() {
@@ -2454,7 +2777,8 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                         if own && area != 1.0 {
                             pairs.push(("area".into(), format!("{area:e}")));
                         }
-                        let kind = compiled_device(ctx, scope, module, &pos[model_at], &m, DeviceLine { text: line, first: &row.params, used: &["level"], pairs: &pairs, nodes, lengths: &[], areas: &[], unit: 1.0, parallel: mult * if own { 1.0 } else { area }, strict: false })?;
+                        let first = row_params(ctx, &row, &module);
+                        let kind = compiled_device(ctx, scope, module, &pos[model_at], &m, DeviceLine { text: line, first: &first, used: &["level"], pairs: &pairs, nodes, lengths: &[], areas: &[], unit: 1.0, parallel: mult * if own { 1.0 } else { area }, strict: false })?;
                         ctx.circuit.add(&name, kind);
                         break 'element;
                     }
@@ -2571,7 +2895,8 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     // a compiled module stands for the card: the lengths of the line are in the unit of `.options scale`
                     if let Some((row, module)) = level_row(ctx, &m.kind, level, 4) {
                         asked.borrow_mut().fill(true);
-                        let kind = compiled_device(ctx, scope, module, &card_name, &m, DeviceLine { text: line, first: &row.params, used: &["level", "lmin", "lmax", "wmin", "wmax"], pairs: &pairs, nodes: n, lengths: &["l", "w", "pd", "ps", "sa", "sb", "sd", "sc"], areas: &["ad", "as"], unit: ctx.scale, parallel: mult, strict: false })?;
+                        let first = row_params(ctx, &row, &module);
+                        let kind = compiled_device(ctx, scope, module, &card_name, &m, DeviceLine { text: line, first: &first, used: &["level", "lmin", "lmax", "wmin", "wmax"], pairs: &pairs, nodes: n, lengths: &["l", "w", "pd", "ps", "sa", "sb", "sd", "sc"], areas: &["ad", "as"], unit: ctx.scale, parallel: mult, strict: false })?;
                         ctx.circuit.add(&name, kind);
                         break 'element;
                     }
@@ -2672,7 +2997,10 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                     given.insert(k.clone(), value(v, &mut outer).with_context(|| line.to_string())?);
                     inner.rng = outer.rng.take();
                 }
+                let own_temp = inner.own_temp || given.contains_key("temp") || sub.params.iter().any(|(k, _)| k == "temp");
                 for (k, v) in &sub.params {
+                    // (the default of a parameter `temp` may be the circuit temperature, `temp={temp}`)
+                    inner.own_temp |= own_temp && k != "temp";
                     let x = match given.get(k) {
                         Some(x) => *x,
                         None => value(v, &mut inner).with_context(|| format!("subcircuit {sub_name}, parameter {k}"))?,
@@ -2682,6 +3010,7 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 for (k, x) in &given {
                     inner.params.insert(k.clone(), *x);
                 }
+                inner.own_temp = own_temp;
                 // the block of this instance: what the subcircuit defines is seen inside it only, and around
                 // it stands what the block of the subcircuit's definition sees
                 if ctx.blocks[ctx.block].params.is_none() && !ctx.blocks[ctx.block].models.is_empty() {
@@ -2749,15 +3078,15 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 let kind = compiled_device(ctx, scope, module, &model_name, &m, DeviceLine { text: line, first: &[], used: &[], pairs: &pairs, nodes, lengths: &[], areas: &[], unit: 1.0, parallel: mult, strict: true })?;
                 ctx.circuit.add(&name, kind);
             }
-            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T YLIN D Q J Z M S W X, and N for a model of an OSDI library)"),
+            other => bail!("{line}: element type {other:?} is not supported (supported: R C L K V I E G F H B T O P Y D Q J Z M S W X, and N for a model of an OSDI library)"),
         }
         }
         // what the line holds and the element does not take
         for ((k, _), _) in pairs.iter().zip(asked.borrow().iter()).filter(|(_, asked)| !**asked) {
-            ctx.not_used(kind, k, &name, true);
+            ctx.not_used(called, k, &name, true);
         }
         for word in &ignored {
-            ctx.not_used(kind, word, &name, false);
+            ctx.not_used(called, word, &name, false);
         }
     }
     ctx.take_notes(scope);
@@ -2768,6 +3097,9 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 ctx.here = (line.file, line.no);
                 directive(line, &toks, scope, ctx)?;
                 ctx.take_notes(scope);
+            } else if toks.first().is_some_and(|h| h == ".temp") {
+                ctx.here = (line.file, line.no);
+                temperatures(line, &toks, scope, ctx)?;
             }
         }
     }
@@ -3002,7 +3334,7 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
             if t.is_nan() || t <= -273.15 {
                 bail!("{line}: the temperature {t} C is not above absolute zero (-273.15 C)");
             }
-            ctx.circuit.options.temp = t;
+            ctx.circuit.options.temp = ctx.temp.unwrap_or(t);
         }
         ".options" | ".option" => {
             let (pos, pairs) = split_pairs(toks);
@@ -3021,7 +3353,7 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                 }
                 let o = &mut ctx.circuit.options;
                 match k.as_str() {
-                    "temp" => o.temp = x,
+                    "temp" => o.temp = ctx.temp.unwrap_or(x),
                     "tnom" => o.tnom = x,
                     "gmin" => o.gmin = x,
                     "reltol" => o.reltol = x,
@@ -3089,10 +3421,82 @@ fn directive(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> R
                 ctx.circuit.saves.extend(items.map(|i| i.split_whitespace().collect::<String>().to_ascii_lowercase()).filter(|i| !i.is_empty() && !analysis(i)));
             }
         }
-        ".measure" | ".meas" | ".four" | ".step" | ".width" | ".csparam" => ctx.circuit.warnings.push(format!("{head} is not supported and was skipped: {line}")),
+        ".measure" | ".meas" | ".four" => {
+            let place = ctx.place();
+            let said = std::sync::Arc::make_mut(&mut ctx.circuit.statements).read(line, place, scope);
+            ctx.circuit.warnings.extend(said);
+        }
+        ".step" => {
+            let read = {
+                let (names, models) = (&ctx.names, &ctx.blocks[0].models);
+                let params = scope.params.clone();
+                let known = |name: &str| {
+                    if names.contains_key(name) {
+                        Known::Element
+                    } else if params.contains_key(name) && name != "temper" {
+                        Known::Parameter
+                    } else if models.contains_key(name) {
+                        Known::Model
+                    } else {
+                        Known::Nothing
+                    }
+                };
+                crate::step::read(line, tokens, &known, &mut |x| value(x, scope).with_context(|| line.to_string()))?
+            };
+            match read {
+                Ok(step) => add_step(step, line, ctx),
+                Err(why) => ctx.warn(format!("{why}, and the line is skipped: {line}")),
+            }
+        }
+        ".width" | ".csparam" => ctx.circuit.warnings.push(format!("{head} is not supported and was skipped: {line}")),
         _ => ctx.circuit.warnings.push(format!("unknown directive skipped: {line}")),
     }
     Ok(())
+}
+
+/// The step that a `.temp` line with several temperatures asks for: the
+/// analyses at each of them (HSPICE, LTspice).
+fn temperatures(line: &str, toks: &[String], scope: &mut Scope, ctx: &mut Ctx) -> Result<()> {
+    if toks.len() > 2 {
+        let values = toks[1..].iter().map(|x| value(x, scope)).collect::<Result<_>>().with_context(|| line.to_string())?;
+        add_step(crate::step::checked(line, Step { target: Target::Temperature, values })?, line, ctx);
+    }
+    Ok(())
+}
+
+/// Take a step of the analyses into the circuit.
+fn add_step(step: Step, line: &str, ctx: &mut Ctx) {
+    if ctx.circuit.steps.iter().any(|s| s.target == step.target) {
+        return ctx.warn(format!("another line already steps {}, and this one is skipped: {line}", step.target.name()));
+    }
+    if let Target::Of { name, parameter: None } = &step.target
+        && let Some(Kind::Vsource { src, .. } | Kind::Isource { src, .. }) = ctx.circuit.find_device(name).map(|d| &ctx.circuit.devices[d].kind)
+        && src.wave.is_some()
+    {
+        ctx.warn(format!("{name} has a waveform, and the step changes only its DC value, which a transient analysis does not use: {line}"));
+    }
+    ctx.circuit.steps.push(step);
+}
+
+/// The words of an element line with the parameters that the element is
+/// given in place of its own.
+fn with_given_parameters(mut toks: Vec<String>, name: &str, ctx: &mut Ctx) -> Vec<String> {
+    for (k, x) in ctx.parameters_given(name) {
+        let x = format!("{x:e}");
+        // (the area of a diode or a transistor may stand behind the model without a name)
+        let area = (k == "area" && matches!(toks[0].as_bytes()[0], b'd' | b'q' | b'j' | b'z'))
+            .then(|| (3..toks.len()).find(|i| ctx.find_model(&toks[*i]).is_some()).map(|i| i + 1))
+            .flatten()
+            .filter(|i| toks.get(*i).is_some_and(|t| t != "off") && toks.get(i + 1).is_none_or(|t| t != "="));
+        if let Some(at) = (1..toks.len().saturating_sub(2)).find(|i| toks[*i] == k && toks[i + 1] == "=") {
+            toks[at + 2] = x;
+        } else if let Some(at) = area {
+            toks[at] = x;
+        } else {
+            toks.extend([k, "=".into(), x]);
+        }
+    }
+    toks
 }
 
 #[cfg(test)]
@@ -3635,6 +4039,37 @@ S10 d2 0 ctl 0 swx
         assert!((op_value("t\nIc 0 c 1m\nR1 c 0 1k\n", "v(c)") - 1.0).abs() < 1e-9);
     }
 
+    /// `temp` in an expression is the circuit temperature, as `temper` is (Xyce, HSPICE and LTspice call it so),
+    /// unless the netlist has a parameter of that name.
+    #[test]
+    fn temp_is_the_circuit_temperature_in_expressions() {
+        // 1k (1 + 0.01 (T - 27)) at the element's temperature, T + 10: 1100 and 1680 ohm
+        let i = |head: &str, r: &str| {
+            let (t, w) = crate::run::simulate(&format!("t\n{head}\nv1 a 0 1\n{r}\n"), &[crate::run::Request::Op], &ParseOptions::default()).unwrap();
+            assert!(w.is_empty(), "{w:?}");
+            -1.0 / t[0].signal("i(v1)").unwrap()[0]
+        };
+        for (t, ohm) in [(27.0, 1100.0), (85.0, 1680.0)] {
+            let head = format!(".param ptemp=10\n.func shift(x)={{x+ptemp}}\n.temp {t}");
+            let near = |x: f64| assert!((x / ohm - 1.0).abs() < 1e-9, "{x} {ohm}");
+            near(i(&head, "r1 a 0 1k tc1=0.01 dtemp=10"));
+            near(i(&head, "r1 a 0 1k tc1=0.01 temp={temp+ptemp}"));
+            near(i(&head, "r1 a 0 1k tc1=0.01 temp='shift(temp)'"));
+            // a global parameter of Xyce
+            near(i(&format!("{head}\n.global_param atemp={{temp+10}} dt=10"), "r1 a 0 1k tc1=0.01 temp=atemp"));
+            near(i(&format!("{head}\n.global_param atemp={{temp+10}} dt=10"), "r1 a 0 1k tc1=0.01 dtemp={dt}"));
+            // in a formula and in the default of a subcircuit's parameter
+            near(i(&head, "b1 a 0 i=v(a)/(1k*(1+0.01*(temp+10-27)))"));
+            near(i(&head, ".subckt s a b temp={temp} rise=10\nr1 a b 1k tc1=0.01 temp={temp+rise}\n.ends\nx1 a 0 s"));
+        }
+        // a parameter of the netlist wins, also where it is used before its line, and in a subcircuit
+        let near = |x: f64, ohm: f64| assert!((x / ohm - 1.0).abs() < 1e-9, "{x} {ohm}");
+        near(i(".temp 85\n.param r={10*temp}\n.param temp=5", "r1 a 0 {r}"), 50.0);
+        near(i(".temp 85\n.param temp=5", "b1 a 0 i=v(a)/temp"), 5.0);
+        near(i(".temp 85", ".subckt s a b\n.param r={10*temp}\n.param temp=5\nr1 a b {r}\n.ends\nx1 a 0 s"), 50.0);
+        near(i(".temp 85", ".subckt s a b temp=5 r={10*temp}\nr1 a b {r}\n.ends\nx1 a 0 s temp=6"), 60.0);
+    }
+
     #[test]
     fn a_temperature_at_or_below_absolute_zero_is_refused() {
         // 0 K is -273.15 C; `.temp -300` is a typing error
@@ -3668,9 +4103,10 @@ S10 d2 0 ctl 0 swx
         }
         // `table` keeps its end values outside its points (the TABLE of PSpice and of an E source)
         assert_eq!(op_value(&format!("{head}B1 n 0 v = table(v(in), -1,-1, 0,0, 0.5,1, 1,3)\n"), "v(n)"), 3.0);
-        // the frequency of an AC analysis is not given to a formula: a warning says so
+        // `hertz` is the frequency of an AC analysis, and zero here
         let c = parse(&format!("{head}B1 n 0 v = v(in)*hertz/1k\n")).unwrap();
-        assert!(c.warnings.len() == 1 && c.warnings[0].starts_with("line 7: hertz is read as 0 in a formula"), "{:?}", c.warnings);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert_eq!(op_value(&format!("{head}B1 n 0 v = v(in)*hertz/1k\n"), "v(n)"), 0.0);
     }
 
     #[test]
@@ -3686,11 +4122,6 @@ S10 d2 0 ctl 0 swx
         // two in parallel by `m`
         let v2 = tran_values(&net("C1 x 0 q='0.5u*v(x)' m=2"), "v(x)", &at);
         assert!(v.iter().zip(&v2).all(|(a, b)| (a - b).abs() < 1e-9), "{v:?} {v2:?}");
-        // a capacitance or an inductance that depends on the circuit is not read, and the message says what to write
-        let e = parse("t\nV1 in 0 1\nR1 in x 1k\nC1 x 0 C='1n*(1 + v(x)*v(x))'\n").unwrap_err().to_string();
-        assert!(e.starts_with("line 4: ") && e.contains("a capacitance that is a formula of voltages or currents is not read; give the charge instead") && e.contains("c1 x 0 q = '...'"), "{e}");
-        let e = parse("t\nVs in 0 1\nL1 in x L='1m*(1 + i(Vs)*i(Vs))'\nR1 x 0 1k\n").unwrap_err().to_string();
-        assert!(e.starts_with("line 3: ") && e.contains("an inductance that is a formula of voltages or currents is not read"), "{e}");
     }
 
     #[test]
@@ -3914,6 +4345,13 @@ S10 d2 0 ctl 0 swx
         // an option that is not used says where it stands
         let c = parse("t\nV1 a 0 1\nR1 a 0 1\n.opt acct reltol=0.003\n").unwrap();
         assert_eq!((c.options.reltol, c.warnings.as_slice()), (0.003, &["line 4: option acct is not used".to_string()][..]));
+    }
+
+    #[test]
+    fn a_version_in_three_parts_is_a_number() {
+        for (text, x) in [("4.8.0", Some(4.8)), ("4.6.5", Some(4.65)), ("'3.3.0'", Some(3.3)), ("111.2.1", Some(111.21)), ("4.5", None), ("4.8.x", None), ("4..0", None), ("4.8.0.1", None), ("ver", None)] {
+            assert_eq!(version_in_parts(text), x, "{text}");
+        }
     }
 
     #[test]

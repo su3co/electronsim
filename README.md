@@ -46,12 +46,13 @@ interface-trap charge, quasi-static gate C-V and inversion subbands ([device sim
   modules are model types and `N` elements their devices, with internal
   nodes, limiting, noise and operating-point variables.
 - **Sources by formula:** `B` sources (a voltage, a current or a nonlinear
-  charge), `value = {...}`, `POLY` and `TABLE` on controlled sources, with
-  exact derivatives.
-- **Lines and networks:** the ideal transmission line, and blocks given by
-  Touchstone files (`YLIN`): S-parameters from a field solver or an
+  charge), `value = {...}`, `POLY` and `TABLE` on controlled sources, and
+  resistances, capacitances and inductances that are formulas, with exact
+  derivatives; `ddt()` and the frequency (`hertz`) in a formula.
+- **Lines and networks:** the ideal and the lossy transmission line, coupled
+  lines, and blocks given by Touchstone files (`YLIN`): S-parameters from a field solver or an
   instrument, used as they are in small-signal analyses and through a fitted
-  rational model in time.
+  passive model of delays and rational functions in time.
 - **Devices:** junction diode (series resistance, breakdown, charge storage),
   bipolar transistor (Gummel-Poon with Early effect, high-level injection,
   leakage, transit times and junction capacitances), MOSFET levels 1 to 3
@@ -60,7 +61,7 @@ interface-trap charge, quasi-static gate C-V and inversion subbands ([device sim
   voltage- and current-controlled switches, coupled inductors,
   the four controlled sources.
 - **Analyses:** `.op` (with gmin stepping, source stepping and a pseudo-transient), `.dc` (one or two
-  sources), `.ac`, `.tran` (trapezoidal, adaptive step, breakpoints), `.noise`
+  sources, resistors or the temperature), `.ac`, `.tran` (trapezoidal, adaptive step, breakpoints), `.noise`
   (per-device contributions), `.tf`, `.sens` (sensitivity to every element and
   model parameter), `.pz` (poles and zeros of a transfer function), and `.sp`:
   the S-parameters between the RF ports of a circuit, with the noise

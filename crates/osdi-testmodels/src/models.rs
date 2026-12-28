@@ -186,6 +186,8 @@ pub static OSDI_LIM_TABLE_LEN: u32 = 1;
 
 const BOLTZMANN: f64 = 1.380649e-23;
 const CHARGE: f64 = 1.602176634e-19;
+/// `analysis("noise")` among the flags of an evaluation.
+const ANALYSIS_NOISE: u32 = 1024;
 
 /// A simulator parameter by name (`$simparam`), or `default`.
 unsafe fn simparam(p: &OsdiSimParas, name: &[u8], default: f64) -> f64 {
@@ -581,7 +583,10 @@ const DIODE: OsdiDescriptor = OsdiDescriptor {
 // Nodes: D, G, S, B. A square-law transistor (SPICE level 1 without body
 // effect) of the polarity `type` (+1: n channel, -1: p channel), with
 // constant overlap capacitances from the gate to the source and the drain.
-// The bulk is a terminal without a current.
+// The bulk is a terminal without a current. `version` and `tnom` are there
+// for what a reader makes of them on a model card; no equation has them.
+// The noise of the channel is worked out in a noise analysis only, as the
+// public BSIM4 has it for `tnoimod=1` (`if (analysis("noise")) ...`).
 
 #[repr(C)]
 struct MosModel {
@@ -594,6 +599,8 @@ struct MosModel {
     lambda: f64,
     cgso: f64,
     cgdo: f64,
+    version: f64,
+    tnom: f64,
     given: u32,
 }
 
@@ -614,6 +621,7 @@ struct MosInst {
     vgs: f64,
     vds: f64,
     vth: f64,
+    noise_gm: f64,
     resist_residual: [f64; 4],
     react_residual: [f64; 4],
     lim_rhs_resist: [f64; 4],
@@ -656,9 +664,10 @@ static M_NOISE: Shared<[OsdiNoiseSource; 1]> = Shared([OsdiNoiseSource { name: c
 
 names!(
     N_W = c"w", N_L = c"l", N_TYPE = c"type", N_VTO = c"vto", N_KP = c"kp", N_LAMBDA = c"lambda", N_CGSO = c"cgso", N_CGDO = c"cgdo",
+    N_VERSION = c"version", N_TNOM = c"tnom",
     N_IDS = c"ids", N_GM = c"gm", N_GDS = c"gds", N_VGS = c"vgs", N_VDS = c"vds", N_VTH = c"vth",
 );
-static M_PARAMS: Shared<[OsdiParamOpvar; 15]> = Shared([
+static M_PARAMS: Shared<[OsdiParamOpvar; 17]> = Shared([
     real(&N_W, PARA_KIND_INST, c"channel width", c"m"),
     real(&N_L, PARA_KIND_INST, c"channel length", c"m"),
     real(&N_MFACTOR, PARA_KIND_INST, c"number of devices in parallel", c""),
@@ -668,6 +677,8 @@ static M_PARAMS: Shared<[OsdiParamOpvar; 15]> = Shared([
     real(&N_LAMBDA, PARA_KIND_MODEL, c"channel-length modulation", c"1/V"),
     real(&N_CGSO, PARA_KIND_MODEL, c"gate-source overlap capacitance per width", c"F/m"),
     real(&N_CGDO, PARA_KIND_MODEL, c"gate-drain overlap capacitance per width", c"F/m"),
+    real(&N_VERSION, PARA_KIND_MODEL, c"version of the equations", c""),
+    real(&N_TNOM, PARA_KIND_MODEL, c"temperature of the parameters", c"C"),
     real(&N_IDS, PARA_KIND_OPVAR, c"drain current", c"A"),
     real(&N_GM, PARA_KIND_OPVAR, c"transconductance", c"S"),
     real(&N_GDS, PARA_KIND_OPVAR, c"output conductance", c"S"),
@@ -688,17 +699,17 @@ unsafe extern "C" fn m_access(inst: *mut c_void, model: *mut c_void, id: u32, fl
                 0 => &raw mut i.w,
                 1 => &raw mut i.l,
                 2 => &raw mut i.mfactor,
-                9 => &raw mut i.ids,
-                10 => &raw mut i.gm,
-                11 => &raw mut i.gds,
-                12 => &raw mut i.vgs,
-                13 => &raw mut i.vds,
-                14 => &raw mut i.vth,
+                11 => &raw mut i.ids,
+                12 => &raw mut i.gm,
+                13 => &raw mut i.gds,
+                14 => &raw mut i.vgs,
+                15 => &raw mut i.vds,
+                16 => &raw mut i.vth,
                 _ => return core::ptr::null_mut(),
             }) as *mut c_void;
         }
         let m = &mut *(model as *mut MosModel);
-        if set && id < 9 {
+        if set && id < 11 {
             m.given |= 1 << id;
         }
         match id {
@@ -711,6 +722,8 @@ unsafe extern "C" fn m_access(inst: *mut c_void, model: *mut c_void, id: u32, fl
             6 => &raw mut m.lambda as *mut c_void,
             7 => &raw mut m.cgso as *mut c_void,
             8 => &raw mut m.cgdo as *mut c_void,
+            9 => &raw mut m.version as *mut c_void,
+            10 => &raw mut m.tnom as *mut c_void,
             _ => core::ptr::null_mut(),
         }
     }
@@ -742,6 +755,12 @@ unsafe extern "C" fn m_setup_model(_handle: *mut c_void, model: *mut c_void, _si
             if !given(id) {
                 *f = 0.0;
             }
+        }
+        if !given(9) {
+            m.version = 1.0;
+        }
+        if !given(10) {
+            m.tnom = 25.0;
         }
         let mut bad = [0u32; 3];
         let mut n = 0;
@@ -813,6 +832,7 @@ unsafe extern "C" fn m_eval(_handle: *mut c_void, inst: *mut c_void, model: *mut
         };
         let gmin = simparam(&info.paras, b"gmin", 1e-12);
         (i.ids, i.gm, i.gds, i.vgs, i.vds, i.vth) = (ty * ids, gm, gds, ty * vgs, ty * vds, m.vto);
+        i.noise_gm = if info.flags & ANALYSIS_NOISE != 0 { gm.abs() } else { 0.0 };
         // the current from the drain to the source, in the sense of the nodes
         let cur = ty * ids + gmin * (vd - vs);
         let (cgs, cgd) = (m.cgso * i.w * i.mfactor, m.cgdo * i.w * i.mfactor);
@@ -831,7 +851,7 @@ unsafe extern "C" fn m_load_noise(inst: *mut c_void, _model: *mut c_void, _freq:
     unsafe {
         let i = &*(inst as *const MosInst);
         // thermal noise of the channel, as SPICE level 1 has it
-        *dens = 4.0 * BOLTZMANN * i.temperature * 2.0 / 3.0 * i.gm.abs();
+        *dens = 4.0 * BOLTZMANN * i.temperature * 2.0 / 3.0 * i.noise_gm;
     }
 }
 
@@ -849,10 +869,10 @@ const MOS: OsdiDescriptor = OsdiDescriptor {
     collapsed_offset: 0,
     noise_sources: &M_NOISE.0 as *const [OsdiNoiseSource; 1] as *const OsdiNoiseSource,
     num_noise_src: 1,
-    num_params: 9,
+    num_params: 11,
     num_instance_params: 3,
     num_opvars: 6,
-    param_opvar: &M_PARAMS.0 as *const [OsdiParamOpvar; 15] as *const OsdiParamOpvar,
+    param_opvar: &M_PARAMS.0 as *const [OsdiParamOpvar; 17] as *const OsdiParamOpvar,
     node_mapping_offset: offset_of!(MosInst, node_mapping) as u32,
     jacobian_ptr_resist_offset: offset_of!(MosInst, jacobian_ptr_resist) as u32,
     num_states: 0,

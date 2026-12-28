@@ -3,6 +3,7 @@
 //! physical frequencies happen to have a common period.
 use crate::circuit::{Kind,Source,Waveform};
 use crate::engine::{Engine,Load};
+use crate::kept::on_own_threads;
 use crate::run::Table;
 use crate::sparse::Solver;
 use anyhow::{Context,Result,bail,ensure};
@@ -302,18 +303,20 @@ impl Engine {
                 // into compression) the iteration stalls, and the Newton
                 // equations are solved directly.
                 ensure!(m<=DIRECT,"HB GMRES: {stalled}; the {m} unknowns of this grid are more than the {DIRECT} a direct solve of the Newton equations takes");
-                let mut a=Mat::<f64>::zeros(m,m);
-                for first in (0..m).step_by(64) {
-                    let columns:Vec<_>=(first..m.min(first+64)).into_par_iter().map(|c| {
-                        let mut unit=vec![0.;m];
-                        unit[c]=1.;
-                        jac.product((0..m).map(|i|grid.unpack(&unit,i)).collect())
-                    }).collect();
-                    for (j,column) in columns.iter().enumerate() {
-                        for (i,z) in column.iter().enumerate() { a[(i,first+j)]=z.re+z.im; }
+                dx=on_own_threads(|| {
+                    let mut a=Mat::<f64>::zeros(m,m);
+                    for first in (0..m).step_by(64) {
+                        let columns:Vec<_>=(first..m.min(first+64)).into_par_iter().map(|c| {
+                            let mut unit=vec![0.;m];
+                            unit[c]=1.;
+                            jac.product((0..m).map(|i|grid.unpack(&unit,i)).collect())
+                        }).collect();
+                        for (j,column) in columns.iter().enumerate() {
+                            for (i,z) in column.iter().enumerate() { a[(i,first+j)]=z.re+z.im; }
+                        }
                     }
-                }
-                dx=a.partial_piv_lu().solve(&b);
+                    a.partial_piv_lu().solve(&b)
+                });
                 ensure!((0..m).all(|i| dx[(i,0)].is_finite()),"singular HB Newton equations (an undetermined periodic state)");
             }
             let packed:Vec<_>=(0..m).map(|i|dx[(i,0)]).collect();

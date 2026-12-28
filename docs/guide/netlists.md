@@ -79,6 +79,8 @@ M2 out in vdd vdd pch w={w*ratio} l=0.5u
 | Polynomial source | `Ename n+ n- poly(n) nc1+ nc1- ... p0 p1 ...`, the same for `G`; `Fname n+ n- poly(n) V1 ... p0 p1 ...`, the same for `H` |
 | Tabulated source | `Ename n+ n- table {expr} = (x1, y1) (x2, y2) ...`, the same for `G` |
 | Transmission line | `Tname p1+ p1- p2+ p2- z0=.. td=..` (or `f=.. nl=..`: `nl` wavelengths at `f`) |
+| Lossy line | `Oname p1+ p1- p2+ p2- model` with `.model name ltra r=.. l=.. g=.. c=.. len=..`; also `Yname p1+ p1- p2+ p2- model [len=..]` with `.model name txl r=.. l=.. g=.. c=.. length=..` |
+| Coupled lines | `Pname in1 .. inN ref1 out1 .. outN ref2 model [len=..]` with `.model name cpl r=.. l=.. g=.. c=.. length=..`, each matrix by its upper triangle |
 | S-parameter block | `YLINname p1+ p1- p2+ p2- ... file="network.s2p"` (or a model: `.model name lin tstonefile="..."`) |
 | Subcircuit instance | `Xname n1 n2 ... subckt [param=value ...]` |
 | Compiled model | `Nname n1 n2 ... model [param=value ...]`: a device of a model whose type is a module of an OSDI library ([compact models](compact-models.md)) |
@@ -144,8 +146,8 @@ The device simulator exports `bias_v` in increasing anode-to-cathode volts, `ida
 ### Formulas
 
 A formula may use node voltages `v(a)` and `v(a, b)`, the currents of
-voltage sources and inductors `i(vname)`, `time`, `temper`, the parameters
-of `.param` and the functions of `.func`:
+voltage sources and inductors `i(vname)`, `time`, `temper`, `hertz`, the
+parameters of `.param` and the functions of `.func`:
 
 ```text
 .func sq(x) = x*x
@@ -172,32 +174,176 @@ continues linearly above an argument of 100 so that a poor iterate cannot
 overflow.
 
 `tc1 = ` and `tc2 = ` after the formula of a B source multiply its value by
-1 + tc1 (T - Tnom) + tc2 (T - Tnom)^2. `hertz` is read as 0, with a warning:
-the frequency of an AC analysis is not given to formulas.
+1 + tc1 (T - Tnom) + tc2 (T - Tnom)^2.
+
+`hertz` is the frequency of the point in the small-signal analyses `.ac`,
+`.noise`, `.sp` and `.sens ... ac`, and zero at the operating point, in DC
+sweeps and in a transient, as in ngspice: `R1 a b r = '100 + 1m*hertz'`. As
+there, each frequency has its own operating point, solved with that value,
+so a sweep takes longer than without `hertz`. (The noise analysis of
+ngspice 45.2 takes the frequency of the point before.) The CPU does these
+circuits: a GPU takes a sweep whose matrix is `G + j omega C`. `.pz`, PAC,
+PTF, periodic noise and phase noise refuse a formula with `hertz`. A value
+that depends on the frequency describes a filter only where its response is
+that of a causal circuit; nothing checks this.
 
 `Q = ...` gives the charge of a nonlinear capacitor; the simulator takes its
 time derivative. A capacitor may be written the same way, `C1 a b q =
-'1p*v(a, b) + 0.2p*v(a, b)**3'`. A capacitance or an inductance that is
-itself a formula of voltages or currents (`C1 a b c = '...v(a, b)...'`) is
-not read: give the charge. Time derivatives and integrals inside a formula
-(`ddt`, `idt`) are not supported.
+'1p*v(a, b) + 0.2p*v(a, b)**3'`.
 
-### Transmission lines and S-parameter blocks
+A capacitance or an inductance may be a formula too:
+
+```text
+C1 a b c = '1p*(1 + 0.2*v(a, b)**2)'
+C2 a b c = '1p*(1 + tanh(v(ctl)))'
+L1 a b l = '1m/(1 + (i(l1)/10m)**2)'
+```
+
+The current of the capacitor is `C dv/dt` and the voltage of the inductor
+`L di/dt`, as in ngspice: the formula gives the slope of the charge (of the
+flux), not the charge over the voltage.
+
+- A capacitance that depends on its own voltage alone (`v(a, b)`, or `v(a) -
+  v(b)`) has a charge, the integral of the formula over the voltage, and the
+  simulator integrates that charge in time. No charge is left over when the
+  voltage has gone round and come back, whatever the time step. ngspice
+  integrates `C(v) dv/dt` itself, which leaves a small direct current in
+  proportion to the time step; the two agree as the steps become short. The same
+  goes for an inductance that depends on its own current alone (`i(l1)` in
+  the line of `l1`) and its flux. The formula needs a finite value at zero
+  volts, where the integral starts; otherwise the next item applies.
+- A capacitance that depends on anything else (a control voltage, a current,
+  the time) has no charge that is a function of the voltages. The current
+  that enters one terminal leaves the other at every instant, but a cycle of
+  the two voltages can leave a charge behind: `C dv/dt` is not the derivative
+  of `C v`, which would add `v dC/dt`. Where the device you describe has a
+  charge, give that charge with `q = ` or `Q = `.
+
+`m`, `scale`, `tc1`, `tc2`, `temp` and `dtemp` act as on an element with a
+number for its value (as in Xyce; ngspice 45.2 divides the capacitance of a
+formula by its temperature factor, where it multiplies that of a number).
+Of `m` inductors in parallel each has its share of the current `i(l1)`. `ic
+= ` is not used, with a warning.
+
+`ddt(x)` is the derivative of `x` in time: `B1 out 0 V = 1u*ddt(v(in))`. It is
+zero at the operating point, and `j omega` times the small signal of `x` in
+the small-signal analyses. In a transient it is the second-order backward
+difference over the last two steps (the first-order one after a corner of a
+source), with the implicit solution of the circuit, so its argument may
+depend on what the formula drives. ngspice 45.2 takes the difference one time
+point late and gives zero in AC. The error of `x` counts in the choice of the
+time step as that of a charge does; a node that a source sets to a formula
+with `ddt()`, and a derivative of a derivative, do not, since they jump
+wherever a slope does. The derivative appears among the signals as
+`i(b1#ddt)`. There is no integral over time in a formula (`idt`, `sdt`):
+feed a capacitor of 1 F with a current source, its voltage is the integral.
+
+### Transmission lines
 
 `T` is an ideal (lossless) line: a delay and a characteristic impedance. A
 corner of a wave that enters one end, also one at t = 0, gets a time point
 where it arrives at the other, so edges stay sharp over many reflections; a time step much
 longer than the delay turns the line into a wire.
 
+`O` is a line with losses, as in SPICE: resistance, inductance, conductance
+and capacitance per length, and the length (`.model name ltra`; what is left
+out is zero). It takes any losses with `l` and `c`, a line without inductance
+(`r` and `c`, with or without `g`: an on-chip wire) and one of `r` and `g`
+alone; one conductor with `r` and `l` only is refused, as in ngspice. Units
+are those of the card: with `len` in metres the others are per metre. `Y`
+with a `txl` model is the same line in the notation of ngspice's other model.
+
+The small-signal analyses and the operating point solve the telegraph
+equations of the line, `.noise` includes the thermal noise of its losses
+(`onoise(o1:thermal)`, at the temperature of the circuit; ngspice has none),
+and `.sens` gives the derivatives with respect to `o1_r`, `o1_l`, `o1_g`,
+`o1_c` and `o1_len`. In time the line answers with an impulse after its delay
+and a tail behind it, which a dozen or more decaying exponentials follow to
+1e-6 (a line without inductance to 1e-5); the cost of a time step does not
+grow with the time simulated. A wave does not arrive before the delay, the
+corners of a wave get time points where they arrive, and the resistance at
+the end of a transient is the one of the operating point. The time step is
+the only setting: the words of the card that steer the convolution of SPICE
+(`rel`, `abs`, `compactrel`, `compactabs`, `steplimit`, `mixedinterp`, ...)
+are read and have no effect. `ic=` on the line is not used: a transient
+starts from the operating point, or with `uic` from a line at rest.
+
+The resistance is the same at all frequencies. That of a cable or of a board
+trace with the skin effect grows with the root of the frequency: give such a line as a
+Touchstone file.
+
+`P` is a bundle of coupled lines, in ngspice's notation: the conductors at
+one end and their reference, the same at the other end, and a `cpl` model
+with the matrices per length. Each matrix is given by its upper triangle, row
+by row; for a pair with 60 nH/m between the conductors and 15 pF/m from one to
+the other:
+
+```spice
+P1 a1 a2 0 b1 b2 0 pair
+.model pair cpl r=5 0 5 l=300n 60n 300n g=0 0 0 c=120p -15p 120p length=0.3
+```
+
+`c` and `g` are Maxwell's matrices, as a field solver writes them: on the
+diagonal the sum of everything at a conductor, beside it *minus* what lies
+between two conductors. A positive value beside the diagonal gives a warning.
+`l` and `c` must be positive definite, and `r` and `g` must not give power;
+other matrices are refused. A resistance beside the diagonal of `r` is that
+of the common return. The references are used as they are written, and `r` may
+be zero (ngspice takes both references as ground and raises small
+resistances).
+
+Without losses the bundle is taken apart into its modes, ideal lines of
+their own delays. With losses the small-signal analyses and the operating
+point solve the matrix equations, and the transient analysis uses one model of
+delays and exponentials for all conductors: within a few 1e-5 of the
+scattering matrix for up to three conductors, about 1e-4 for twelve. The model
+is passive at every frequency. Finding it takes a second or two for eight
+conductors, and the cost of a time step grows with the cube of their number.
+Every reflection splits a corner between the modes, so in a bundle only those
+corners get a time point that the step control would notice at the `reltol`
+set. Noise is `onoise(p1:thermal)`; `.sens` has no derivatives with respect
+to the matrices.
+
+Poles and zeros, the periodic steady state by shooting and transient noise
+refuse a line by name, coupled or not; harmonic balance takes both.
+
+### S-parameter blocks
+
 `YLIN` puts a network given by a Touchstone file (`.s1p`, `.s2p`, ...) in a
 circuit: for example the S-parameters of a connector, a filter or a
 photonic or MEMS device from a field solver. The small-signal analyses (AC,
 noise, S-parameters) use the file itself, with linear interpolation between
-its frequencies. The operating point and the transient
-analysis use a rational function fitted to the file (vector fitting, stable
-poles); `tol=` (default 1e-3) is the deviation the fit aims for and
-`order=` (default 40) the largest number of states per port. A warning says
-when the fit is worse than `tol`, and when the file is not passive.
+its frequencies. The operating point and the transient analysis use a model
+fitted to the file: every S-parameter is a sum of delays, each with a
+rational function behind it (vector fitting, stable poles). A long channel
+needs few poles that way, whatever its length: a wave that enters one end
+arrives at the other after the delay, and its corners get time points there
+as on a `T` line. A network that is short against its shortest wavelength
+has no delays, only the rational function. For a file whose model has delays
+the small-signal analyses interpolate, between the frequencies, only what the
+model leaves of the file: a straight line between two points of a phase that
+turns fast would lose amplitude. Outside the range of the file they use the
+model.
+
+`tol=` (default 1e-3) is the largest deviation from any S-parameter at any
+frequency of the file that the fit aims for. The number of poles follows from
+it: the fit grows until it is within `tol`, or until more poles do not bring
+it closer, which is where the noise of a measured file begins. `order=`
+limits the states behind one delay of one S-parameter (without it, half the
+number of frequencies, and less for files of many hundred points, whose fit
+then takes seconds). When `tol` is not reached a warning gives the largest
+deviation, its S-parameter and frequency, and the root-mean-square one: that
+is the accuracy of the operating point and of the transient.
+
+The model of a passive file is passive at every frequency, also between and
+beyond those of the file, so that passive elements around it cannot make it
+oscillate. A file with a singular value above 1.001 is that of an active
+network; its model is left as fitted, and a warning says that it is not
+passive. The operating point uses the model at 0 Hz: give the file a row at
+0 Hz when it matters (it is met to 1e-6 or so); otherwise the value is what
+the model makes of the lowest frequencies. The periodic steady state
+by shooting (`Circuit.pss`) and poles and zeros refuse the block by name;
+harmonic balance takes it.
 
 A file of a two-port may give noise parameters after its S-parameters, as the
 measured files of transistors do: rows of the frequency, the minimum noise
@@ -272,20 +418,26 @@ without quotes or braces as long as it has no blank outside parentheses:
 `.param a=(b>0)*max(c,d) rz=rzspec/w-(postsim>0)*rqrc/w`. Files that are
 not UTF-8 are read as Latin-1.
 
+`temper` in an expression is the circuit temperature in degrees C, and so is
+`temp`, the name Xyce, HSPICE and LTspice give it, unless the netlist defines
+a parameter `temp`: `R1 a b 1k tc1=1m temp={temp+10}`.
+
 ## Directives
 
 | Directive | Meaning |
 |---|---|
-| `.param name=value ...` (also `.parameter`, `.parameters`) | parameters, in any order |
+| `.param name=value ...` (also `.parameter`, `.parameters`, and `.global_param` of Xyce) | parameters, in any order |
 | `.func name(a, b) = expression` | a function for every expression of the block it is written in (the netlist, or a subcircuit) and of the subcircuits defined there; it stands before a built-in function of the same name. HSPICE's form `.param name(a, b) = 'expression'` is read too |
 | `.include file` (also `.inc`, `.incl`), `.lib file section` | another file, or one section of a library; a file name with blanks goes in quotes |
 | `.if (expression)`, `.elseif (expression)`, `.else`, `.endif` | lines kept or left out by the value of parameters, also inside a subcircuit (where the parameters of the instance decide) |
 | `.osdi file` | load a library of compact models compiled from Verilog-A ([compact models](compact-models.md)) |
 | `.global node ...` | nodes shared by all subcircuits |
-| `.temp celsius`, `.options key=value ...` (also `.option`, `.opt`, `.opts`) | temperature; `gmin reltol abstol vntol trtol itl1 itl2 itl4 gminsteps srcsteps tnom`, `solver`, and `scale` |
+| `.temp celsius ...`, `.options key=value ...` (also `.option`, `.opt`, `.opts`) | the circuit temperature (several: [steps](#steps)); `gmin reltol abstol vntol trtol itl1 itl2 itl4 gminsteps srcsteps tnom`, `solver`, and `scale` |
 | `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient (held in its operating point, or with `uic` the voltages its capacitances start from); nodes held in a first pass of the operating point, to choose among several |
 | `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf`, `.sens`, `.pz`, `.sp` | [analyses](analyses.md) |
-| `.save v(node) i(source) ...` | what a transient (`.tran`, `ckt.tran`) keeps, instead of every signal at every time point: the memory of a large netlist and the size of its `tran.csv` follow from it. `v(a,b)` keeps both nodes, a name alone is a node, `v1#branch` is `i(v1)`; `.save all` keeps everything. A quantity that is no unknown of the circuit (`@m1[id]`, the current of a resistor) gives a warning. The other analyses keep every signal |
+| `.measure` (also `.meas`), `.four` | [numbers taken from the results](#measurements) |
+| `.step` | [the analyses once for every value](#steps) of a parameter, the temperature, an element or a model |
+| `.save v(node) i(source) ...` | what a transient (`.tran`, `ckt.tran`) keeps, instead of every signal at every time point: the memory of a large netlist and the size of its `tran.csv` follow from it. `v(a,b)` keeps both nodes, a name alone is a node, `v1#branch` is `i(v1)`; `.save all` keeps everything. A quantity that is no unknown of the circuit (`@m1[id]`, the current of a resistor) gives a warning. The other analyses keep every signal, and `.measure` and `.four` see every signal they name |
 | `.print`, `.plot`, `.probe` | accepted; every signal is kept |
 | `.end` | end of the netlist |
 
@@ -300,8 +452,8 @@ HSPICE and ngspice: with it `M1 ... w=10 l=1` is a transistor of 10 um by
 lengths of a model card (`ld`) are not scaled. An option that is not used
 gives a warning with its line.
 
-Lines that electronsim does not act on (`.measure`, `.four`, `.step`,
-`.control` blocks besides their `pre_osdi` lines) are skipped with a
+Lines that electronsim does not act on (`.control` blocks besides their
+`pre_osdi` lines, a `.step` over a `.data` table) are skipped with a
 warning: `ckt.warnings` lists them, and after a run what the analyses had
 to say of their solutions ([operating point](analyses.md#operating-point)).
 
@@ -319,6 +471,137 @@ file of `+` lines continues the statement written before the `.include`,
 and a `.end` line in an included file (a model file that was written as a
 whole netlist) ends nothing. A `.lib` call for a section the file does not
 have is an error that lists the file's sections.
+
+## Steps
+
+`.step` runs the analyses of the netlist once for every value of something
+in it, and so does a `.temp` line with several temperatures. The forms are
+those of LTspice, PSpice and Xyce (ngspice has no `.step`):
+
+| Line | Values |
+|---|---|
+| `.step [param] name start stop increment` | from `start` to `stop`; the last value is the last one that does not pass `stop`. The increment may be written without its sign when the values go down |
+| `.step dec [param] name start stop points`, `.step oct ...` | that many per decade or octave |
+| `.step [param] name list value ...` | those |
+| `.temp value value ...` | the temperatures, in degrees C, as `.step temp list ...` |
+
+`name` is a parameter, `temp` (the circuit temperature), an element or a
+model:
+
+| Name | What is stepped |
+|---|---|
+| `r1`, `c1`, `l1` | the value of the element |
+| `v1`, `i1` | the DC value of the source. Its other values (an amplitude, a frequency) can be stepped as parameters |
+| `m1:w`, `r1:tc1`, `x1:gain` | a parameter on the line of the element or subcircuit instance |
+| `d1n4148:is`, or `d d1n4148(is)` with the type of the model before it | a parameter of a `.model` card of the netlist |
+
+An element in a subcircuit is `x1.r1` (or `x1:r1`). A parameter after
+`param` needs no `.param` line; the first value then stands for it outside
+the steps.
+
+Several lines give every combination, the first line running fastest, as in
+Xyce. Everything that depends on a value follows it, because the netlist is
+read again for each: other parameters, `.if` blocks, the measurements.
+
+`ckt.run()` returns the results one step after the other, and `result.step`
+says which values one belongs to:
+
+```python
+ckt = es.Circuit("""
+.param r=1k
+V1 in 0 pulse(0 1 0 1n 1n 1 2)
+R1 in out {r}
+C1 out 0 100n
+.tran 1u 2m
+.measure tran t50 WHEN v(out)=0.5
+.step param r list 1k 2k 4k
+""")
+for res in ckt.run():
+    print(res.step["r"], res.measures["t50"])   # 1000.0 6.93e-05, 2000.0 0.000138..., 4000.0 0.000277...
+```
+
+The steps are those of `run()` and of the command line. A method that asks
+for one analysis, `ckt.op()` or `ckt.tran(...)`, and a Monte Carlo batch run
+it once, with the values that the netlist has outside its steps: those of
+its `.param` lines, and the first temperature of a `.temp` line. A step that
+fails ends the run with an error that names its values. The steps run in
+parallel on the processors of the machine (one after the other with
+`--device`).
+
+A sweep of the temperature inside one analysis, where each point starts from
+the one before, is `.dc temp start stop step`
+([DC sweep](analyses.md#dc-sweep)).
+
+## Measurements
+
+`.measure` takes numbers from the results of an analysis, `.four` the
+harmonics of a transient. They are evaluated after every analysis of their
+kind, whether the netlist's own line or a method of `Circuit` asked for it:
+
+```python
+ckt = es.Circuit("""
+V1 in 0 pulse(0 1 0.1m 1n 1n 1.5m 4m)
+R1 in out 1k
+C1 out 0 100n
+.measure tran trise TRIG v(out) VAL=0.1 RISE=1 TARG v(out) VAL=0.9 RISE=1
+.measure tran late WHEN v(out)=2
+""")
+res = ckt.tran(1e-6, 3e-3, tmax=1e-6)
+print(res.measures)       # {'trise': 0.0002197..., 'late': nan}
+print(ckt.warnings)       # line 6: the measurement late failed: v(out) does not cross 2
+```
+
+`res.measures` is a dictionary, name to value, and `res.four` one of the
+signals of `.four` to a `Fourier` object with `frequency`, `magnitude`,
+`phase`, `normalized_magnitude`, `normalized_phase` and `thd`. The command
+line prints them after the analysis and, with `--out`, writes
+`tran.measure.csv` and `tran.four.csv` beside `tran.csv`.
+
+The forms are those of the ngspice manual:
+
+| Line | Value |
+|---|---|
+| `.measure tran name TRIG v(a) VAL=x RISE=n TARG v(b) VAL=y FALL=n` | the distance from the first event to the second; `AT=x` stands for an event |
+| `.measure tran name WHEN v(a)=x RISE=n`, `WHEN v(a)=v(b)` | where it happens |
+| `.measure tran name FIND v(c) WHEN v(a)=x`, `FIND v(c) AT=x` | the value of a signal there |
+| `.measure tran name DERIV v(c) WHEN v(a)=x`, `DERIV v(c) AT=x` | its slope there, of the parabola through the three points around it |
+| `.measure tran name AVG v(a) FROM=x TO=y` | also `RMS`, `INTEG`, `MIN`, `MAX`, `PP` (peak to peak), `MIN_AT`, `MAX_AT` (where the extreme is) |
+| `.measure tran name param='expression'` | an expression of parameters and of other measurements |
+
+The analysis is `tran`, `ac`, `dc`, `noise` or `sp`; without one the
+measurement is taken in each of these. Events are counted with `RISE=`,
+`FALL=` or `CROSS=` (either way), a number or `LAST`; without a count the
+first crossing is taken. `FROM=`, `TO=` and, in a transient, `TD=` limit the
+search. A number may be an expression in quotes and use the name of another
+measurement, wherever that stands. In place of a signal an expression may be written, in
+`par('...')`, in quotes, or as it is (`MAX v(a)*v(b)`); the names of the
+sweep (`time`, `frequency`, the swept source) are signals too.
+
+A signal is taken as straight lines between the points of the analysis, and
+a window is cut exactly at its ends. (The average, the minimum and the
+maximum of ngspice 45.2 go from point to point, so its averages differ by up
+to one time step.) `INTEG` and `RMS` use Simpson's rule where the points are
+evenly spaced and the trapezoidal rule elsewhere, as ngspice does. A signal
+that starts at the value of a crossing counts as above it. When two sources
+are swept, the events of the inner sweeps are counted on from one to the next.
+
+In an AC or S-parameter analysis `vm(a)`, `vdb(a)`, `vp(a)`, `vr(a)` and
+`vi(a)` are the magnitude, the magnitude in decibels, the phase in radians
+(as in ngspice; other simulators use degrees), the real and the imaginary
+part, and `im(v1)` and `sdb(2,1)` those of a current and of an S-parameter. `v(a)` alone is its real part, as in
+ngspice, with a warning; in an expression the part has to be named.
+
+A measurement that finds nothing to measure (no such crossing, a window
+outside the sweep, a signal that does not exist) has no value: it is NaN in
+Python, `null` in the JSON document and `failed` on the command line, and a
+warning says why. `ERR` measurements and the optimiser's `goal=` are not
+computed.
+
+`.four 1k v(a) v(b)` interpolates the last period of the transient onto 200
+equally spaced times and gives the mean and nine harmonics: peak
+magnitudes, phases in degrees referred to a sine, and the total harmonic
+distortion in percent, as ngspice's `.four`. An output may be an expression,
+`name=par('v(a)-v(b)')`.
 
 ## Netlists written for Xyce
 

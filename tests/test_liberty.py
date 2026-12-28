@@ -236,7 +236,7 @@ def test_cold_latch_hidden_energy_uses_quiescent_supply_current():
     events=sequential_power.finish(fix,data,plan)
     e=next(e for e in events if e["pin"]=="D" and e["rising"] and not e["stored"] and not e["inputs"]["GATE"])
     # The opaque latch draws about 0.925 fJ over this event. Its transient
-    # endpoint still carries displacement current and gives a spurious -22 fJ.
+    # endpoint still carries displacement current and gives a spurious -13 fJ.
     assert e["unloaded_energy_fj"]==pytest.approx(.925,abs=.03)
 
 

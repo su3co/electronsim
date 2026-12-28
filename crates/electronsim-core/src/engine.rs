@@ -10,15 +10,17 @@
 
 use crate::analysis::Stall;
 use crate::behav::{BVar, Program};
+use crate::block::{Block, Law, corner, last_four};
 use crate::circuit::*;
+use crate::kept::Kept;
+use crate::line::Line;
 use crate::models::*;
 use crate::osdi;
-use crate::rational::Rational;
 use crate::sparse::{Pattern, Solver};
-use crate::touchstone::Network;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use num_complex::Complex64;
 use rayon::prelude::*;
+use std::sync::Arc;
 
 /// Slot marker of an entry in a ground row or column.
 const NONE: usize = usize::MAX;
@@ -99,7 +101,6 @@ impl Storage {
                 }
                 Elem::Behav { br, .. } => branch(br),
                 Elem::Osdi(o) => o.charge.iter().for_each(|&(l, st)| rows[st] = [o.glob[l], -1]),
-                Elem::Nport(np) => np.states.iter().for_each(|s| branch(&s.cap)),
                 _ => {}
             }
         }
@@ -186,19 +187,15 @@ enum Elem {
     /// derivatives in the branch equation. `grad` keeps the derivatives of
     /// the last load (the small-signal analyses use them).
     /// `res`: a resistor written as a formula (the current `v / r`): what its current is divided by at the temperature
-    /// of the element, and 4 k T there (0 for a noiseless one).
-    Behav { br: Branch, vs: Option<(usize, [usize; 4], Vec<[usize; 2]>)>, prog: Program, work: Vec<f64>, grad: Vec<f64>, xv: Vec<f64>, res: Option<(f64, f64)> },
+    /// of the element, and 4 k T there (0 for a noiseless one). `rate`: of a derivative in time,
+    /// the entry 1 of its equation and whether it is taken from the values alone.
+    Behav { br: Branch, vs: Option<(usize, [usize; 4], Vec<[usize; 2]>)>, prog: Program, work: Vec<f64>, grad: Vec<f64>, xv: Vec<f64>, res: Option<(f64, f64)>, rate: Option<(usize, bool)> },
     /// An ideal transmission line: the currents into its two ports are
     /// unknowns. `hist` holds, at the accepted time points, the time and the
     /// waves `v + z0 i` that left each port; `w` the waves of the last load.
     Tline { ports: [i32; 4], b1: usize, b2: usize, s: [usize; 16], z0: f64, td: f64, hist: Vec<[f64; 3]>, w: [f64; 2] },
-    /// A linear N-port given by S-parameters. The currents into its ports
-    /// are unknowns; the equation of port `i` is
-    /// `v_i - z0 i_i = sum_j S_ij (v_j + z0 i_j)`. In the small-signal
-    /// analyses `S` is the table; elsewhere it is the fitted rational
-    /// function, whose poles are states (`NState`) driven by the incident
-    /// wave of each port.
-    Nport(Box<NportElem>),
+    /// A linear block given by its scattering matrix ([`crate::block`]).
+    Block(Box<Block>),
     /// A compact model from an OSDI library.
     Osdi(Box<OsdiElem>),
 }
@@ -248,8 +245,9 @@ struct OsdiState {
     /// from their large-signal residual, while retaining its Jacobian column.
     probes: Vec<NoiseProbe>,
     /// The local iterate at which the small-signal Jacobians, the noise and
-    /// the operating-point variables in `inst` were evaluated.
-    small_at: Option<Vec<f64>>,
+    /// the operating-point variables in `inst` were evaluated, and whether
+    /// that was for a noise analysis.
+    small_at: Option<(Vec<f64>, bool)>,
     /// What the model's evaluation returned (limiting, a stop it asks for).
     ret: u32,
     /// The model limits its own voltages (`$limit`): seen on a first
@@ -344,18 +342,19 @@ pub(crate) fn shorten(last: &[f64], x: &mut [f64], volts: &[usize]) -> bool {
 
 /// The threads that evaluate compiled models: a pool of their own, so that
 /// their number does not follow the machine's. `ELECTRONSIM_THREADS` sets
-/// it (1: no threads).
-fn model_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let asked = std::env::var("ELECTRONSIM_THREADS").ok().and_then(|v| v.parse::<usize>().ok());
-        let n = asked.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(MODEL_THREADS));
-        if n < 2 {
-            return None;
+/// it (1: no threads). A process forked from one that has the pool starts
+/// its own: the threads are not inherited (see [`Kept`]).
+fn model_pool() -> Option<Arc<rayon::ThreadPool>> {
+    static POOL: Kept<Option<Arc<rayon::ThreadPool>>> = Kept::new();
+    POOL.with(|kept| {
+        if kept.is_empty() {
+            let asked = std::env::var("ELECTRONSIM_THREADS").ok().and_then(|v| v.parse::<usize>().ok());
+            let n = asked.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(MODEL_THREADS));
+            let threads = || rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("electronsim-models-{i}")).build();
+            kept.push(if n < 2 { None } else { threads().ok().map(Arc::new) });
         }
-        rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("electronsim-models-{i}")).build().ok()
+        kept[0].clone()
     })
-    .as_ref()
 }
 
 impl OsdiElem {
@@ -436,107 +435,23 @@ impl OsdiElem {
 
     /// Evaluate the model for the small-signal analyses at the solution `x`
     /// (once: the frequencies of a sweep share the operating point).
-    fn small_signal(&self, st: &mut OsdiState, x: &[f64], gmin: f64) {
+    ///
+    /// With `noise` it is evaluated as in a noise analysis: a model may work
+    /// out its densities only where `analysis("noise")` is true (the public
+    /// BSIM4 does for `tnoimod=1`, whose channel has no thermal noise
+    /// otherwise). The matrices asked for after that at the same solution
+    /// belong to the noise analysis too, and the densities stay in place.
+    fn small_signal(&self, st: &mut OsdiState, x: &[f64], gmin: f64, noise: bool) {
         let local: Vec<f64> = self.glob.iter().map(|g| if *g < 0 { 0.0 } else { x[*g as usize] }).collect();
-        if st.small_at.as_ref() == Some(&local) {
+        if st.small_at.as_ref().is_some_and(|(at, for_noise)| *at == local && (*for_noise || !noise)) {
             return;
         }
         st.inst.x.copy_from_slice(&local);
         use osdi::abi::*;
-        st.inst.eval(CALC_RESIST_JACOBIAN | CALC_REACT_JACOBIAN | CALC_NOISE | CALC_OP | ANALYSIS_AC, 0.0, gmin, 1.0);
+        st.inst.eval(CALC_RESIST_JACOBIAN | CALC_REACT_JACOBIAN | CALC_NOISE | CALC_OP | if noise { ANALYSIS_NOISE } else { ANALYSIS_AC }, 0.0, gmin, 1.0);
         st.inst.load_small_signal();
-        st.small_at = Some(local);
+        st.small_at = Some((local, noise));
     }
-}
-
-#[derive(Clone, Debug)]
-struct NportElem {
-    z0: f64,
-    ports: Vec<(i32, i32)>,
-    /// slots `(p_i, b_i)`, `(n_i, b_i)`
-    kcl: Vec<[usize; 2]>,
-    /// row of port `i`, columns of port `j`: `(b_i, p_j)`, `(b_i, n_j)`, `(b_i, b_j)`
-    row: Vec<[usize; 3]>,
-    states: Vec<NState>,
-    /// slots `(b_i, state)` and the coefficient of the state in the row of port `i`
-    out: Vec<(usize, f64)>,
-    /// constant term of the model
-    d: Vec<f64>,
-    net: Network,
-}
-
-/// One state of an N-port's rational model, scaled to volts: a node with a
-/// capacitor `1 / |p|` and a conductance `-Re p / |p|` to ground, coupled to
-/// the other state of a complex pair, and driven by `k (v_j + z0 i_j)`.
-#[derive(Clone, Debug)]
-struct NState {
-    node: usize,
-    cap: Branch,
-    c: f64,
-    g: f64,
-    sd: usize,
-    pair: Option<(usize, f64)>,
-    inj: Option<([usize; 3], f64)>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn nstate(pat: &mut Pattern, st: usize, node: i32, wp: f64, re: f64, pair: Option<(i32, f64)>, port: (i32, i32), br: i32, k: f64) -> NState {
-    NState {
-        node: node as usize,
-        cap: Branch { p: node, n: -1, ctrl: vec![Ctrl { cp: node, cn: -1, s: quad(pat, node, -1, node, -1) }], charge: Some(st) },
-        c: 1.0 / wp,
-        g: -re / wp,
-        sd: slot(pat, node, node),
-        pair: pair.map(|(o, v)| (slot(pat, node, o), v)),
-        inj: if k != 0.0 { Some(([slot(pat, node, port.0), slot(pat, node, port.1), slot(pat, node, br)], k)) } else { None },
-    }
-}
-
-fn nport(pat: &mut Pattern, state: &mut dyn FnMut() -> usize, ports: &[(Node, Node)], extra: &[i32], net: &Network, model: &Rational) -> NportElem {
-    let n = ports.len();
-    let pn: Vec<(i32, i32)> = ports.iter().map(|(a, b)| (idx(*a), idx(*b))).collect();
-    let br = &extra[..n];
-    let order = model.order();
-    let kcl = (0..n).map(|i| [slot(pat, pn[i].0, br[i]), slot(pat, pn[i].1, br[i])]).collect();
-    let mut row = vec![];
-    for i in 0..n {
-        for j in 0..n {
-            row.push([slot(pat, br[i], pn[j].0), slot(pat, br[i], pn[j].1), slot(pat, br[i], br[j])]);
-        }
-    }
-    let mut states = vec![];
-    for j in 0..n {
-        let nodes = &extra[n + j * order..n + (j + 1) * order];
-        let mut k = 0;
-        for p in &model.poles {
-            let wp = p.re.hypot(p.im);
-            if p.im == 0.0 {
-                states.push(nstate(pat, state(), nodes[k], wp, p.re, None, pn[j], br[j], 1.0));
-                k += 1;
-            } else {
-                states.push(nstate(pat, state(), nodes[k], wp, p.re, Some((nodes[k + 1], -p.im / wp)), pn[j], br[j], 2.0));
-                states.push(nstate(pat, state(), nodes[k + 1], wp, p.re, Some((nodes[k], p.im / wp)), pn[j], br[j], 0.0));
-                k += 2;
-            }
-        }
-    }
-    let mut out = vec![];
-    for i in 0..n {
-        let mut k = 0;
-        for j in 0..n {
-            for (m, p) in model.poles.iter().enumerate() {
-                let wp = p.re.hypot(p.im);
-                let r = model.residues[m][i * n + j];
-                out.push((slot(pat, br[i], states[k].node as i32), r.re / wp));
-                k += 1;
-                if p.im != 0.0 {
-                    out.push((slot(pat, br[i], states[k].node as i32), r.im / wp));
-                    k += 1;
-                }
-            }
-        }
-    }
-    NportElem { z0: net.z0, ports: pn, kcl, row, states, out, d: model.d.clone(), net: net.clone() }
 }
 
 /// The waves that left the two ports of a line at time `t`, from its
@@ -628,6 +543,24 @@ pub struct Engine {
     pub n: usize,
     /// Unknowns that are voltages (nodes and internal nodes).
     pub is_voltage: Vec<bool>,
+    /// Unknowns that are the derivative of something in time (of `ddt()` in
+    /// a formula). Volts per second and the like have no tolerance of their
+    /// own: what the formula makes of them is judged.
+    pub(crate) is_rate: Vec<bool>,
+    /// The voltages that say how long a time step may be, beside the charges
+    /// and fluxes: all but those of the nodes that a source sets to a formula
+    /// with `ddt()`. Such a voltage jumps where the slope of the
+    /// differentiated signal does, however short the step, and no charge
+    /// depends on it but through voltages that are judged themselves. (For
+    /// the same reason the equation of such a node, and that of a derivative
+    /// of a derivative, is none of [`Engine::holding`].)
+    pub(crate) judged: Vec<bool>,
+    /// The frequency that `hertz` stands for in the formulas (zero without
+    /// one), and whether a formula uses it.
+    pub(crate) hertz: Option<f64>,
+    pub(crate) uses_hertz: bool,
+    /// The times of the last two accepted points.
+    times: [f64; 2],
     elems: Vec<Elem>,
     hysteretic: Vec<usize>,
     /// Whether a switch changed its state in the step to the last accepted point, and whether one changes at
@@ -700,6 +633,9 @@ pub struct Engine {
     /// control of a switch at its threshold); the transient analysis takes
     /// them with [`Engine::take_breakpoints`].
     bp_req: Vec<(f64, bool)>,
+    /// The longest step of the transient analysis over the relative error
+    /// its step control allows.
+    pub(crate) coarse: f64,
     /// Those of the second kind that the analysis has taken.
     crossings: Vec<f64>,
     /// When the control of a switch without hysteresis is next at an end of
@@ -717,7 +653,14 @@ pub struct Engine {
     /// when the caller named one; the sweep runs frequency by frequency
     /// here otherwise.
     pub batch: Option<std::sync::Arc<dyn crate::batch::Device>>,
+    /// How to read the netlist of the circuit at another temperature, for a
+    /// DC sweep of the temperature of a circuit whose values are
+    /// expressions of it ([`Circuit::uses_temper`]).
+    pub reread: Option<Reread>,
 }
+
+/// The circuit of a netlist at a temperature (degrees C).
+pub type Reread = std::sync::Arc<dyn Fn(f64) -> Result<Circuit> + Send + Sync>;
 
 fn idx(node: Node) -> i32 {
     node as i32 - 1
@@ -745,19 +688,14 @@ impl Engine {
                 names.len() as i32 - 1
             };
             match &d.kind {
-                Kind::Inductor { .. } | Kind::Vsource { .. } | Kind::Vcvs { .. } | Kind::Ccvs { .. } | Kind::Behav { mode: BMode::Voltage, .. } => extra[di].push(add(format!("i({})", d.name), false)),
+                Kind::Inductor { .. } | Kind::Vsource { .. } | Kind::Vcvs { .. } | Kind::Ccvs { .. } | Kind::Behav { mode: BMode::Voltage | BMode::Derivative { .. }, .. } => extra[di].push(add(format!("i({})", d.name), false)),
                 Kind::Tline { .. } => {
                     extra[di].push(add(format!("i({}#1)", d.name), false));
                     extra[di].push(add(format!("i({}#2)", d.name), false));
                 }
-                Kind::Nport { ports, model, .. } => {
+                Kind::Nport { ports, .. } | Kind::Line { ports, .. } => {
                     for k in 0..ports.len() {
                         extra[di].push(add(format!("i({}#{})", d.name, k + 1), false));
-                    }
-                    for j in 0..ports.len() {
-                        for st in 0..model.order() {
-                            extra[di].push(add(format!("v({}#x{}_{})", d.name, j + 1, st + 1), true));
-                        }
                     }
                 }
                 Kind::Diode { model, .. } if model.rs > 0.0 => extra[di].push(add(format!("v({}#anode)", d.name), true)),
@@ -798,7 +736,7 @@ impl Engine {
         };
         let mut elems = vec![];
         let branch_of = |di: usize| -> Result<usize> {
-            let carries = matches!(ckt.devices[di].kind, Kind::Inductor { .. } | Kind::Vsource { .. } | Kind::Vcvs { .. } | Kind::Ccvs { .. } | Kind::Behav { mode: BMode::Voltage, .. } | Kind::Tline { .. });
+            let carries = matches!(ckt.devices[di].kind, Kind::Inductor { .. } | Kind::Vsource { .. } | Kind::Vcvs { .. } | Kind::Ccvs { .. } | Kind::Behav { mode: BMode::Voltage | BMode::Derivative { .. }, .. } | Kind::Tline { .. });
             match extra[di].first() {
                 Some(b) if *b >= 0 && carries => Ok(*b as usize),
                 _ => bail!("{} carries no branch current (a voltage source, an inductor or a source that sets a voltage does)", ckt.devices[di].name),
@@ -906,7 +844,7 @@ impl Engine {
                     // collector-substrate junction capacitance
                     let cs = if op.cjs > 0.0 { Some(mk(s, ci, &[(s, ci)], Some(state()))) } else { None };
                     let cx = if op.cjx != 0.0 { Some(mk(b, ci, &[(b, ci)], Some(state()))) } else { None };
-                    Elem::Bjt { vbe: op.vcrit, vbc: 0.0, op, br, res, cs, cx }
+                    Elem::Bjt { vbe: op.vcrit + op.lift[0] * op.vt, vbc: 0.0, op, br, res, cs, cx }
                 }
                 Kind::Fet { d: dn, g, s, model, area } => {
                     let op = FetOp::new(model, *area, temp, tnom);
@@ -1016,7 +954,12 @@ impl Engine {
                         let s = [slot(&mut pat, p, b), slot(&mut pat, n, b), slot(&mut pat, b, p), slot(&mut pat, b, n)];
                         let cs: Vec<[usize; 2]> = cols.iter().map(|(cp, cn)| [slot(&mut pat, b, *cp), slot(&mut pat, b, *cn)]).collect();
                         let br = Branch { p, n, ctrl: cols.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: [NONE; 4] }).collect(), charge: None };
-                        Elem::Behav { br, vs: Some((b as usize, s, cs)), prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res: None }
+                        Elem::Behav { br, vs: Some((b as usize, s, cs)), prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res: None, rate: None }
+                    } else if let BMode::Derivative { backward } = mode {
+                        // the unknown b of the equation 1 b - d(prog)/dt = 0: a charge that flows into the row of b
+                        let b = extra[di][0];
+                        let br = Branch { p: -1, n: b, ctrl: cols.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: quad(&mut pat, -1, b, *cp, *cn) }).collect(), charge: Some(state()) };
+                        Elem::Behav { br, vs: None, prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res: None, rate: Some((slot(&mut pat, b, b), *backward)) }
                     } else {
                         let charge = if *mode == BMode::Charge { Some(state()) } else { None };
                         let br = Branch { p, n, ctrl: cols.iter().map(|(cp, cn)| Ctrl { cp: *cp, cn: *cn, s: quad(&mut pat, p, n, *cp, *cn) }).collect(), charge };
@@ -1029,7 +972,7 @@ impl Engine {
                             }
                             None => None,
                         };
-                        Elem::Behav { br, vs: None, prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res }
+                        Elem::Behav { br, vs: None, prog: prog.clone(), work: vec![], grad: vec![0.0; nv], xv: vec![0.0; nv], res, rate: None }
                     }
                 }
                 Kind::Tline { p1, n1, p2, n2, z0, td } => {
@@ -1055,7 +998,20 @@ impl Engine {
                     ];
                     Elem::Tline { ports: [p1, n1, p2, n2], b1: b1 as usize, b2: b2 as usize, s, z0: *z0, td: *td, hist: vec![], w: [0.0; 2] }
                 }
-                Kind::Nport { ports, net, model } => Elem::Nport(Box::new(nport(&mut pat, &mut state, ports, &extra[di], net, model))),
+                Kind::Line { ports, r, l, g, c, len } => {
+                    let whole = |m: &[f64]| m.iter().map(|x| x * len).collect::<Vec<f64>>();
+                    let line = Line::new(ports.len() / 2, &whole(r), &whole(l), &whole(g), &whole(c)).with_context(|| d.name.clone())?;
+                    let (u, w) = line.waves();
+                    let ports = ports.iter().map(|(p, n)| (idx(*p), idx(*n))).collect();
+                    Elem::Block(Box::new(Block::new(&mut pat, slot, ports, &extra[di], u, w, Law::Line { line, kelvin: temp + 273.15, model: Default::default() })))
+                }
+                Kind::Nport { ports, net, model } => {
+                    // a = v + z0 i
+                    let n = ports.len();
+                    let diagonal = |x: f64| (0..n * n).map(|k| if k % (n + 1) == 0 { x } else { 0.0 }).collect::<Vec<f64>>();
+                    let ports = ports.iter().map(|(p, n)| (idx(*p), idx(*n))).collect();
+                    Elem::Block(Box::new(Block::new(&mut pat, slot, ports, &extra[di], diagonal(1.0), diagonal(net.z0), Law::table(net, model))))
+                }
             };
             elems.push(e);
         }
@@ -1079,14 +1035,31 @@ impl Engine {
         }
         // diagonal of every voltage unknown (gmin stepping needs it in the pattern)
         let diag: Vec<usize> = (0..n).map(|i| if is_voltage[i] { pat.slot(i, i) } else { NONE }).collect();
+        let mut is_rate = vec![false; n];
+        // (what jumps wherever the slope of a signal under `ddt()` does)
+        let mut jumping = vec![false; n];
+        for (d, extra) in ckt.devices.iter().zip(&extra) {
+            let Kind::Behav { p, n, mode, prog } = &d.kind else { continue };
+            let of_rate = prog.vars.iter().any(|v| matches!(v, BVar::I(name) if ckt.find_device(name).is_some_and(|d| matches!(ckt.devices[d].kind, Kind::Behav { mode: BMode::Derivative { backward: true }, .. }))));
+            match mode {
+                BMode::Derivative { .. } => {
+                    is_rate[extra[0] as usize] = true;
+                    jumping[extra[0] as usize] = of_rate;
+                }
+                BMode::Voltage if of_rate && (*p == 0) != (*n == 0) => jumping[p.max(n) - 1] = true,
+                _ => {}
+            }
+        }
+        let judged = is_voltage.iter().zip(&jumping).map(|(voltage, jumps)| *voltage && !jumps).collect();
         let solver = Solver::new(pat, names.clone());
         // the matrix of linear elements changes with the time step only: the solver may keep a factorisation
-        let linear = elems.iter().all(|e| matches!(e, Elem::Res { .. } | Elem::Cap { .. } | Elem::Ind { .. } | Elem::Vsrc { .. } | Elem::Isrc { .. } | Elem::Vcvs { .. } | Elem::Vccs { .. } | Elem::Cccs { .. } | Elem::Ccvs { .. } | Elem::Tline { .. } | Elem::Nport(_)));
+        let linear = elems.iter().all(|e| matches!(e, Elem::Res { .. } | Elem::Cap { .. } | Elem::Ind { .. } | Elem::Vsrc { .. } | Elem::Isrc { .. } | Elem::Vcvs { .. } | Elem::Vccs { .. } | Elem::Cccs { .. } | Elem::Ccvs { .. } | Elem::Tline { .. } | Elem::Block(_)));
         let mut solver = solver;
         solver.reuse = linear;
         solver.method = ckt.options.solver;
         let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:None,..}).then_some(i)).collect();
-        let storage = Storage::of(&elems, nstate);
+        let mut storage = Storage::of(&elems, nstate);
+        storage.held.retain(|i| !jumping[*i]);
         let tangent = vec![[0.0; 2]; storage.controls.len()];
         // the equations of nodes that the current of a source closes: it may jump, and the currents of the charges there with it
         let mut jumps: Vec<bool> = is_voltage.iter().map(|v| !v).collect();
@@ -1096,7 +1069,8 @@ impl Engine {
             closed[*r as usize] |= is_voltage[*r as usize] && jumps[*c as usize];
         }
         let smooth=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:Some(_),..}).then_some(i)).collect();
-        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], storage, tangent, size: vec![[0.0; 2]; nstate], closed, diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], crossings: vec![], transition: None, landing: 1.0, fault: None, batch: None })
+        let uses_hertz = ckt.devices.iter().any(|d| matches!(&d.kind, Kind::Behav { prog, .. } if prog.uses_hertz()));
+        Ok(Engine { ckt, names, n, is_voltage, is_rate, judged, hertz: None, uses_hertz, times: [0.0; 2], elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], storage, tangent, size: vec![[0.0; 2]; nstate], closed, diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], coarse: f64::INFINITY, crossings: vec![], transition: None, landing: 1.0, fault: None, batch: None, reread: None })
     }
 
     #[inline]
@@ -1136,6 +1110,17 @@ impl Engine {
     /// voltages `vc`, `der` the derivatives.
     fn derivative(&self, ld: &Load, st: usize, q: f64) -> f64 {
         ld.a0 * (q - self.q1[st]) - ld.a2 * (self.q1[st] - self.q2[st]) - if ld.trap { self.i1[st] } else { 0.0 }
+    }
+
+    /// The two-step backward difference over a step of the trapezoidal rule.
+    /// That rule makes a derivative from the one before it, and what is wrong
+    /// with the first alternates in sign ever after: in a derivative that is
+    /// differentiated once more it would grow with every step. The first step
+    /// after a corner is one of backward Euler, so that the point behind the
+    /// last one is on this side of it.
+    fn backward(&self, ld: &Load) -> Load {
+        let (h, behind) = (2.0 / ld.a0, self.times[0] - self.times[1]);
+        if behind > 0.0 { Load::gear(h, behind, ld.time, ld.gmin) } else { Load { a0: 1.0 / h, trap: false, ..*ld } }
     }
 
     fn stamp(&mut self, b: &Branch, value: f64, der: &[f64], vc: &[f64], ld: &Load) {
@@ -1201,6 +1186,7 @@ impl Engine {
     /// capacitance times the last correction in every step.)
     pub(crate) fn settle(&mut self, at: &[f64], x: &[f64], ld: &Load) {
         let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
+        let backward = if ld.trap { self.backward(ld) } else { *ld };
         for st in 0..self.q0.len() {
             let mut dq = 0.0;
             for k in self.storage.controls(st) {
@@ -1236,6 +1222,9 @@ impl Engine {
                         self.i0[*st] += ld.a0 * dq;
                         self.size[*st] = [self.q0[*st].abs(), self.ckt.options.vntol * c];
                     }
+                }
+                Elem::Behav { br: Branch { charge: Some(st), .. }, rate: Some((_, true)), .. } => {
+                    self.i0[*st] = backward.a0 * (self.q0[*st] - self.q1[*st]) - backward.a2 * (self.q1[*st] - self.q2[*st]);
                 }
                 Elem::Tline { ports, b1, b2, z0, w, .. } => *w = [v(ports[0]) - v(ports[1]) + *z0 * x[*b1], v(ports[2]) - v(ports[3]) + *z0 * x[*b2]],
                 _ => {}
@@ -1397,7 +1386,7 @@ impl Engine {
                             let (l, f) = pnjlim(-(vd + op.bvt), -(*vold + op.bvt), op.vtebrk, op.vcrit);
                             (-(l + op.bvt), f)
                         } else {
-                            pnjlim(vd, *vold, op.vlim, op.vcrit)
+                            pnjlim_from(op.vfrom, vd, *vold, op.vlim, op.vcrit)
                         };
                         vd = lim;
                         self.noncon |= limited;
@@ -1422,11 +1411,11 @@ impl Engine {
                     let (bi, ei, ci) = (br[1].p, br[1].n, br[2].n);
                     let (mut ve, mut vc) = (pol * (v(bi) - v(ei)), pol * (v(bi) - v(ci)));
                     if ld.init {
-                        ve = op.vcrit;
+                        ve = op.vcrit + op.lift[0] * op.vt;
                         vc = 0.0;
                     } else {
-                        let (l1, f1) = pnjlim(ve, *vbe, op.m.nf * op.vt, op.vcrit);
-                        let (l2, f2) = pnjlim(vc, *vbc, op.m.nr * op.vt, op.vcrit);
+                        let (l1, f1) = pnjlim_from(op.lift[0] * op.m.nf * op.vt, ve, *vbe, op.m.nf * op.vt, op.vcrit);
+                        let (l2, f2) = pnjlim_from(op.lift[0] * op.m.nr * op.vt, vc, *vbc, op.m.nr * op.vt, op.vcrit);
                         ve = l1;
                         vc = l2;
                         self.noncon |= f1 || f2;
@@ -1466,8 +1455,8 @@ impl Engine {
                         vs = -1.0;
                         vd = -1.0;
                     } else {
-                        let (l1, f1) = pnjlim(vs, *vgs, op.vte, op.vcrit);
-                        let (l2, f2) = pnjlim(vd, *vgd, op.vte, op.vcrit);
+                        let (l1, f1) = pnjlim_from(op.vfrom, vs, *vgs, op.vte, op.vcrit);
+                        let (l2, f2) = pnjlim_from(op.vfrom, vd, *vgd, op.vte, op.vcrit);
                         let (l1, l2) = (fetlim(l1, *vgs, op.vto), fetlim(l2, *vgd, op.vto));
                         self.noncon |= f1 || f2 || (l1 - vs).abs() > 1e-9 * (1.0 + vs.abs()) || (l2 - vd).abs() > 1e-9 * (1.0 + vd.abs());
                         vs = l1;
@@ -1558,7 +1547,7 @@ impl Engine {
                                 vg = vgd + vd;
                             }
                         }
-                        let (lb, f) = if vd >= 0.0 { pnjlim(vb, *vbs, op.vt, vcrit(op.iss.max(1e-30), op.vt)) } else { (pnjlim(vb - vd, *vbs - *vds, op.vt, vcrit(op.isd.max(1e-30), op.vt)).0 + vd, false) };
+                        let (lb, f) = if vd >= 0.0 { pnjlim_from(op.vfrom, vb, *vbs, op.vt, vcrit(op.iss.max(1e-30), op.vt)) } else { (pnjlim_from(op.vfrom, vb - vd, *vbs - *vds, op.vt, vcrit(op.isd.max(1e-30), op.vt)).0 + vd, false) };
                         vb = lb;
                         self.noncon |= f || (ld.dc && limited);
                     }
@@ -1687,11 +1676,11 @@ impl Engine {
                     };
                     self.stamp(br, g * vsw, &partials, &[vsw, vctl], ld);
                 }
-                Elem::Behav { br, vs, prog, work, grad, xv, res } => {
+                Elem::Behav { br, vs, prog, work, grad, xv, res, rate } => {
                     for (k, c) in br.ctrl.iter().enumerate() {
                         xv[k] = v(c.cp) - v(c.cn);
                     }
-                    let mut val = prog.eval(xv, ld.time, self.temp, work, grad);
+                    let mut val = prog.eval_at(xv, ld.time, self.temp, self.hertz.unwrap_or(0.0), work, grad);
                     if let Some((factor, _)) = res {
                         val /= *factor;
                         grad.iter_mut().for_each(|g| *g /= *factor);
@@ -1710,7 +1699,20 @@ impl Engine {
                     }
                     match vs {
                         // a current or a charge from p to n
-                        None => self.stamp(br, val, grad, xv, ld),
+                        None => {
+                            match rate {
+                                Some((_, true)) if ld.trap => self.stamp(br, val, grad, xv, &self.backward(ld)),
+                                _ => self.stamp(br, val, grad, xv, ld),
+                            }
+                            // (a charge or flux that a current controls: the tolerance is that of a current)
+                            if let Some(st) = br.charge {
+                                let tolerance = |cp: i32| if cp < 0 || self.is_voltage[cp as usize] { self.ckt.options.vntol } else { self.ckt.options.abstol };
+                                self.size[st][1] = br.ctrl.iter().zip(grad.iter()).map(|(c, g)| tolerance(c.cp) * g.abs()).sum();
+                            }
+                            if let Some((unit, _)) = rate {
+                                self.add(*unit, 1.0);
+                            }
+                        }
                         // a voltage: v(p) - v(n) = f, linearised about this iterate
                         Some((b, s, cs)) => {
                             self.carry(br.p, br.n, x[*b]);
@@ -1830,35 +1832,10 @@ impl Engine {
                         }
                     }
                 }
-                Elem::Nport(np) => {
-                    let n = np.ports.len();
-                    for i in 0..n {
-                        self.add(np.kcl[i][0], 1.0);
-                        self.add(np.kcl[i][1], -1.0);
-                        for j in 0..n {
-                            // v_i - z0 i_i - sum_j d_ij (v_j + z0 i_j) - (states) = 0
-                            let (s, dij) = (np.row[i * n + j], np.d[i * n + j]);
-                            let own = if i == j { 1.0 } else { 0.0 };
-                            self.add(s[0], own - dij);
-                            self.add(s[1], dij - own);
-                            self.add(s[2], -(own + dij) * np.z0);
-                        }
-                    }
-                    for (s, c) in &np.out {
-                        self.add(*s, -*c);
-                    }
-                    for st in &np.states {
-                        let y = x[st.node];
-                        self.stamp(&st.cap, st.c * y, &[st.c], &[y], ld);
-                        self.add(st.sd, st.g);
-                        if let Some((s, v)) = st.pair {
-                            self.add(s, v);
-                        }
-                        if let Some((s, k)) = st.inj {
-                            self.add(s[0], -k);
-                            self.add(s[1], k);
-                            self.add(s[2], -k * np.z0);
-                        }
+                Elem::Block(b) => {
+                    let c = b.load((!ld.dc).then_some(ld.time), |s, v| self.add(s, v));
+                    for (row, c) in b.currents.iter().zip(c) {
+                        self.rhs[*row] += c;
                     }
                 }
             }
@@ -2327,6 +2304,7 @@ impl Engine {
         std::mem::swap(&mut self.q2, &mut self.q1);
         self.q1.copy_from_slice(&self.q0);
         self.i1.copy_from_slice(&self.i0);
+        self.times = [self.time, self.times[0]];
         let v = |i: i32| if i < 0 { 0.0 } else { x[i as usize] };
         let time = self.time;
         for e in self.elems.iter_mut() {
@@ -2343,21 +2321,14 @@ impl Engine {
                         hist.clear();
                     }
                     hist.push([time, w[0], w[1]]);
-                    // A corner in a wave that left a port (its slope changes
-                    // at one time point, by much more than at the point
-                    // before) arrives at the other port a delay later: ask
-                    // for a time point there, so that the edge is not
-                    // smeared over a step. Before the first point the wave
-                    // stood still.
-                    let n = hist.len();
-                    if n >= 2 {
-                        let (then, now) = (hist[n - 2], hist[n - 1]);
-                        let step = |back: usize| if n >= back + 2 { hist[n - 1 - back][0] - hist[n - 2 - back][0] } else { f64::INFINITY };
+                    // A corner in a wave that left a port arrives at the
+                    // other port a delay later: ask for a time point
+                    // there, so that the edge is not smeared over a step.
+                    if hist.len() > 1 {
                         for k in [1, 2] {
-                            let slope = |back: usize| if n >= back + 2 { (hist[n - 1 - back][k] - hist[n - 2 - back][k]) / step(back) } else { 0.0 };
-                            let (bend, before) = ((slope(0) - slope(1)).abs(), (slope(1) - slope(2)).abs());
-                            if bend > 4.0 * before && bend * step(0).min(step(1)) > 1e-6 * (then[k].abs() + now[k].abs()) + 1e-9 {
-                                self.bp_req.push((then[0] + *td, false));
+                            let p = last_four(hist.len(), |j| (hist[j][0], hist[j][k]));
+                            if corner(p) {
+                                self.bp_req.push((p[2].0 + *td, false));
                             }
                         }
                     }
@@ -2367,6 +2338,7 @@ impl Engine {
                         hist.drain(0..old - 1);
                     }
                 }
+                Elem::Block(b) => b.accept(time, x, self.coarse, |t| self.bp_req.push((t, false))),
                 _ => {}
             }
         }
@@ -2415,12 +2387,6 @@ impl Engine {
             return x;
         }
         self.accept(&solution);
-        // the waves that the first instant sent out arrive a delay later
-        for e in &self.elems {
-            if let Elem::Tline { hist, td, .. } = e && let [.., then, now] = hist[..] && then[1..] != now[1..] {
-                self.bp_req.extend([(*td - instant, false), (*td, false)]);
-            }
-        }
         self.currents_at(&mut solution, instant);
         solution
     }
@@ -2507,6 +2473,69 @@ impl Engine {
         Ok(())
     }
 
+    /// Give the resistor `name` the resistance `r` that its line would say.
+    pub fn set_resistance(&mut self, name: &str, r: f64) -> Result<()> {
+        let di = self.ckt.find_device(name).ok_or_else(|| anyhow::anyhow!("no resistor named {name:?}"))?;
+        if !(r != 0.0 && r.is_finite()) {
+            bail!("{name}: a resistor of {r} ohm");
+        }
+        let r = r * self.ckt.devices[di].passive.as_ref().and_then(|own| own.share).unwrap_or(1.0);
+        let Kind::Resistor { r: now, .. } = &mut self.ckt.devices[di].kind else { bail!("{name} is not a resistor with a value") };
+        let change = *now / r;
+        *now = r;
+        let pos = self.ckt.devices[..di].iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).count();
+        if let Elem::Res { g, gac, .. } = &mut self.elems[pos] {
+            // (the resistance of the small-signal analyses is another one when the line gives it)
+            if self.ckt.devices[di].passive.as_ref().is_none_or(|own| own.ac.is_none()) {
+                *gac *= change;
+            }
+            *g *= change;
+        }
+        Ok(())
+    }
+
+    /// The resistance of the resistor `name` in the circuit with the
+    /// conductances it has at its temperature, to put back with
+    /// [`Engine::put_resistance`] after a sweep.
+    pub(crate) fn resistance(&self, name: &str) -> Option<[f64; 3]> {
+        let di = self.ckt.find_device(name)?;
+        let Kind::Resistor { r, .. } = self.ckt.devices[di].kind else { return None };
+        let pos = self.ckt.devices[..di].iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).count();
+        let Elem::Res { g, gac, .. } = self.elems[pos] else { return None };
+        Some([r, g, gac])
+    }
+
+    pub(crate) fn put_resistance(&mut self, name: &str, to: [f64; 3]) {
+        let Some(di) = self.ckt.find_device(name) else { return };
+        let pos = self.ckt.devices[..di].iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).count();
+        if let (Kind::Resistor { r, .. }, Elem::Res { g, gac, .. }) = (&mut self.ckt.devices[di].kind, &mut self.elems[pos]) {
+            (*r, *g, *gac) = (to[0], to[1], to[2]);
+        }
+    }
+
+    /// The same circuit at another temperature, its switches as `last` left them.
+    pub(crate) fn at_temperature(&self, temp: f64, last: &Engine) -> Result<Engine> {
+        if temp.is_nan() || temp <= -273.15 {
+            bail!("the temperature {temp} C is not above absolute zero (-273.15 C)");
+        }
+        let mut ckt = match &self.reread {
+            Some(read) if self.ckt.uses_temper => read(temp)?,
+            None if self.ckt.uses_temper => bail!("values of this circuit are expressions of its temperature: for a sweep of the temperature the netlist is needed (run::simulate, or Engine::reread)"),
+            _ => self.ckt.clone(),
+        };
+        ckt.options.temp = temp;
+        for (d, before) in ckt.devices.iter_mut().zip(&last.circuit_as_it_stands().devices) {
+            if let (Kind::Switch { initially_on: on, .. } | Kind::CSwitch { initially_on: on, .. }, Kind::Switch { initially_on: held, .. } | Kind::CSwitch { initially_on: held, .. }) = (&mut d.kind, &before.kind) {
+                *on = *held;
+            }
+        }
+        let e = Engine::new(ckt)?;
+        if e.names != self.names {
+            bail!("at {temp} C the circuit has other nodes or elements than at {} C", self.temp);
+        }
+        Ok(e)
+    }
+
     /// Whether the last point is one that a switch asked for, to meet its threshold there.
     pub(crate) fn at_crossing(&self) -> bool {
         self.crossings.iter().any(|t| (t - self.time).abs() <= 1e-12 * self.time)
@@ -2584,7 +2613,7 @@ impl Engine {
             let why = match element {
                 Elem::Switch {width:None,..} if analysis=="HB" => "its switching thresholds depend on the previous state",
                 Elem::Tline { .. } if charge_history => "the propagating wave has a delay history outside the lumped state",
-                Elem::Nport(_) if charge_history => "the Touchstone small-signal table and transient rational fit have different states",
+                Elem::Block(_) if charge_history => "the waves inside the block are a history outside the lumped state",
                 Elem::Mos { op, .. } if op.cox != 0.0 && !op.conserved_charge => "Meyer gate charge is path dependent and has no terminal charge Jacobian",
                 Elem::Fet { meyer, .. } if !meyer.is_empty() => "the gate charge of the MESFET is path dependent and has no terminal charge Jacobian",
                 _ => continue,
@@ -2644,10 +2673,10 @@ impl Engine {
 
     /// Keep delay lines and measured multiports in the frequency domain
     /// throughout HB. Their exact AC stamps include phase delay and, outside
-    /// a measured band, the same fitted states as ordinary AC analysis.
+    /// a measured band, the same fitted model as ordinary AC analysis.
     pub(crate) fn with_harmonic_networks<T>(&mut self,omega:&[f64],
         solve:impl FnOnce(&mut Self,Vec<Vec<(usize,Complex64)>>)->Result<T>) -> Result<T> {
-        let distributed:Vec<_>=self.elems.iter().map(|e|matches!(e,Elem::Tline {..}|Elem::Nport(_))).collect();
+        let distributed:Vec<_>=self.elems.iter().map(|e|matches!(e,Elem::Tline {..}|Elem::Block(_))).collect();
         if !distributed.contains(&true) { return solve(self,vec![]); }
         let mut local=vec![]; let mut network=vec![];
         for (e,&frequency) in std::mem::take(&mut self.elems).into_iter().zip(&distributed) {
@@ -2697,7 +2726,36 @@ impl Engine {
 
     /// Whether an element reads its past between stored time points.
     pub(crate) fn has_delays(&self) -> bool {
-        self.elems.iter().any(|e| matches!(e, Elem::Tline { .. }))
+        self.elems.iter().any(|e| match e {
+            Elem::Tline { .. } => true,
+            Elem::Block(b) => b.has_delay(),
+            _ => false,
+        })
+    }
+
+    /// Whether there is a line, whose waves the transient noise does not carry.
+    pub(crate) fn has_lines(&self) -> bool {
+        self.elems.iter().any(|e| match e {
+            Elem::Tline { .. } => true,
+            Elem::Block(b) => matches!(b.law, Law::Line { .. }),
+            _ => false,
+        })
+    }
+
+    /// Whether the small-signal equations of an element are not of the form `G + j w C`.
+    pub(crate) fn is_distributed(&self) -> bool {
+        self.elems.iter().any(|e| matches!(e, Elem::Tline { .. } | Elem::Block(_)))
+    }
+
+    /// The noise of the blocks that have a noise of their own, at the
+    /// frequency `f`: the block and what its noise is, the rows of its
+    /// equations and the correlation of what the noise adds to them.
+    pub(crate) fn block_noise(&self, f: f64) -> Vec<([&str; 2], &[usize], Vec<Complex64>)> {
+        let names = self.ckt.devices.iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).map(|d| d.name.as_str());
+        self.elems.iter().zip(names).filter_map(|(e, name)| match e {
+            Elem::Block(b) => b.law.noise(f).map(|(kind, w)| ([name, kind], &b.currents[..], w)),
+            _ => None,
+        }).collect()
     }
 
     /// Tell the independent sources which transient analysis runs: its print
@@ -2887,8 +2945,13 @@ impl Engine {
                     let (g, dg) = switch_conductance(model, *width, v(br.ctrl[1].cp) - v(br.ctrl[1].cn), *on);
                     branch(solver, br, &[g, dg * vsw]);
                 }
-                Elem::Behav { br, vs, grad, .. } => match vs {
-                    None => branch(solver, br, grad),
+                Elem::Behav { br, vs, grad, rate, .. } => match vs {
+                    None => {
+                        branch(solver, br, grad);
+                        if let Some((unit, _)) = rate {
+                            add(solver, *unit, one);
+                        }
+                    }
                     Some((_, s, cs)) => {
                         add(solver, s[0], one);
                         add(solver, s[1], -one);
@@ -2918,54 +2981,12 @@ impl Engine {
                 }
                 Elem::Osdi(o) => {
                     let mut st = o.state.borrow_mut();
-                    o.small_signal(&mut st, x, gmin);
+                    o.small_signal(&mut st, x, gmin, false);
                     for (k, sl) in o.slots.iter().enumerate() {
                         add(solver, *sl, Complex64::new(st.inst.jac[k], omega * st.inst.jac_react[k]));
                     }
                 }
-                Elem::Nport(np) => {
-                    let n = np.ports.len();
-                    let f = omega / (2.0 * std::f64::consts::PI);
-                    let (lo, hi) = (np.net.freqs[0], np.net.freqs[np.net.freqs.len() - 1]);
-                    // inside the band of the table: the table itself; outside: the fitted model
-                    let table = if f >= lo * (1.0 - 1e-9) && f <= hi * (1.0 + 1e-9) { Some(np.net.at(f)) } else { None };
-                    for i in 0..n {
-                        add(solver, np.kcl[i][0], one);
-                        add(solver, np.kcl[i][1], -one);
-                        for j in 0..n {
-                            let s = np.row[i * n + j];
-                            let sij = match &table {
-                                Some(t) => t[i * n + j],
-                                None => one * np.d[i * n + j],
-                            };
-                            let own = if i == j { one } else { Complex64::new(0.0, 0.0) };
-                            add(solver, s[0], own - sij);
-                            add(solver, s[1], sij - own);
-                            add(solver, s[2], -(own + sij) * np.z0);
-                        }
-                    }
-                    for st in &np.states {
-                        if table.is_some() {
-                            // the states are not used: each is its own equation
-                            add(solver, st.sd, one);
-                            continue;
-                        }
-                        add(solver, st.sd, one * st.g + j * st.c);
-                        if let Some((s, v)) = st.pair {
-                            add(solver, s, one * v);
-                        }
-                        if let Some((s, k)) = st.inj {
-                            add(solver, s[0], -one * k);
-                            add(solver, s[1], one * k);
-                            add(solver, s[2], -one * (k * np.z0));
-                        }
-                    }
-                    if table.is_none() {
-                        for (s, c) in &np.out {
-                            add(solver, *s, -one * *c);
-                        }
-                    }
-                }
+                Elem::Block(b) => b.load_ac(omega, |s, v| add(solver, s, v)),
             }
         }
         rhs
@@ -2994,7 +3015,7 @@ impl Engine {
                 Elem::Osdi(o) => {
                     // the model evaluates its sources at the operating point; their densities are asked per frequency
                     let mut st = o.state.borrow_mut();
-                    o.small_signal(&mut st, x, gmin);
+                    o.small_signal(&mut st, x, gmin, true);
                     // A compiled model may give several distinct injections the
                     // same label. Keep each observable in the named result.
                     let mut labels = std::collections::HashMap::new();
@@ -3017,7 +3038,7 @@ impl Engine {
                 Elem::Behav { br, prog, res: Some((factor, kt4)), .. } if *kt4 > 0.0 => {
                     let xv: Vec<f64> = br.ctrl.iter().map(|c| v(c.cp) - v(c.cn)).collect();
                     let (mut work, mut grad) = (vec![], vec![0.0; xv.len()]);
-                    let i = prog.eval(&xv, 0.0, self.temp, &mut work, &mut grad) / factor;
+                    let i = prog.eval_at(&xv, 0.0, self.temp, self.hertz.unwrap_or(0.0), &mut work, &mut grad) / factor;
                     let vd = v(br.p) - v(br.n);
                     let g = if vd.abs() > 1e-6 {
                         i / vd
@@ -3121,7 +3142,7 @@ impl Engine {
         for e in &self.elems {
             if let Elem::Osdi(o) = e {
                 let mut st = o.state.borrow_mut();
-                o.small_signal(&mut st, x, gmin);
+                o.small_signal(&mut st, x, gmin, false);
                 all.push((o.name.clone(), st.inst.opvars()));
             }
         }
@@ -3563,6 +3584,46 @@ mod tests {
         let got = diode_numbers(card, temp);
         for (k, name) in ["forward current", "reverse current", "junction capacitance", "forward capacitance"].iter().enumerate() {
             assert!(close(got[k], want[k], 2e-5), "{card} at {temp} C, {name}: {} against {}", got[k], want[k]);
+        }
+    }
+
+    /// Junctions at a few kelvin, where the saturation current is below the smallest double (1e-5617 A for the
+    /// first diode at 1 K) and the voltage at a given current is not: `vt (ln I - ln Is)`, near the energy gap of
+    /// the card. A diode, one with a side wall and recombination, the gate of a JFET, the base of a transistor
+    /// and the bulk of a MOSFET carry 1 mA each.
+    #[test]
+    fn junctions_carry_their_current_at_a_few_kelvin() {
+        const TN: f64 = 300.15;
+        let ln_is = |is: f64, t: f64, eg: f64, xti: f64, n: f64| is.ln() + xti / n * (t / TN).ln() + (t / TN - 1.0) * eg / (n * K_OVER_Q * t);
+        for t in [1.0, 4.2, 6.0, 8.0, 10.0, 15.0, 20.0] {
+            let vt = K_OVER_Q * t;
+            let mut e = engine(&format!(
+                "cold\nI1 0 a 1m\nD1 a 0 dd\n.model dd d (is=1e-14 eg=1.11 xti=3)\n\
+                 I2 0 b 1m\nD2 b 0 dw pj=1\n.model dw d (is=1e-14 eg=1.2 xti=3 m=0 jsw=1e-13 ns=1.5 isr=1e-12 nr=2)\n\
+                 I3 0 g 1m\nJ1 0 g 0 jj\n.model jj njf (is=1e-14 vto=-2 eg=1.11)\n\
+                 Vc c 0 2\nI4 0 d 1m\nQ1 c d 0 qq\n.model qq npn (is=1e-16 bf=1 eg=1.11 xti=3)\n\
+                 I5 0 s 1m\nM1 0 0 0 s mm\n.model mm nmos (vto=1 is=1e-14)\n\
+                 .options reltol=1e-9 vntol=1e-12 abstol=1e-16 gmin=1e-20\n.temp {}\n", t - 273.15));
+            let x = e.op().unwrap().x;
+            let off = |name: &str, want: f64| {
+                let got = x[e.unknown(name).unwrap()];
+                assert!((got - want).abs() < 1e-9, "{name} at {t} K: {got} against {want}");
+            };
+            off("v(a)", vt * (1e-3f64.ln() - ln_is(1e-14, t, 1.11, 3.0, 1.0)));
+            // (the voltage at which the three exponentials of the second diode sum to the current, by bisection)
+            let (mut lo, mut hi) = (0.0, 2.0);
+            for _ in 0..60 {
+                let v = 0.5 * (lo + hi);
+                let i: f64 = [(1e-14, 1.0), (1e-13, 1.5), (1e-12, 2.0)].iter().map(|&(is, n)| (v / (n * vt) + ln_is(is, t, 1.2, 3.0, n)).exp()).sum();
+                if i > 1e-3 { hi = v } else { lo = v }
+            }
+            off("v(b)", lo);
+            // both junctions of the gate share the current, and both of the bulk (whose gap is silicon's, that of `silicon_gap`)
+            off("v(g)", vt * (0.5e-3f64.ln() - ln_is(1e-14, t, 1.11, 0.0, 1.0)));
+            let gap = crate::circuit::silicon_gap;
+            off("v(s)", vt * (0.5e-3f64.ln() - 1e-14f64.ln() + gap(t) / vt - gap(TN) / (K_OVER_Q * TN)));
+            // (with a gain of 1 the base current is that of the junction)
+            off("v(d)", vt * (1e-3f64.ln() - ln_is(1e-16, t, 1.11, 3.0, 1.0)));
         }
     }
 

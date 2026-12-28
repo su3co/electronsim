@@ -77,6 +77,7 @@ impl Engine {
             Probe::Noise {..}=>("periodic noise",None),
         };
         self.check_switching_instants(analysis,&changes,signal)?;
+        self.refuse_hertz(analysis)?;
         if let Probe::Noise {out,reference,input,method,sample,flicker_band} = &s.probe && *method!=NoiseMethod::Fourier {
             return self.time_noise(orbit,s,*out,*reference,input,*sample,*method,*flicker_band);
         }

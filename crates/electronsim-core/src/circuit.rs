@@ -2,7 +2,7 @@
 //! requested analyses.
 
 use crate::behav::Program;
-use crate::rational::Rational;
+use crate::delayed::Delayed;
 use crate::touchstone::Network;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -957,6 +957,10 @@ pub struct Passive {
     /// `ac=`: the resistance in the small-signal analyses (ohm).
     #[serde(default)]
     pub ac: Option<f64>,
+    /// What `m=` and `scale=` make of the resistance on the line, when they
+    /// change it: a sweep of the resistor gives the value on the line.
+    #[serde(default)]
+    pub share: Option<f64>,
 }
 
 impl Passive {
@@ -992,6 +996,12 @@ pub enum BMode {
     /// `Q = ...`: the charge of a nonlinear capacitor between `p` and `n`
     /// (its current is the time derivative, taken by the integrator).
     Charge,
+    /// The derivative in time of the formula, for the other formulas of the
+    /// circuit: it is the current of this element (`i(name)`), which stands
+    /// between no nodes. With `backward` it is taken from the values of the
+    /// formula alone (`ddt()`), else by the rule of the integrator, as the
+    /// current of a capacitor is.
+    Derivative { backward: bool },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1037,11 +1047,16 @@ pub enum Kind {
     /// An ideal (lossless) transmission line between two ports: its
     /// characteristic impedance and its delay.
     Tline { p1: Node, n1: Node, p2: Node, n2: Node, z0: f64, td: f64 },
+    /// A uniform line with losses, of one conductor or of several that are
+    /// coupled: the pairs of nodes of the near ends, then those of the far
+    /// ends; the matrices of the resistance, the inductance, the conductance
+    /// and the capacitance per length (row-major), and the length.
+    Line { ports: Vec<(Node, Node)>, r: Vec<f64>, l: Vec<f64>, g: Vec<f64>, c: Vec<f64>, len: f64 },
     /// A linear N-port given by its S-parameters over frequency (a
     /// Touchstone file). The small-signal analyses use the table itself;
     /// the operating point and the transient analysis use `model`, the
-    /// rational function fitted to it.
-    Nport { ports: Vec<(Node, Node)>, net: Network, model: Rational },
+    /// delays and rational functions fitted to it.
+    Nport { ports: Vec<(Node, Node)>, net: Network, model: Delayed },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1062,8 +1077,8 @@ pub enum SweepKind {
     Oct,
 }
 
-/// A sweep of a source value, a parameter-free device value (`r1`), or
-/// the temperature (`temp`).
+/// A sweep of the value of a source, of a resistor (`r1`), or of the
+/// temperature (`temp`, degrees C).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DcSweep {
     pub source: String,
@@ -1185,6 +1200,18 @@ pub struct Circuit {
     pub saves: Vec<String>,
     /// RF ports (voltage sources with `portnum`), for `.sp`.
     pub ports: Vec<Port>,
+    /// What `.measure` and `.four` ask for (not written with the circuit).
+    #[serde(skip)]
+    pub statements: std::sync::Arc<crate::measure::Statements>,
+    /// The values for which `.step` lines and a `.temp` line with several
+    /// temperatures ask the analyses to be run ([`crate::step`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<crate::step::Step>,
+    /// Values of this circuit are expressions of its temperature
+    /// (`temper`), evaluated at the temperature of the options: at another
+    /// one the netlist has to be read again.
+    #[serde(default)]
+    pub uses_temper: bool,
     /// `nodes` and `devices` by name (a netlist of a hundred thousand nodes
     /// names each of them several times).
     #[serde(skip)]

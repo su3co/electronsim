@@ -134,6 +134,36 @@ fn print_op(t: &Table) {
     }
 }
 
+/// The name of the files of a table: its analysis, with a number when there are several of its kind.
+fn stem(tables: &[Table], i: usize) -> String {
+    let kind = &tables[i].kind;
+    if tables.iter().filter(|x| x.kind == *kind).count() > 1 { format!("{kind}{i}") } else { kind.clone() }
+}
+
+/// One line per table of a netlist with steps: its file, the values it belongs to and its measurements.
+fn steps_csv(tables: &[Table]) -> Option<String> {
+    let names: Vec<String> = electronsim_core::step::of(tables.first()?).into_iter().map(|(n, _)| n).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let measures = |t: &Table| -> Vec<(String, Option<f64>)> { t.meta["measures"].as_array().into_iter().flatten().filter_map(|m| Some((m["name"].as_str()?.to_string(), m["value"].as_f64()))).collect() };
+    let mut measured: Vec<String> = vec![];
+    for (name, _) in tables.iter().flat_map(measures) {
+        if !measured.contains(&name) {
+            measured.push(name);
+        }
+    }
+    let mut text = [vec!["file".to_string()], names, measured.clone()].concat().join(",") + "\n";
+    for (i, t) in tables.iter().enumerate() {
+        let mut row = vec![format!("{}.csv", stem(tables, i))];
+        row.extend(electronsim_core::step::of(t).iter().map(|(_, v)| format!("{v:e}")));
+        let own = measures(t);
+        row.extend(measured.iter().map(|n| own.iter().find(|(m, _)| m == n).map_or(String::new(), |(_, v)| v.map_or("nan".into(), |v| format!("{v:e}")))));
+        text.push_str(&(row.join(",") + "\n"));
+    }
+    Some(text)
+}
+
 fn run(args: &[String]) -> Result<()> {
     let path = PathBuf::from(&args[0]);
     let text = electronsim_core::parse::read_text(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -148,7 +178,15 @@ fn run(args: &[String]) -> Result<()> {
     if let Some(dir) = &out {
         std::fs::create_dir_all(dir)?;
     }
+    let mut step = vec![];
     for (i, t) in tables.iter().enumerate() {
+        // the analyses of a `.step` line come one step after the other
+        let of = electronsim_core::step::of(t);
+        if of != step {
+            let (names, values): (Vec<_>, Vec<_>) = of.iter().cloned().unzip();
+            println!("step {}:", electronsim_core::step::text(&names, &values));
+            step = of;
+        }
         match t.kind.as_str() {
             "op" => print_op(t),
             "tf" => println!("transfer function: gain {:.6e}, input resistance {:.6e}, output resistance {:.6e}", t.data[0][0], t.data[1][0], t.data[2][0]),
@@ -171,18 +209,36 @@ fn run(args: &[String]) -> Result<()> {
             }
             k => println!("{k}: {} points of {} signals", t.sweep.len(), t.names.len()),
         }
+        print!("{}", electronsim_core::measure::report(t));
         if let Some(dir) = &out {
-            let p = dir.join(format!("{}{}.csv", t.kind, if tables.iter().filter(|x| x.kind == t.kind).count() > 1 { format!("{i}") } else { String::new() }));
+            let stem = stem(&tables, i);
+            let p = dir.join(format!("{stem}.csv"));
             write_csv(&p, t)?;
             println!("  wrote {}", p.display());
+            // what .measure and .four gave, beside the signals they were taken from
+            let (measures, four) = electronsim_core::measure::csv(t);
+            for (what, text) in [("measure", measures), ("four", four)] {
+                let Some(text) = text else { continue };
+                let p = dir.join(format!("{stem}.{what}.csv"));
+                std::fs::write(&p, text).with_context(|| format!("writing {}", p.display()))?;
+                println!("  wrote {}", p.display());
+            }
             // the S-parameters as a Touchstone file too, when the ports share a reference resistance
             if let (true, Some(text)) = (t.kind == "sp", t.meta["touchstone"].as_str()) {
-                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("sp");
-                let ts = dir.join(format!("{stem}.s{}p", t.meta["ports"].as_u64().unwrap_or(1)));
+                let mut name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("sp").to_string();
+                if stem != "sp" {
+                    name = format!("{name}.{stem}");
+                }
+                let ts = dir.join(format!("{name}.s{}p", t.meta["ports"].as_u64().unwrap_or(1)));
                 std::fs::write(&ts, text).with_context(|| format!("writing {}", ts.display()))?;
                 println!("  wrote {}", ts.display());
             }
         }
+    }
+    if let (Some(dir), Some(text)) = (&out, steps_csv(&tables)) {
+        let p = dir.join("steps.csv");
+        std::fs::write(&p, text).with_context(|| format!("writing {}", p.display()))?;
+        println!("wrote {}", p.display());
     }
     if let Some(file) = opt(args, "--json") {
         // the signals the netlist asks for (.print, .plot, .save, .probe): every signal is in the tables, these are the ones to show
@@ -202,6 +258,9 @@ fn mc(args: &[String]) -> Result<()> {
     let runs: usize = opt(args, "--runs").ok_or_else(|| anyhow!("--runs N is needed"))?.parse()?;
     let seed = o.seed.unwrap_or(1);
     let ckt = parse_file(&path, &o)?;
+    if !ckt.steps.is_empty() {
+        eprintln!("warning: the steps of the netlist (.step, .temp with several temperatures) are not run: the batch has the values outside them");
+    }
     let request = match ckt.analyses.first() {
         None | Some(electronsim_core::circuit::Analysis::Op) => Request::Op,
         Some(electronsim_core::circuit::Analysis::TranNoise(o)) => Request::TranNoise {options:o.clone()},
@@ -317,8 +376,8 @@ fn command_status(args: &[String]) -> i32 {
         }
         Some("info") => {
             println!("electronsim {}", electronsim_core::VERSION);
-            println!("elements: R C L K V I E G F H B T Y D Q M S X; analyses: .op .dc .ac .tran .noise .tf .pz .sp");
-            println!("sources and blocks: formulas (B, value=, POLY, TABLE, .func), ideal transmission lines, S-parameter blocks from Touchstone files");
+            println!("elements: R C L K V I E G F H B T O P Y D Q M S X; analyses: .op .dc .ac .tran .noise .tf .pz .sp");
+            println!("sources and blocks: formulas (B, value=, POLY, TABLE, .func), ideal, lossy and coupled transmission lines, S-parameter blocks from Touchstone files");
             println!("device models: diode, bipolar (Gummel-Poon), MOSFET level 1, voltage-controlled switch; compact models from OSDI libraries (N elements)");
             println!("devices (--device, for frequency sweeps and Monte Carlo batches of them):");
             for d in device_list() {

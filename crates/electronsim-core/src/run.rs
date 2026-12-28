@@ -315,8 +315,21 @@ pub fn simulate_on(netlist: &str, requests: &[Request], opts: &ParseOptions, dev
 /// the warnings of the netlist and its analyses.
 pub fn simulate_noting(netlist: &str, requests: &[Request], opts: &ParseOptions, device: Option<std::sync::Arc<dyn crate::batch::Device>>) -> Result<(Vec<Table>, Vec<String>, Option<String>)> {
     let ckt = parse_with(netlist, opts)?;
-    let mut warnings = ckt.warnings.clone();
     let device = device.map(crate::batch::Watched::new);
+    // the analyses of the netlist for every value of its `.step` lines
+    if requests.is_empty() && !ckt.steps.is_empty() {
+        let one = |o: &ParseOptions| analyses(netlist, parse_with(netlist, o)?, &[], o, device.clone());
+        let (tables, warnings) = crate::step::run(&ckt, opts, device.is_some(), &one)?;
+        return Ok((tables, warnings, device.and_then(|d| d.note())));
+    }
+    let (tables, warnings) = analyses(netlist, ckt, requests, opts, device.clone())?;
+    Ok((tables, warnings, device.and_then(|d| d.note())))
+}
+
+/// The requested analyses of a circuit, or its own, as tables, and the
+/// warnings of the parser and of the analyses.
+fn analyses(netlist: &str, ckt: crate::circuit::Circuit, requests: &[Request], opts: &ParseOptions, device: Option<std::sync::Arc<crate::batch::Watched>>) -> Result<(Vec<Table>, Vec<String>)> {
+    let mut warnings = ckt.warnings.clone();
     // S-parameters are measured on the circuit with its ports terminated: a circuit of their own
     if requests.iter().any(|r| matches!(r, Request::Sp { .. })) {
         let mut tables = vec![];
@@ -336,10 +349,15 @@ pub fn simulate_noting(netlist: &str, requests: &[Request], opts: &ParseOptions,
             let sp = if *noise { sparams_with_noise } else { sparams };
             tables.push(sp_table(&sp(&ckt, &pn, *z0, kind_of(sweep)?, *points, *fstart, *fstop)?));
         }
-        return Ok((tables, warnings, device.and_then(|d| d.note())));
+        ckt.statements.apply(&mut tables, &mut warnings);
+        return Ok((tables, warnings));
     }
     let mut e = Engine::new(ckt)?;
-    e.batch = device.clone().map(|d| d as _);
+    e.batch = device.map(|d| d as _);
+    if e.ckt.uses_temper {
+        let (netlist, opts) = (netlist.to_string(), opts.clone());
+        e.reread = Some(std::sync::Arc::new(move |t| parse_with(&netlist, &ParseOptions { temp: Some(t), ..opts.clone() })));
+    }
     if !requests.is_empty() {
         e.ckt.analyses = requests.iter().map(|r| r.to_analysis(&e)).collect::<Result<_>>()?;
     }
@@ -348,8 +366,21 @@ pub fn simulate_noting(netlist: &str, requests: &[Request], opts: &ParseOptions,
     }
     let outcomes = e.run_all()?;
     warnings.extend(e.warnings.iter().cloned());
-    let note = device.and_then(|d| d.note());
-    Ok((outcomes.iter().map(|o| table(&e, o)).collect(), warnings, note))
+    let mut tables: Vec<Table> = outcomes.iter().map(|o| table(&e, o)).collect();
+    if requests.is_empty() {
+        let kinds: Vec<&str> = tables.iter().map(|t| t.kind.as_str()).collect();
+        warnings.extend(e.ckt.statements.without_analysis(&kinds));
+    }
+    e.ckt.statements.apply(&mut tables, &mut warnings);
+    // what a transient has kept for the statements alone is not part of its result
+    if let (Some(saved), _) = e.saved() {
+        for (t, o) in tables.iter_mut().zip(&outcomes) {
+            let Outcome::Tran(TranResult { kept: Some(kept), .. }) = o else { continue };
+            let is_own = |k: usize| saved.binary_search(&kept[k]).is_ok();
+            (t.names, t.data) = std::mem::take(&mut t.names).into_iter().zip(std::mem::take(&mut t.data)).enumerate().filter(|(k, _)| is_own(*k)).map(|(_, signal)| signal).unzip();
+        }
+    }
+    Ok((tables, warnings))
 }
 
 /// The signals of a Monte Carlo batch.
@@ -679,6 +710,36 @@ mod tests {
         assert!(t.names == all.names && w.len() == 1 && w[0].contains("i(r1)") && w[0].contains("every signal is kept"), "{w:?}");
     }
 
+    /// `.measure` and `.four` look at signals that `.save` leaves out of the result (as in ngspice 45.2: `.save
+    /// v(out)` with `.meas tran a max v(in)` gives 1), in every step of `.step` too.
+    #[test]
+    fn statements_see_what_save_leaves_out() {
+        let net = "saved and measured\n.param c=1n\nV1 in 0 sin(0 1 100k)\nR1 in out 1k\nC1 out 0 {c}\nL1 out end 1u\nR2 end 0 1k\n.tran 0.05u 30u 0 0.05u\n.options reltol=1e-5\n";
+        let statements = ".meas tran top max v(in)\n.meas tran half when par('v(out)-0.5*v(in)')=0 cross=2\n.meas tran cur avg v1#branch from=10u to=20u\n.meas tran two param='2*top'\n.four 100k v(in) i(l1)\n";
+        let run = |text: &str| simulate(&format!("{net}{statements}{text}"), &[], &ParseOptions::default()).unwrap();
+        let ((all, w), (few, v)) = (run(""), run(".save v(out)\n"));
+        assert!(w.is_empty() && v.is_empty(), "{w:?} {v:?}");
+        assert_eq!(few[0].names, ["v(out)"]);
+        assert_eq!(few[0].data, [all[0].signal("v(out)").unwrap()]);
+        assert_eq!((&few[0].meta, few[0].meta["measures"].as_array().unwrap().len()), (&all[0].meta, 4));
+        // the amplitude of the source, and no harmonics of it
+        let top = few[0].meta["measures"][0]["value"].as_f64().unwrap();
+        let four = few[0].meta["four"][0]["magnitude"][1].as_f64().unwrap();
+        assert!((top - 1.0).abs() < 2e-4 && (four - 1.0).abs() < 2e-4, "{top} {four}");
+        // two values of the capacitance: the divider with it at 100 kHz, 1 k beside 1 k and C
+        let (steps, v) = run(".save v(out)\n.step param c list 1n 2n\n.meas tran low max v(out) from=20u to=30u\n.meas tran end max v(end) from=20u to=30u\n");
+        assert!(v.is_empty(), "{v:?}");
+        for t in &steps {
+            assert_eq!(t.names, ["v(out)"]);
+        }
+        let values: Vec<f64> = steps.iter().flat_map(|t| t.meta["measures"].as_array().unwrap()).filter(|m| m["name"] == "end").map(|m| m["value"].as_f64().unwrap()).collect();
+        assert_eq!(values.len(), 2, "{:?}", steps[0].meta);
+        for (value, c) in values.iter().zip([1e-9, 2e-9]) {
+            let exact = 0.5 / (1.0 + (std::f64::consts::TAU * 1e5 * 500.0 * c).powi(2)).sqrt();
+            assert!((value / exact - 1.0).abs() < 1e-3, "{value} {exact}");
+        }
+    }
+
     #[test]
     fn netlist_analyses_become_tables() {
         let (t, w) = simulate("rc\nV1 in 0 dc 1 ac 1 pulse(0 1 0 1n)\nR1 in out 1k\nC1 out 0 1n\n.op\n.ac dec 2 1k 1meg\n.tran 0.1u 5u\n", &[], &ParseOptions::default()).unwrap();
@@ -773,6 +834,94 @@ mod tests {
         let r = simulate(netlist, &[], &ParseOptions { base_dir: Some(dir.clone()), ..Default::default() });
         std::fs::remove_dir_all(&dir).unwrap();
         r.unwrap()
+    }
+
+    /// A channel of 10.5 ns with losses as a table: 0 to 10 GHz.
+    const CHANNEL: ([f64; 4], f64) = ([2.0, 30.0, 275e-9, 100e-12], 2.0);
+
+    fn channel_file() -> String {
+        let table = crate::delayed::exact::table(|f| crate::delayed::exact::line(CHANNEL.0, CHANNEL.1, 50.0, f), (0..=1000).map(|k| k as f64 * 10e6));
+        table.to_text("a line with losses")
+    }
+
+    #[test]
+    fn a_long_channel_from_a_table_in_every_analysis() {
+        // a pulse of 2 ns through the channel between 50 ohm resistors: the far end is S21 times half the source
+        let netlist = "channel
+V1 s 0 dc 1 ac 1
+B1 s2 0 v='time < 2n ? sin(pi*time/2n)**2 : 0'
+Rs s a 50
+YLIN1 a 0 b 0 file=\"file.s2p\"
+Rl b 0 50
+Rs2 s2 a2 50
+YLIN2 a2 0 b2 0 file=\"file.s2p\"
+Rl2 b2 0 50
+.op
+.ac lin 400 15meg 7.995g
+.noise v(b) v1 lin 400 15meg 7.995g
+.tran 10p 30n
+";
+        let (t, warnings) = with_block("channel", &channel_file(), netlist);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // 4 ohm in series with 100
+        assert!((t[0].signal("v(b)").unwrap()[0] - 50.0 / 104.0).abs() < 1e-5, "{}", t[0].signal("v(b)").unwrap()[0]);
+        // half way between the points of the table, where the phase turns by 38 degrees from one to the next
+        let i = t[1].names.iter().position(|n| n == "v(b)").unwrap();
+        for (k, f) in t[1].sweep.iter().enumerate() {
+            let want = 0.5 * crate::delayed::exact::line(CHANNEL.0, CHANNEL.1, 50.0, *f).1;
+            let got = num_complex::Complex64::new(t[1].data[i][k], t[1].imag.as_ref().unwrap()[i][k]);
+            assert!((got - want).norm() < 5e-4, "{f:e}: {got} {want}");
+            let gain2 = t[2].signal("gain2").unwrap()[k];
+            assert!((gain2 / got.norm_sqr() - 1.0).abs() < 1e-9, "{f:e}");
+        }
+        // the pulse at the far end, by the inverse Fourier integral over the spectrum of the source and the
+        // telegraph equations
+        let (width, df) = (2e-9, 5e6);
+        let pi = std::f64::consts::PI;
+        let lines: Vec<(f64, num_complex::Complex64)> = (0..1200).map(|k| k as f64 * df).map(|f| {
+            let source: num_complex::Complex64 = (0..200).map(|i| (i as f64 + 0.5) / 200.0).map(|x| num_complex::Complex64::from_polar((pi * x).sin().powi(2) * width / 200.0, -2.0 * pi * f * x * width)).sum();
+            (f, 0.5 * source * crate::delayed::exact::line(CHANNEL.0, CHANNEL.1, 50.0, f).1 * if f == 0.0 { 0.5 } else { 1.0 })
+        }).collect();
+        let v = t[3].signal("v(b2)").unwrap();
+        let mut peak = 0.0f64;
+        for (k, time) in t[3].sweep.iter().enumerate().step_by(7) {
+            let want: f64 = lines.iter().map(|(f, a)| 2.0 * df * (a * num_complex::Complex64::from_polar(1.0, 2.0 * pi * f * time)).re).sum();
+            peak = peak.max(want);
+            assert!((v[k] - want).abs() < 1.5e-3, "{time:e}: {} {want}", v[k]);
+        }
+        assert!(peak > 0.3, "{peak}");
+    }
+
+    #[test]
+    fn a_block_between_reflections_comes_to_rest() {
+        // 2 ns between a source of 1 ohm and an open end: a hundred round trips
+        let line = |f: f64| crate::delayed::exact::line([1.0, 5.0, 300e-9, 100e-12], 0.365, 50.0, f);
+        let table = crate::delayed::exact::table(line, (0..=600).map(|k| k as f64 * 20e6));
+        let netlist = "ringing\nV1 s 0 pulse(0 1 0 0.2n)\nRs s a 1\nYLIN1 a 0 b 0 file=\"file.s2p\"\nRl b 0 1g\n.tran 0.1n 400n 0 0.1n\n";
+        let (t, warnings) = with_block("ringing", &table.to_text(""), netlist);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let v = t[0].signal("v(b)").unwrap();
+        // the exact waveform: a ramp of 0.2 ns through the source of 1 ohm into the line with its far end open
+        let far_end = |s: num_complex::Complex64| {
+            let (r, t) = crate::delayed::exact::line_at([1.0, 5.0, 300e-9, 100e-12], 0.365, 50.0, s);
+            let source = (1.0 - 50.0) / (1.0 + 50.0);
+            // b1 = r a1 + t a2, b2 = t a1 + r a2, a2 = b2, a1 = v 50 / 51 + source b1; v(b) = a2 + b2
+            let inside = r + t * t / (1.0 - r);
+            let ramp = (1.0 - (-s * 0.2e-9).exp()) / (s * s * 0.2e-9);
+            2.0 * ramp * 50.0 / 51.0 * t / (1.0 - r) / (1.0 - source * inside)
+        };
+        let times: Vec<f64> = (1..800).map(|k| k as f64 * 0.5e-9 + 0.05e-9).collect();
+        let truth = crate::delayed::exact::inverse(far_end, &times, 800e-9, 100e9);
+        let at = |time: f64| {
+            let k = t[0].sweep.partition_point(|x| *x < time);
+            v[k - 1] + (v[k] - v[k - 1]) * (time - t[0].sweep[k - 1]) / (t[0].sweep[k] - t[0].sweep[k - 1])
+        };
+        let off = |from: f64, to: f64| times.iter().zip(&truth).filter(|(t, _)| **t > from && **t < to).map(|(t, v)| (at(*t) - v).abs()).fold(0.0, f64::max);
+        let swing = |from: f64, to: f64| times.iter().zip(&truth).filter(|(t, _)| **t > from && **t < to).map(|(_, v)| (v - 1.0).abs()).fold(0.0, f64::max);
+        // nothing arrives before 2 ns; a round trip keeps 95 % of the wave, so that what the fit misses (below
+        // 1e-3) adds up over some twenty of them, and dies away with the wave
+        assert!(off(0.0, 1.95e-9) < 1e-4 && off(0.0, 400e-9) < 2e-2, "{} {}", off(0.0, 1.95e-9), off(0.0, 400e-9));
+        assert!(swing(0.0, 20e-9) > 0.9 && swing(380e-9, 400e-9) < 0.01 && off(380e-9, 400e-9) < 1.5e-3, "{}", off(380e-9, 400e-9));
     }
 
     #[test]

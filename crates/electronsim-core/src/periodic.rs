@@ -12,6 +12,7 @@
 use crate::analysis::{LocalError, Rule, TranResult};
 use crate::circuit::{Kind, Waveform};
 use crate::engine::{Engine, Load};
+use crate::kept::on_own_threads;
 use crate::sparse::StepFactor;
 use crate::periodic_grid::EventGrid;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -409,12 +410,14 @@ impl Closure<'_> {
     /// The Newton matrix, factored: for the circuits small enough to form it.
     fn factor(&self) -> PartialPivLu<f64> {
         let m = self.scale.len();
-        let columns: Vec<_> = (0..m).into_par_iter().map(|k| {
-            let mut unit = vec![0.0;m];
-            unit[k] = 1.0;
-            self.product(&unit)
-        }).collect();
-        Mat::from_fn(m,m,|i,k| columns[k][i]).partial_piv_lu()
+        on_own_threads(|| {
+            let columns: Vec<_> = (0..m).into_par_iter().map(|k| {
+                let mut unit = vec![0.0;m];
+                unit[k] = 1.0;
+                self.product(&unit)
+            }).collect();
+            Mat::from_fn(m,m,|i,k| columns[k][i]).partial_piv_lu()
+        })
     }
 
     /// The Newton correction for a closure error, by the factored matrix
@@ -874,6 +877,9 @@ impl Engine {
         self.check_periodic_devices("PSS")?;
         ensure!(opts.steps >= 8 && opts.tstab.is_finite() && opts.tstab >= 0.0, "PSS needs at least eight steps and a nonnegative tstab");
         ensure!(opts.oscillator || opts.phase.is_none(), "a phase node applies to free-running PSS");
+        if let Some(name) = self.ckt.devices.iter().find(|d| matches!(d.kind,Kind::Behav {mode:crate::circuit::BMode::Derivative {backward:true},..})).filter(|_| opts.method==PssMethod::Trap).map(|d| d.name.split('#').next().unwrap_or_default()) {
+            anyhow::bail!("PSS with method=trap does not support ddt() in the formula of {name}, which is taken by backward differences: use method=gear");
+        }
         let (mut period,delay) = self.drive_period(opts)?;
         let n = self.n;
         ensure!(n > 0, "PSS needs at least one circuit unknown");
@@ -1286,6 +1292,7 @@ impl Engine {
         let steps = orbit.x.len()-1;
         let changes = self.switching_along(orbit.resolved.as_ref().map_or(&orbit.x,|(_,x)| x));
         self.check_switching_instants("phase noise",&changes,None)?;
+        self.refuse_hertz("phase noise")?;
         let (sweep,period) = self.even_orbit(orbit)?;
         let wave = &sweep.wave;
         let n = self.n;
