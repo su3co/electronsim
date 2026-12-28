@@ -106,7 +106,10 @@ ngspice. An edge that is written is kept as written, however short. In the
 other analyses (the operating point takes the value at time zero) a pulse
 edge that is left out takes 1 fs, a width or a period that is left out has
 no end, and a frequency that is left out is zero. `sffm` and `am` are zero
-up to their delay. Of HSPICE's forms, `pu` is `pulse`, and `pl(v1 t1 v2 t2
+up to their delay. `sffm` takes its frequencies in the order of ngspice, the
+modulation third and the carrier fifth; SPICE3, HSPICE, PSpice and Xyce write
+them the other way round, so a modulation faster than the carrier gives a
+warning. Of HSPICE's forms, `pu` is `pulse`, and `pl(v1 t1 v2 t2
 ...)` is a piecewise-linear source with each value before its time; `r`
 without a value repeats the whole sequence. `trnoise`, `trrandom` and
 `external` are not supported and are refused by name (noise in the time

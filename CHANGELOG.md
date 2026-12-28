@@ -84,7 +84,7 @@
 
 - `pulse` takes its eighth number, the number of pulses; before, it was ignored without a message. More numbers than a waveform has are an error.
 
-- New waveforms: `sffm`, `am`, and `pwl` with `r=` (repetition) and `td=` (delay); of HSPICE, `pu` and `pl`. `trnoise`, `trrandom` and `external` are refused by name, as is a word that is not a value, a parameter or a waveform.
+- New waveforms: `sffm`, `am`, and `pwl` with `r=` (repetition) and `td=` (delay); of HSPICE, `pu` and `pl`. The two frequencies of `sffm` are in the order of ngspice (modulation, then carrier), and a warning says so where they look like those of SPICE3, HSPICE or Xyce (carrier first). `trnoise`, `trrandom` and `external` are refused by name, as is a word that is not a value, a parameter or a waveform.
 
 - Two elements of one name are an error that names both lines; before, both were put in the circuit without a message. Of two `.model` cards or two `.subckt` definitions of one name, the first is now used, as in ngspice, with a warning that names both lines; before, the last one was used without a message.
 

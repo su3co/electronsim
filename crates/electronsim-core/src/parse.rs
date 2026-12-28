@@ -2398,6 +2398,12 @@ fn block(lines: &[Line], scope: &mut Scope, prefix: &str, map: &HashMap<String, 
                 }
                 asked.borrow_mut().fill(true);
                 let mut src = read_source(&words, scope, line)?;
+                if let Some(Waveform::Sffm { fm, fc, .. }) = src.wave
+                    && fc > 0.0
+                    && fm > fc
+                {
+                    ctx.warn(format!("{name}: sffm is read as sffm(vo va fm mdi fc), a carrier of {fc} Hz modulated at {fm} Hz, as in ngspice; SPICE3, HSPICE, PSpice and Xyce write the carrier third and the modulation fifth"));
+                }
                 if let Some(x) = ctx.value_given(&name) {
                     src.dc = x;
                 }
@@ -4224,6 +4230,13 @@ S10 d2 0 ctl 0 swx
 
     #[test]
     fn pulse_count_and_the_other_waveforms() {
+        // the order of the two frequencies is ngspice's (`I1 0 1 sffm(0 5 10k 3 1k)` into 1 ohm: ngspice 45.2 gives
+        // 1.545083 V at 50 us, 5 sin(2 pi 1k t + 3 sin(2 pi 10k t)); SPICE3 and Xyce give -3.999267 V): said where
+        // the modulation is the faster one
+        let c = parse("t\nI1 0 b sffm(0 5 10khz 3 1khz)\nR1 b 0 1\n").unwrap();
+        assert!((source(&c, "i1", (5e-6, 1e-3)).at(50e-6) - 1.545083).abs() < 1e-5);
+        assert!(c.warnings.len() == 1 && c.warnings[0].starts_with("line 2: i1: sffm is read as sffm(vo va fm mdi fc), a carrier of 1000 Hz modulated at 10000 Hz"), "{:?}", c.warnings);
+        assert!(parse("t\nI1 0 b sffm(0 5 1k 3 10k)\nR1 b 0 1\n").unwrap().warnings.is_empty());
         // ngspice 45.2, `.tran 10u 4m 0 0.5u` and `meas tran x find v(n) at=T` (manual 4.1.1, 4.1.4 to 4.1.6)
         let c = parse("t\nV1 a 0 sffm(0.2 1 500 4 5k 0.5m 45 30)\nV2 b 0 am(0.1 1 0.5 500 5k 0.5m 45 30)\n\
                        V3 c 0 pwl(0 0 0.2m 1 0.5m 1 0.6m 0) r=0\nV4 d 0 pwl(0 0 0.2m 1 0.5m 1 0.6m 0 0.8m 1) r=0.2m\n\
