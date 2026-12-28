@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 
+import numpy as np
 import pytest
 from electronsim import liberty
 
@@ -105,6 +106,38 @@ def test_batched_slew_and_load_measurements_use_the_reference_units(tmp_path):
     assert float(b.group("pin","A").attr("capacitance"))==pytest.approx(4.,rel=.01)
     assert float(a.group("pin","A").attr("capacitance"))<3.5
     assert a.group("pin","Y").groups("timing")==b.group("pin","Y").groups("timing")
+
+
+def test_a_fast_edge_behind_a_slow_input_is_resolved(tmp_path):
+    from electronsim.characterize import characterize
+    ref = liberty.loads('''library(tiny) {
+      time_unit:"1ps"; voltage_unit:"1V"; capacitive_load_unit(1,ff); leakage_power_unit:"1nW";
+      nom_voltage:1; nom_temperature:25; default_operating_conditions:typ;
+      operating_conditions(typ){temperature:25;voltage:1;process:1;}
+      input_threshold_pct_rise:40;input_threshold_pct_fall:60;
+      output_threshold_pct_rise:50;output_threshold_pct_fall:50;
+      slew_lower_threshold_pct_rise:20;slew_upper_threshold_pct_rise:80;
+      slew_lower_threshold_pct_fall:20;slew_upper_threshold_pct_fall:80;
+      lu_table_template(t){variable_1:input_net_transition;variable_2:total_output_net_capacitance;
+        index_1("150, 300, 600");index_2("1, 2, 5, 10");}
+      cell(inv){pin(A){direction:input;capacitance:1;rise_capacitance:1;fall_capacitance:1;}
+        pin(Y){direction:output;function:"!A";timing(){related_pin:"A";timing_type:combinational;
+          cell_rise(t){values("1,1,1,1","1,1,1,1","1,1,1,1");} rise_transition(t){values("1,1,1,1","1,1,1,1","1,1,1,1");}
+          cell_fall(t){values("1,1,1,1","1,1,1,1","1,1,1,1");} fall_transition(t){values("1,1,1,1","1,1,1,1","1,1,1,1");}}}}
+    }''')
+    spice = tmp_path/"cells.sp"
+    # The output of a stage with a gain of -10 crosses while the input ramps through a tenth of the supply. Its
+    # edge is a ramp, late by the 0.1 to 1 ps of the output resistance and the load, and its 20-80 % time is a
+    # tenth of the input's; the 50 % point comes a tenth of the input ramp (slew / 0.6) after the input threshold.
+    spice.write_text("* gain stage\n.subckt inv Y A VDD VSS\n"
+                     "Bdrive n VSS v='min(max(5.5-10*V(A,VSS),0),1)'\nRout n Y 100\nCin A VSS 2f\nRleak VDD VSS 1g\n.ends\n")
+    lib, report = characterize(ref, spice, "", 300.)
+    assert not report["errors"]
+    arc = lib.group("cell", "inv").group("pin", "Y").groups("timing")[0]
+    slew, tau = np.array([[150.], [300.], [600.]]), .1*np.array([1., 2., 5., 10.])
+    for edge in ("rise", "fall"):
+        assert np.allclose(arc.group(edge+"_transition", "t").rows(), slew/10+0*tau, rtol=1e-3, atol=0.)
+        assert np.allclose(arc.group("cell_"+edge, "t").rows(), slew/6+tau, rtol=1e-3, atol=0.)
 
 
 def test_one_bad_batch_point_does_not_stop_its_siblings():

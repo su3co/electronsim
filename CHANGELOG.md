@@ -10,6 +10,8 @@
 
 - A switch without hysteresis (`vh` zero or negative) asks for a time point where its control enters the transition and one where it leaves it, so that it changes on time.
 
+- Liberty characterisation runs its transients at `reltol=1e-5`, so that the steps resolve a fast output edge behind a slow input. At the default tolerance an output slew could be 13 % and a delay 5 % off where the input was the slowest and the load the lightest; the four SG13G2 cells compared (1078 slews and as many delays) are now within 0.5 % and 0.3 % of ngspice 45.2 with converged steps. An `.options reltol=` in the model include has the last word.
+
 - Where the trapezoidal rule lets a current ring from step to step about its right value, one step with Gear's rule ends it. ngspice 45.2 goes on ringing.
 
 - The stored charges of a time point are those of its solution, and add up at each node to the last digit. A gate driven through a capacitor alone keeps its charge at any tolerance; before, it drifted by up to 0.4 V in 1000 cycles at the default `reltol`.
