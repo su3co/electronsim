@@ -10,6 +10,7 @@ use crate::solve::State;
 use crate::stats::Statistics;
 use anyhow::Result;
 use faer::{Mat, Side};
+use electronsim_core::kept::on_own_threads;
 use rayon::prelude::*;
 
 /// States per eV per cm², including two spin states and the normal Si valleys.
@@ -158,7 +159,7 @@ impl Line {
 }
 
 pub(crate) fn correction(lines: &[Line], m: &Material, state: &State) -> Result<Vec<[f64; 2]>> {
-    let shifts: Result<Vec<_>> = lines.par_iter().map(|line| line.shifts(m, state)).collect();
+    let shifts: Result<Vec<_>> = on_own_threads(|| lines.par_iter().map(|line| line.shifts(m, state)).collect());
     let mut values = vec![[0.0; 2]; state.psi.len()];
     for (line, change) in lines.iter().zip(shifts?) {
         for (&i, v) in line.nodes.iter().zip(change) { values[i][line.c] = v; }
@@ -176,7 +177,7 @@ pub(crate) struct Gradient {
 
 pub(crate) fn gradients(lines: &[Line], m: &Material, state: &State, columns: &[[usize; 3]]) -> Result<Vec<Gradient>> {
     let h = (0.002 * m.vt).min(2e-6);
-    let per_line: Result<Vec<_>> = lines.par_iter().map(|line| -> Result<Vec<Gradient>> {
+    let of_line = |line: &Line| -> Result<Vec<Gradient>> {
         let c = line.c;
         let mut trial = state.clone();
         let mut rows: Vec<_> = line.nodes.iter().map(|&node| Gradient { node, carrier: c, columns: vec![] }).collect();
@@ -208,6 +209,7 @@ pub(crate) fn gradients(lines: &[Line], m: &Material, state: &State, columns: &[
         }
         rows.retain(|row| !row.columns.is_empty());
         Ok(rows)
-    }).collect();
+    };
+    let per_line: Result<Vec<_>> = on_own_threads(|| lines.par_iter().map(of_line).collect());
     Ok(per_line?.into_iter().flatten().collect())
 }

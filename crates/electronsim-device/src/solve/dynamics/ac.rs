@@ -3,6 +3,7 @@
 //! differences. In particular a conducting island with a very small
 //! leakage retains its constant-voltage null mode in the residual.
 use super::*;
+use electronsim_core::kept::on_own_threads;
 use rayon::prelude::*;
 
 pub(super) struct Term {
@@ -116,7 +117,7 @@ impl Network {
         let max_corrections=if transpose && self.controlled() {16} else {5};
         // Each contact has its own right-hand side and residual. Share the
         // read-only factors so a single fine mesh can use the worker pool.
-        fields.values.par_iter_mut().zip(&mut fields.low).enumerate().try_for_each(|(k,(x,low))| -> Result<()> {
+        let correct=|(k,(x,low)):(usize,(&mut Vec<Complex>,&mut Vec<Complex>))| -> Result<()> {
             // A rounded CSR diagonal can differ from the sum of its faces
             // by more than the entire leakage of a floating region. Use
             // the uncombined face currents for residual correction.
@@ -152,7 +153,8 @@ impl Network {
             }
             ensure!(x.iter().all(|v|v.is_finite()),"nonfinite AC field");
             Ok(())
-        })?;
+        };
+        on_own_threads(|| fields.values.par_iter_mut().zip(&mut fields.low).enumerate().try_for_each(correct))?;
         Ok(fields)
     }
 

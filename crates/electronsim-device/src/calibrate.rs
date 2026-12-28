@@ -5,6 +5,7 @@ use crate::material::{Material,Physics};
 use crate::solve::{Controls,Simulation,Effort};
 use crate::spec::{Output,Point};
 use crate::solve::dynamics::{cutoff,noise::NoiseControls};
+use electronsim_core::kept::on_own_threads;
 use rayon::prelude::*;
 use anyhow::{Result,bail,ensure};
 use std::collections::HashSet;
@@ -101,7 +102,7 @@ pub fn spectra_with_fields(section:&CrossSection,t:f64,volts:&[[f64;4]],frequenc
     ensure!(divisions>0 && overlap>0 && windows.iter().all(|w|w.divisions>0),"mesh_divisions, overlap_divisions and mesh_window divisions must be positive");
     let r=section.access_ohm_um/(section.structure.width*1e4);
     let material=Material::silicon(t,&section.physics)?;
-    let mut result=volts.par_iter().enumerate().map(|(index,&v)| -> Result<_> {
+    let at_bias=|(index,&v):(usize,&[f64;4])| -> Result<_> {
         let begin=std::time::Instant::now();
         let mut model=section.clone();
         model.structure.mesh_divisions=1;
@@ -156,7 +157,8 @@ pub fn spectra_with_fields(section:&CrossSection,t:f64,volts:&[[f64;4]],frequenc
         let point=Point {carrier_counts:Default::default(),dot:None,fields,bias,terminals,charges,effective_mobility,effective_field,capacitance:None,
             spectrum,cutoff_frequency,heat:None,effort,linear_profile:None};
         Ok((grid,point,axes))
-    }).collect::<Result<Vec<_>>>()?;
+    };
+    let mut result=on_own_threads(|| volts.par_iter().enumerate().map(at_bias).collect::<Result<Vec<_>>>())?;
     Ok(Output {axes:result[0].2.take(),temperature:t,grid:result[0].0.clone(),points:result.into_iter().map(|(_,p,_)|p).collect(),transient:None,run_profile:None})
 }
 

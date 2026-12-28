@@ -2,7 +2,7 @@
 //! Jacobi preconditioner follows a coarse Galerkin correction. Each local
 //! solve keeps the potentials and carriers of one spatial patch together.
 use anyhow::Result;
-use electronsim_core::sparse::{General,Pattern};
+use electronsim_core::{kept::on_own_threads,sparse::{General,Pattern}};
 use faer::{Mat,MatRef,MatMut,Par,dyn_stack::{MemStack,StackReq},matrix_free::{LinOp,Precond},
     sparse::{SymbolicSparseColMat,SparseColMatRef}};
 use rayon::prelude::*;
@@ -69,8 +69,8 @@ impl Krylov {
                 slots[g].push(k);
             }
         }
-        let blocks=rows.into_par_iter().zip(slots).zip(patterns).filter(|((r,_),_)| !r.is_empty())
-            .map(|((rows,slots),p)| Ok(Block {rows,slots,lu:General::new(&p,false)?})).collect::<Result<Vec<_>>>()?;
+        let blocks=on_own_threads(|| rows.into_par_iter().zip(slots).zip(patterns).filter(|((r,_),_)| !r.is_empty())
+            .map(|((rows,slots),p)| Ok(Block {rows,slots,lu:General::new(&p,false)?})).collect::<Result<Vec<_>>>())?;
         let (matrix,place)=p.columns();
         Ok(Self {matrix,place,values:vec![0.;p.len()],blocks,field,coarse_slot,lift_slot,lift,lift_values,coarse_values,coarse,coarse_count:count})
     }
@@ -81,10 +81,10 @@ impl Krylov {
         self.coarse_values.fill(0.);
         for (&k,&v) in self.coarse_slot.iter().zip(values) {self.coarse_values[k]+=v;}
         self.coarse.factor_unchecked(&self.coarse_values).map_err(|_| anyhow::anyhow!("singular coarse device preconditioner"))?;
-        self.blocks.par_iter_mut().try_for_each(|b| {
+        on_own_threads(|| self.blocks.par_iter_mut().try_for_each(|b| {
             let entries=b.slots.iter().map(|&k| values[k]).collect::<Vec<_>>();
             b.lu.factor_unchecked(&entries).map_err(|_| anyhow::anyhow!("singular device preconditioner block"))
-        })
+        }))
     }
     pub fn solve(&self,rhs:&mut [f64]) -> Result<usize> {
         if rhs.iter().all(|&v| v==0.) {return Ok(0);}
@@ -108,14 +108,14 @@ impl LinOp<f64> for Krylov {
             let mut coarse=vec![0.;self.coarse_count];
             for (i,&g) in self.field.iter().enumerate() {coarse[g]+=rhs[(i,j)];}
             self.coarse.solve(&mut coarse,false);
-            let parts:Vec<_>=self.blocks.par_iter().map(|block| {
+            let parts:Vec<_>=on_own_threads(|| self.blocks.par_iter().map(|block| {
                 let mut v=block.rows.iter().map(|&i| {
                     let lifted=self.lift[i].iter().map(|&(g,k)| self.lift_values[k]*coarse[g]).sum::<f64>();
                     rhs[(i,j)]-lifted
                 }).collect::<Vec<_>>();
                 block.lu.solve(&mut v,false);
                 v
-            }).collect();
+            }).collect());
             for (block,v) in self.blocks.iter().zip(parts) {
                 for (&row,value) in block.rows.iter().zip(v) {out[(row,j)]=value+coarse[self.field[row]];}
             }

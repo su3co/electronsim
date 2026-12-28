@@ -20,6 +20,7 @@
 //! is the closed form of each limit, exact to `exp(-40)`.
 
 use crate::dual::Dual;
+use electronsim_core::kept::on_own_threads;
 use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::sync::OnceLock;
@@ -194,14 +195,12 @@ impl Statistics {
         let w = 1.0 / a;
         let rule = gauss_legendre(16);
         let (f, f1) = fermi_knots();
-        let (l, l1) = (0..KNOTS)
-            .into_par_iter()
-            .map(|k| {
-                let (t, dt, _) = tail_occupied(LO + k as f64 * STEP, w, &rule);
-                let n = f[k] + ratio * t;
-                (n.ln(), (f1[k] + ratio * dt) / n)
-            })
-            .unzip();
+        let knot = |k: usize| {
+            let (t, dt, _) = tail_occupied(LO + k as f64 * STEP, w, &rule);
+            let n = f[k] + ratio * t;
+            (n.ln(), (f1[k] + ratio * dt) / n)
+        };
+        let (l, l1) = on_own_threads(|| (0..KNOTS).into_par_iter().map(knot).unzip());
         Statistics { l, l1, tail: Some((ratio, a)), boltzmann: false }
     }
 
