@@ -1062,7 +1062,8 @@ impl Engine {
                 // there to the next rise, which is its period.
                 for j in 0..=periods {
                     at = run.end(&setup);
-                    let ahead = self.free_sweep(&setup,&at,1.5*period).with_context(after)?;
+                    // (the point before the start lies an interval of this period behind it, not of that one)
+                    let ahead = self.free_sweep(&setup,&Start { prior: None, ..at.clone() },1.5*period).with_context(after)?;
                     let next = ahead.rises(k,level).map(|f| 1.5*f).filter(|f| *f > 0.25).min_by(|a,b| (a-1.0).abs().total_cmp(&(b-1.0).abs())).unwrap_or(1.0)*period;
                     run = self.free_sweep(&setup,&at,next).with_context(after)?;
                     if j > 0 { period = next; }

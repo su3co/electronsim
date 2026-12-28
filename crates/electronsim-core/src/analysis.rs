@@ -428,6 +428,8 @@ pub(crate) struct LocalError {
     /// How many of the two have a slope behind them that a voltage without a
     /// charge continues: none at a corner.
     known_free: usize,
+    /// The currents count beside the charges.
+    currents: bool,
     /// In the step last judged some current rang about the right value.
     pub(crate) rings: bool,
 }
@@ -455,17 +457,21 @@ pub(crate) enum Rule {
 }
 
 impl LocalError {
-    /// With no point yet. `peak`: the largest amounts so far.
+    /// With no point yet. `peak`: the largest amounts so far. The charges
+    /// alone are the measure, for the sweeps of shooting: those choose the
+    /// steps anew where the ones of the orbit before no longer do, and with
+    /// the currents, whose differences change more from one orbit to the
+    /// next, the orbit of a relaxation oscillator is found less often.
     pub(crate) fn new(peak: Vec<[f64; 2]>) -> LocalError {
         let n = peak.len();
         let point = || Point { held: vec![Held::default(); n], mean: vec![0.0; n], step: 0.0, x: vec![0.0; n], slope: vec![0.0; n] };
-        LocalError { peak, now: point(), past: [point(), point()], known: 0, known_closed: 0, known_free: 0, rings: false }
+        LocalError { peak, now: point(), past: [point(), point()], known: 0, known_closed: 0, known_free: 0, currents: false, rings: false }
     }
 
     /// From the point `x` that the engine has accepted last. `known`: its
     /// currents are those of the circuit there.
     pub(crate) fn from(e: &Engine, x: &[f64], known: bool) -> LocalError {
-        let mut error = LocalError::new(vec![[0.0; 2]; e.n]);
+        let mut error = LocalError { currents: true, ..LocalError::new(vec![[0.0; 2]; e.n]) };
         e.held(false, &mut error.past[0].held);
         error.past[0].x.copy_from_slice(x);
         if known {
@@ -514,7 +520,7 @@ impl LocalError {
             let bend_before = (a.mean[i] - b.mean[i]) * per_two_before;
             let by_current = left * 2.0 * ((slope - slope_before) * per_two).abs();
             let by_charge = left * 6.0 * ((bend - bend_before) * per_three).abs();
-            let error = by_current.max(by_charge).min(APART * by_current.min(by_charge));
+            let error = if self.currents { by_current.max(by_charge).min(APART * by_current.min(by_charge)) } else { by_charge };
             second = second.max(if error > 0.0 { error / tolerance } else { 0.0 });
             // The current went to and fro by more than its tolerance, and the charge knows nothing of it.
             let least = o.reltol * new.current.abs().max(old.current.abs()) + if e.is_voltage[i] { o.abstol } else { o.vntol };
