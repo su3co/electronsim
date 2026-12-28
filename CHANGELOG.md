@@ -160,7 +160,7 @@
 
 - What the CPU does in place of the device that was asked for is said: a `RuntimeWarning` from `Circuit.ac` and `Circuit.monte_carlo`, a warning of the command. That is a circuit that is not a batch of lumped systems (a transmission line, an S-parameter block, a large mesh, a very long factorisation), or single systems whose recorded pivots do not hold. The numbers are the same as before. Systems left to the CPU are solved on all its cores; they used to run on one.
 
-- A Monte Carlo batch in a process forked from one that has run a batch (Python's `multiprocessing` with `fork`, the default on Linux before Python 3.14) never returned: it waited for threads that a fork does not copy. It now starts its own.
+- Analyses that divide their work among threads never returned in a process forked from one that had run them (Python's `multiprocessing` with `fork`, the default on Linux before Python 3.14): they waited for threads that a fork does not copy. A forked process now starts its own, for Monte Carlo batches, sensitivities, shooting, harmonic balance and circuits with many compiled models.
 
 - A device string that this build or this machine cannot serve is refused with the string and the reason, everywhere: an index past the devices of the machine, no NVIDIA driver or one that is too old, a GPU without double precision, an interface the build has not, a name that is none of `cpu`, `cuda:N`, `vulkan:N`, `metal:N`. The device simulator used to answer `this build has no Vulkan volume support, build with --features vulkan` to any string on a build without GPU code, and `volume_solver_bytes` named a build option; both now say what the build takes.
 

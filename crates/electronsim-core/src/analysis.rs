@@ -3,6 +3,7 @@
 
 use crate::circuit::{Analysis, BOLTZMANN, Circuit, DcSweep, Device, Kind, Node, SweepKind};
 use crate::engine::{Engine, Load, NoiseSource};
+use crate::kept::on_own_threads;
 use crate::sparse::Solver;
 use anyhow::{Result, anyhow, bail};
 use num_complex::Complex64;
@@ -2019,7 +2020,7 @@ impl Engine {
         // (each element is evaluated in a circuit of its own: a switch there starts in the state it has here)
         let ckt = self.circuit_as_it_stands();
         let ckt = &ckt;
-        r.parameters = (0..ckt.devices.len()).into_par_iter().map(|di| -> Result<Vec<_>> {
+        let of_element = |di: usize| -> Result<Vec<_>> {
             let (alone, me) = element_alone(ckt, di);
             let count = parameters(&mut alone.devices[me].clone(), ac.is_some()).len();
             let mut found = vec![];
@@ -2064,7 +2065,8 @@ impl Engine {
                 found.push((format!("{}{name}", ckt.devices[di].name), p, d));
             }
             Ok(found)
-        }).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
+        };
+        r.parameters = on_own_threads(|| (0..ckt.devices.len()).into_par_iter().map(of_element).collect::<Result<Vec<_>>>())?.into_iter().flatten().collect();
         Ok(r)
     }
 

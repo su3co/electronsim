@@ -11,6 +11,7 @@
 use crate::analysis::Stall;
 use crate::behav::{BVar, Program};
 use crate::circuit::*;
+use crate::kept::Kept;
 use crate::models::*;
 use crate::osdi;
 use crate::rational::Rational;
@@ -19,6 +20,7 @@ use crate::touchstone::Network;
 use anyhow::{Result, bail};
 use num_complex::Complex64;
 use rayon::prelude::*;
+use std::sync::Arc;
 
 /// Slot marker of an entry in a ground row or column.
 const NONE: usize = usize::MAX;
@@ -272,18 +274,19 @@ pub(crate) fn shorten(last: &[f64], x: &mut [f64], volts: &[usize]) -> bool {
 
 /// The threads that evaluate compiled models: a pool of their own, so that
 /// their number does not follow the machine's. `ELECTRONSIM_THREADS` sets
-/// it (1: no threads).
-fn model_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let asked = std::env::var("ELECTRONSIM_THREADS").ok().and_then(|v| v.parse::<usize>().ok());
-        let n = asked.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(MODEL_THREADS));
-        if n < 2 {
-            return None;
+/// it (1: no threads). A process forked from one that has the pool starts
+/// its own: the threads are not inherited (see [`Kept`]).
+fn model_pool() -> Option<Arc<rayon::ThreadPool>> {
+    static POOL: Kept<Option<Arc<rayon::ThreadPool>>> = Kept::new();
+    POOL.with(|kept| {
+        if kept.is_empty() {
+            let asked = std::env::var("ELECTRONSIM_THREADS").ok().and_then(|v| v.parse::<usize>().ok());
+            let n = asked.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(MODEL_THREADS));
+            let threads = || rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("electronsim-models-{i}")).build();
+            kept.push(if n < 2 { None } else { threads().ok().map(Arc::new) });
         }
-        rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("electronsim-models-{i}")).build().ok()
+        kept[0].clone()
     })
-    .as_ref()
 }
 
 impl OsdiElem {

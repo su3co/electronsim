@@ -12,6 +12,7 @@
 use crate::analysis::TranResult;
 use crate::circuit::{Kind, Waveform};
 use crate::engine::{Engine, Load};
+use crate::kept::on_own_threads;
 use crate::sparse::StepFactor;
 use crate::periodic_grid::EventGrid;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -415,12 +416,14 @@ impl Closure<'_> {
     /// The Newton matrix, factored: for the circuits small enough to form it.
     fn factor(&self) -> PartialPivLu<f64> {
         let m = self.scale.len();
-        let columns: Vec<_> = (0..m).into_par_iter().map(|k| {
-            let mut unit = vec![0.0;m];
-            unit[k] = 1.0;
-            self.product(&unit)
-        }).collect();
-        Mat::from_fn(m,m,|i,k| columns[k][i]).partial_piv_lu()
+        on_own_threads(|| {
+            let columns: Vec<_> = (0..m).into_par_iter().map(|k| {
+                let mut unit = vec![0.0;m];
+                unit[k] = 1.0;
+                self.product(&unit)
+            }).collect();
+            Mat::from_fn(m,m,|i,k| columns[k][i]).partial_piv_lu()
+        })
     }
 
     /// The Newton correction for a closure error, by the factored matrix

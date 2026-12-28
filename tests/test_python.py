@@ -293,13 +293,34 @@ def test_a_forked_process_runs_a_monte_carlo_batch():
     def spread():
         return ckt.monte_carlo(8, "op", seed=3)["v(b)"].tobytes()
 
-    here = spread()
+    assert in_a_fork(spread) == spread()
+
+
+def in_a_fork(work):
+    """What `work` gives in a process forked from this one, which has done it before."""
+    work()
     fork = multiprocessing.get_context("fork")
     answers = fork.Queue()
-    child = fork.Process(target=lambda: answers.put(spread()), daemon=True)
+    child = fork.Process(target=lambda: answers.put(work()), daemon=True)
     child.start()
-    assert answers.get(timeout=60) == here
+    answer = answers.get(timeout=60)
     child.join(30)
+    return answer
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Python forks its worker processes on Linux")
+def test_a_forked_process_runs_the_analyses_that_use_threads():
+    """Sensitivities, shooting and harmonic balance divide their work among
+    threads, which a forked process has to start for itself."""
+    rectifier = es.Circuit("V1 a 0 sin(0 5 1meg)\nD1 a b dx\nR1 b 0 1k\nC1 b 0 1n\n.model dx d(is=1e-14 rs=1)\n")
+    stage = "V1 a 0 0.7\nV2 c 0 3\nR1 c d 1k\nQ1 d a 0 qn\n.model qn npn(is=1e-16 bf=100)\n"
+
+    def results():
+        orbit = rectifier.pss(1e-6, steps=64)
+        balance = rectifier.hb([1e6], [8])
+        return repr((es.Circuit(stage).sens("v(d)"), orbit["v(b)"].tobytes(), balance["v(b)"].tobytes()))
+
+    assert in_a_fork(results) == results()
 
 
 def test_many_signals_at_once():
