@@ -20,7 +20,8 @@ integrated-circuit design (ngspice, Xyce, and the commercial SPICE engines):
 | S-parameter blocks from Touchstone files (`YLIN`) | yes: the file in small-signal analyses, a fitted rational model in the operating point and transient analyses; the noise parameters of a two-port file in noise analyses, not in transient noise |
 | Lossy and coupled lines (`O`, `U`, `P`, W-element) | no |
 | `.measure` for transient, AC, DC, noise and S-parameter analyses; `.four` | yes, with the forms of the ngspice manual, `DERIV` included; `ERR` no |
-| `.step`, `.control` scripts | no (the Python API takes their place) |
+| `.step` over a parameter, the temperature, an element or a model, in the forms of LTspice, PSpice and Xyce; `.temp` with several temperatures | yes; not over the rows of a `.data` table, nor over the waveform of a source |
+| `.control` scripts | no (the Python API takes their place) |
 | HSPICE forms | partly: those the [netlist guide](guide/netlists.md) names (numbers such as `1.5x` and `1d3`, `$` comments, functions in `.param`, `.options scale`, `vcvs` and `vccs` with `min` and `max`, the waveforms `pu` and `pl`) |
 | Spectre netlist language | no: a line of it is refused with a message that names the language |
 
@@ -53,7 +54,7 @@ except its bipolar transistors, which are VBIC models.
 | Capability | electronsim |
 |---|---|
 | Operating point with gmin stepping (nodes, then devices), source stepping and a pseudo-transient, each with steps that follow the iterations | yes |
-| DC sweep, one or two sources | yes |
+| DC sweep of one or two sources, resistors or the temperature | yes |
 | AC | yes |
 | Transient, trapezoidal, adaptive | yes |
 | Transient noise | fixed-step white and band-limited flicker generators, seeded CPU ensembles, individual generator selection, and the correlated current of compiled noise probes |

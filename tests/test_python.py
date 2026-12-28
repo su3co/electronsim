@@ -1424,3 +1424,36 @@ D2 0 c dclip
     assert ckt.op().measures == {} and ckt.op().four == {}
     pad = es.Circuit("R1 a m 16.6667\nR2 m 0 66.6667\nR3 m b 16.6667\n.meas sp loss max sdb(2,1)\n")
     assert pad.sparameters(["a", "b"], "lin", 2, 1e6, 2e6).measures["loss"] == pytest.approx(-6.0206, abs=1e-3)
+
+
+def test_steps_and_temperature_sweeps(tmp_path):
+    net = """.param r=1k
+V1 in 0 pulse(0 1 0 1n 1n 1 2)
+R1 in out {r}
+C1 out 0 100n
+I1 0 t 1m
+R2 t 0 1k tc1=0.01
+.tran 1u 2m 0 2u
+.measure tran t50 WHEN v(out)=0.5
+.step param r list 1k 2k
+.temp 27 127
+"""
+    ckt = es.Circuit(net)
+    all_ = ckt.run()
+    assert [r.step for r in all_] == [{"r": 1e3, "temp": 27.0}, {"r": 2e3, "temp": 27.0}, {"r": 1e3, "temp": 127.0}, {"r": 2e3, "temp": 127.0}]
+    for r in all_:
+        # the time constant times ln 2; 1 V at 27 C and 1 % more per kelvin
+        assert r.measures["t50"] == pytest.approx(r.step["r"] * 1e-7 * np.log(2), rel=1e-3, abs=0.0)
+        assert r["v(t)"][-1] == pytest.approx(1.0 + 0.01 * (r.step["temp"] - 27.0), rel=1e-9, abs=0.0)
+    # one analysis on its own: the values outside the steps
+    one = ckt.op()
+    assert one.step == {} and one["v(t)"] == pytest.approx(1.0, rel=1e-9, abs=0.0)
+    assert ckt.warnings == []
+    # a sweep of the temperature in one analysis, and of a resistor
+    sw = ckt.dc("temp", -40, 125, 5)
+    assert sw.sweep_name == "temp" and np.allclose(sw.sweep, np.arange(-40, 126, 5), rtol=0.0, atol=1e-12)
+    assert np.allclose(sw["v(t)"], 1.0 + 0.01 * (sw.sweep - 27.0), rtol=1e-9, atol=0.0)
+    sw = ckt.dc("R2", 1e3, 3e3, 1e3, source2=("temp", 27, 127, 100))
+    assert np.allclose(sw["v(t)"], [1.0, 2.0, 3.0, 2.0, 4.0, 6.0], rtol=1e-9, atol=0.0) and sw.meta["outer"]["name"] == "temp"
+    with pytest.raises(Exception, match="step r = 0"):
+        es.Circuit("V1 a 0 1\nR1 a 0 {r}\n.step param r 0 1 1\n.param r=5\n").run()

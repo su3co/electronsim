@@ -957,6 +957,10 @@ pub struct Passive {
     /// `ac=`: the resistance in the small-signal analyses (ohm).
     #[serde(default)]
     pub ac: Option<f64>,
+    /// What `m=` and `scale=` make of the resistance on the line, when they
+    /// change it: a sweep of the resistor gives the value on the line.
+    #[serde(default)]
+    pub share: Option<f64>,
 }
 
 impl Passive {
@@ -1062,8 +1066,8 @@ pub enum SweepKind {
     Oct,
 }
 
-/// A sweep of a source value, a parameter-free device value (`r1`), or
-/// the temperature (`temp`).
+/// A sweep of the value of a source, of a resistor (`r1`), or of the
+/// temperature (`temp`, degrees C).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DcSweep {
     pub source: String,
@@ -1184,6 +1188,15 @@ pub struct Circuit {
     /// What `.measure` and `.four` ask for (not written with the circuit).
     #[serde(skip)]
     pub statements: std::sync::Arc<crate::measure::Statements>,
+    /// The values for which `.step` lines and a `.temp` line with several
+    /// temperatures ask the analyses to be run ([`crate::step`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<crate::step::Step>,
+    /// Values of this circuit are expressions of its temperature
+    /// (`temper`), evaluated at the temperature of the options: at another
+    /// one the netlist has to be read again.
+    #[serde(default)]
+    pub uses_temper: bool,
     /// `nodes` and `devices` by name (a netlist of a hundred thousand nodes
     /// names each of them several times).
     #[serde(skip)]

@@ -25,6 +25,12 @@ What the `.measure` and `.four` lines of the netlist give is printed after
 their analysis and written to `tran.measure.csv` (`name,value`, `nan` for a
 measurement that failed) and `tran.four.csv`
 ([measurements](../guide/netlists.md#measurements)).
+With `.step` lines, or several temperatures on a `.temp` line, the analyses
+run for every combination of the values ([steps](../guide/netlists.md#steps)):
+the values are printed before their analyses, the files of the analyses are
+numbered (`tran0.csv`, `tran1.csv`, ...), and `steps.csv` has one line per
+file with its values and its measurements. An analysis in the JSON document
+has its values in the list `step` of its `meta`. `mc` does not run the steps.
 `--json` writes one JSON document for programs: every table with its signal
 names, sweep, values (`data`, and `imag` for complex signals) and scalars
 (`meta`, with the lists `measures` and `four`), the warnings, and the signals the netlist asks for with `.print`,

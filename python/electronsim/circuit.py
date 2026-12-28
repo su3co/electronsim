@@ -18,7 +18,8 @@ class Result:
     frequency, or the swept source); AC signals are complex. `res.names`
     lists the signals; `res.meta` holds the scalars (iterations, device
     operating points, noise totals). `res.measures` and `res.four` hold what
-    the `.measure` and `.four` lines of the netlist gave for this analysis.
+    the `.measure` and `.four` lines of the netlist gave for this analysis,
+    `res.step` the values it belongs to when the netlist has `.step` lines.
     """
 
     def __init__(self, table):
@@ -34,6 +35,13 @@ class Result:
         self._rows = None
         # one value per name, not a signal over a sweep
         self._single = self.kind in ("op", "tf") or (self.kind == "sens" and not self.sweep_name)
+
+    @property
+    def step(self):
+        """The values of the `.step` lines (or the temperature, `temp`, of a
+        `.temp` line with several) that this analysis of `Circuit.run()` was
+        made with: a dictionary, empty without such a line."""
+        return {s["name"]: s["value"] for s in self.meta.get("step") or []}
 
     def _row(self, name):
         if self._rows is None:
@@ -380,7 +388,12 @@ class Circuit:
         self.warnings.extend(w for w in said if w not in self.warnings)
 
     def run(self):
-        """Run the analyses written in the netlist (`.op`, `.tran`, ...)."""
+        """Run the analyses written in the netlist (`.op`, `.tran`, ...): a list
+        with one result for each. With `.step` lines, or a `.temp` line with
+        several temperatures, they are run for every combination of the
+        values, and `result.step` says which values a result belongs to. (The
+        methods for one analysis, `op()`, `tran()`, ..., run it once, with the
+        values the netlist has outside its steps.)"""
         tables, said, _ = _core.simulate(self.netlist, "[]", self.params, None, self.base_dir, self.osdi, None, self._added_title)
         self._note(said)
         return [_result(t) for t in tables]
@@ -390,8 +403,10 @@ class Circuit:
         return self._run({"type": "op"}, seed)
 
     def dc(self, source, start, stop, step, source2=None):
-        """DC sweep of a source; `source2=(name, start, stop, step)` nests a
-        second sweep (the result then has `meta["outer"]`)."""
+        """DC sweep of a source, of a resistor (its name), or of the
+        temperature of the circuit (`"temp"`, degrees C);
+        `source2=(name, start, stop, step)` nests a second sweep (the result
+        then has `meta["outer"]`)."""
         return self._run({"type": "dc", "source": source, "start": start, "stop": stop, "step": step, "source2": source2})
 
     def ac(self, sweep, points, fstart, fstop, device=None):

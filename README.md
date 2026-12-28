@@ -60,7 +60,7 @@ interface-trap charge, quasi-static gate C-V and inversion subbands ([device sim
   voltage- and current-controlled switches, coupled inductors,
   the four controlled sources.
 - **Analyses:** `.op` (with gmin stepping, source stepping and a pseudo-transient), `.dc` (one or two
-  sources), `.ac`, `.tran` (trapezoidal, adaptive step, breakpoints), `.noise`
+  sources, resistors or the temperature), `.ac`, `.tran` (trapezoidal, adaptive step, breakpoints), `.noise`
   (per-device contributions), `.tf`, `.sens` (sensitivity to every element and
   model parameter), `.pz` (poles and zeros of a transfer function), and `.sp`:
   the S-parameters between the RF ports of a circuit, with the noise

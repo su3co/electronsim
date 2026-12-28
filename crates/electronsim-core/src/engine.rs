@@ -626,7 +626,14 @@ pub struct Engine {
     /// when the caller named one; the sweep runs frequency by frequency
     /// here otherwise.
     pub batch: Option<std::sync::Arc<dyn crate::batch::Device>>,
+    /// How to read the netlist of the circuit at another temperature, for a
+    /// DC sweep of the temperature of a circuit whose values are
+    /// expressions of it ([`Circuit::uses_temper`]).
+    pub reread: Option<Reread>,
 }
+
+/// The circuit of a netlist at a temperature (degrees C).
+pub type Reread = std::sync::Arc<dyn Fn(f64) -> Result<Circuit> + Send + Sync>;
 
 fn idx(node: Node) -> i32 {
     node as i32 - 1
@@ -994,7 +1001,7 @@ impl Engine {
         solver.method = ckt.options.solver;
         let hysteretic=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:None,..}).then_some(i)).collect();
         let smooth=elems.iter().enumerate().filter_map(|(i,e)| matches!(e,Elem::Switch {width:Some(_),..}).then_some(i)).collect();
-        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], crossings: vec![], landing: 1.0, fault: None, batch: None })
+        Ok(Engine { ckt, names, n, is_voltage, elems, hysteretic, smooth, jumps: (false, false), linear, solver, a0: 0.0, rhs: vec![0.0; n], q0: vec![0.0; nstate], q1: vec![0.0; nstate], q2: vec![0.0; nstate], i0: vec![0.0; nstate], i1: vec![0.0; nstate], diag, noncon: false, flow: vec![0.0; n], residual: vec![0.0; n], terms: vec![0.0; n], held: vec![], anchor: None, blame: None, warnings: vec![], solves: 0, factored: false, rested: None, temp, time: 0.0, bp_req: vec![], crossings: vec![], landing: 1.0, fault: None, batch: None, reread: None })
     }
 
     #[inline]
@@ -2213,6 +2220,69 @@ impl Engine {
             *src = to.clone();
         }
         Ok(())
+    }
+
+    /// Give the resistor `name` the resistance `r` that its line would say.
+    pub fn set_resistance(&mut self, name: &str, r: f64) -> Result<()> {
+        let di = self.ckt.find_device(name).ok_or_else(|| anyhow::anyhow!("no resistor named {name:?}"))?;
+        if !(r != 0.0 && r.is_finite()) {
+            bail!("{name}: a resistor of {r} ohm");
+        }
+        let r = r * self.ckt.devices[di].passive.as_ref().and_then(|own| own.share).unwrap_or(1.0);
+        let Kind::Resistor { r: now, .. } = &mut self.ckt.devices[di].kind else { bail!("{name} is not a resistor with a value") };
+        let change = *now / r;
+        *now = r;
+        let pos = self.ckt.devices[..di].iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).count();
+        if let Elem::Res { g, gac, .. } = &mut self.elems[pos] {
+            // (the resistance of the small-signal analyses is another one when the line gives it)
+            if self.ckt.devices[di].passive.as_ref().is_none_or(|own| own.ac.is_none()) {
+                *gac *= change;
+            }
+            *g *= change;
+        }
+        Ok(())
+    }
+
+    /// The resistance of the resistor `name` in the circuit with the
+    /// conductances it has at its temperature, to put back with
+    /// [`Engine::put_resistance`] after a sweep.
+    pub(crate) fn resistance(&self, name: &str) -> Option<[f64; 3]> {
+        let di = self.ckt.find_device(name)?;
+        let Kind::Resistor { r, .. } = self.ckt.devices[di].kind else { return None };
+        let pos = self.ckt.devices[..di].iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).count();
+        let Elem::Res { g, gac, .. } = self.elems[pos] else { return None };
+        Some([r, g, gac])
+    }
+
+    pub(crate) fn put_resistance(&mut self, name: &str, to: [f64; 3]) {
+        let Some(di) = self.ckt.find_device(name) else { return };
+        let pos = self.ckt.devices[..di].iter().filter(|d| !matches!(d.kind, Kind::Mutual { .. })).count();
+        if let (Kind::Resistor { r, .. }, Elem::Res { g, gac, .. }) = (&mut self.ckt.devices[di].kind, &mut self.elems[pos]) {
+            (*r, *g, *gac) = (to[0], to[1], to[2]);
+        }
+    }
+
+    /// The same circuit at another temperature, its switches as `last` left them.
+    pub(crate) fn at_temperature(&self, temp: f64, last: &Engine) -> Result<Engine> {
+        if temp.is_nan() || temp <= -273.15 {
+            bail!("the temperature {temp} C is not above absolute zero (-273.15 C)");
+        }
+        let mut ckt = match &self.reread {
+            Some(read) if self.ckt.uses_temper => read(temp)?,
+            None if self.ckt.uses_temper => bail!("values of this circuit are expressions of its temperature: for a sweep of the temperature the netlist is needed (run::simulate, or Engine::reread)"),
+            _ => self.ckt.clone(),
+        };
+        ckt.options.temp = temp;
+        for (d, before) in ckt.devices.iter_mut().zip(&last.circuit_as_it_stands().devices) {
+            if let (Kind::Switch { initially_on: on, .. } | Kind::CSwitch { initially_on: on, .. }, Kind::Switch { initially_on: held, .. } | Kind::CSwitch { initially_on: held, .. }) = (&mut d.kind, &before.kind) {
+                *on = *held;
+            }
+        }
+        let e = Engine::new(ckt)?;
+        if e.names != self.names {
+            bail!("at {temp} C the circuit has other nodes or elements than at {} C", self.temp);
+        }
+        Ok(e)
     }
 
     /// Whether the last point is one that a switch asked for, to meet its threshold there.

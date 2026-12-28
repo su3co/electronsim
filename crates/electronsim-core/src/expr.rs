@@ -107,6 +107,10 @@ pub struct Scope {
     /// The netlist defines a parameter `temp`: the name then never stands
     /// for the circuit temperature `temper`, also before it has its value.
     pub own_temp: bool,
+    /// Whether an expression has used the circuit temperature: its value is
+    /// then another one at another temperature. Shared by the scopes that
+    /// are made from this one.
+    pub used_temper: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Scope {
@@ -115,7 +119,7 @@ impl Scope {
     }
     /// A scope with the same parameters and functions (the random generator stays with `self`).
     pub fn inner(&self) -> Scope {
-        Scope { params: self.params.clone(), rng: None, funcs: self.funcs.clone(), notes: self.notes.clone(), own_temp: self.own_temp }
+        Scope { params: self.params.clone(), rng: None, funcs: self.funcs.clone(), notes: self.notes.clone(), own_temp: self.own_temp, used_temper: self.used_temper.clone() }
     }
 }
 
@@ -528,6 +532,9 @@ impl Parser<'_> {
                     self.i += 1;
                     let a = self.args()?;
                     return self.call(&name, &a);
+                }
+                if name == "temper" || name == "temp" && !self.scope.own_temp {
+                    self.scope.used_temper.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 if let Some(v) = self.locals.get(&name).copied().or_else(|| self.scope.get(&name)) {
                     return Ok(self.checked(v, || format!("the parameter {name} is {v}")));

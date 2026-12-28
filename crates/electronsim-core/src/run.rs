@@ -315,8 +315,21 @@ pub fn simulate_on(netlist: &str, requests: &[Request], opts: &ParseOptions, dev
 /// the warnings of the netlist and its analyses.
 pub fn simulate_noting(netlist: &str, requests: &[Request], opts: &ParseOptions, device: Option<std::sync::Arc<dyn crate::batch::Device>>) -> Result<(Vec<Table>, Vec<String>, Option<String>)> {
     let ckt = parse_with(netlist, opts)?;
-    let mut warnings = ckt.warnings.clone();
     let device = device.map(crate::batch::Watched::new);
+    // the analyses of the netlist for every value of its `.step` lines
+    if requests.is_empty() && !ckt.steps.is_empty() {
+        let one = |o: &ParseOptions| analyses(netlist, parse_with(netlist, o)?, &[], o, device.clone());
+        let (tables, warnings) = crate::step::run(&ckt, opts, device.is_some(), &one)?;
+        return Ok((tables, warnings, device.and_then(|d| d.note())));
+    }
+    let (tables, warnings) = analyses(netlist, ckt, requests, opts, device.clone())?;
+    Ok((tables, warnings, device.and_then(|d| d.note())))
+}
+
+/// The requested analyses of a circuit, or its own, as tables, and the
+/// warnings of the parser and of the analyses.
+fn analyses(netlist: &str, ckt: crate::circuit::Circuit, requests: &[Request], opts: &ParseOptions, device: Option<std::sync::Arc<crate::batch::Watched>>) -> Result<(Vec<Table>, Vec<String>)> {
+    let mut warnings = ckt.warnings.clone();
     // S-parameters are measured on the circuit with its ports terminated: a circuit of their own
     if requests.iter().any(|r| matches!(r, Request::Sp { .. })) {
         let mut tables = vec![];
@@ -337,10 +350,14 @@ pub fn simulate_noting(netlist: &str, requests: &[Request], opts: &ParseOptions,
             tables.push(sp_table(&sp(&ckt, &pn, *z0, kind_of(sweep)?, *points, *fstart, *fstop)?));
         }
         ckt.statements.apply(&mut tables, &mut warnings);
-        return Ok((tables, warnings, device.and_then(|d| d.note())));
+        return Ok((tables, warnings));
     }
     let mut e = Engine::new(ckt)?;
-    e.batch = device.clone().map(|d| d as _);
+    e.batch = device.map(|d| d as _);
+    if e.ckt.uses_temper {
+        let (netlist, opts) = (netlist.to_string(), opts.clone());
+        e.reread = Some(std::sync::Arc::new(move |t| parse_with(&netlist, &ParseOptions { temp: Some(t), ..opts.clone() })));
+    }
     if !requests.is_empty() {
         e.ckt.analyses = requests.iter().map(|r| r.to_analysis(&e)).collect::<Result<_>>()?;
     }
@@ -349,14 +366,13 @@ pub fn simulate_noting(netlist: &str, requests: &[Request], opts: &ParseOptions,
     }
     let outcomes = e.run_all()?;
     warnings.extend(e.warnings.iter().cloned());
-    let note = device.and_then(|d| d.note());
     let mut tables: Vec<Table> = outcomes.iter().map(|o| table(&e, o)).collect();
     if requests.is_empty() {
         let kinds: Vec<&str> = tables.iter().map(|t| t.kind.as_str()).collect();
         warnings.extend(e.ckt.statements.without_analysis(&kinds));
     }
     e.ckt.statements.apply(&mut tables, &mut warnings);
-    Ok((tables, warnings, note))
+    Ok((tables, warnings))
 }
 
 /// The signals of a Monte Carlo batch.

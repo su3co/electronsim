@@ -286,10 +286,11 @@ a parameter `temp`: `R1 a b 1k tc1=1m temp={temp+10}`.
 | `.if (expression)`, `.elseif (expression)`, `.else`, `.endif` | lines kept or left out by the value of parameters, also inside a subcircuit (where the parameters of the instance decide) |
 | `.osdi file` | load a library of compact models compiled from Verilog-A ([compact models](compact-models.md)) |
 | `.global node ...` | nodes shared by all subcircuits |
-| `.temp celsius`, `.options key=value ...` (also `.option`, `.opt`, `.opts`) | temperature; `gmin reltol abstol vntol trtol itl1 itl2 itl4 gminsteps srcsteps tnom`, `solver`, and `scale` |
+| `.temp celsius ...`, `.options key=value ...` (also `.option`, `.opt`, `.opts`) | the circuit temperature (several: [steps](#steps)); `gmin reltol abstol vntol trtol itl1 itl2 itl4 gminsteps srcsteps tnom`, `solver`, and `scale` |
 | `.ic v(node)=value ...`, `.nodeset v(node)=value ...` | initial conditions of a transient (held in its operating point, or with `uic` its starting voltages); nodes held in a first pass of the operating point, to choose among several |
 | `.op`, `.dc`, `.ac`, `.tran`, `.noise`, `.tf`, `.sens`, `.pz`, `.sp` | [analyses](analyses.md) |
 | `.measure` (also `.meas`), `.four` | [numbers taken from the results](#measurements) |
+| `.step` | [the analyses once for every value](#steps) of a parameter, the temperature, an element or a model |
 | `.print`, `.plot`, `.save`, `.probe` | accepted; every signal is kept |
 | `.end` | end of the netlist |
 
@@ -304,8 +305,8 @@ HSPICE and ngspice: with it `M1 ... w=10 l=1` is a transistor of 10 um by
 lengths of a model card (`ld`) are not scaled. An option that is not used
 gives a warning with its line.
 
-Lines that electronsim does not act on (`.step`,
-`.control` blocks besides their `pre_osdi` lines) are skipped with a
+Lines that electronsim does not act on (`.control` blocks besides their
+`pre_osdi` lines, a `.step` over a `.data` table) are skipped with a
 warning: `ckt.warnings` lists them, and after a run what the analyses had
 to say of their solutions ([operating point](analyses.md#operating-point)).
 
@@ -323,6 +324,66 @@ file of `+` lines continues the statement written before the `.include`,
 and a `.end` line in an included file (a model file that was written as a
 whole netlist) ends nothing. A `.lib` call for a section the file does not
 have is an error that lists the file's sections.
+
+## Steps
+
+`.step` runs the analyses of the netlist once for every value of something
+in it, and so does a `.temp` line with several temperatures. The forms are
+those of LTspice, PSpice and Xyce (ngspice has no `.step`):
+
+| Line | Values |
+|---|---|
+| `.step [param] name start stop increment` | from `start` to `stop`; the last value is the last one that does not pass `stop`. The increment may be written without its sign when the values go down |
+| `.step dec [param] name start stop points`, `.step oct ...` | that many per decade or octave |
+| `.step [param] name list value ...` | those |
+| `.temp value value ...` | the temperatures, in degrees C, as `.step temp list ...` |
+
+`name` is a parameter, `temp` (the circuit temperature), an element or a
+model:
+
+| Name | What is stepped |
+|---|---|
+| `r1`, `c1`, `l1` | the value of the element |
+| `v1`, `i1` | the DC value of the source. Its other values (an amplitude, a frequency) can be stepped as parameters |
+| `m1:w`, `r1:tc1`, `x1:gain` | a parameter on the line of the element or subcircuit instance |
+| `d1n4148:is`, or `d d1n4148(is)` with the type of the model before it | a parameter of a `.model` card of the netlist |
+
+An element in a subcircuit is `x1.r1` (or `x1:r1`). A parameter after
+`param` needs no `.param` line; the first value then stands for it outside
+the steps.
+
+Several lines give every combination, the first line running fastest, as in
+Xyce. Everything that depends on a value follows it, because the netlist is
+read again for each: other parameters, `.if` blocks, the measurements.
+
+`ckt.run()` returns the results one step after the other, and `result.step`
+says which values one belongs to:
+
+```python
+ckt = es.Circuit("""
+.param r=1k
+V1 in 0 pulse(0 1 0 1n 1n 1 2)
+R1 in out {r}
+C1 out 0 100n
+.tran 1u 2m
+.measure tran t50 WHEN v(out)=0.5
+.step param r list 1k 2k 4k
+""")
+for res in ckt.run():
+    print(res.step["r"], res.measures["t50"])   # 1000.0 6.93e-05, 2000.0 0.000138..., 4000.0 0.000277...
+```
+
+The steps are those of `run()` and of the command line. A method that asks
+for one analysis, `ckt.op()` or `ckt.tran(...)`, and a Monte Carlo batch run
+it once, with the values that the netlist has outside its steps: those of
+its `.param` lines, and the first temperature of a `.temp` line. A step that
+fails ends the run with an error that names its values. The steps run in
+parallel on the processors of the machine (one after the other with
+`--device`).
+
+A sweep of the temperature inside one analysis, where each point starts from
+the one before, is `.dc temp start stop step`
+([DC sweep](analyses.md#dc-sweep)).
 
 ## Measurements
 

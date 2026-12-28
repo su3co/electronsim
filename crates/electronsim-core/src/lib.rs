@@ -19,6 +19,7 @@ pub mod parse;
 pub mod rational;
 pub mod run;
 pub mod sparse;
+pub mod step;
 pub mod touchstone;
 pub mod volume;
 
