@@ -342,9 +342,12 @@ it: the fit grows until it is within `tol`, or until more poles do not bring
 it closer, which is where the noise of a measured file begins. `order=`
 limits the states behind one delay of one S-parameter (without it, half the
 number of frequencies, and less for files of many hundred points, whose fit
-then takes seconds). When `tol` is not reached a warning gives the largest
-deviation, its S-parameter and frequency, and the root-mean-square one: that
-is the accuracy of the operating point and of the transient.
+then takes seconds). An order near the number of frequencies follows the
+noise of a measured file, and what the model does between the frequencies,
+and so in time, is then left to chance. When `tol` is not reached a warning
+gives the largest deviation, its S-parameter and frequency, and the
+root-mean-square one: that is the accuracy of the operating point and of the
+transient.
 
 The model of a passive file is passive at every frequency, also between and
 beyond those of the file, so that passive elements around it cannot make it
