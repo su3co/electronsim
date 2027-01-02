@@ -489,6 +489,16 @@ impl Cuda {
 mod tests {
     use super::*;
 
+    /// Kernels take their numbers as 64 bits: from a `u32` parameter the
+    /// compiler in the drivers of the 580 series forms 32-bit addresses on
+    /// Blackwell (see `kernels/cuda/src/bin/electronsim_volume.rs`).
+    #[test]
+    fn kernels_take_no_number_of_32_bits() {
+        for (name, ptx) in [("batch", KERNELS_PTX), ("volume", volume::VOLUME_PTX)] {
+            assert!(ptx.contains(".param .u64") && !ptx.contains(".param .u32"), "{name} kernels");
+        }
+    }
+
     /// After an error of the driver in the middle of work, the kept device
     /// is not used again: neither the one it happened on nor another of the
     /// same process, which shares its context. (On the device of

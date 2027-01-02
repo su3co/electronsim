@@ -20,6 +20,12 @@
 //! vectors use patch order. One block owns a patch during elimination and
 //! substitution. A second band holds the Galerkin coarse matrix.
 //!
+//! The eight numbers are 64 bits wide, the width of the slots the host fills.
+//! As `u32` they made the compiler of CUDA 13.0, which the drivers of the 580
+//! series also carry, add `v + 32 n` in 32 bits on Blackwell (sm_120, sm_121):
+//! `lift`, `restrict_rhs` and `front_substitute` then used an address without
+//! its upper half (error 700 on a GB10). The compiler of CUDA 13.4 does not.
+//!
 //! Every launch gets 9216 bytes of dynamic shared memory: a window of 1024
 //! numbers and 128 partial sums, or two tiles of 256.
 
@@ -70,7 +76,7 @@ struct P {
 }
 
 #[inline(always)]
-fn params(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) -> P {
+fn params(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) -> P {
     P { idx, coeff, lu, v, q, h, ctl, n: n as usize, patches: patches as usize, fields: fields as usize, entries: entries as usize, k: k as usize, first: first as usize, last: last as usize, mode: mode as usize }
 }
 
@@ -487,7 +493,7 @@ pub mod electronsim_volume {
 
     /// The matrix entries into the factors, one thread per entry (blocks of 128).
     #[kernel]
-    pub unsafe fn scatter(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn scatter(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let i = item();
         unsafe {
@@ -503,7 +509,7 @@ pub mod electronsim_volume {
     /// Pivots `first .. last` of every band, one block of 64 per band. A
     /// row owner updates the remaining band columns after eliminating `k`.
     #[kernel]
-    pub unsafe fn factor(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn factor(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let (b, lane) = (block(), lane());
         unsafe {
@@ -540,7 +546,7 @@ pub mod electronsim_volume {
 
     /// `A q_k`, or the residual `b - A x` when `k` is 32, one thread per row (blocks of 128).
     #[kernel]
-    pub unsafe fn matvec(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn matvec(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let i = item();
         unsafe {
@@ -562,7 +568,7 @@ pub mod electronsim_volume {
 
     /// The coarse right-hand side: the sum of the residual over each field (blocks of 64).
     #[kernel]
-    pub unsafe fn restrict_rhs(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn restrict_rhs(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let f = item();
         unsafe {
@@ -584,7 +590,7 @@ pub mod electronsim_volume {
     /// The right-hand side of the patches: the residual less the matrix
     /// times the lifted coarse solution (blocks of 128).
     #[kernel]
-    pub unsafe fn lift(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn lift(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let i = item();
         unsafe {
@@ -610,7 +616,7 @@ pub mod electronsim_volume {
     /// fetch consecutive entries of a factor column. Longer bands use the
     /// same column ordering with global storage for the work vector.
     #[kernel]
-    pub unsafe fn substitute(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn substitute(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let lane = lane();
         unsafe {
@@ -687,7 +693,7 @@ pub mod electronsim_volume {
     /// A restart has at most 32 vectors. The dot and its following update
     /// stay on the device; the small Hessenberg matrix and rotations too.
     #[kernel]
-    pub unsafe fn rotate(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn rotate(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let lane = lane();
         unsafe {
@@ -770,7 +776,7 @@ pub mod electronsim_volume {
     /// Gram-Schmidt passes; only the partial sums and the small Hessenberg
     /// column are shared between launches.
     #[kernel]
-    pub unsafe fn partial_dot(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn partial_dot(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let lane = lane();
         let (tile, col) = (block() % p.last, block() / p.last);
@@ -794,7 +800,7 @@ pub mod electronsim_volume {
     /// The dot of column `block` from its `last` partial sums, into the
     /// Hessenberg column `k` (`mode` 0 sets it, 1 adds the second pass).
     #[kernel]
-    pub unsafe fn finish_dot(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn finish_dot(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let lane = lane();
         let col = block();
@@ -821,7 +827,7 @@ pub mod electronsim_volume {
     /// and the partial sums of its squared norm (for `k` 32: the
     /// preconditioned residual and its norm). `last` blocks of 128.
     #[kernel]
-    pub unsafe fn project(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn project(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let lane = lane();
         let tile = block();
@@ -857,7 +863,7 @@ pub mod electronsim_volume {
     /// correction of the solution when column `k` of restart `first` ended
     /// the iteration. One thread per row (blocks of 128).
     #[kernel]
-    pub unsafe fn publish_column(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn publish_column(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let i = item();
         unsafe {
@@ -889,7 +895,7 @@ pub mod electronsim_volume {
     /// The diagonal tile of 16 pivots from row `first` of the direct band,
     /// one block of 16 x 16.
     #[kernel]
-    pub unsafe fn diagonal_tile(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn diagonal_tile(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let (r, c) = (thread::threadIdx_x() as usize, thread::threadIdx_y() as usize);
         unsafe {
@@ -929,7 +935,7 @@ pub mod electronsim_volume {
     /// The panels beside the diagonal tile at `first`: blocks `0 .. last`
     /// the upper ones, `last .. 2 last` the lower ones (16 x 16 each).
     #[kernel]
-    pub unsafe fn panel_tiles(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn panel_tiles(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let (r, c) = (thread::threadIdx_x() as usize, thread::threadIdx_y() as usize);
         let gid = block();
@@ -971,7 +977,7 @@ pub mod electronsim_volume {
     /// The trailing band less the product of the panels: block
     /// `row + last * column` owns one tile (16 x 16) of `last` x `last`.
     #[kernel]
-    pub unsafe fn trailing_tiles(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn trailing_tiles(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let (x, y) = (thread::threadIdx_x() as usize, thread::threadIdx_y() as usize);
         let blk = block();
@@ -1006,7 +1012,7 @@ pub mod electronsim_volume {
     /// Off-block L and U remain in the original band. The inverse of unit L
     /// has an implicit unit diagonal, so both inverses fit in the same slots.
     #[kernel]
-    pub unsafe fn invert_diagonal(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn invert_diagonal(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let col = lane();
         let tile = block();
@@ -1070,7 +1076,7 @@ pub mod electronsim_volume {
     /// complements, then the elimination of the front's pivots. With
     /// `mode` 1 the forward solve of the right-hand side follows.
     #[kernel]
-    pub unsafe fn front_factor(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn front_factor(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let lane = lane();
         unsafe {
@@ -1153,7 +1159,7 @@ pub mod electronsim_volume {
     /// (0: one), block `front + last * rhs`, each right-hand side `entries`
     /// numbers after the one before.
     #[kernel]
-    pub unsafe fn front_substitute(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn front_substitute(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let lane = lane();
         let blk = block();
@@ -1243,7 +1249,7 @@ pub mod electronsim_volume {
     /// 16 x 16 owning one trailing tile (`first`: the level's tile list of
     /// `last` triples: front, row, column).
     #[kernel]
-    pub unsafe fn front_update(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn front_update(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let (x, y) = (thread::threadIdx_x() as usize, thread::threadIdx_y() as usize);
         let tile = block();
@@ -1281,7 +1287,7 @@ pub mod electronsim_volume {
     /// level, each block of 16 x 16 owning one tile of a parent (`first`:
     /// the level's tile list of `last` triples).
     #[kernel]
-    pub unsafe fn front_assemble(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u32, patches: u32, fields: u32, entries: u32, k: u32, first: u32, last: u32, mode: u32) {
+    pub unsafe fn front_assemble(idx: *const u32, coeff: *const f64, lu: *mut f64, v: *mut f64, q: *mut f64, h: *mut f64, ctl: *mut u32, n: u64, patches: u64, fields: u64, entries: u64, k: u64, first: u64, last: u64, mode: u64) {
         let p = params(idx, coeff, lu, v, q, h, ctl, n, patches, fields, entries, k, first, last, mode);
         let (x, y) = (thread::threadIdx_x() as usize, thread::threadIdx_y() as usize);
         let tile = block();
